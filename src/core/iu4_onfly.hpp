@@ -30,7 +30,7 @@ constexpr std::size_t q8_row_bytes(std::size_t k) { return k / 32U * 34U; }
 // Software IEEE binary16 (round to nearest even), identical on host and device.
 STRIX_ONFLY_HD inline std::uint16_t f32_to_f16_bits(float f) {
     std::uint32_t x;
-    std::memcpy(&x, &f, 4);
+    __builtin_memcpy(&x, &f, 4);
     const std::uint32_t sign = (x >> 16U) & 0x8000U, e = (x >> 23U) & 0xffU, m = x & 0x7fffffU;
     if (e == 0xffU) return static_cast<std::uint16_t>(sign | 0x7c00U | (m ? 0x200U : 0U));
     const int exp = static_cast<int>(e) - 112;
@@ -55,13 +55,13 @@ STRIX_ONFLY_HD inline float f16_bits_to_f32(std::uint16_t h) {
         if (m == 0U) x = sign;
         else {  // subnormal: m * 2^-24, exact in F32
             float v = static_cast<float>(m) * 0x1p-24f;
-            std::memcpy(&x, &v, 4);
+            __builtin_memcpy(&x, &v, 4);
             x |= sign;
         }
     } else if (e == 31U) x = sign | 0x7f800000U | (m << 13U);
     else x = sign | ((e + 112U) << 23U) | (m << 13U);
     float f;
-    std::memcpy(&f, &x, 4);
+    __builtin_memcpy(&f, &x, 4);
     return f;
 }
 

@@ -28,12 +28,12 @@ namespace strix::attn_core::rstate {
 
 STRIX_RS_FN std::uint32_t f32_bits(float value) {
     std::uint32_t bits;
-    std::memcpy(&bits, &value, sizeof(bits));
+    __builtin_memcpy(&bits, &value, sizeof(bits));
     return bits;
 }
 STRIX_RS_FN float f32_from_bits(std::uint32_t bits) {
     float value;
-    std::memcpy(&value, &bits, sizeof(value));
+    __builtin_memcpy(&value, &bits, sizeof(value));
     return value;
 }
 

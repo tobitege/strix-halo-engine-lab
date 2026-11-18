@@ -4,6 +4,7 @@
 
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -34,7 +35,7 @@ constexpr std::array<std::int8_t, 16> kvalues_iq4nl{-127, -104, -83, -65, -49, -
 
 // ksigns_iq2xs[i] = i with bit 7 set when popcount(i) is odd (llama.cpp table, recomputed from its parity rule).
 constexpr std::uint8_t ksigns(unsigned i) noexcept {
-    return static_cast<std::uint8_t>(i | ((std::popcount(i) & 1U) << 7U));
+    return static_cast<std::uint8_t>(i | ((static_cast<unsigned>(std::popcount(i)) & 1U) << 7U));
 }
 
 std::uint16_t u16(const std::uint8_t* p) noexcept { return static_cast<std::uint16_t>(p[0] | (p[1] << 8)); }
@@ -183,7 +184,7 @@ void iq2_s(const std::uint8_t* x, float* y) {
         for (int l = 0; l < 4; ++l) {
             const float dl = db[l / 2];
             const auto* grid = reinterpret_cast<const std::uint8_t*>(iq2s_grid + (qs[l] | (qh[ib32] << (8 - 2 * l) & 0x300)));
-            for (int j = 0; j < 8; ++j) y[j] = dl * grid[j] * (signs[l] & kmask_iq2xs[j] ? -1.f : 1.f);
+            for (std::size_t j = 0; j < 8; ++j) y[j] = dl * grid[j] * (signs[l] & kmask_iq2xs[j] ? -1.f : 1.f);
             y += 8;
         }
         qs += 4; signs += 4;
@@ -200,7 +201,7 @@ void iq3_xxs(const std::uint8_t* x, float* y) {
             const std::uint8_t signs = ksigns((aux32 >> 7 * l) & 127);
             const auto* grid1 = reinterpret_cast<const std::uint8_t*>(iq3xxs_grid + qs[2 * l + 0]);
             const auto* grid2 = reinterpret_cast<const std::uint8_t*>(iq3xxs_grid + qs[2 * l + 1]);
-            for (int j = 0; j < 4; ++j) {
+            for (std::size_t j = 0; j < 4; ++j) {
                 y[j + 0] = db * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f);
                 y[j + 4] = db * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f);
             }
@@ -219,7 +220,7 @@ void iq3_s(const std::uint8_t* x, float* y) {
         for (int l = 0; l < 4; ++l) {
             const auto* grid1 = reinterpret_cast<const std::uint8_t*>(iq3s_grid + (qs[2 * l + 0] | ((qh[0] << (8 - 2 * l)) & 256)));
             const auto* grid2 = reinterpret_cast<const std::uint8_t*>(iq3s_grid + (qs[2 * l + 1] | ((qh[0] << (7 - 2 * l)) & 256)));
-            for (int j = 0; j < 4; ++j) {
+            for (std::size_t j = 0; j < 4; ++j) {
                 y[j + 0] = db1 * grid1[j] * (signs[l] & kmask_iq2xs[j + 0] ? -1.f : 1.f);
                 y[j + 4] = db1 * grid2[j] * (signs[l] & kmask_iq2xs[j + 4] ? -1.f : 1.f);
             }
@@ -229,7 +230,7 @@ void iq3_s(const std::uint8_t* x, float* y) {
         for (int l = 0; l < 4; ++l) {
             const auto* grid1 = reinterpret_cast<const std::uint8_t*>(iq3s_grid + (qs[2 * l + 0] | ((qh[1] << (8 - 2 * l)) & 256)));
             const auto* grid2 = reinterpret_cast<const std::uint8_t*>(iq3s_grid + (qs[2 * l + 1] | ((qh[1] << (7 - 2 * l)) & 256)));
-            for (int j = 0; j < 4; ++j) {
+            for (std::size_t j = 0; j < 4; ++j) {
                 y[j + 0] = db2 * grid1[j] * (signs[l] & kmask_iq2xs[j + 0] ? -1.f : 1.f);
                 y[j + 4] = db2 * grid2[j] * (signs[l] & kmask_iq2xs[j + 4] ? -1.f : 1.f);
             }
