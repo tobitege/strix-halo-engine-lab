@@ -52,6 +52,13 @@ int main() {
     expect(strix::classify_tensor_role("blk.3.attn_gate.weight") ==
                TensorRole::attention_projection,
            "Qwen4Exp attention gate is classified with attention projections");
+    // A published GGUF can embed its MTP layer under the nextn names; an unknown role makes the
+    // manifest refuse selective model copy (STRIX_MODEL_COPY_ALL).
+    for (const char* name : {"blk.40.nextn.eh_proj.weight", "blk.40.nextn.hc_head_down.weight",
+                             "blk.40.nextn.hc_head_up.weight", "blk.40.nextn.enorm.weight",
+                             "blk.40.nextn.hnorm.weight", "blk.40.nextn.hc_head_norm.weight"})
+        expect(strix::classify_tensor_role(name) == TensorRole::mtp,
+               "embedded GGUF nextn MTP tensor is classified as MTP");
     expect(strix::default_residency(TensorRole::moe_expert) == ResidencyPolicy::resident,
            "experts remain resident by default");
     expect(strix::default_residency(TensorRole::ngram_table) ==

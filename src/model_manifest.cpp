@@ -79,7 +79,8 @@ std::uint64_t checked_add(std::uint64_t left, std::uint64_t right) {
 }  // namespace
 
 TensorRole classify_tensor_role(std::string_view name) noexcept {
-    if (contains(name, "mtp")) {
+    // ".nextn." is the GGUF (llama.cpp) name of an MTP layer embedded in the target file, e.g. blk.40.nextn.eh_proj.
+    if (contains(name, "mtp") || contains(name, ".nextn.")) {
         return TensorRole::mtp;
     }
     if (contains(name, "ngram") ||
