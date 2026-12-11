@@ -77,7 +77,10 @@ std::uint32_t parse_qwen_rope_yarn(std::string_view value);
 // Diagnostic recommendation only: smallest experimental factor covering a non-native
 // context (2 up to 524,288, 4 up to 1,048,576), or 0. Never selects numerical policy.
 std::uint32_t recommended_qwen_rope_yarn(std::uint64_t context) noexcept;
+// native_max: the positions the model's native rotary covers (strix/qwen/gguf_geometry.hpp native_rotary_extent).
+// YaRN extends only the Flash Next base (original_max); a model with a longer native extent runs natively up to it.
 RotaryDescriptor validate_qwen_rotary_request(std::uint32_t factor,
-    bool context_explicit, std::uint64_t context, bool baseline);
+    bool context_explicit, std::uint64_t context, bool baseline,
+    std::uint64_t native_max = RotaryDescriptor::original_max);
 
 } // namespace strix

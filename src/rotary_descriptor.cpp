@@ -91,12 +91,13 @@ std::uint32_t recommended_qwen_rope_yarn(std::uint64_t context) noexcept {
     return 0;
 }
 RotaryDescriptor validate_qwen_rotary_request(std::uint32_t factor,
-    bool explicit_context, std::uint64_t context, bool baseline) {
+    bool explicit_context, std::uint64_t context, bool baseline, std::uint64_t native_max) {
     if (baseline) factor = 0;
     if (!factor) {
-        if (context > RotaryDescriptor::original_max) {
-            const auto recommendation = recommended_qwen_rope_yarn(context);
-            throw std::invalid_argument("native rotary context cannot exceed 262144; --unqualified-context does not extend RoPE; " +
+        if (context > native_max) {
+            const auto recommendation = native_max == RotaryDescriptor::original_max ? recommended_qwen_rope_yarn(context) : 0U;
+            throw std::invalid_argument("native rotary context cannot exceed " + std::to_string(native_max) +
+                "; --unqualified-context does not extend RoPE; " +
                 (recommendation ? "experimental opt-in requires --rope-yarn " + std::to_string(recommendation) +
                     " --context " + std::to_string(context) : "requested extent exceeds supported YaRN factors"));
         }

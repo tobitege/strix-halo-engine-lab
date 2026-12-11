@@ -28,6 +28,7 @@ struct ModelGeometry {
     std::uint32_t ple_heads;         // gathered PLE heads (n-gram orders x heads per n-gram)
     std::uint64_t ple_history_hash_base, ple_history_hash_divisor, ple_history_hash_seed;
     std::uint32_t vocab;
+    std::uint64_t native_context;    // positions the native rotary covers (rope.original_max; above it: YaRN only)
 
     [[nodiscard]] constexpr std::uint32_t expanded() const { return hidden * hc_streams; }
     [[nodiscard]] constexpr std::uint32_t gdn_key_width() const { return gdn_key_heads * gdn_head_dim; }
@@ -62,7 +63,8 @@ template <class T> constexpr std::uint32_t u32(T v) { return static_cast<std::ui
             detail::u32(NS::indexer::compress_ratio), 16U,                                                           \
             static_cast<std::uint64_t>(NS::ple::ngram_vocab_size_base),                                              \
             static_cast<std::uint64_t>(NS::ple::ngram_vocab_divisor),                                                \
-            static_cast<std::uint64_t>(NS::ple::ngram_hash_seed), detail::u32(NS::dims::vocab)                       \
+            static_cast<std::uint64_t>(NS::ple::ngram_hash_seed), detail::u32(NS::dims::vocab),                      \
+            static_cast<std::uint64_t>(NS::rope::original_max)                                                       \
     }
 
 inline constexpr ModelGeometry kFlashNext = STRIX_QWEN_GEOMETRY_ROW(::strix::model_data::qwen3_8_flash_next, "");

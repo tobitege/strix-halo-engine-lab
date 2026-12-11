@@ -2,7 +2,7 @@
 #include "strix/model/a4_policy_value.hpp"
 #include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
-#include "strix/qwen/model_geometry.hpp"
+#include "strix/qwen/gguf_geometry.hpp"
 
 #include <cmath>
 #include <limits>
@@ -396,18 +396,10 @@ ModelContract described_contract(const ModelDescription& file) { return profile_
 ModelContract resolve_gguf_contract(const gguf::FileInfo& file) {
     const auto* arch = file.find_metadata("general.architecture");
     if (!arch || arch->type != gguf::ValueType::string || !arch->string_value) return ModelContract::qwen38_flash_next();
-    const auto read_uint = [&](const std::string& key) -> std::optional<std::uint64_t> {
-        const auto* e = file.find_metadata(key);
-        if (!e || !integer_type(e->type)) return std::nullopt;
-        if (e->unsigned_value) return *e->unsigned_value;
-        if (e->signed_value && *e->signed_value >= 0) return static_cast<std::uint64_t>(*e->signed_value);
-        return std::nullopt;
-    };
     // Two described packs share one converter architecture name (qwen4exp): width and depth pick the model through
-    // the shared Qwen geometry selector (strix/qwen/model_geometry.hpp), the one the CUDA engine uses too.
-    const std::string prefix = *arch->string_value + ".";
-    if (const auto* geometry = qwen::select_geometry(*arch->string_value, read_uint(prefix + "embedding_length"),
-                                                     read_uint(prefix + "block_count")))
+    // the shared Qwen geometry selector (strix/qwen/model_geometry.hpp, the one the CUDA engine uses too), read from
+    // the header by strix/qwen/gguf_geometry.hpp like the command-line context admission does.
+    if (const auto* geometry = qwen::select_geometry(file))
         if (auto described = ModelContract::described_qwen_contract(geometry->name)) return *described;
     for (auto& m : ModelContract::described_qwen_contracts())
         if (m.gguf_architecture == *arch->string_value) return m;  // nothing fits: its GGUF check reports every key

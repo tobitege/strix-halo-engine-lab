@@ -299,6 +299,10 @@ explicit `--context` above it, is refused unless experimental YaRN is explicitly
 recommends `--rope-yarn 2` up to 524,288 or `--rope-yarn 4` up to 1,048,576, together with an explicit
 `--context`; prompts above 524,288 ids need `--prompt-ids FILE`. These are supported extents, not qualified
 model-fidelity or complete-workload bands. HTTP uses the same opt-in rule and still refuses YaRN execution.
+The native maximum is the model's own (`rope.original_max` of its specification), read from the GGUF header before
+the command is admitted: 262,144 for Qwen3.8-Flash-Next and 1,048,576 for Qwen4-35B-A3B, whose native rotary
+covers its whole context, so it needs no YaRN and the diagnostic recommends none for it. An admitted context
+still has to fit the node's memory.
 Every request native RoPE admits keeps it. Automatically discovered MTP bundle runtime budgets grow to the
 predictor's need at the admitted context (2,304 bytes per position plus workspace). Explicit CLI or bundle
 budgets remain ceilings and refuse insufficient capacity on CLI and serving paths alike. Startup and

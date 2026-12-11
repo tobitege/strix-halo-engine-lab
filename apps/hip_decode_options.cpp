@@ -6,6 +6,7 @@
 // built with different capabilities do not link.
 
 #include "hip_decode_options.hpp"
+#include "strix/qwen/gguf_geometry.hpp"
 
 namespace strix::decode_cli {
 inline namespace STRIX_DECODE_CLI_BUILD {
@@ -1875,13 +1876,15 @@ Options parse_options(
         options.deployment_spec = std::make_shared<const strix::deploy::Spec>(std::move(spec));
     }
     // CLI and server share this refusal. Capacity never opts into experimental arithmetic.
-    // Validate a known native prompt's complete extent even when --context was omitted.
+    // Validate a known native prompt's complete extent even when --context was omitted, against the native
+    // extent of the model file (its described geometry; Flash Next when the header names none).
+    options.native_context_max = strix::qwen::native_rotary_extent(options.model_path);
     if (!yarn_factor || options.baseline)
         (void)strix::validate_qwen_rotary_request(0, options.context_explicit,
             std::max(options.context_tokens, static_cast<std::uint64_t>(options.tokens.size()) + options.generate_tokens),
-            options.baseline);
+            options.baseline, options.native_context_max);
     options.rotary = strix::validate_qwen_rotary_request(yarn_factor,
-        options.context_explicit, options.context_tokens, options.baseline);
+        options.context_explicit, options.context_tokens, options.baseline, options.native_context_max);
     if (options.rotary.mode() == strix::RotaryMode::yarn) {
         const auto reason = yarn_route_refusal(options);
         if (!reason.empty()) throw std::invalid_argument(reason);

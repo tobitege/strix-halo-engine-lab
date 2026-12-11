@@ -1,5 +1,8 @@
 #include "rotary_mock.hpp"
 #include "../apps/qwen_effective_config.hpp"
+#include "strix/qwen/gguf_geometry.hpp"
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -192,6 +195,45 @@ int main() {
         const bool retired=retire_qwen_rotary_allocation([&]{return selection;},[&]{++drains;return completion;},[&]{++frees;});
         require(retired==(selection && completion) && frees==unsigned(retired) && drains==unsigned(selection),
             "failed device selection/drain quarantines allocation without freeing");
+    }
+    // The native extent is the model's: Flash Next 262144 (YaRN above it), Qwen4-35B-A3B 1048576 (rope.original_max).
+    require(qwen::kFlashNext.native_context == RotaryDescriptor::original_max &&
+        qwen::kQwen4_35b.native_context == 1048576U, "native extents come from the model specs");
+    require(validate_qwen_rotary_request(0,true,1048576,false,1048576) == native, "native up to the model's extent");
+    try {
+        (void)validate_qwen_rotary_request(0,true,1048577,false,1048576);
+        throw std::runtime_error("context above the model's native extent unexpectedly accepted");
+    } catch (const std::invalid_argument& e) {
+        require(std::string_view(e.what()).find("cannot exceed 1048576") != std::string_view::npos &&
+            std::string_view(e.what()).find("--rope-yarn") == std::string_view::npos,
+            "a non-Flash-Next extent names itself and recommends no YaRN");
+    }
+    {
+        // A header-only Qwen4-35B-A3B GGUF: the parser reads the native extent from the file it is given.
+        const auto path = std::filesystem::temp_directory_path() / "strix-rotary-qwen4-header.gguf";
+        {
+            std::string bytes = "GGUF";
+            const auto le = [&](std::uint64_t value, unsigned size) {
+                for (unsigned i = 0; i < size; ++i) bytes.push_back(static_cast<char>((value >> (8U * i)) & 0xffU));
+            };
+            const auto text = [&](std::string_view value) { le(value.size(), 8); bytes.append(value); };
+            le(3, 4); le(0, 8); le(3, 8);  // version 3, no tensors, three metadata entries
+            text("general.architecture"); le(8, 4); text("qwen4exp");
+            text("qwen4exp.embedding_length"); le(4, 4); le(qwen::kQwen4_35b.hidden, 4);
+            text("qwen4exp.block_count"); le(4, 4); le(qwen::kQwen4_35b.layers + 1U, 4);
+            while (bytes.size() % 32U != 0U) bytes.push_back('\0');  // the (empty) data section starts aligned
+            std::ofstream(path, std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
+        const auto file = path.string();
+        require(qwen::native_rotary_extent(path) == 1048576U, "header extent of a Qwen4-35B-A3B file");
+        require(qwen::native_rotary_extent(path.string() + ".missing") == RotaryDescriptor::original_max,
+            "an unreadable path keeps the Flash Next extent");
+        const auto o = parse({"decoder", file, "1", "--context", "307200"});
+        require(o.rotary == native && o.native_context_max == 1048576U && o.context_tokens == 307200U,
+            "a Qwen4 file admits native context above 262144");
+        rejects({"decoder", file, "1", "--context", "1048577"}, "native rotary context cannot exceed 1048576");
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
     }
     std::cout << "rotary descriptor/parser tests passed\n";
 }
