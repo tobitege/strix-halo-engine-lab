@@ -258,6 +258,28 @@ std::uint64_t warm_file_backed_tensors(const strix::MappedModelFile& mapped, con
             "warmed %.1f GB of file-backed tensors in %.1f s\n", static_cast<double>(bytes) / 1e9,
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     return reserved;
+#elif defined(_WIN32)
+    // Windows: the copied model arena leaves the n-gram (PLE) table file-backed and the host gathers its rows every
+    // token; cold pages make that gather a random disk read per row while the GPU waits. Prefetch the table into
+    // the file cache once (standby pages, still reclaimable). No working-set reservation: returns 0 bytes.
+    // STRIX_PLE_WARM=0 skips it.
+    const char* v = ::strix::levers::raw("STRIX_PLE_WARM");
+    if (before_listening || (v && v[0] == '0')) return 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool paged_ple = strix::ple_paged_enabled();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    std::uint64_t bytes = 0;
+    for (const auto& tensor : manifest.tensors)
+        if (warm_file_backed_tensor(tensor, paged_ple)) {
+            ranges.emplace_back(tensor.absolute_offset, tensor.byte_size);
+            bytes += tensor.byte_size;
+        }
+    if (ranges.empty()) return 0;
+    const auto queued = mapped.prefault_parallel(ranges);
+    std::fprintf(stderr, "file-backed tensors: queued prefetch of %.1f GB (%zu 64 MiB chunks) in %.2f s\n",
+        static_cast<double>(bytes) / 1e9, queued,
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    return 0;
 #else
     (void)mapped; (void)manifest; (void)before_listening;
     return 0;

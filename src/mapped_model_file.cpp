@@ -368,6 +368,23 @@ std::size_t MappedModelFile::prefault_parallel(std::span<const std::pair<std::ui
     if (workers) worker();
     for (auto& t : threads) t.join();
     return done.load();
+#elif defined(_WIN32)
+    // Windows: queue large prefetch reads of the ranges into the file cache (standby pages). Later faults on the
+    // mapping become soft faults instead of 4 KiB random disk reads. The pages do not enter the working set, so the
+    // host memory they hold stays reclaimable (counted as available). The call may return before every read lands;
+    // measured on an 11.5 GB table it took 5.4 s, so most of the reads finish inside it.
+    constexpr std::uint64_t chunk = std::uint64_t{64} << 20;
+    std::size_t done = 0;
+    for (const auto& [offset, length] : ranges) {
+        if (!length || offset >= bytes_) continue;
+        const auto end = offset + std::min(length, bytes_ - offset);
+        for (auto at = offset; at < end; at += chunk) {
+            WIN32_MEMORY_RANGE_ENTRY entry{reinterpret_cast<void*>(mapping_base_ + at),
+                static_cast<SIZE_T>(std::min(chunk, end - at))};
+            if (PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0)) ++done;
+        }
+    }
+    return done;
 #else
     (void)ranges;
     return 0;
