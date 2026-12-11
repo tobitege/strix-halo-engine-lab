@@ -4201,7 +4201,8 @@ static int run_decode_entry(
     const auto install_cache_headroom_guard=[&](strix::PrefixStateCache& store) {
         store.set_allocation_guard([&options](std::uint64_t bytes) {
             strix::decode_cli::PrefillCapabilities caps;
-            // Same limits as the startup fit: MemAvailable intersected with the cgroup (cache_available), and GTT.
+            // Same limits as the startup fit: MemAvailable intersected with the cgroup, or the separate host pool
+            // (cache_available), and GTT.
             const auto seen=strix::decode_cli::observe_prefill_memory(caps,true);
             std::optional<std::uint64_t> gtt;
             if(seen.gtt_limit && seen.gtt_used && *seen.gtt_used<=*seen.gtt_limit) gtt=*seen.gtt_limit-*seen.gtt_used;
@@ -4224,9 +4225,8 @@ static int run_decode_entry(
         fit.U=observed.usable_ceiling; fit.A=observed.cache_available; fit.L=observed.resident;
         fit.limits_consistent=observed.cache_limits_known;
         fit.cgroup_ancestry_unproven=!observed.cache_limits_known;
-        fit.aliasing_known=base_runtime_owner_inventory && base_runtime_owner_inventory->unique_backing_reserved_bytes.has_value();
-        if(fit.L && fit.aliasing_known) fit.L=std::max(*fit.L,*base_runtime_owner_inventory->unique_backing_reserved_bytes);
-        intersect_cache_capacity(fit,options.known_prefill_uma_budget);
+        bind_cache_fit_pool(fit,one_memory_pool(observed),base_runtime_owner_inventory
+            ? base_runtime_owner_inventory->unique_backing_reserved_bytes : std::nullopt,options.known_prefill_uma_budget);
         fit.F=cache_unpaid_commitment(ready,cache_future_commitment,cache_ready_commitment);
         fit.headroom=options.known_prefill_host_headroom;
         fit.context_off=fit.context=options.context_tokens;

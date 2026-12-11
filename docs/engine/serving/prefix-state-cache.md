@@ -515,6 +515,17 @@ optional cache work. The cache never reduces context, slot capacity or lazy grow
 or changes the numerical profile, schedule or tails. Certified storage is RAM-only;
 explicit disk configuration retains its existing contract.
 
+Where host and GPU memory are separate pools (Windows, see
+[two pools](../../getting-started/windows.md#memory-two-pools)), the cache payload is pinned host memory,
+so U, L and A in the `qwen cache policy` record are the host pool: the RAM the system
+sees, the RAM in use and the smaller of the available RAM and the commit the process may
+still charge. The owners' backing and the configured memory budget belong to the GPU
+pool, which the fit checks through device headroom; an unpaid owner whose pool is not
+declared is charged to both pools. The bound that one pool proves from the cgroup
+hierarchy is proven there by the process running without a job-object memory limit; with
+such a limit, or an unreadable job, the cache declines as `cgroup-ancestry-unproven` and
+captures are refused as `memory-bound-unverified`.
+
 The startup `qwen cache policy` record, `--print-effective-config`,
 `GET /v1/capabilities` expose `cache_policy` with
 `requested`, `effective`, `source`, `reason` and `phase`, plus family and budget details.

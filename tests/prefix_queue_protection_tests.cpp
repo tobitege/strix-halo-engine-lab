@@ -257,6 +257,35 @@ void budget_rule() {
         floored.budget <= *lf.A - *strix::decode_cli::cache_fit_reserve(lf), "floor keeps one 256K chain inside A - R");
     lf.explicit_budget = 2 * gib;
     require(strix::decode_cli::fit_cache_late(lf).budget == 2 * gib, "explicit bytes are never raised");
+    // Separate host and GPU pools: U, L and A are the host pool (31 GiB of RAM, 12 GiB in use). The owners' unique
+    // backing (57 GiB) and the configured 120 GiB capacity belong to the GPU pool, which device_free checks.
+    strix::decode_cli::CacheLateFit sp;
+    sp.observation_id = 1; sp.limits_consistent = true; sp.headroom = 5 * gib;
+    sp.U = 31 * gib; sp.L = 12 * gib; sp.A = 19 * gib; sp.F = 300 * mib; sp.E = 300 * mib; sp.S = 300 * mib;
+    sp.checkpoint = fixed + per_row * 128; sp.device_unpaid = sp.F; sp.device_free = 48 * gib;
+    sp.context = sp.context_off = 307200; sp.slots = sp.slots_off = 1;
+    auto one_pool = sp;
+    strix::decode_cli::bind_cache_fit_pool(one_pool, true, 57 * gib, 120 * gib);
+    require(one_pool.aliasing_known && *one_pool.L == 57 * gib && *one_pool.A == 0 &&
+        strix::decode_cli::fit_cache_late(one_pool).budget == 0, "one pool: the backing is resident in U");
+    strix::decode_cli::bind_cache_fit_pool(sp, false, 57 * gib, 120 * gib);
+    require(sp.aliasing_known && *sp.U == 31 * gib && *sp.L == 12 * gib && *sp.A == 19 * gib,
+        "separate pools: GPU-pool owners and capacity leave the host pool as observed");
+    const auto host_reserve = *strix::decode_cli::cache_fit_reserve(sp);
+    require(host_reserve == 5 * gib + 1156 * mib, "host reserve = headroom + F + E + 256 MiB + S");
+    const auto host_fit = strix::decode_cli::fit_cache_late(sp);
+    require(host_fit.budget == 19 * gib / 16 && host_fit.reason == "fitted-host-budget", "host pool: incumbent rule on host RAM");
+    sp.chain = chain(307200);
+    require(strix::decode_cli::fit_cache_late(sp).budget == chain(307200) / 4096 * 4096, "a chain the host pool covers is retained");
+    sp.L = 19 * gib; sp.A = 12 * gib;
+    require(strix::decode_cli::fit_cache_late(sp).budget == 12 * gib - host_reserve, "a longer chain is cut to the host remainder");
+    sp.A = host_reserve - 1;
+    require(strix::decode_cli::fit_cache_late(sp).reason == "insufficient-host-headroom", "host pool below the reserve declines");
+    sp.A = 12 * gib; sp.device_free = 500 * mib;
+    require(strix::decode_cli::fit_cache_late(sp).reason == "staging-does-not-fit", "the GPU pool still bounds staging and unpaid owners");
+    strix::decode_cli::bind_cache_fit_pool(sp, false, std::nullopt, 120 * gib);
+    require(!sp.aliasing_known && strix::decode_cli::fit_cache_late(sp).reason == "owner-size-unknown",
+        "separate pools: an unknown owner inventory still declines");
     // k-cachefix HIGH 1: the metadata reserve E is sized with automatic_cache_budget_bound, which must dominate the
     // budget the rule selects for every reserve, share component and chain included.
     strix::serve::CacheBudgetPolicy share_policy;

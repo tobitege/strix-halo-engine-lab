@@ -106,6 +106,8 @@ struct PrefillMemory {
     std::function<std::uint64_t(const Options&, const Environment&)> verify_ple_credit{};
     // Optional explicit storage sizing for YaRN MTP, without mutating Options or process env.
     std::function<PrefillRequirements(const Options&, std::uint32_t)> estimate_with_score_ring{};
+    // The cache fit's pool (ceiling, available, resident, with the observation that read them): the one shared
+    // pool, or the host pool where it is separate (observe_separate_cache_limits).
     std::uint64_t observation_id=0, end_steady_ns=0;
     std::optional<std::uint64_t> usable_ceiling{}, cache_available{}, gfx_target{}, resident{};
     bool cache_limits_known=false;
@@ -147,6 +149,20 @@ inline void observe_separate_pools(PrefillMemory& memory, const strix::deploy::D
     memory.host_available = host_available;
     memory.total = device.gtt_total_bytes;
     memory.available = *device.gtt_total_bytes - *device.gtt_used_bytes;
+}
+// The cache limits of separate pools. The prefix state cache keeps its payload in pinned host memory, so its
+// ceiling, available bytes and resident bytes are those of the host pool, and its bound is proven by the host
+// reading (strix/host_memory_pool.hpp) where one pool takes it from the cgroup hierarchy. Without separate
+// pools or without a consistent reading nothing is set, and the cache declines as with unknown limits.
+inline void observe_separate_cache_limits(PrefillMemory& memory, const std::optional<strix::SeparateHostPool>& host) {
+    if (!memory.host_available || !host || !host->total || host->available > host->total ||
+        !host->observation_identity) return;
+    memory.usable_ceiling = host->total;
+    memory.cache_available = host->available;
+    memory.resident = host->total - host->available;
+    memory.cache_limits_known = host->limits_known;
+    memory.observation_id = host->observation_identity;
+    memory.end_steady_ns = host->steady_ns;
 }
 // Where host memory is a separate pool the model must live in the GPU pool. The default residency gets there as
 // the copied arena (hip_model_copy_all_mode) and --residency copy is device memory. A selective copy tier and
@@ -3140,6 +3156,7 @@ inline PrefillMemory observe_prefill_memory(PrefillCapabilities& capabilities, b
     capabilities.target_qualified = device.gfx_target_version == 110501U;
     capabilities.fp16_operands = capabilities.target_qualified;
     observe_separate_pools(result, device, separate_host_memory_available());
+    if (cache_limits) observe_separate_cache_limits(result, observe_separate_host_pool());
 #endif
     return result;
 }

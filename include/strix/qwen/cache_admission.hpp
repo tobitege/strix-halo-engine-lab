@@ -265,6 +265,18 @@ inline void intersect_cache_capacity(CacheLateFit& fit, std::uint64_t configured
     if(configured) fit.U=std::min(*fit.U,configured);
     fit.A=std::min(*fit.A,*fit.L>=*fit.U?0:*fit.U-*fit.L);
 }
+// Binds the owner inventory and the configured capacity to the pool U, L and A describe. In one shared pool the
+// owners' unique backing is resident there and the configured (UMA) budget caps it. Where the host pool is
+// separate (strix/host_memory_pool.hpp) U, L and A are the host pool, which holds the cache payload; the backing
+// and the configured budget belong to the GPU pool and are checked there (device_free against S and the unpaid
+// owners). An unpaid owner whose pool is not declared stays charged to both pools.
+inline void bind_cache_fit_pool(CacheLateFit& fit, bool one_pool, std::optional<std::uint64_t> unique_backing,
+    std::uint64_t configured) {
+    fit.aliasing_known=unique_backing.has_value();
+    if(!one_pool) return;
+    if(fit.L && unique_backing) fit.L=std::max(*fit.L,*unique_backing);
+    intersect_cache_capacity(fit,configured);
+}
 // Capture includes the last full block before the prompt boundary, off cadence.
 inline std::uint64_t prefix_capture_cadence(std::uint64_t tile, std::uint64_t requested) {
     if(requested || !tile) return requested;

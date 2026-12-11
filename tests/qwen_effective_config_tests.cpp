@@ -5916,6 +5916,31 @@ int main(int argc, char** arguments) {
             "separate pools: the GPU pool is the dedicated memory, host items go to the host pool");
         expect(one_memory_pool(memory) && host_pool_available(memory) == memory.available,
             "one pool: host items are priced against the shared observation");
+        // The cache limits of separate pools are the host pool's: the cache payload is pinned host memory.
+        strix::SeparateHostPool host;
+        host.total = UINT64_C(31) << 30; host.available = UINT64_C(19) << 30; host.limits_known = true;
+        host.observation_identity = 7; host.steady_ns = 11;
+        auto cache_pool = observed;
+        observe_separate_cache_limits(cache_pool, host);
+        expect(cache_pool.usable_ceiling == host.total && cache_pool.cache_available == host.available &&
+            cache_pool.resident == UINT64_C(12) << 30 && cache_pool.cache_limits_known &&
+            cache_pool.observation_id == 7 && cache_pool.end_steady_ns == 11 &&
+            cache_pool.total == device.gtt_total_bytes && cache_pool.available == UINT64_C(158) << 30,
+            "separate pools: the cache fit reads the host pool and leaves the GPU pool observation alone");
+        const auto no_cache_limits = [&](PrefillMemory base, std::optional<strix::SeparateHostPool> pool) {
+            observe_separate_cache_limits(base, pool);
+            return !base.usable_ceiling && !base.cache_available && !base.resident && !base.cache_limits_known &&
+                !base.observation_id;
+        };
+        auto limited = host; limited.limits_known = false;
+        auto bounded = observed; observe_separate_cache_limits(bounded, limited);
+        expect(bounded.cache_available == host.available && !bounded.cache_limits_known,
+            "a host pool under a memory limit stays unproven");
+        auto overfull_host = host; overfull_host.available = host.total + 1U;
+        auto unidentified = host; unidentified.observation_identity = 0;
+        expect(no_cache_limits(observed, std::nullopt) && no_cache_limits(observed, overfull_host) &&
+            no_cache_limits(observed, unidentified) && no_cache_limits(PrefillMemory{}, host),
+            "no cache limits without a consistent host reading or without separate pools");
         const auto unknown = [&](const strix::deploy::DeviceFacts& facts, std::optional<std::uint64_t> host) {
             PrefillMemory none;
             observe_separate_pools(none, facts, host);

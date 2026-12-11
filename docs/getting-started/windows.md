@@ -72,13 +72,16 @@ working set until the copy is complete (23 GB of RAM on the 111 GB file in one m
 Two options would leave part of a registered model in host RAM and are refused with the default residency:
 `--model-copy-tier` and `--execution-mode graph`.
 
+The late fit of the prefix cache prices the cache against the host pool, where its pinned payload lives, and
+checks the GPU pool for staging and unpaid owners
+([fitted budget](../engine/serving/prefix-state-cache.md#controls-and-fitted-http-budget)).
+
 These parts price host and device memory as one pool and decline under Windows:
 
 - YaRN admission (long contexts beyond the model's native positions).
 - Automatic prefill tiles for the HTTP server. Serving needs an explicit tiled configuration.
 - Deployment planning (`--deploy`).
 - PLE reclaim, rolling PLE and the resident PLE fallback.
-- The late fit of the automatic prefix cache (it relies on cgroup and `/proc` observations).
 
 ## Other differences from Linux
 

@@ -20,4 +20,19 @@ namespace strix {
 // The RAM available to new allocations in a separate host pool (Windows: GlobalMemoryStatusEx, ullAvailPhys).
 // Unknown (nullopt) when the query fails, and always where host and GPU share one pool.
 [[nodiscard]] std::optional<std::uint64_t> separate_host_memory_available() noexcept;
+// One reading of a separate host pool for an admission that must know its bounds (the prefix state cache, whose
+// payload is pinned host memory). total is the RAM the system sees. available is what a new allocation can take:
+// the smaller of the available RAM and the commit the process may still charge (Windows: ullAvailPhys and
+// ullAvailPageFile, which already follows a commit limit set on the process).
+// limits_known is the proof the Linux fit takes from the cgroup hierarchy: false when the process runs in a job
+// object that limits memory (job, process or working-set limit) or when the job cannot be read. Such a bound is
+// not intersected here; the admission declines instead.
+// observation_identity is nonzero and unique per reading; steady_ns is its steady-clock time.
+struct SeparateHostPool {
+    std::uint64_t total = 0, available = 0;
+    bool limits_known = false;
+    std::uint64_t observation_identity = 0, steady_ns = 0;
+};
+// Unknown (nullopt) when the query fails, and always where host and GPU share one pool.
+[[nodiscard]] std::optional<SeparateHostPool> observe_separate_host_pool() noexcept;
 } // namespace strix
