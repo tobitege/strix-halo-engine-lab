@@ -11,6 +11,9 @@ rem                      when unset (Visual Studio 2022, else a newer one with t
 rem   VCVARS_ARGS        arguments for it, for example -vcvars_ver=14.44; set by that search when needed
 rem   STRIX_BUILD_DIR    build folder, default <repository>\build-hip
 rem   STRIX_HIP_ARCH     HIP target, default gfx1151
+rem   STRIX_BUILD_JOBS   parallel jobs for ninja (-j), default: ninja's own choice; a heavy HIP translation
+rem                      unit can take several GiB, so a host with little free RAM sets this (and the
+rem                      STRIX_HIP_COMPILE_JOBS / STRIX_LINK_JOBS pools through STRIX_EXTRA_CMAKE)
 rem   STRIX_EXTRA_CMAKE  more configure options, for example -DBUILD_TESTING=ON
 rem                      (cmd splits arguments at "=", so they come from the environment)
 rem
@@ -85,7 +88,9 @@ if /i "%MODE%"=="configure" exit /b 0
 
 :build
 rem -k 0: keep going after a failed file, so one run lists every error
-ninja -C "%BUILD%" -k 0 %TARGETS%
+set "JOBS="
+if not "%STRIX_BUILD_JOBS%"=="" set "JOBS=-j %STRIX_BUILD_JOBS%"
+ninja -C "%BUILD%" -k 0 %JOBS% %TARGETS%
 if errorlevel 1 (echo build failed & exit /b 4)
 rem Windows loads a program's DLLs from its own folder before System32, where the display driver's HIP
 rem runtime sits (a different version: it fails at the first kernel launch). The SDK's runtime goes next

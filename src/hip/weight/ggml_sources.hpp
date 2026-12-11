@@ -189,7 +189,7 @@ template <unsigned Outs> struct Q8Planes4Fetch : Q8Fetch<Outs> {
             } else {
                 const auto* block = row.codes + (base / 32U) * 34ULL;
                 this->scale[o] = *reinterpret_cast<const std::uint16_t*>(block);
-                std::memcpy(&this->codes[o], block + 2U + base % 32U, 8U);
+                __builtin_memcpy(&this->codes[o], block + 2U + base % 32U, 8U);  // std::memcpy is host-only with the Windows CRT
             }
         }
     }
@@ -206,7 +206,7 @@ template <unsigned Outs> struct Q8Planes4SignedWeights {
             const auto* base = row.codes + static_cast<std::uint64_t>(block) * (row.stride ? 32U * row.stride : 34U);
             const auto* scale = row.stride ? row.scales + 2ULL * block * row.stride : base;
             d[o] = *reinterpret_cast<const std::uint16_t*>(scale);
-            std::memcpy(words[o], base + (row.stride ? 0U : 2U), sizeof(words[o]));
+            __builtin_memcpy(words[o], base + (row.stride ? 0U : 2U), sizeof(words[o]));
         }
     }
     __device__ __forceinline__ void codes(unsigned out, int (&result)[8]) const {

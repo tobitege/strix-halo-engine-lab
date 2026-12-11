@@ -14,6 +14,9 @@
 #include "../src/xport/pair_device_link.hpp"
 #else
 #include "strix/dist/transport.hpp"
+#include "strix/model_runtime_binding.hpp"
+#include "strix/pair/handshake.hpp"
+#include "strix/pair/wire_mode.hpp"
 #include "strix/pair/prefill_frame_plan.hpp"
 #include <memory>
 #include <span>
@@ -42,6 +45,15 @@ public:
     // that would follow on it refuses as well.
     template<class... Args>
     void agree_prefill(Args&&...) { refuse_pair_link(); }
+    pair::LinkAgreement agree_link() { refuse_pair_link(); }
+    // A host link has no device route: the requests and the agreement are those of pair::DeviceLink without one.
+    [[nodiscard]] pair::TransferMode requested_transfer() const noexcept { return pair::TransferMode::host_only; }
+    [[nodiscard]] bool requested_device_crc() const noexcept { return false; }
+    [[nodiscard]] bool verifies_delivery() { return host_->verifies_delivery(); }
+    void use_agreement(const pair::LinkAgreement& agreed) {
+        if (agreed.transfer != pair::TransferMode::host_only)
+            throw std::logic_error("pair link: agreed transfer mode does not match the route");
+    }
     void exchange_control(std::span<const std::byte> out, std::span<std::byte> in) { host_->exchange(out, in); }
     void send(std::span<const std::byte> data) { host_->send(data); }
     void receive(std::span<std::byte> data) { host_->receive(data); }

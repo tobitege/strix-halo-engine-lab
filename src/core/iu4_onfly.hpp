@@ -83,7 +83,7 @@ STRIX_ONFLY_HD inline void dequant_q8_group(const std::uint8_t* row, unsigned g,
 STRIX_ONFLY_HD inline float bf16_bits_to_f32(std::uint16_t b) {
     const std::uint32_t x = static_cast<std::uint32_t>(b) << 16U;
     float f;
-    std::memcpy(&f, &x, 4);
+    __builtin_memcpy(&f, &x, 4);  // std::memcpy is host-only with the Windows CRT
     return f;
 }
 // One 32-weight Q8_0 block by ggml's quantize_row_q8_0_ref rule: d = amax / 127 stored as FP16 (RNE), q = round half away
