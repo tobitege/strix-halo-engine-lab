@@ -114,9 +114,11 @@ def private_path(value):
     path = Path(value)
     require(path.is_absolute(), "artifact paths must be absolute")
     path = path.resolve()
-    require(path != ROOT and ROOT not in path.parents
-            and not any((p / ".git").exists() for p in (path, *path.parents)),
-            "model, prompts, references and results must remain outside Git/source checkouts")
+    message = "model, prompts, references and results must remain outside Git/source checkouts"
+    require(path != ROOT and ROOT not in path.parents, message)
+    for parent in (path, *path.parents):
+        marker = parent / ".git"
+        require(not (marker.is_symlink() or marker.is_file() or (marker / "HEAD").is_file()), message)
     return path
 
 

@@ -10,6 +10,8 @@
 #include <string_view>
 #include <vector>
 
+#include "core/numeric_partition.hpp"
+
 namespace strix::minimax::route {
 inline std::vector<std::vector<std::uint32_t>> expert_rows(std::span<const std::uint32_t> ids, unsigned rows,
                                                          unsigned experts, unsigned top_k) {
@@ -23,46 +25,20 @@ inline std::vector<std::vector<std::uint32_t>> expert_rows(std::span<const std::
         }
     return grouped;
 }
+// Every MiniMax matrix is mul1 (codebook 2). The split / tile policy is the shared numeric partition policy v1
+// (src/core/numeric_partition.hpp); these forwarders only bind the codebook.
+inline constexpr unsigned kMul1Codebook = 2;
 constexpr bool medium_prefill_candidate(unsigned input, unsigned output, unsigned bits, unsigned rows) {
-    if (rows < 32) return false;
-    if (rows >= 256) return (bits == 6 && input == 5120 && output == 1280) || (bits == 5 && input == 4096 && output == 1024);
-    if (bits == 6) return input == 5120 && output == 1280;
-    if (bits != 5) return false;
-    return (input == 1280 && output == 32768) || (input == 8192 && output == 5120) || (input == 5120 && output == 2304) ||
-           (input == 2304 && output == 5120) || (input == 4096 && output == 1024);
+    return strix::core::partition::medium(input, output, bits, kMul1Codebook, rows);
 }
 constexpr unsigned measured_vector_splits(unsigned input, unsigned output, unsigned bits, unsigned rows) {
-    if (bits == 5) {
-        if (input == 4096 && output == 1024 && (rows == 1 || rows == 4 || rows == 8)) return 16;
-        if (input == 5120 && output == 2304 && rows == 8) return 8;
-    }
-    return output <= 1024 ? 32U : (output <= 4096 && input >= 4096 ? 16U : 4U);
+    return strix::core::partition::vector_splits(input, output, bits, kMul1Codebook, rows);
 }
 constexpr unsigned gemm_tile_rows(unsigned input, unsigned output, unsigned bits, unsigned rows) {
-    return medium_prefill_candidate(input, output, bits, rows) || (rows >= 256 && output >= 2304) ||
-                   (rows >= 64 && output >= 32768 && bits == 5) ? 64U : 16U;
+    return strix::core::partition::bucket_rows(input, output, bits, kMul1Codebook, rows);
 }
 constexpr unsigned gemm_splits(unsigned input, unsigned output, unsigned bits, unsigned rows) {
-    std::size_t requested;
-    if (rows > 8) {
-        const std::size_t tile_m = gemm_tile_rows(input, output, bits, rows);
-        const std::size_t groups = ((rows + tile_m - 1) / tile_m) * ((output + 63U) / 64U);
-        if (medium_prefill_candidate(input, output, bits, rows)) {
-            if (output >= 32768) {
-                requested = rows < 64 ? 4U : 1U;
-            } else {
-                const std::size_t target = rows > 64 && rows % 64 ? 512U : 256U;
-                requested = 1;
-                while (groups * requested < target && requested < 16) requested *= 2;
-            }
-        } else {
-            requested = 1;
-            while (groups * requested < 160 && requested < 32) requested *= 2;
-        }
-    } else {
-        requested = measured_vector_splits(input, output, bits, rows);
-    }
-    return static_cast<unsigned>(std::min<std::size_t>(requested, input / 16));
+    return strix::core::partition::gemm_splits(input, output, bits, kMul1Codebook, rows);
 }
 constexpr unsigned mt_class(unsigned rows) { return rows <= 16 ? 0U : rows <= 32 ? 1U : rows <= 64 ? 2U : 3U; }
 constexpr unsigned mt_of_class(unsigned cls) { return 1U << cls; }
@@ -131,12 +107,6 @@ template <class Row> StepLayout step_layout(std::span<const Row> rows) {
     const auto n = static_cast<std::uint32_t>(rows.size());
     return {distinct ? n : one_slot ? 1U : 0U, distinct ? 1U : one_slot ? n : 0U};
 }
-template <class Row> bool step_dense(std::span<const Row> rows, std::uint64_t boundary) {
-    bool dense = true;
-    for (const auto& row : rows) dense &= row.pos < boundary;
-    return dense;
-}
-inline int kv_tile_config(std::size_t rows, int mode) { return mode == -2 ? (rows >= 2048 ? 1 : 7) : mode; }
 inline std::size_t unit_rows(std::size_t members, std::uint32_t max_rows, std::size_t remaining) {
     return std::min<std::size_t>(members * max_rows, remaining);
 }
@@ -182,8 +152,11 @@ inline void admit_index_weights(std::uint64_t available, std::uint64_t needed) {
         throw std::runtime_error("MiniMax index projection: insufficient device memory for selected weight layouts");
 }
 struct IndexRoute { unsigned ring, rows_per_wave; bool lds, tiled; };
-inline IndexRoute index_route(unsigned rows, unsigned ring, unsigned split, unsigned lds) {
-    return {ring != 0 ? ring : rows == 1 ? 32U : 16U, rows > 2 ? split : 0U,
+// key_only (IndexProjView::first_out = kProjQ, short-context steps): 4 waves carry the launch, so loads in flight per
+// wave bound it; ring 48 measured faster at 1 / 2 rows (strict ABC x4, 60 layers' weights: 1 row 31.4 -> 26.2 us,
+// 2 rows 40.1 -> 37.7 us; 4 rows 39.4 vs 39.0 = tie, 8 rows 39.3 vs 41.2 = loss), same bits (every ring is the same chain).
+inline IndexRoute index_route(unsigned rows, unsigned ring, unsigned split, unsigned lds, bool key_only = false) {
+    return {ring != 0 ? ring : key_only && rows <= 2 ? 48U : rows == 1 ? 32U : 16U, rows > 2 ? split : 0U,
             rows >= 2 && rows <= 8 && lds != 0U, rows > 8};
 }
 // Number of complete dense windows. A straddling window takes the sparse path.

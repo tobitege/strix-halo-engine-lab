@@ -27,9 +27,13 @@ def generate(source, output):
     selectors = exact[exact.index("unsigned x_auto_rows() {"):exact.index("unsigned vector_splits(")]
     tile_rows = block(exact, exact.index("unsigned tile_rows() {"))
     engine = read("src/glm/engine/engine.hip")
-    pipeline = block(engine, engine.index("    void layers_forward_pipeline("))
-    seqpar = block(engine, engine.index("    void layers_forward_seqpar("))
-    chunked = block(engine, engine.index("    std::uint32_t prefill_chunked("))
+    prefill_path = source / "src/glm/engine/engine_prefill.hip"
+    prefill = prefill_path.read_text(encoding="utf-8") if prefill_path.is_file() else engine
+    member = "Engine::Impl::" if prefill_path.is_file() else ""
+    pipeline = block(engine, engine.index(f"void {member}layers_forward_pipeline("))
+    seqpar = block(prefill, prefill.index(f"void {member}layers_forward_seqpar("))
+    chunked_start = prefill.index(f"std::uint32_t {member}prefill_chunked(")
+    chunked = block(prefill, prefill.index(") {", chunked_start) + 2)
     bench = read("tests/hip_glm_pf_wmma_tests.hip")
     dense_bench = block(bench, bench.index("void dense_rows("))
     # Copy the actual setup, so a missing pin in the HIP benchmark fails the host regression too.
@@ -63,7 +67,8 @@ def generate(source, output):
             ("void set_prefill_moe_order(", "const ::strix::moe_core::GroupedSplitContract& prefill_moe_order(", "bool prefill_order_invariant(")),
         "MINIMAX_FLASH_DECLINE": block(mm_defaults, mm_defaults.index("const char* msa_flash_decline_reason(")),
         "IU4_RESOLVER": block(iu4, iu4.index("bool prefill_iu4() {")),
-        "MINIMAX_LEVERS": block(minimax, minimax.index("    void route_levers() const {")),
+        "MINIMAX_LEVERS": block(minimax, re.search(r"void (?:Engine::Impl::)?route_levers\(\) const \{", minimax).start())
+            .replace("Engine::Impl::", "", 1),
         "QWEN_LEVERS": block(qwen, qwen_start),
         "QWEN_PAIR": block(options, options.index("inline strix::NumericalProfilePair numerical_profile_pair(")),
     }

@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/serve/pair_sampling.hpp"
 // Rank-0 native planner; SessionRuntime owns requests and leases.
 // Engine/runner/clock are compile-time seams for host control traces.
 #include "minimax_sched.hpp"
@@ -7,10 +8,13 @@
 #include "minimax_session.hpp"
 #include "session_engine.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/serve/resident_plan.hpp"
 #include "strix/serve/session_runtime.hpp"
+#include "strix/session/state_image.hpp"
 #include "minimax/dspark/minimax_dspark.hpp"
 #include "minimax/dspark/minimax_auto.hpp"
-#include "strix/lookup/index.hpp"
+#include "minimax/serve/minimax_speculation.hpp"
+#include "strix/spec/lookup/index.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -28,6 +32,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include "strix/levers.hpp"
 namespace strix::minimax::serve::lead {
 namespace mm = strix::minimax::engine;
 namespace sv = strix::serve;
@@ -49,16 +54,6 @@ using ms::exchange;
 constexpr std::uint32_t kStepRows = 8;
 inline double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b-a).count(); }
 using Drafts = ms::SessionDraft;
-inline std::uint64_t fnv(const void* p, std::size_t bytes, std::uint64_t h = 14695981039346656037ULL) {
-    const auto* b = static_cast<const std::uint8_t*>(p);
-    for (std::size_t i = 0; i < bytes; ++i) h = (h ^ b[i]) * 1099511628211ULL;
-    return h;
-}
-inline std::string hex(std::uint64_t v) {
-    char b[24];
-    std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v));
-    return b;
-}
 // ---- rank 0: scheduler policy (runtime switchable) and counters ----
 using Sched = ms::Sched;
 struct Policy : ms::RequestPolicy {
@@ -66,9 +61,9 @@ struct Policy : ms::RequestPolicy {
     bool short_first = true;
     ds::Mode dspark_mode = ds::Mode::automatic;
     ds::Prior dspark_prior = ds::Prior::structural_v1;
-    std::uint32_t inflight = 1;   // DSpark contexts kept while <= this many requests are in flight (measurement: C2 slower)
+    std::uint32_t inflight = static_cast<std::uint32_t>(ms::draft_data::inflight);  // maximum live requests with DSpark contexts
     std::uint32_t draft_slots = 8;  // at most this many slots draft in one cycle
-    bool lookup = true;             // prompt-lookup windows (STRIX_MM_LOOKUP at startup; /admin/sched "lookup")
+    bool lookup = ms::draft_data::lookup;             // prompt-lookup windows (STRIX_MM_LOOKUP at startup; /admin/sched "lookup")
     std::uint64_t epoch = 0;      // bumped by every change (the lead resets its cost tables / gates)
 };
 struct Counters {
@@ -96,6 +91,8 @@ struct Shared {
     bool nest_taps = false;
     bool prefix_reuse = false; // negotiated once, both ranks and alignment
     bool conversation = false; // negotiated once, both ranks, needs prefix_reuse
+    bool sampling = false; // negotiated once before the first command
+    TokenSamplerOptions sampler_options{};
     strix::session::Identity prefix_identity;
     std::function<bool(std::uint64_t)> prefill_int4_regime;
     std::uint32_t dspark_live = 0, dspark_contexts = 0;
@@ -119,24 +116,11 @@ struct Running {
     ms::NestQuota nest_quota;
     bool prefilling = false;
     bool context = false;  // DSpark: the drafter context of this slot is complete
-    ds::AutoRequest automatic;
+    std::optional<strix::TokenSampler> sampler;
     ds::Prior dspark_prior = ds::Prior::structural_v1;
-    ds::SurvivalController survival{16};
-    double tau = 1.0;      // EMA of emitted tokens per drafting cycle (which slots draft first)
-    // Prompt lookup (rank 0 only, strix/lookup/index.hpp): an index over the prompt and every committed token; each
-    // cycle's longest-match candidate is shadow-scored token by token on what the request commits (per match-length
-    // bucket and depth, decayed). Exact: verification decides every token.
-    struct LookupPending {
-        std::uint64_t first = 0;  // stream position of the candidate's first token
-        std::uint32_t count = 0, done = 0, bucket = 0;
-        std::array<std::uint32_t, ds::block> token{};
-    };
-    std::unique_ptr<strix::lookup::Index> lk;
-    std::uint64_t lk_next = 0;  // stream position of the next committed token
-    std::vector<LookupPending> lk_pending;
-    std::array<std::array<double, ds::block>, 5> lk_eligible{}, lk_accepted{};
-    std::array<double, 5> lk_evidence{};
-    double ds_tokens = 0, ds_cost = 0, ds_n = 0;  // this request's DSpark windows (decayed): emitted tokens, cycle seconds
+    std::unique_ptr<ms::BlockChain> chain;  // on the heap: an optional holder of its function member trips maybe-uninitialized
+    std::unique_ptr<ms::SpecLane> speculator;
+    bool drafted = false;
 };
 
 inline bool is_stop(const Running& r, std::uint32_t id) {
@@ -148,11 +132,9 @@ inline bool is_stop(const Running& r, std::uint32_t id) {
 // measured ones of the same shape by 1 + 0.12 (R - r) (the measurement verify slope), then from plain.
 struct Costs {
     std::array<std::array<double, kStepRows + 1>, 3> v{};
-    double draft = 0;  // one slot's draft (block + head + Markov chain)
     void reset() { *this = Costs{}; }
     static void ema(double& c, double x) { c = c <= 0 ? x : 0.8 * c + 0.2 * x; }
     void observe(unsigned shape, std::uint32_t rows, double s) { ema(v[shape][rows], s); }
-    [[nodiscard]] bool measured(unsigned shape, std::uint32_t rows) const { return v[shape][rows] > 0; }
     [[nodiscard]] double at(unsigned shape, std::uint32_t rows) const {
         for (unsigned sh : {shape, 0U}) {
             double base = 0;
@@ -171,6 +153,16 @@ struct Costs {
 
 inline void log_request(const Running& r, const char* finish) {
     std::fprintf(stderr, "mmserve-dspark mode=%s reason=%s prior=%s\n", r.x.dspark_mode.c_str(), r.x.dspark_reason.c_str(), ds::prior_name(r.dspark_prior));
+    if (r.speculator) {
+        const auto& selector = r.speculator->selector();
+        for (std::size_t i = 0; i < selector.size(); ++i) {
+            const auto& arm = selector.stats(i);
+            std::fprintf(stderr, "mmserve-spec slot=%u arm=%s passes=%llu probes=%llu wins=%llu switches=%llu\n",
+                         r.slot, arm.name.c_str(), static_cast<unsigned long long>(arm.passes),
+                         static_cast<unsigned long long>(arm.probes), static_cast<unsigned long long>(arm.wins),
+                         static_cast<unsigned long long>(selector.switches()));
+        }
+    }
     std::fprintf(stderr, "mmserve-policy sched=%s service_ms=%.1f max_unit_layers=%u short_first=%u fallback=%s nested=%u parent_request=%llu task_id=%llu\n",
                  r.x.sched.c_str(), r.x.service_ms, r.x.max_unit_layers, r.x.short_first ? 1U : 0U, r.x.fallback_reason.c_str(), r.x.nested ? 1U : 0U,
                  static_cast<unsigned long long>(r.x.parent_request), static_cast<unsigned long long>(r.request_id));
@@ -178,8 +170,8 @@ inline void log_request(const Running& r, const char* finish) {
                  "{\"event\":\"mmserve-req\",\"slot\":%u,\"prompt_tokens\":%llu,\"prompt_fnv\":\"%s\",\"tokens\":%llu,\"ids_fnv\":\"%s\","
                  "\"finish\":\"%s\",\"queue_ms\":%.1f,\"ttft_ms\":%.1f,\"prefill_ms\":%.1f,\"prefill_units\":%llu,\"decode_ms\":%.1f,"
                  "\"task_id\":%llu,\"parent_task_id\":%llu,\"nest_count\":%llu,\"park_wall_ms\":%.1f,\"nest_service_ms\":%.1f,\"nest_switch_ms\":%.1f,\"max_gap_ms\":%.1f,\"stall_ms\":%.1f,\"cycles\":%llu,\"drafted\":%llu,\"accepted\":%llu,\"context\":%s}\n",
-                 r.slot, static_cast<unsigned long long>(r.stats.prompt_tokens), hex(r.x.prompt_fnv).c_str(),
-                 static_cast<unsigned long long>(r.stats.generated_tokens), hex(r.x.ids_fnv).c_str(), finish,
+                 r.slot, static_cast<unsigned long long>(r.stats.prompt_tokens), sv::resident::hex64(r.x.prompt_fnv).c_str(),
+                 static_cast<unsigned long long>(r.stats.generated_tokens), sv::resident::hex64(r.x.ids_fnv).c_str(), finish,
                  std::chrono::duration<double, std::milli>(r.job.started - r.job.submitted).count(), r.x.ttft_ms, r.x.prefill_wall_ms,
                  static_cast<unsigned long long>(r.x.units), r.stats.decode_ms,
                  static_cast<unsigned long long>(r.request_id), static_cast<unsigned long long>(r.x.parent_request),
@@ -191,9 +183,14 @@ inline void log_request(const Running& r, const char* finish) {
 // ---- rank 0: the scheduler ----
 template<class Engine, class Runner, class Time = std::chrono::steady_clock>
 class Lead {
+    static constexpr bool has_sampling_backend = requires (Runner& runner, std::span<const sv::PairSamplingRow> choices,
+                                                            std::span<std::uint32_t> tokens) {
+        runner.sample_outputs(tokens.size(), 1U, choices, tokens);
+    };
 public:
+    [[nodiscard]] bool supports_sampling() const noexcept { return has_sampling_backend && sh_.sampling; }
     Lead(Engine& eng, Runner& run, sv::GenerationQueue& queue, Shared& shared, std::uint64_t max_rows, bool taps, std::atomic<bool>& stop,
-         std::function<std::string(const std::vector<std::uint32_t>&)> prompt_bytes = {}, ms::SessionService* session = nullptr, std::shared_ptr<PrefixStateCache> cache_owner = {})
+         ms::SessionService* session = nullptr, std::shared_ptr<PrefixStateCache> cache_owner = {})
         : eng_(eng), run_(run), sh_(shared), slots_(eng.slots()), capacity_(eng.capacity()), max_rows_(max_rows),
           plans_(slots_), stop_(stop), session_(session), taps_(taps),
           backend_(run), adapter_(backend_, slots_, capacity_, [this](auto h) { release_native(h); },
@@ -206,15 +203,12 @@ public:
                 throw std::invalid_argument("MiniMax resident identity/alignment unavailable");
             conversation_ = sh_.conversation;
         } else if (sh_.conversation) throw std::invalid_argument("MiniMax conversation mode needs prefix reuse");
-        prompt_bytes_ = std::move(prompt_bytes);
         lock_ = strix::pair::Lockstep(static_cast<std::uint32_t>(eng_.rank()), run.control_round);
-        const char* v = std::getenv("STRIX_MM_SERVE_TIMELINE");
+        const char* v = ::strix::levers::raw("STRIX_MM_SERVE_TIMELINE");
         timeline_on_ = v != nullptr && std::strcmp(v, "1") == 0;
         if (timeline_on_) timeline_origin_ = Time::now();
-        // prompt lookup: on / off is the policy (STRIX_MM_LOOKUP at startup); STRIX_MM_LOOKUP_MARGIN (1..2),
         // STRIX_MM_LOOKUP_TOKENS (index capacity)
-        if (const char* m = std::getenv("STRIX_MM_LOOKUP_MARGIN"); m != nullptr && *m) lookup_margin_ = std::clamp(std::atof(m), 1.0, 2.0);
-        if (const char* t = std::getenv("STRIX_MM_LOOKUP_TOKENS"); t != nullptr && *t)
+        if (const char* t = ::strix::levers::raw("STRIX_MM_LOOKUP_TOKENS"); t != nullptr && *t)
             lookup_tokens_ = static_cast<std::uint32_t>(std::clamp(std::atoll(t), 1024LL, 1LL << 20));
     }
 
@@ -407,13 +401,12 @@ private:
             for (auto& r : plans_) if (r) {
                 r->context = false;
                 r->x.context = false;
-                r->automatic.retire("plain:policy_epoch");
-                r->x.dspark_reason = r->automatic.reason;
+                r->x.dspark_reason = "plain:policy_epoch";
+                if (!r->prefilling && pol_.lookup != sh_.policy.lookup)
+                    start_speculation(*r, sh_.policy.lookup);
             }
             costs_.reset();
             // Deadline safety samples survive policy/counter epochs.
-            gates_.assign(kStepRows + 1, ds::DraftGate());
-            explore_ = {};
         }
         pol_ = sh_.policy;
         sh_.dspark_live = inflight();
@@ -475,7 +468,7 @@ private:
                 r->x.ttft_ms = std::chrono::duration<double, std::milli>(now - r->job.submitted).count();
             } else r->x.max_gap_ms = std::max(r->x.max_gap_ms, std::chrono::duration<double, std::milli>(now - r->last_emit).count());
             r->last_emit = now;
-            r->x.ids_fnv = fnv(&id, 4, r->x.ids_fnv);
+            r->x.ids_fnv = strix::session::state_image::fnv64(std::as_bytes(std::span(&id, 1)), r->x.ids_fnv);
             adapter_.commit(r->state, id);
             const bool more = runtime_.publish(r->state, std::span(&id, 1));
             if (is_stop(*r, id)) {
@@ -599,6 +592,15 @@ private:
             runtime_.refuse();
             return true;
         }
+        if (pending->job.sampling.temperature != 0.0 &&
+            (!supports_sampling() || !pending->job.session.empty() || !pending->job.session_id.empty())) {
+            sv::GenerationStats stats;
+            stats.error_status = 400;
+            stats.error_code = "invalid_request";
+            runtime_.refuse(std::move(stats), supports_sampling() ? "temperature: sessions require greedy selection" :
+                            "temperature: sampling is unavailable");
+            return true;
+        }
         if (session_ && !pending->job.session.empty()) {
             if (nested || inflight() != 0) return false;
             auto lease = runtime_.activate();
@@ -665,11 +667,24 @@ private:
                                       std::to_string(capacity_) + ")");
             return true;
         }
+        std::optional<strix::TokenSampler> sampler;
+        if constexpr (has_sampling_backend) {
+            try { sampler = sv::make_pair_sampler(pending->job, sh_.sampler_options); }
+            catch (const std::invalid_argument& error) {
+                sv::GenerationStats stats;
+                stats.error_status = 400;
+                stats.error_code = "invalid_request";
+                runtime_.refuse(std::move(stats), error.what());
+                return true;
+            }
+        }
         auto lease = runtime_.activate(!nested ? (conversation_ ? 1 : reuse_rows_) : 0);
         auto* t = &lease.taken;
         auto& prompt = t->job.prompt;
         free_slot = lease.state.slot; // shared cache selects the longest FREE resident slot
         Running r(lease);
+        r.sampler = std::move(sampler);
+        if (r.sampler) r.stats.sampling = "sampling-v1";
         r.policy = pol_;
         r.dspark_prior = pol_.dspark_prior;
         if (!nested && off) r.policy.sched = Sched::off;  // effective operation policy, including cancellation/DSpark residency
@@ -678,45 +693,22 @@ private:
         r.slot = free_slot;
         r.prefilling = true;
         r.stats.prompt_tokens = prompt.size();
-        r.x.prompt_fnv = fnv(prompt.data(), prompt.size() * 4);
+        r.x.prompt_fnv = strix::session::state_image::fnv64(std::as_bytes(std::span(prompt)));
         r.x.ids_fnv = 14695981039346656037ULL;
-        // DSpark context: a drafter, DSpark on, few enough requests in flight, a one-chunk prompt (longer ones keep the
-        // grouped prefill), room for the 7-row block
-        // A second admission retires the original auto context permanently before any newcomer work.
-        if (pol_.dspark_mode == ds::Mode::automatic && inflight() != 0) {
-            std::uint32_t retiring = 0;
-            for (auto& old : plans_) if (old && old->context) {
-                retiring |= 1U << old->slot;
-                old->context = old->x.context = false;
-                old->automatic.retire("plain:concurrency");
-                old->x.dspark_reason = old->automatic.reason;
-            }
-            if (retiring) {
-                Control c; c.command = static_cast<std::uint32_t>(Command::retire);
-                c.append = retiring;
-                (void)exchange(eng_, c, lock_); run_.retire_contexts(retiring);
-                sync_taps();
-            }
-        }
-        const bool competing = nested || parked_slot_ < slots_ ||
-            runtime_.has_waiting([](const sv::GenerationJob&, Clock::time_point) { return true; });
-        ds::Features structure;
-        if (pol_.dspark_mode == ds::Mode::automatic && pol_.dspark_prior == ds::Prior::structural_v1 &&
-            run_.dd && inflight() == 0 && !competing &&
-            prompt.size() <= max_rows_ && prompt.size() < ds::long_prompt_tokens && prompt_bytes_)
-            structure = ds::features(prompt_bytes_(prompt));
-        r.automatic.admit({pol_.dspark_mode, run_.dd != nullptr && pol_.inflight != 0, inflight(), competing,
-                           prompt.size(), max_rows_, t->job.max_tokens, prompt.size() + ds::block + 1 < capacity_,
-                           pol_.dspark_prior, structure});
-        const bool promoted = pol_.dspark_mode == ds::Mode::automatic && r.automatic.state == ds::AutoRequest::State::active;
-        if (promoted && !taps_ && !eng_.prefill_open() && parked_slot_ >= slots_) {
+        // Capture the target taps before asking the selector to price the model arm.
+        const bool wants = run_.dd && pol_.dspark_mode != ds::Mode::off &&
+                           (pol_.dspark_mode == ds::Mode::on || pol_.dspark_prior != ds::Prior::unqualified_v1) &&
+                           inflight() + 1 <= pol_.inflight && !nested &&
+                           (lease.stats.cached_tokens == 0 || pol_.dspark_mode == ds::Mode::on) &&
+                           prompt.size() <= max_rows_ && prompt.size() + ds::block + 1 < capacity_ &&
+                           t->job.max_tokens > 2;
+        if (wants && !taps_ && !eng_.prefill_open() && parked_slot_ >= slots_) {
             Control c; c.command = static_cast<std::uint32_t>(Command::taps); c.pflags = 1;
             (void)exchange(eng_, c, lock_); eng_.set_taps(true); taps_ = true;
         }
-        r.context = run_.dd != nullptr && (pol_.dspark_mode == ds::Mode::on || promoted) && taps_ &&
-                    inflight() + 1 <= pol_.inflight && prompt.size() <= max_rows_ && prompt.size() + ds::block + 1 < capacity_;
+        r.context = wants && taps_;
         r.x.dspark_mode = ds::mode_name(pol_.dspark_mode);
-        r.x.dspark_reason = pol_.dspark_mode == ds::Mode::on ? (r.context ? "legacy" : "plain:legacy_ineligible") : r.automatic.reason;
+        r.x.dspark_reason = r.context ? "auto:selector" : "plain:ineligible";
         r.reused = lease.stats.cached_tokens;
         if (reuse_rows_) {  // reported only when resident reuse is on, so the default response is unchanged
             r.x.resident_reported = true;
@@ -827,6 +819,14 @@ private:
             layer_.upper_layer_ms(std::max<std::uint64_t>(1, eng_.prefill_unit_rows())), longest_wait_ms(), ms::control_margin_ms);
     }
 
+    void select_sampled(std::uint32_t mask, std::span<const sv::PairSamplingRow> choices,
+                        std::span<std::uint32_t> tokens) {
+        if constexpr (has_sampling_backend)
+            run_.sample_outputs(tokens.size(), mask, choices, tokens);
+        else
+            throw std::logic_error("control channel: sampling unavailable");
+    }
+
     void prefill_unit(unsigned layers) {
         deadline_serviced_ = false;
         const auto u0 = timeline_on_ ? Time::now() : Clock::time_point{};
@@ -835,14 +835,21 @@ private:
         c.command = static_cast<std::uint32_t>(Command::unit);
         c.layers = layers;
         c.bank = eng_.prefill_progress().bank;
-        c.task_id = plans_[prefill_slot_]->request_id;
+        auto& r = plans_[prefill_slot_];
+        c.task_id = r->request_id;
+        c.pflags = r->sampler ? ms::kSampleOutput : 0U;
         (void)exchange(eng_, c, lock_);
         const std::uint64_t unit_rows = eng_.prefill_unit_rows(), left0 = eng_.prefill_rows_left();
         const unsigned layer0 = eng_.prefill_layer();
         const auto summary = timeline_on_ ? timeline_prefill(prefill_slot_, layers == ~0U) : std::string{};
         const auto t0 = Time::now();
         std::uint32_t next = 0;
-        const bool done = adapter_.unit(plans_[prefill_slot_]->state, layers, &next);
+        const bool done = adapter_.unit(r->state, layers, &next);
+        auto picked = next;
+        if (done && r->sampler) {
+            const sv::PairSamplingRow row{&*r->sampler, r->stats.prompt_tokens};
+            select_sampled(1U, std::span(&row, 1), std::span(&picked, 1));
+        }
         const auto returned = timeline_on_ ? Time::now() : Clock::time_point{};
         const double ms = elapsed(t0);
         if (parked_slot_ < slots_) {
@@ -854,7 +861,6 @@ private:
         else if (done && left0 == unit_rows) layer_.observe(unit_rows, 60 - layer0, ms);
         else layer_.reset_pending();  // a resume spanning groups has no single-bucket sample
         if (done) layer_.reset_pending();
-        auto& r = plans_[prefill_slot_];
         ++r->x.units;
         r->x.max_unit_layers = std::max(r->x.max_unit_layers,
             layers == ~0U || *eng_.prefill_unlimited_reason() != 0 ? ~0U : layers);
@@ -893,15 +899,10 @@ private:
         r->stats.prefill_ms = elapsed(r->prefill_start);
         r->x.prefill_wall_ms = r->stats.prefill_ms;
         r->pos = r->stats.prompt_tokens;
-        r->last = next;
-        {
-            const auto l0 = Time::now();
-            lookup_start(*r, next);
-            const double ls = secs(l0, Time::now());
-            add([&](Counters& k2) { k2.lookup_s += ls; });
-        }
+        r->last = picked;
+        start_speculation(*r, pol_.lookup);
         r->decode_start = Time::now();
-        if (!r->job.ticket->cancelled()) (void)emit(r, std::span(&next, 1));
+        if (!r->job.ticket->cancelled()) (void)emit(r, std::span(&picked, 1));
         else finish(r, "cancelled");
         if (parked_slot_ < slots_) unpark();
         if (timeline_on_) timeline("unit", u0, layers == ~0U ? "whole" : "deadline", prefill_slot_, layer0, 60, summary, t0, returned);
@@ -923,249 +924,82 @@ private:
             }
         if (order.empty()) return;
         const auto n = static_cast<std::uint32_t>(order.size());
-        // DSpark contexts: kept only while few requests are in flight (each append reads the 94 MB fc)
-        const bool keep = run_.dd != nullptr && taps_ &&
-            ((pol_.dspark_mode == ds::Mode::on && inflight() <= pol_.inflight) ||
-             (pol_.dspark_mode == ds::Mode::automatic && inflight() == 1 && parked_slot_ >= slots_));
         std::uint32_t append = 0;
-        for (auto s : order) {
-            auto& r = plans_[s];
-            if (!keep) {
-                r->context = false;  // stale for good (acceptance only)
-                r->x.context = false;
-            }
-            if (r->context) append |= 1U << s;
-        }
-        // drafting slots: contexts, room for the block, more than one token to go; the budget is the step's free rows
-        const std::uint32_t budget = kStepRows - n;
-        // DSpark drafts this cycle for a slot with a context, room for its block and tokens to go, while the gate is open
-        // (asked once per cycle: the gate's draft() spends its backoff)
-        const auto dspark_eligible = [&](std::uint32_t s) {
-            const auto& r = plans_[s];
-            return keep && r->context && r->pos + ds::block + 1 < capacity_ && r->stats.generated_tokens + 1 < r->job.job.max_tokens;
-        };
-        bool any_eligible = false;
-        if (budget > 0)
-            for (auto s : order) any_eligible = any_eligible || dspark_eligible(s);
-        const bool gate_open = any_eligible && gates_[n].draft();
-        // prompt lookup first: a slot drafts its window from its own context where the lower-bound rate (tokens per
-        // priced cycle, rows only, no draft) beats its alternative (its measured DSpark windows while it may draft,
-        // else a plain row) by the margin; DSpark then plans the other slots in the rows left
-        std::map<std::uint32_t, std::array<std::uint32_t, ds::block>> lk_tok;
-        std::map<std::uint32_t, std::uint32_t> lk_k;
-        std::uint32_t lk_rows = 0;
-        double lk_extra = 0;  // expected tokens beyond one per slot from the lookup windows chosen this cycle
-        // with several requests in the step, lookup runs only in cycles where DSpark drafts no slot: their alternatives
-        // are not comparable per slot (DSpark's draft-slot ranking and its batch yield are decided later)
-        if (pol_.lookup && (n == 1 || !gate_open)) {
-            const auto l0 = Time::now();
-            const unsigned shape = n == 1 ? 1U : 2U;
-            const double base = costs_.at(0, n);
-            // a cycle of `rows` rows: its measured cost, else at least the nearest measured smaller cycle plus ~0.3 of a
-            // one-row step per extra row (measurement: N4 84.8 vs N1 45.3 ms; the table's own extrapolation assumes 0.12)
-            const double row = kLookupRowCost * costs_.at(0, 1);
-            const auto cycle = [&](std::uint32_t rows) {
-                const double c = costs_.at(shape, rows);
-                if (costs_.measured(shape, rows)) return c;
-                double ref = base;  // the nearest measured smaller cycle of this shape (else the plain one) plus a row each
-                std::uint32_t ref_rows = n;
-                for (std::uint32_t q = rows - 1; q > n; --q)
-                    if (costs_.measured(shape, q)) {
-                        ref = costs_.at(shape, q);
-                        ref_rows = q;
-                        break;
-                    }
-                return std::max(c, ref + row * (rows - ref_rows));
-            };
-            for (auto s : order) {
-                auto& r = plans_[s];
-                if (!r->lk || r->lk_next != r->pos + 1) continue;  // not current
-                const auto m = r->lk->longest({}, kLookupMin, ds::block);
-                if (m.length < kLookupMin || m.available == 0) continue;
-                const std::uint32_t b = m.length < 4U ? 1U : m.length < 8U ? 2U : m.length < 16U ? 3U : 4U;
-                for (auto& x : r->lk_eligible[b]) x *= kLookupDecay;
-                for (auto& x : r->lk_accepted[b]) x *= kLookupDecay;
-                const bool enough = r->lk_evidence[b] >= kLookupEvidence;
-                r->lk_evidence[b] = r->lk_evidence[b] * kLookupDecay + 1.0;
-                if (r->lk_pending.size() < kLookupPending) {
-                    Running::LookupPending p;
-                    p.first = r->pos + 1;
-                    p.count = std::min<std::uint32_t>(m.available, ds::block);
-                    p.bucket = b;
-                    for (std::uint32_t j = 0; j < p.count; ++j) p.token[j] = m.next[j];
-                    r->lk_pending.push_back(p);
-                }
-                if (!enough || budget <= lk_rows) continue;
-                const bool dspark_may = gate_open && dspark_eligible(s);  // DSpark would draft it this cycle
-                if (dspark_may && r->ds_n < 3.0) continue;  // the alternative is measured first
-                const double ds_rate = r->ds_cost > 0 ? r->ds_tokens / r->ds_cost : 0.0;
-                // tokens per second of the whole cycle: every decoding slot pays for the window's rows
-                const double now_rate = (n + lk_extra) / (lk_rows != 0 ? cycle(n + lk_rows) : base);
-                const double alternative = std::max(now_rate, dspark_may ? ds_rate : 0.0) * lookup_margin_;
-                const std::uint64_t room = std::min<std::uint64_t>(r->job.job.max_tokens - r->stats.generated_tokens - 1, capacity_ - r->pos - 1);
-                const auto depth = static_cast<std::uint32_t>(
-                    std::min<std::uint64_t>({m.available, ds::block, room, budget - lk_rows}));
-                double best = alternative, survival = 1.0, yield = 1.0, best_yield = 1.0;
-                std::uint32_t cap = 0;
-                for (std::uint32_t j = 0; j < depth; ++j) {
-                    // Beta(1,2) minus one posterior standard deviation per depth (the Nemotron / DeepSeek selector)
-                    const double cnt = r->lk_eligible[b][j] + 3.0, q = (r->lk_accepted[b][j] + 1.0) / cnt;
-                    survival *= std::max(0.0, q - std::sqrt(q * (1.0 - q) / (cnt + 1.0)));
-                    yield += survival;
-                    const double rate = (n + lk_extra + yield - 1.0) / cycle(n + lk_rows + j + 1);
-                    if (rate > best) best = rate, cap = j + 1, best_yield = yield;
-                }
-                if (cap == 0) continue;
-                auto& t = lk_tok[s];
-                for (std::uint32_t j = 0; j < cap; ++j) t[j] = m.next[j];
-                lk_k[s] = cap;
-                lk_rows += cap;
-                lk_extra += best_yield - 1.0;
-            }
-            const double ls = secs(l0, Time::now());
-            add([&](Counters& k2) { k2.lookup_s += ls; });
-        }
-        std::vector<std::uint32_t> cand;
-        if (keep && budget > lk_rows)
-            for (auto s : order)
-                if (lk_k.count(s) == 0 && dspark_eligible(s)) cand.push_back(s);
-        bool drafted = false;
-        std::map<std::uint32_t, Drafts> drafts;
-        const auto c0 = Time::now();
-        double t_draft = 0;
-        if (!cand.empty() && gate_open) {
-            std::sort(cand.begin(), cand.end(), [&](auto a, auto b) { return plans_[a]->tau > plans_[b]->tau; });
-            cand.resize(std::min<std::size_t>({cand.size(), static_cast<std::size_t>(budget - lk_rows), pol_.draft_slots}));
-            Control c;
-            c.command = static_cast<std::uint32_t>(Command::draft);
-            c.dslots = static_cast<std::uint32_t>(cand.size());
-            for (std::size_t i = 0; i < cand.size(); ++i) {
-                c.dslot[i] = cand[i];
-                c.danchor[i] = plans_[cand[i]]->last;
-                c.dpos[i] = plans_[cand[i]]->pos;
-            }
-            (void)exchange(eng_, c, lock_);
-            for (auto s : cand) drafts[s] = adapter_.draft(plans_[s]->state, plans_[s]->last, plans_[s]->pos);
-            drafted = true;
-            t_draft = secs(c0, Time::now());
-            Costs::ema(costs_.draft, t_draft / static_cast<double>(cand.size()));
-        }
-        // windows: every feasible total of draft rows j = 0..budget from the per-slot survival increments (each slot's
-        // increments do not increase with depth, so the j best increments are the best j-row allocation); the j with the
-        // most expected tokens per cycle cost, lowest on ties; every 16th drafting cycle per n takes the largest
-        std::map<std::uint32_t, std::uint32_t> k;
-        if (drafted) {
-            struct Inc {
-                double gain;
-                std::uint32_t slot, depth;
-            };
-            std::vector<Inc> inc;
-            for (auto& [s, d] : drafts) {
-                const auto& r = plans_[s];
-                const std::uint64_t room = std::min<std::uint64_t>(r->job.job.max_tokens - r->stats.generated_tokens - 1,
-                                                                   capacity_ - r->pos - 1);
-                double surv = 1.0;
-                for (std::uint32_t i = 0; i < ds::block && i < room; ++i) {
-                    surv *= r->survival.probability(i, d.confidence[i]);
-                    inc.push_back({surv, s, i});
-                }
-            }
-            std::stable_sort(inc.begin(), inc.end(), [](const Inc& a, const Inc& b) { return a.gain > b.gain; });
-            const std::size_t jmax = std::min<std::size_t>(inc.size(), budget - lk_rows);
-            const unsigned shape = n == 1 ? 1U : 2U;
-            std::size_t best = 0;
-            double best_rate = (static_cast<double>(n) + lk_extra) / costs_.at(lk_rows != 0 ? shape : 0U, n + lk_rows), g = 0;
-            for (std::size_t j = 1; j <= jmax; ++j) {
-                g += inc[j - 1].gain;
-                const double cost = costs_.draft * static_cast<double>(drafts.size()) + costs_.at(shape, n + lk_rows + static_cast<std::uint32_t>(j));
-                const double rate = (static_cast<double>(n) + lk_extra + g) / cost;
-                if (rate > best_rate) {
-                    best_rate = rate;
-                    best = j;
-                }
-            }
-            if (++explore_[n] % 16 == 1) best = jmax;
-            for (std::size_t j = 0; j < best; ++j) ++k[inc[j].slot];
-        }
-        // the step rows: every decoding slot's anchor, then its window's drafts
+        for (auto s : order)
+            if (plans_[s]->context) append |= 1U << s;
         Control c;
         c.command = static_cast<std::uint32_t>(Command::step);
         c.append = append;
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> span_of;  // slot -> (first row, rows)
-        for (auto s : order) {
+        std::array<sv::PairSamplingRow, kStepRows> choices{};
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> span_of;
+        std::uint32_t draft_calls = 0;
+        const auto c0 = Time::now();
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            const auto s = order[i];
             auto& r = plans_[s];
-            const std::uint32_t first = c.rows;
-            c.row[c.rows++] = mm::Row{s, r->last, r->pos};
-            if (lk_k.count(s) != 0) {  // a lookup window
-                for (std::uint32_t i = 0; i < lk_k[s]; ++i) c.row[c.rows++] = mm::Row{s, lk_tok[s][i], r->pos + 1 + i};
-            } else {
-                const std::uint32_t ks = k.count(s) ? k[s] : 0U;
-                for (std::uint32_t i = 0; i < ks; ++i) c.row[c.rows++] = mm::Row{s, drafts[s].tokens[i], r->pos + 1 + i};
+            const auto first = c.rows;
+            const auto lanes_left = n - static_cast<std::uint32_t>(i);
+            const auto rows = std::min<std::uint64_t>((kStepRows - first) / lanes_left, capacity_ - r->pos - 1);
+            const auto remaining = static_cast<std::uint32_t>(r->job.job.max_tokens - r->stats.generated_tokens);
+            r->drafted = false;
+            if (r->chain) r->chain->position(r->last, r->pos);
+            const bool ready = r->context && r->pos + ds::block + 1 < capacity_ && draft_calls < pol_.draft_slots;
+            const auto tokens = r->speculator->prepare({remaining, static_cast<std::uint32_t>(rows), r->pos, 0, {}, n}, ready);
+            for (auto id : tokens) {
+                const auto pos = r->pos + c.rows - first;
+                if (r->sampler) {
+                    c.pflags |= 1U << c.rows;
+                    choices[c.rows] = {&*r->sampler, pos + 1U};
+                }
+                c.row[c.rows++] = mm::Row{s, id, pos};
             }
-            span_of.push_back({first, c.rows - first});
+            if (r->drafted) ++draft_calls;
+            span_of.emplace_back(first, c.rows - first);
         }
+        const auto t_draft = secs(c0, Time::now());
+        const auto sample_mask = c.pflags;
+        if (sample_mask) c.pflags |= ms::kSampleOutput;
         const auto summary = timeline_on_ ? timeline_step(c) : std::string{};
         const auto t0 = Time::now();
         (void)exchange(eng_, c, lock_);
         const auto control_end = timeline_on_ ? Time::now() : Clock::time_point{};
         std::array<strix::session::KvHandle,kStepRows> bindings{};
         for (std::uint32_t i=0;i<c.rows;++i) bindings[i]=plans_[c.row[i].slot]->state;
-        const auto next = adapter_.step(std::span(c.row, c.rows), append, std::span(bindings).first(c.rows));  // includes context appends
+        auto next = adapter_.step(std::span(c.row, c.rows), append, std::span(bindings).first(c.rows));  // includes context appends
+        if (sample_mask) select_sampled(sample_mask, choices, next);
         const auto t_done = Time::now();
         const double t_step = secs(t0, t_done);  // control exchange + step + appends, completed
         const bool windows = c.rows > n;
         costs_.observe(windows ? (n == 1 ? 1U : 2U) : 0U, c.rows, t_step);
-        std::uint32_t emitted_total = 0, accepted_total = 0, drafted_total = 0, windows_n = 0, rejected_n = 0;
+        std::uint32_t accepted_total = 0, drafted_total = 0, windows_n = 0, rejected_n = 0;
         std::uint32_t lk_windows = 0, lk_drafted = 0, lk_accepted = 0;
-        double lk_commit_s = 0;
         std::uint32_t k_min = ~0U, k_max = 0;
         for (std::size_t i = 0; i < order.size(); ++i) {
-            const std::uint32_t s = order[i];
+            const auto s = order[i];
             auto& r = plans_[s];
             const auto [first, rows] = span_of[i];
-            std::vector<std::uint32_t> d;
-            for (std::uint32_t j = 1; j < rows; ++j) d.push_back(c.row[first + j].token);
-            const auto v = ds::verify_greedy(d, std::span<const std::uint32_t>(next.data() + first, rows));
-            if (drafted && drafts.count(s)) {
-                const std::uint32_t ks = rows - 1;
-                r->survival.observe(std::span<const float>(drafts[s].confidence.data(), ks), ks, v.accepted);
-                r->x.drafted += ks;
-                r->x.accepted += v.accepted;
-                Costs::ema(r->tau, static_cast<double>(v.emitted.size()));
-                drafted_total += ks;
-                accepted_total += v.accepted;
-                if (ks > 0) {
-                    ++windows_n;
-                    k_min = std::min(k_min, ks);
-                    k_max = std::max(k_max, ks);
-                    rejected_n += v.accepted < ks ? 1U : 0U;
-                    r->ds_tokens = r->ds_tokens * kLookupDecay + static_cast<double>(v.emitted.size());
-                    r->ds_cost = r->ds_cost * kLookupDecay + t_draft / static_cast<double>(drafts.size()) + t_step;
-                    r->ds_n = r->ds_n * kLookupDecay + 1.0;
-                }
-            }
-            if (lk_k.count(s) != 0) {
-                ++lk_windows;
-                lk_drafted += rows - 1;
-                lk_accepted += v.accepted;
-            }
-            if (r->lk) {
-                const auto l0 = Time::now();
-                for (std::size_t e = 0; e < v.emitted.size(); ++e) lookup_commit(*r, v.emitted[e], r->pos + 1 + e);
-                lk_commit_s += secs(l0, Time::now());
-            }
             ++r->x.cycles;
-            r->pos += v.accepted + 1;
-            r->last = v.emitted.back();
-            (void)emit(r, v.emitted, &emitted_total);  // the tokens actually emitted (a stop / limit drops the rest)
+            std::vector<std::uint32_t> emitted;
+            const auto v = r->speculator->finish(std::span(next).subspan(first, rows), r->job.job.stop_tokens,
+                                                  t_step * 1000.0, emitted);
+            if (v.source == strix::spec::Source::lookup) {
+                ++lk_windows;
+                lk_drafted += v.proposed;
+                lk_accepted += v.accepted;
+            } else if (v.source == strix::spec::Source::model) {
+                drafted_total += v.proposed;
+                accepted_total += v.accepted;
+                ++windows_n;
+                k_min = std::min(k_min, v.proposed);
+                k_max = std::max(k_max, v.proposed);
+                rejected_n += v.accepted < v.proposed ? 1U : 0U;
+            }
+            r->x.drafted += v.proposed;
+            r->x.accepted += v.accepted;
+            r->pos += v.emitted;
+            r->last = emitted.back();
+            (void)emit(r, emitted);
         }
-        // the gate on one boundary for both kinds of cycle: from the cycle's start (before any draft) to its completed
-        // step + appends; plain cycles as seconds per token of the n rows
-        const double t_cycle = secs(c0, t_done);
-        const double complete = secs(op0, Time::now());
-        cycle_cost_[n] = std::max(complete, cycle_cost_[n] * 0.98);
-        if (drafted) gates_[n].observe(true, emitted_total, t_cycle, costs_.at(0, n) / n);
-        else if (lk_rows == 0 && (!cand.empty() || budget > 0)) gates_[n].observe(false, n, t_cycle / n, 0.0);
         add([&](Counters& k2) {
             k2.step_s += t_step;
             k2.draft_s += t_draft;
@@ -1178,10 +1012,9 @@ private:
             k2.lookup_windows += lk_windows;
             k2.lookup_drafted += lk_drafted;
             k2.lookup_accepted += lk_accepted;
-            k2.lookup_s += lk_commit_s;
-            if (drafted) {
+            if (draft_calls) {
                 ++k2.draft_cycles;
-                k2.drafts += drafts.size();
+                k2.drafts += draft_calls;
                 k2.drafted += drafted_total;
                 k2.accepted += accepted_total;
             } else {
@@ -1265,7 +1098,6 @@ private:
         return reply;
     }
 
-    std::function<std::string(const std::vector<std::uint32_t>&)> prompt_bytes_;
     Engine& eng_;
     Runner& run_;
     Shared& sh_;
@@ -1289,54 +1121,36 @@ private:
     bool nested_needs_decode_ = false;
     Policy pol_;
     Costs costs_;
-    // prompt lookup (the Nemotron / DeepSeek selector's constants): shortest match, pending candidates per request,
-    // evidence decay, candidates a bucket needs
-    static constexpr std::uint32_t kLookupMin = 2, kLookupPending = 16;
-    static constexpr double kLookupDecay = 0.98, kLookupEvidence = 4.0, kLookupRowCost = 0.3;
-    double lookup_margin_ = 1.0;
-    std::uint32_t lookup_tokens_ = 1U << 16;
-    // the request's index: its prompt (last lookup_tokens_ tokens), then the first generated token at the prompt's end
-    void lookup_start(Running& r, std::uint32_t first) {
-        if (!pol_.lookup) return;
-        r.lk = strix::lookup::make_ngram_index({lookup_tokens_, 64});
-        const auto& prompt = r.job.job.prompt;
-        const std::size_t from = prompt.size() > lookup_tokens_ ? prompt.size() - lookup_tokens_ : 0;
-        for (std::size_t i = from; i < prompt.size(); ++i) r.lk->append(prompt[i]);
-        r.lk_next = prompt.size();
-        lookup_commit(r, first, prompt.size());
-    }
-    // the token the request committed at stream `position`: scores the pending candidates waiting for it, then joins the
-    // index; a position out of sequence ends lookup for the request
-    void lookup_commit(Running& r, std::uint32_t token, std::uint64_t position) {
-        if (!r.lk) return;
-        if (position != r.lk_next) {
-            r.lk.reset();
-            r.lk_pending.clear();
-            return;
+    std::uint32_t lookup_tokens_ = static_cast<std::uint32_t>(ms::draft_data::lookup_tokens);
+    void start_speculation(Running& r, bool copy) {
+        r.speculator.reset();
+        r.chain.reset();
+        if (r.context) {
+            r.chain = std::make_unique<ms::BlockChain>([this, &r](std::uint32_t anchor, std::uint64_t pos, std::uint32_t k,
+                                        std::vector<std::uint32_t>& out) {
+                Control c;
+                c.command = static_cast<std::uint32_t>(Command::draft);
+                c.dslots = 1;
+                c.dslot[0] = r.slot;
+                c.danchor[0] = anchor;
+                c.dpos[0] = pos;
+                (void)exchange(eng_, c, lock_);
+                const auto d = adapter_.draft(r.state, anchor, pos);
+                out.assign(d.tokens.begin(), d.tokens.begin() + k);
+                r.drafted = true;
+            });
         }
-        ++r.lk_next;
-        for (auto it = r.lk_pending.begin(); it != r.lk_pending.end();) {
-            auto& c = *it;
-            if (c.first + c.done != position) {
-                ++it;
-                continue;
-            }
-            r.lk_eligible[c.bucket][c.done] += 1.0;
-            const bool hit = c.token[c.done] == token;
-            if (hit) r.lk_accepted[c.bucket][c.done] += 1.0;
-            ++c.done;
-            if (!hit || c.done == c.count) it = r.lk_pending.erase(it);
-            else ++it;
-        }
-        r.lk->append(token);
+        auto config = ms::spec_lane_config(kStepRows, copy, lookup_tokens_);
+        config.prefer_model = pol_.dspark_mode == ds::Mode::on;
+        config.clock_ms = [] { return std::chrono::duration<double, std::milli>(Time::now().time_since_epoch()).count(); };
+        r.speculator = std::make_unique<ms::SpecLane>(config, r.chain.get());
+        r.speculator->start(store_.tokens(r.state), r.last);
     }
     std::array<double, kStepRows + 1> cycle_cost_{};
     ms::LayerModel layer_;
     std::atomic<bool>& stop_;
     ms::SessionService* session_ = nullptr;
     bool taps_ = false;  // the engine's taps (set to the startup policy before READY, then sync_taps)
-    std::vector<ds::DraftGate> gates_ = std::vector<ds::DraftGate>(kStepRows + 1);  // one per decoding count
-    std::array<std::uint64_t, kStepRows + 1> explore_{};
     Clock::time_point last_round_ = Time::now();
     ms::SessionBackend<Runner> backend_;
     ms::SessionEngine adapter_;

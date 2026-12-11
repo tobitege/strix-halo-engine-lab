@@ -9,7 +9,7 @@
 //   * timing (informational, only after every shape passed): pinned vs default strix_gemm at M = 1024 / 2048 / 4096, TOPS,
 //     interleaved A B A B A B, median of 3.
 // usage: hip_glm_pf_tierb_tests TRELLIS_REAL_DIR [--no-timing]
-#include "strix_trellis.h"
+#include "strix/core/trellis_sdk.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -138,7 +138,7 @@ Lin prepare(Ctx& cx, const std::string& dir, const Shape& sh) {
     p.suh = {suh.data(), suh.size()};
     p.svh = {svh.data(), svh.size()};
     Lin l;
-    sok(strix_weights_prepare_parts(cx.c, &p, &cx.st, &l.w), std::string("prepare ") + sh.name);
+    sok(strix_stage_resident_weights_parts(cx.c, &p, &cx.st, &l.w), std::string("prepare ") + sh.name);
     l.N = static_cast<unsigned>(p.rows);
     l.I = static_cast<unsigned>(p.columns);
     return l;

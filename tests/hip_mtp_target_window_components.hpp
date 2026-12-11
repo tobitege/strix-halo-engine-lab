@@ -1,6 +1,6 @@
 #pragma once
 #include "strix/hip_known_prefix_window.hpp"
-#include "strix/hip_mtp_target_window.hpp"
+#include "strix/spec/mtp/hip_mtp_target_window.hpp"
 #include <vector>
 namespace strix::testing {
 struct MtpTargetWindowReferenceChunk {

@@ -20,15 +20,17 @@ struct Counters { unsigned owners = 0, preflights = 0, handoffs = 0, executions 
 // Model the native owner's permanent failure guard without a HIP dependency.
 struct Owner {
     Counters& counts;
-    bool inject_failure, failed = false, prepared = false;
+    bool inject_failure, failed = false, prepared = false, defer = false;
     Owner(Counters& c, bool inject) : counts(c), inject_failure(inject) { ++counts.owners; }
     ~Owner() { --counts.owners; }
-    void prepare_prefill_geometry(Session& session) {
+    bool prepare_prefill_geometry(Session& session) {
+        if (defer) return false;
         require(session.sibling, "preflight did not receive sibling session");
         ++counts.preflights;
         if (inject_failure) { failed = true; throw std::bad_alloc(); }
         prepared = true;
         session.next_position = 8192; // Must never affect the live session.
+        return true;
     }
 };
 struct Backend {
@@ -92,6 +94,18 @@ void lazy_admission() {
     build_slot(slots, counts, PrefillConstruction::startup, true, true, 16);
     require(counts.preflights == 1 && counts.handoffs == 0,
         "disabled or noninitial owner ran startup admission");
+
+    Slot deferred(counts, false);
+    deferred.owner.defer = true;
+    require(!strix::qpf2k::prepare_first_block_admission(true, PrefillConstruction::startup,
+        deferred.owner, deferred.session, [](Session& copy) { copy.sibling = true; }),
+        "deferred scratch was reported as ready by startup admission");
+    require(counts.preflights == 1 && deferred.session.next_position == 0,
+        "deferred scratch changed startup admission");
+    deferred.owner.defer = false;
+    deferred.backend.execute(8192);
+    require(counts.preflights == 2 && deferred.session.next_position == 8192,
+        "deferred scratch lost first-request admission");
 }
 void pipeline_mask() {
     const auto policy = strix::qpf2k::admitted_organization(strix::qpf2k::PrefillOwner::resident_server);

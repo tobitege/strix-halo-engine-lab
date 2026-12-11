@@ -1,4 +1,5 @@
 #include "strix/deploy/device.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/device/process_budget.hpp"
 
@@ -67,7 +68,7 @@ DeviceFacts drm(const fs::path& path, DeviceFacts d) {
     return d;
 }
 void fake_memory(DeviceFacts& d) {
-    const char* value = std::getenv("STRIX_DEPLOY_FAKE_MEM_GIB");
+    const char* value = ::strix::levers::raw("STRIX_DEPLOY_FAKE_MEM_GIB");
     if (!value || !*value) return;
     char* end = nullptr;
     const long double gib = std::strtold(value, &end);

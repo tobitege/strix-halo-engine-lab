@@ -12,6 +12,7 @@
 #include "strix/ds41_layer.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/levers.hpp"
 
 #include <cuda_fp16.h>
 
@@ -55,7 +56,7 @@ template <class T> DeviceBuffer<T> dev(const std::vector<T>& h) {
     return d;
 }
 template <class T> std::vector<T> down(const DeviceBuffer<T>& d, std::size_t n = 0) { return d.download(n); }
-bool bench() { const char* e = std::getenv("STRIX_DS41_ATTN_BENCH"); return e != nullptr && e[0] == '1'; }
+bool bench() { const char* e = ::strix::levers::raw("STRIX_DS41_ATTN_BENCH"); return e != nullptr && e[0] == '1'; }
 
 std::mt19937 rng(1234);
 std::vector<float> normal(std::size_t n, float sd) {
@@ -1174,31 +1175,31 @@ int main() {
         const auto dev_info = strix::ds41::cuda::select_device(0);
         std::printf("device %s (sm_%d%d, %d SMs)\n", dev_info.name.c_str(), dev_info.major, dev_info.minor, dev_info.sms);
         // STRIX_DS41_ATTN_CHUNK_WARPS=1|2|4: the decode attention block form (set_attention_chunk_warps), same bits
-        if (const char* e = std::getenv("STRIX_DS41_ATTN_CHUNK_WARPS")) {
+        if (const char* e = ::strix::levers::raw("STRIX_DS41_ATTN_CHUNK_WARPS")) {
             ca::set_attention_chunk_warps(static_cast<unsigned>(std::atoi(e)));
             std::printf("attention chunk warps %s\n", e);
         }
         // STRIX_DS41_ATTN_PREFETCH=1: with 4 chunk warps, every tile issued at once + the all-chunk combine, same bits
-        if (const char* e = std::getenv("STRIX_DS41_ATTN_PREFETCH"); e != nullptr && e[0] == '1') {
+        if (const char* e = ::strix::levers::raw("STRIX_DS41_ATTN_PREFETCH"); e != nullptr && e[0] == '1') {
             ca::set_attention_prefetch(true);
             std::printf("attention prefetch on\n");
         }
-        if (const char* mode = std::getenv("STRIX_DS41_SELECT_LONG"); mode && mode[0] == '1') {
+        if (const char* mode = ::strix::levers::raw("STRIX_DS41_SELECT_LONG"); mode && mode[0] == '1') {
             if (dev_info.name.find("RTX PRO 6000") == std::string::npos) throw std::runtime_error("long selection test requires RTX PRO 6000");
             long_selection_cases();
             return failures == 0 ? 0 : 1;
         }
-        if (const char* e = std::getenv("STRIX_DS41_ATTN_BENCH"); e != nullptr && e[0] == '3') {  // kernel timings only
+        if (const char* e = ::strix::levers::raw("STRIX_DS41_ATTN_BENCH"); e != nullptr && e[0] == '3') {  // kernel timings only
             for (const std::uint64_t last : {4095ULL, 32767ULL})
                 for (const unsigned R : {1U, 8U, 64U}) kernel_bench(5120, 1280, R, last);
             return 0;
         }
-        if (const char* e = std::getenv("STRIX_DS41_ATTN_BENCH"); e != nullptr && e[0] == '2') {  // timings only
+        if (const char* e = ::strix::levers::raw("STRIX_DS41_ATTN_BENCH"); e != nullptr && e[0] == '2') {  // timings only
             layer_bench(5120, 1280);
             return 0;
         }
         // STRIX_DS41_ATTN_ONLY=handoff: only the state handoff checks
-        const char* only = std::getenv("STRIX_DS41_ATTN_ONLY");
+        const char* only = ::strix::levers::raw("STRIX_DS41_ATTN_ONLY");
         if (only == nullptr || std::strcmp(only, "handoff") != 0) {
         for (const unsigned rows : {1U, 3U, 8U, 13U}) {
             f16_rows_case(1024, 512, rows);
@@ -1233,7 +1234,7 @@ int main() {
         // (prefill rows, import rows): other ring capacities on both sides; odd and even final positions (carry valid or
         // not); a position below the window; a ring of 128 + max_positions entries as the prefill driver keeps it
         // (the host replica takes ~1 min per case; STRIX_DS41_ATTN_HANDOFF_CASE=N runs case N only)
-        const char* hc = std::getenv("STRIX_DS41_ATTN_HANDOFF_CASE");
+        const char* hc = ::strix::levers::raw("STRIX_DS41_ATTN_HANDOFF_CASE");
         const int handoff_case = hc != nullptr ? std::atoi(hc) : -1;
         if (handoff_case < 0 || handoff_case == 0) state_handoff(25, 512, 256, 1024, 64, 8, {37, 64, 1, 3, 40}, {1, 3, 8});
         if (handoff_case < 0 || handoff_case == 1) state_handoff(25, 512, 256, 1024, 8, 64, {8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 1, 7}, {1, 8});
@@ -1241,9 +1242,9 @@ int main() {
         if (handoff_case < 0 || handoff_case == 3) state_handoff(25, 512, 256, 1024, 1024, 16, {37, 64, 64, 3}, {1, 7, 16});
         std::printf("state handoff checked\n");
         handoff_timing(512, 256);
-        if (const char* path = std::getenv("STRIX_DEEPSEEK41_GGUF")) real_layers(path);
+        if (const char* path = ::strix::levers::raw("STRIX_DEEPSEEK41_GGUF")) real_layers(path);
         if (bench()) {
-            const char* hq = std::getenv("STRIX_DS41_ATTN_BENCH_DIMS");  // "hidden,q_lora_rank"
+            const char* hq = ::strix::levers::raw("STRIX_DS41_ATTN_BENCH_DIMS");  // "hidden,q_lora_rank"
             unsigned H = 5120, QA = 1280;
             if (hq != nullptr) std::sscanf(hq, "%u,%u", &H, &QA);
             layer_bench(H, QA);

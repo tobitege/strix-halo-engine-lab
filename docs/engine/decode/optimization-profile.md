@@ -278,6 +278,18 @@ Both outputs can also be produced through the tiled known-prefix prefill
 with the all-rows output policy), with the same file format, row order and score
 rows; see [teacher-forced-tiled-prefill.md](../prefill/teacher-forced-tiled-prefill.md).
 
+## GDN islands with IU4 decode copies
+
+When `decode_iu4` registers single-row IU4 copies of the GDN qkv, z and output projections, each GDN island
+captures two organizations of the same node count: the reference (recorded Q8_0 projections, as before) and an IU4
+organization whose copied projections are the INT4 nodes the eager step launches (`q8_rows` launch observer, shared
+`src/core/lowprec_hip/bound_w4a16.hpp`). A replay takes the IU4 organization while INT4 dispatch is live and every
+captured copy is still registered; prompt rows (IU4 suspended), a calibration tap or a retired copy replay the
+reference. The IU4 replay is bitwise the eager IU4 step (`strix-hip-gdn-launcher-tests`). The receipt reports
+`gdn_islands_iu4`, `gdn_islands_iu4_kernel_nodes` and `gdn_islands_iu4_replays`. `STRIX_GDN_ISLAND_IU4=0` captures
+only the reference organization (the previous behavior, where islands read the Q8_0 GDN weights under IU4).
+Without IU4 copies nothing changes.
+
 ## Experimental recurrent island layout
 
 `--gdn-recurrent-layout transposed` can explicitly compose with GDN islands in

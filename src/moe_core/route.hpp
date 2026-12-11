@@ -1,9 +1,20 @@
 #pragma once
+#if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
+#elif defined(__CUDACC__)
+#include <cuda_runtime.h>
+#endif
 #include <cmath>
 #include <cstdint>
 
 namespace strix::moe_core {
+
+// MSVC's INFINITY macro casts an out-of-range double, which NVCC diagnoses.
+#if defined(_MSC_VER) && defined(__CUDACC__) && !defined(__HIPCC__)
+inline constexpr float kRouteNegativeInfinity = __builtin_bit_cast(float, std::uint32_t{0xff800000U});
+#else
+inline constexpr float kRouteNegativeInfinity = -INFINITY;
+#endif
 
 // Serial k-pass selection. Policy owns score/choice transforms (including bias),
 // tie comparison, normalization constants and the output address arithmetic.
@@ -37,7 +48,7 @@ __device__ __forceinline__ void route_softmax_insert(
     std::uint32_t expert_count, std::uint32_t top_k, bool normalize_selected,
     std::uint32_t* selected_indices, float* selected_weights) {
     float local_max =
-        -INFINITY;
+        kRouteNegativeInfinity;
     for (std::uint32_t expert = lane;
          expert < expert_count;
          expert += blockDim.x) {
@@ -113,7 +124,7 @@ __device__ __forceinline__ void route_softmax_insert(
              slot < top_k;
              ++slot) {
             best_values[slot] =
-                -INFINITY;
+                kRouteNegativeInfinity;
             best_indices[slot] =
                 expert_count;
         }
@@ -183,6 +194,14 @@ __device__ __forceinline__ void route_softmax_insert(
     }
 }
 
+// Both the LDS tree and its virtual-lane schedule use this comparison. The
+// sentinel test precedes the float comparison, including for NaN keys.
+__device__ __forceinline__ bool route_block_better(float other_value, unsigned other_index, float value, unsigned index,
+                                                   unsigned experts) {
+    return other_index != experts &&
+           (index == experts || other_value > value || (other_value == value && other_index < index));
+}
+
 // Block-tree k-pass selection. Policies retain the distinct per-thread scan
 // (single candidate versus strided experts), storage sizes and weight expression.
 template <class Policy>
@@ -197,8 +216,7 @@ __device__ __forceinline__ void route_block_topk(const Policy& policy, unsigned 
             if (t < stride) {
                 const float ov = best_value[t + stride];
                 const unsigned oi = best_index[t + stride];
-                const bool better = oi != policy.get_experts() &&
-                    (best_index[t] == policy.get_experts() || ov > best_value[t] || (ov == best_value[t] && oi < best_index[t]));
+                const bool better = route_block_better(ov, oi, best_value[t], best_index[t], policy.get_experts());
                 if (better) { best_value[t] = ov; best_index[t] = oi; }
             }
             __syncthreads();
@@ -222,7 +240,7 @@ __device__ __forceinline__ void route_wave_topk(
     std::uint32_t expert_count, std::uint32_t top_k, std::uint32_t lane, const Policy& policy) {
     for (std::uint32_t slot = 0; slot < top_k; ++slot) {
         bool has = false;
-        float best = -INFINITY;
+        float best = kRouteNegativeInfinity;
         std::uint32_t index = expert_count;
 #pragma unroll
         for (std::uint32_t i = 0; i < Policy::candidates; ++i) {

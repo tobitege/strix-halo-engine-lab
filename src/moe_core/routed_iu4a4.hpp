@@ -1,0 +1,130 @@
+#pragma once
+// Routed integer W4A4 prefill for engines whose router leaves device top-k ids [rows][TopK] (DS41, GLM, MiniMax, and any
+// engine without the Qwen known-rows plan): the shared device planner (moe_core/expert_rows_plan.hpp, tiles of at most
+// grouped_iu4a4_csr::kTileRows assignments of one expert) feeds the rot binding (moe_core/grouped_iu4a4_csr.hpp, the
+// grouped trait of core/iu4a4_dense.hpp). Output: the raw slot rows eo[row * TopK + slot][hidden] (FP32, unweighted), which
+// the engine's own combine weights and sums (moe_core/route_wave_kernel.hpp enqueue_combine or the engine's equivalent),
+// so the shared expert, the route scale and the combine order stay the engine's. FAST / TURBO class only (bits differ from
+// every FP16 / A8 form); the tier is the engine's, the recipe is its [moe.a4_policy].
+//
+// An engine supplies:
+//   Input   float operator()(unsigned row, unsigned k) const  - the FP32 value of input k of prompt row `row`
+//   Act     float operator()(float gate, float up) const      - its activation (clamp, alpha, ...), FP32
+// and the layer image (resident, or a streamed layer scratch, grouped_iu4a4_csr::enqueue_stream_gguf / its own Source).
+#include "moe_core/expert_rows_plan.hpp"
+#include "moe_core/grouped_iu4a4_csr.hpp"
+
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+
+namespace strix::moe_core::routed_iu4a4 {
+
+namespace csr = grouped_iu4a4_csr;
+// The planner's expert table is a power of two of at least one wave (device_plan.hpp); a bank of 288 or 384 experts plans over 512. An id past
+// the bank is refused at tile admission (fail_plan), as an id past the table is by the planner.
+template <unsigned Experts>
+inline constexpr unsigned kPlanExperts = std::bit_ceil(Experts) < 32U ? 32U : std::bit_ceil(Experts);  // whole waves (csr_scan)
+// Status word bits (device, cleared by the caller; the engine decides what a set bit means for its rows).
+inline constexpr unsigned kPlanFailed = 1U, kNonFinite = 2U;
+
+// Device bytes of one call over at most `capacity` prompt rows.
+template <unsigned Experts, unsigned TopK>
+struct Sizes {
+    static constexpr std::size_t plan(unsigned capacity) {
+        return csr::align256(expert_rows::words<kPlanExperts<Experts>, TopK>(capacity, csr::kTileRows) * sizeof(unsigned));
+    }
+    static constexpr std::size_t workspace(unsigned capacity, unsigned hidden, unsigned inter) {
+        return csr::workspace(capacity, capacity * TopK, hidden, inter).bytes;
+    }
+    static constexpr std::size_t eo(unsigned capacity, unsigned hidden) { return std::size_t{capacity} * TopK * hidden * 4U; }
+};
+static_assert(Sizes<128U, 4U>::plan(4096U) % 256U == 0U, "the plan part keeps the 256-byte alignment of the workspace");
+
+}  // namespace strix::moe_core::routed_iu4a4
+
+#if defined(__HIPCC__)
+namespace strix::moe_core::routed_iu4a4 {
+
+// A failed plan (an id >= Experts, a repeated expert in a row) leaves no tile: the pass stores nothing, the status says so.
+template <unsigned = 0U>
+__global__ void plan_status_kernel(const unsigned* failure, unsigned* status) {
+    if (threadIdx.x == 0U && *failure != 0U) atomicOr(status, kPlanFailed);
+}
+
+template <class Input, class Act>
+struct View {
+    Input in;
+    Act act;
+    expert_rows::Tables t;
+    unsigned* status;
+    unsigned top_k;
+    __device__ __forceinline__ unsigned tile_count() const { return *t.tile_count; }
+    __device__ __forceinline__ csr::hip::Tile tile(unsigned i) const {
+        const unsigned begin = t.begins[i];
+        return {t.experts[i], begin, t.begins[i + 1U] - begin};
+    }
+    __host__ __device__ __forceinline__ const std::uint32_t* token_rows() const { return t.rows; }
+    __device__ __forceinline__ float input(unsigned r, unsigned k) const { return in(r, k); }
+    __device__ __forceinline__ void fail_row(unsigned) const { atomicOr(status, kNonFinite); }
+    __device__ __forceinline__ void fail_plan() const { atomicOr(status, kPlanFailed); }
+    __device__ __forceinline__ float activation(float gate, float up) const { return act(gate, up); }
+    __device__ __forceinline__ float round(float v) const { return v; }
+    __device__ __forceinline__ std::uint32_t destination(unsigned pos) const { return t.rows[pos] * top_k + t.slots[pos]; }
+    __device__ __forceinline__ void slot_max(unsigned, float) const {}
+};
+
+// The common input forms.
+struct F32Rows {  // FP32 rows, `stride` floats apart
+    const float* x;
+    std::size_t stride;
+    __device__ __forceinline__ float operator()(unsigned r, unsigned k) const { return x[std::size_t{r} * stride + k]; }
+};
+struct Bf16Rows {  // BF16 rows, `stride` elements apart
+    const std::uint16_t* x;
+    std::size_t stride;
+    __device__ __forceinline__ float operator()(unsigned r, unsigned k) const {
+        return __uint_as_float(static_cast<unsigned>(x[std::size_t{r} * stride + k]) << 16U);
+    }
+};
+struct A8Rows {  // int8 codes [rows][width] with one FP32 step per 32 inputs [rows][width / 32] (the A8 row image)
+    const std::int8_t* codes;
+    const float* steps;
+    unsigned width;
+    __device__ __forceinline__ float operator()(unsigned r, unsigned k) const {
+        return static_cast<float>(codes[std::size_t{r} * width + k]) * steps[std::size_t{r} * (width / 32U) + k / 32U];
+    }
+};
+
+// Device buffers of one call: plan (Sizes::plan), workspace (Sizes::workspace, 256-byte aligned), eo (Sizes::eo floats
+// of the call's rows), status (one word, cleared by the caller).
+struct Buffers {
+    unsigned* plan;
+    std::uint8_t* workspace;
+    float* eo;
+    unsigned* status;
+};
+
+// One routed pass over `rows` <= capacity prompt rows (ids: device [rows][TopK], every id < Experts, no repeat in a row).
+// The image holds Experts experts of (hidden, inter); down must be in the image (full pass).
+template <unsigned Experts, unsigned TopK, class Input, class Act>
+inline hipError_t enqueue(const std::uint32_t* ids, unsigned rows, unsigned capacity, const Input& input, const Act& act,
+                          const csr::Image& image, const Buffers& b, hipStream_t s) {
+    if (!ids || rows == 0U || rows > capacity || capacity > 65535U || image.experts != Experts || !image.down_codes ||
+        !csr::supported(image.hidden, image.intermediate) || !b.plan || !b.workspace || !b.eo || !b.status)
+        return hipErrorInvalidValue;
+    expert_rows::Tables tables{};
+    if (const hipError_t e = expert_rows::enqueue<kPlanExperts<Experts>, TopK>(ids, rows, capacity, csr::kTileRows, csr::kTileRows, b.plan, tables, s);
+        e != hipSuccess)
+        return e;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, plan_status_kernel<>, dim3(1), dim3(32), 0, s, static_cast<const unsigned*>(tables.failure), b.status);
+    if (const hipError_t e = hipGetLastError(); e != hipSuccess) return e;
+    const unsigned assignments = rows * TopK;
+    const unsigned tiles = expert_rows::tile_capacity(rows, TopK, kPlanExperts<Experts>, csr::kTileRows);
+    const View<Input, Act> view{input, act, tables, b.status, TopK};
+    const auto status = csr::hip::launch(view, image, rows, assignments, tiles, true, {b.eo, image.hidden}, b.workspace, s, [] {});
+    return status.status;
+}
+
+}  // namespace strix::moe_core::routed_iu4a4
+#endif

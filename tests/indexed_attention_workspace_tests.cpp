@@ -110,6 +110,17 @@ int main() {
     try { (void)strix::build_indexed_attention_workspace_layout(wrong_budget, 256, true); }
     catch (const std::invalid_argument&) { wrong = true; }
     expect(wrong, "hierarchical workspace rejects a different selection contract");
+    // Head-grouped split-K extent: appended at the aligned end, no other offset moves, idempotent.
+    const auto split = strix::append_qsa_split_partials(layout, model);
+    expect(split.split_partials_offset == layout.total_bytes &&
+               split.split_partials_bytes == model.attention_heads * (32ULL * model.head_dim + 64ULL) * 4ULL &&
+               split.split_partials_bytes == strix::qsa_split_partials_bytes(model) &&
+               split.total_bytes == layout.total_bytes + split.split_partials_bytes &&
+               split.attention_scores_offset == layout.attention_scores_offset &&
+               split.attention_output_offset == layout.attention_output_offset && layout.split_partials_bytes == 0,
+        "split-K partial extent is appended after every other extent");
+    expect(strix::append_qsa_split_partials(split, model).total_bytes == split.total_bytes,
+        "split-K partial extent is appended once");
     if (failures == 0) {
         std::cout
             << "indexed-attention workspace tests passed\n";

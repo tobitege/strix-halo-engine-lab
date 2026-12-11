@@ -1,6 +1,7 @@
-#include "strix/cost_table_cache.hpp"
-#include "strix/mtp_cost_table_session.hpp"
-#include "strix/mtp_window_controller.hpp"
+#include "strix/spec/cost/cost_table_cache.hpp"
+#include "strix/spec/mtp/mtp_cost_table_session.hpp"
+#include "strix/spec/mtp/mtp_window_controller.hpp"
+#include "strix/spec/cost/verify_cost_table.hpp"
 
 #include <array>
 #include <cmath>
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -60,6 +62,37 @@ fs::path seed_table(const fs::path& dir,const CostTableKey& k,std::size_t n) {
     return c.file();
 }
 
+void test_keep_first_complete_snapshot() {
+    const auto dir = fresh_dir("first");
+    const strix::CostTableOptions options{.recheck_fraction = 0.0, .keep_first = true};
+    CostTableCache initial(dir, key(), options);
+    CostTableCache simultaneous(dir, key(), options);
+    initial.record("v.1", {26.0, 3U});
+    simultaneous.record("v.1", {28.0, 3U});
+    expect(initial.store() && simultaneous.store(), "both startups use the first publication");
+    const auto frozen = CostTableCache::read_file(initial.file(), key());
+    expect(frozen.entries.at("v.1").ms == 26.0, "restart retains the first frozen price");
+    simultaneous.record("v.1", {28.0, 3U});
+    simultaneous.record("v.2", {36.0, 3U});
+    expect(simultaneous.store(), "an incomplete snapshot is replaced as a unit");
+    const auto complete = CostTableCache::read_file(initial.file(), key());
+    expect(complete.entries.at("v.1").ms == 28.0 && complete.entries.at("v.2").ms == 36.0,
+           "the replacement contains one complete measurement");
+    // A rechecking writer withdraws the epoch while another startup still
+    // has an in-memory copy. Even a complete newer snapshot invalidates it.
+    CostTableCache stale(dir, key(), options);
+    expect(stale.load()==CostTableLoad::loaded && stale.warm("v.2").has_value(),
+           "stale writer loaded the original epoch");
+    CostTableCache withdraw(dir, key(), {.recheck_fraction = 1.0, .keep_first = true});
+    expect(withdraw.load()==CostTableLoad::loaded, "withdrawer loaded frozen prices");
+    withdraw.record("v.1", {80.0, 3U});
+    expect(withdraw.drifted() && withdraw.store() && withdraw.epoch()==1U, "drift withdraws even a complete first snapshot");
+    stale.record("v.1", {29.0, 3U});
+    expect(stale.store() && stale.epoch()==1U && !stale.warm("v.2"),
+           "keep-first reconciles the epoch and drops stale warm entries");
+    fs::remove_all(dir);
+}
+
 void test_buckets() {
     using strix::cost_table_context_bucket;
     expect(cost_table_context_bucket(0)==0 && cost_table_context_bucket(8191)==0,"below 8K is bucket 0");
@@ -71,7 +104,10 @@ void test_buckets() {
 void test_directory_rules() {
     const auto dir=fresh_dir("dir");
     expect(strix::cost_table_directory_admitted(dir/"tables"),"a temp directory is admitted");
-    fs::create_directories(dir/"checkout"/".git");
+    const auto marker=dir/"checkout"/".git";
+    fs::create_directories(marker);
+    expect(strix::cost_table_directory_admitted(dir/"checkout"/"build"/"costs"),"an empty marker is not a checkout");
+    write(marker/"HEAD","ref: refs/heads/main\n");
     expect(!strix::cost_table_directory_admitted(dir/"checkout"/"build"/"costs"),"inside a checkout is refused");
     expect(!strix::cost_table_directory_admitted(fs::path{}),"empty is refused");
     set_env("STRIX_COST_TABLE_DIR",(dir/"checkout").string().c_str());
@@ -111,7 +147,7 @@ void test_directory_rules() {
     set_env("STRIX_COST_TABLE",nullptr);
     {   // a store creates the default directory on demand; an unwritable one is ignored (no throw, no table)
         CostTableKey k=key();
-        CostTableCache c(*strix::cost_table_directory_from_env(),k);
+        CostTableCache c(strix::cost_table_directory_from_env().value(),k);
         (void)c.load();c.record("r4",{50.0,4U});
         expect(c.store() && fs::exists(expected),"default directory created on the first store");
         write(dir/"afile","x");
@@ -277,6 +313,16 @@ void test_policy_identity() {
     set_env("STRIX_CYCLE_LOG","1");
     expect(a==strix::cost_table_policy_identity("cli"),"the per-window diagnostic log is not keyed");
     set_env("STRIX_CYCLE_LOG",nullptr);
+    // Lane residency is memory only: a lazy / idle-release server reuses the eager table (no recalibration).
+    for(const auto* name:{"STRIX_SERVE_KV_LAZY","STRIX_SERVE_KV_RELEASE_IDLE","STRIX_SERVE_KV_IDLE_RELEASE_MS",
+                          "STRIX_SERVE_KV_IDLE_KEEP"}) {
+        set_env(name,"1");
+        expect(a==strix::cost_table_policy_identity("cli"),"lane residency switches are not keyed");
+        set_env(name,nullptr);
+    }
+    set_env("STRIX_SERVE_KV_FORM","fp8");
+    expect(a!=strix::cost_table_policy_identity("cli"),"other STRIX_SERVE_KV_ switches stay keyed");
+    set_env("STRIX_SERVE_KV_FORM",nullptr);
 }
 
 // Controller side: the table is a bootstrap prior, kept apart from the measured samples (no sample weight).
@@ -598,6 +644,60 @@ void test_seedable_rows_all_admitted() {
     expect(MtpCostTableSession::seedable_rows({4U},{true})==(std::vector<std::uint32_t>{1U,4U}),"single admitted owner");
     expect(MtpCostTableSession::seedable_rows({},{}).empty() && MtpCostTableSession::seedable_rows({2U},{}).empty(),"malformed: no table");
 }
+// Verify walls (strix/spec/verify_cost_table.hpp): an untimed context bucket borrows the curve shape of the nearest
+// timed bucket of the same key that carries a warm verify.r1 anchor and a warm wider window, lower bucket first at
+// equal distance, within reach and the valid bucket range; it never reads another policy's table, never returns a
+// prior for a loaded table and creates no file.
+fs::path verify_table(const fs::path& dir,const CostTableKey& k,std::initializer_list<std::uint32_t> rows) {
+    CostTableCache c(dir,k);
+    expect(c.load()==CostTableLoad::missing,"a new verify table");
+    for(const auto r:rows) c.record(strix::spec::verify_cost_entry(r),{10.0*static_cast<double>(r),8U});
+    expect(c.store(),"store succeeds");
+    return c.file();
+}
+void test_verify_cost_nearest_prior() {
+    using strix::spec::open_nearest_verify_cost_prior;
+    constexpr std::uint32_t kRows=4U;
+    const auto dir=fresh_dir("prior");
+    const auto opened=[&](std::uint32_t bucket) {
+        CostTableCache c(dir,key(bucket),strix::spec::verify_cost_table_options());
+        (void)c.load();
+        return c;
+    };
+    auto other=key(1U);other.policy="policy-2";
+    (void)verify_table(dir,other,{1U,2U});
+    expect(!open_nearest_verify_cost_prior(opened(0U),kRows),"no prior from another policy");
+    (void)verify_table(dir,key(0U),{1U,2U,3U});
+    (void)verify_table(dir,key(4U),{1U,2U});
+    (void)verify_table(dir,key(6U),{2U,4U});   // nearer to 7 than 4, but no row-1 anchor
+    (void)verify_table(dir,key(12U),{1U});     // anchor only, no shape
+    (void)verify_table(dir,key(41U),{1U,2U});  // outside the bucket range: never a candidate
+    const auto files=files_in(dir);
+    const auto two=open_nearest_verify_cost_prior(opened(2U),kRows);
+    expect(two && two->key().context_bucket==0U,"bucket 2: distance 2, lower first -> bucket 0");
+    expect(two && two->warm("verify.r2") && two->warm("verify.r2")->ms==20.0,"the prior's walls are readable");
+    const auto three=open_nearest_verify_cost_prior(opened(3U),kRows);
+    expect(three && three->key().context_bucket==4U,"bucket 3: bucket 4 at distance 1 beats bucket 0");
+    const auto seven=open_nearest_verify_cost_prior(opened(7U),kRows);
+    expect(seven && seven->key().context_bucket==4U,"bucket 7: anchorless bucket 6 skipped for anchored bucket 4");
+    expect(!open_nearest_verify_cost_prior(opened(5U),1U),"max_rows 1: no wider window, no prior");
+    expect(!open_nearest_verify_cost_prior(opened(11U),kRows),"anchor-only bucket 12 is no prior");
+    expect(!open_nearest_verify_cost_prior(opened(9U),kRows),"no prior beyond reach");
+    expect(open_nearest_verify_cost_prior(opened(9U),kRows,5U)->key().context_bucket==4U,"reach is a bound");
+    expect(!open_nearest_verify_cost_prior(opened(40U),kRows,1U),"bucket 40 never probes bucket 41");
+    expect(!open_nearest_verify_cost_prior(opened(std::numeric_limits<std::uint32_t>::max()),kRows,2U),
+           "an out-of-range own bucket gets no prior (no wrap to bucket 0 or 1)");
+    expect(!open_nearest_verify_cost_prior(opened(0U),kRows),"a loaded table needs no prior");
+    expect(files_in(dir)==files,"looking up priors writes nothing");
+    fs::remove_all(dir);
+    const auto empty=fresh_dir("prior-empty");
+    CostTableCache lone(empty,key(20U),strix::spec::verify_cost_table_options());
+    (void)lone.load();
+    expect(!open_nearest_verify_cost_prior(lone,kRows,std::numeric_limits<std::uint32_t>::max()),
+           "unbounded reach on an empty directory terminates with no prior");
+    expect(files_in(empty)==0U,"the bounded search creates no file");
+    fs::remove_all(empty);
+}
 // GPU timing turns: the HTTP server's automatic slot capacity (MemAvailable at startup: 23, 21, 20 slots in three
 // runs of one command) was part of the policy key, so every process wrote and looked up a different table and a
 // warm run never loaded one. Two processes of the same route must share one table; requested settings stay keyed.
@@ -687,6 +787,7 @@ void test_baseline_resolution() {
 
 int main() {
     test_buckets();
+    test_keep_first_complete_snapshot();
     test_directory_rules();
     test_baseline_resolution();
     test_round_trip_and_recheck();
@@ -708,6 +809,7 @@ int main() {
     test_repeated_store_after_withdrawal();
     test_seedable_rows_all_admitted();
     test_cross_process_route_key();
+    test_verify_cost_nearest_prior();
     if(failures) {std::cerr<<failures<<" failure(s)\n";return 1;}
     std::cout<<"cost table cache tests passed\n";
     return 0;

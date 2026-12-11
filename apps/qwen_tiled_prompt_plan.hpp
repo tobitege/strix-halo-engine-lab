@@ -23,6 +23,8 @@ struct QwenPlanOwner {
 struct QwenTiledPlanConfig {
     std::uint32_t rows=0, schedule=0, priming=0;
     bool tiled_start=true, suppressed=false, force_sync_priming=false;
+    // The READY prompt packet admitted on this route (prompt_packet_admitted); qwen_bridge_plan_schedule binds it as bit 256.
+    bool prompt_packet=false;
     // The existing numerical identity still binds the detailed execution/profile pair.
     // These explicit generation receipts additionally reject inconsistent metadata.
     std::array<std::uint64_t,6> initial_generations{},generations_per_row{};
@@ -36,8 +38,11 @@ struct QwenTiledPlanConfig {
 // The schedule the tiled MTP bridge (CLI --mtp, HTTP serving, cohorts) executes for a STRIX_QPF2K_SCHED value:
 // the bridge never defers a block, so bit 2 is inert there and its plan, batch certification and plan identity
 // see the schedule-12 equivalent (the default 14 and an explicit 14 alike).
-inline std::uint32_t qwen_bridge_plan_schedule(const char* sched) {
-    return static_cast<std::uint32_t>(qpf2k::effective_sched(sched?std::strtoul(sched,nullptr,0):0UL,false));
+// Bit 256 is the admitted prompt packet, never the raw environment bit (an alias that adds nothing to the default).
+inline std::uint32_t qwen_bridge_plan_schedule(const char* sched, bool prompt_packet=false) {
+    const auto bits=static_cast<std::uint32_t>(qpf2k::effective_sched(sched?std::strtoul(sched,nullptr,0):0UL,false));
+    constexpr auto packet=static_cast<std::uint32_t>(known_prefill_sched_packet_bit);
+    return prompt_packet ? bits|packet : bits&~packet;
 }
 struct QwenPlanCursor {
     QwenPlanPhase phase=QwenPlanPhase::blocks;
@@ -100,8 +105,10 @@ inline std::optional<QwenPlanUnit> qwen_tiled_next(const QwenTiledPlanConfig& co
         const bool merged_raw=(config.schedule&4U)!=0;
         const bool defaults_off=config.suppressed;
         const bool balanced_env=balanced_raw&&!defaults_off,merged_env=merged_raw&&!defaults_off;
+        // Bit 256 (prompt packet): every remaining ladder unit in that one partial block (bit-changing; see the header).
+        const bool packet_env=(config.schedule&known_prefill_sched_packet_bit)!=0U&&!defaults_off;
         // Per prompt, decided at its first unit: only where the balanced plan is bitwise equal to the ladder.
-        if(blocks && (balanced_env || merged_env) && balanced_<0) {
+        if(blocks && (balanced_env || merged_env || packet_env) && balanced_<0) {
             std::vector<std::uint32_t> ladder=config.ladder;
             if(ladder.empty()) for(const auto& t:config.tails) ladder.push_back(t.rows);
             // the tiled start: the ladder may end exactly at n (heads); without it the last row is a suffix row
@@ -118,11 +125,11 @@ inline std::optional<QwenPlanUnit> qwen_tiled_next(const QwenTiledPlanConfig& co
             }
         }
         // Bit 4 (not balanced): the ladder's leading multiple-of-128 tail units merged into one partial block of the T owner.
-        if(blocks && merged_env && balanced_==0 && !adopted_ && !small_ &&
+        if(blocks && (merged_env || packet_env) && balanced_==0 && !adopted_ && !small_ &&
            backend.policy!=QwenPlanOutput::all_rows && heads) {
             std::vector<std::uint32_t> ladder=config.ladder;
             if(ladder.empty()) for(const auto& t:config.tails) ladder.push_back(t.rows);
-            if(const auto merged=known_prefill_merged_tail_rows(n_-pos_,rows,ladder)) {
+            if(const auto merged=known_prefill_tail_block_rows(n_-pos_,rows,ladder,merged_env,packet_env)) {
                 const auto r=static_cast<std::uint32_t>(merged);
                 return unit(r,blocks,tail_,false,pos_+r==n_,false,true,heads);
             }
@@ -199,6 +206,81 @@ inline bool qwen_capture_boundary(std::uint64_t p,std::uint64_t n,std::uint32_t 
     return p && p<n && grid && p%grid==0 && complete && !pending && certified;
 }
 
+// Row-class checkpoints: a prompt-end state the next turn of a conversation can resume, off the T grid.
+// Every known-prefill owner (T and tails) runs the same step-major tile8 plan scaled to its rows, so a row computed
+// by a tiled unit whose begin and end both lie on the 128-row class grid has the same bits whatever the unit's size
+// or owner (the T block run as tail units relies on it; the ladder's row classes sit on this grid). Any other unit
+// (sub-128 tail owners, serial suffix, windows) is interchangeable only with an identical unit. The certificate
+// therefore binds the owner set, not the partition; the consumer proves its own continuation from p row by row.
+inline constexpr std::uint64_t qwen_row_class_grid=128;
+inline constexpr std::uint64_t qwen_row_class_magic=0x51524f57434c5331ULL; // QROWCLS1
+inline bool qwen_row_class_unit(const QwenPlanUnit& u) {
+    return u.end>u.begin && u.begin%qwen_row_class_grid==0 && u.end%qwen_row_class_grid==0;
+}
+inline bool qwen_row_class_same_unit(const QwenPlanUnit& a,const QwenPlanUnit& b) {
+    return a.begin==b.begin && a.end==b.end && a.owner_rows==b.owner_rows && a.kind==b.kind && a.owner==b.owner &&
+        a.heads==b.heads && a.final==b.final && a.priming==b.priming && a.async_priming==b.async_priming;
+}
+// The tiled units a fresh cursor runs from `from` to the end of the tiled phases (the serial suffix follows `end`).
+struct QwenRowClassTrace {std::vector<QwenPlanUnit> units;std::uint64_t end=0;};
+inline std::optional<QwenRowClassTrace> qwen_row_class_trace(const QwenTiledPlanConfig& config,
+    std::uint64_t n,std::uint64_t from) {
+    if(!config.rows || from>=n) return std::nullopt;
+    QwenRowClassTrace trace;QwenPlanCursor cursor;trace.end=from;
+    try {
+        while(const auto u=qwen_tiled_next(config,cursor,trace.end,n)) {trace.units.push_back(*u);trace.end=u->end;}
+    } catch(const std::logic_error&) {return std::nullopt;}
+    return trace;
+}
+// Producer: the deepest position p such that every unit of the cold plan below p is a class unit and p ends a unit
+// (p == n when the prompt's last unit is a class unit computing the heads). 0: none.
+inline std::uint64_t qwen_row_class_point(const QwenTiledPlanConfig& config,std::uint64_t n) {
+    const auto trace=qwen_row_class_trace(config,n,0);
+    std::uint64_t p=0;
+    if(trace) for(const auto& u:trace->units) {if(!qwen_row_class_unit(u)) break;p=u.end;}
+    return p;
+}
+// Consumer: the cursor that resumes this prompt at a restored class position p, if every row from p computes in the
+// same class as the cold plan (rows below p: class units of the cold plan; rows from p: class units on both sides
+// or the identical unit; the same tiled end, hence the same serial suffix).
+inline std::optional<QwenPlanCursor> qwen_row_class_continuation(const QwenTiledPlanConfig& config,
+    std::uint64_t n,std::uint64_t p) {
+    if(!p || p>=n || p%qwen_row_class_grid) return std::nullopt;
+    const auto cold=qwen_row_class_trace(config,n,0),resumed=qwen_row_class_trace(config,n,p);
+    if(!cold || !resumed || cold->end!=resumed->end || cold->end<p) return std::nullopt;
+    const auto matched=[](const QwenPlanUnit& u,const std::vector<QwenPlanUnit>& other) {
+        for(const auto& v:other) if(qwen_row_class_same_unit(u,v)) return true;
+        return false;
+    };
+    for(const auto& u:cold->units)
+        if(u.begin<p ? !qwen_row_class_unit(u) : !qwen_row_class_unit(u) && !matched(u,resumed->units))
+            return std::nullopt;
+    for(const auto& v:resumed->units) if(!qwen_row_class_unit(v) && !matched(v,cold->units)) return std::nullopt;
+    return QwenPlanCursor{};
+}
+// Partition-free proof: the owner set and identities that produce class rows, and the persistent generations at p.
+inline std::vector<std::uint64_t> qwen_row_class_certificate(const QwenTiledPlanConfig& config,std::uint64_t p) {
+    if(!p || p%qwen_row_class_grid || !config.rows) return {};
+    std::vector<std::uint64_t> proof{qwen_row_class_magic,qwen_row_class_grid,config.rows,config.schedule,config.priming,
+        config.tiled_start,config.suppressed,config.force_sync_priming};
+    const auto owner=[&](const QwenPlanOwner& o) {
+        proof.insert(proof.end(),{o.rows,static_cast<std::uint64_t>(o.policy),o.execution,o.kernel});
+    };
+    owner(config.block);proof.push_back(config.tails.size());
+    for(const auto& t:config.tails) owner(t);
+    proof.push_back(config.ladder.size());proof.insert(proof.end(),config.ladder.begin(),config.ladder.end());
+    proof.insert(proof.end(),{config.decode_execution,config.decode_kernel,config.prefill_execution,
+        config.prefill_kernel,config.prefill_profile,config.decode_profile,config.profile_pair,config.valid_state});
+    for(std::size_t f=0;f<config.initial_generations.size();++f) {
+        if(config.generations_per_row[f] && p>(UINT64_MAX-config.initial_generations[f])/config.generations_per_row[f]) return {};
+        proof.push_back(config.initial_generations[f]+p*config.generations_per_row[f]);
+    }
+    return proof;
+}
+inline bool qwen_row_class_proof(const std::vector<std::uint64_t>& proof) {
+    return proof.size()>1U && proof[0]==qwen_row_class_magic;
+}
+
 // Batch certificates describe executed units; a replay alone never authorizes capture.
 inline bool qwen_batch_nest_possible(bool worker,std::uint64_t limit,std::uint32_t t,std::uint64_t remaining) {
     return worker && limit && t==8192 && remaining && remaining<t && remaining<=limit;
@@ -244,6 +326,15 @@ inline bool qwen_batch_capture_eligible(const QwenBatchConfig& config,std::uint3
         !unit.grouped && !unit.small && !unit.forced && !unit.adopted && next_t &&
         next_rows>0 && next_rows<=t && (next_rows==t || !nest_possible);
 }
+// Explicit L1 (--prefix-batch-cert l1), batch route: a requested full-T boundary p whose next unit is another owner
+// (tail, window or serial rows). The cache's cross-owner fence (prefix_capture_fence event / host) orders the next
+// owner after the snapshot and every other writer of this prompt waits for it (before_writer), so the producer is
+// captured when the units below p ran solo full-T on its own owner (trace_ok: qwen_producer_trace_ok), the unit
+// ending at p was not grouped and no nested prompt can write the slot (nesting is outside L1). Off L1: no capture.
+inline bool qwen_l1_cross_owner_capture_eligible(const QwenBatchConfig& config,std::uint32_t schedule,bool l1,
+    bool requested,bool grouped,bool trace_ok,bool nest_possible) {
+    return l1 && requested && !grouped && trace_ok && !nest_possible && config.allowed(schedule);
+}
 inline bool qwen_producer_trace_ok(const QwenTiledPlanConfig& config,std::uint64_t n,std::uint64_t p,
     const std::vector<QwenUnitExec>& trace) {
     QwenPlanCursor cursor;std::uint64_t pos=0;
@@ -283,19 +374,76 @@ inline bool qwen_suffix_solo_class(const QwenTiledPlanConfig& config,std::uint64
     return p==n;
 }
 
+// Row-class checkpoints in batch (route 2). A unit the batch scheduler may group (a tail owner with groups on) or
+// cohort (a window with cohort on), or any unit when nesting is possible, can compute off its solo class, so it is
+// never part of a batch row-class proof. Producer: every unit of the cold plan below p is a class unit of a solo
+// kind. Consumer: every unit of the resumed plan from p is of a solo kind (its class equality is proven separately
+// by qwen_row_class_continuation). Same kinds as qwen_suffix_solo_class; full-T entries keep that rule unchanged.
+inline bool qwen_batch_unit_solo(const QwenPlanUnit& u,const QwenBatchConfig& batch) {
+    return !((u.kind==QwenPlanKind::tail_owner && batch.groups) || (u.kind==QwenPlanKind::window && batch.cohort));
+}
+inline bool qwen_row_class_batch_producer(const QwenTiledPlanConfig& config,std::uint64_t n,std::uint64_t p,
+    const QwenBatchConfig& batch,bool nesting_possible) {
+    if(!batch.allowed(config.schedule) || nesting_possible || !p || p>n || p%qwen_row_class_grid) return false;
+    QwenPlanCursor cursor;std::uint64_t pos=0;
+    try {
+        while(pos<p) {
+            const auto u=qwen_prompt_next(config,cursor,pos,n,batch.windows);
+            if(!u || u->end>p || !qwen_row_class_unit(*u) || !qwen_batch_unit_solo(*u,batch)) return false;
+            pos=u->end;
+        }
+    } catch(const std::logic_error&) {return false;}
+    return pos==p;
+}
+inline bool qwen_row_class_batch_suffix(const QwenTiledPlanConfig& config,std::uint64_t n,std::uint64_t p,
+    const QwenBatchConfig& batch,bool nesting_possible) {
+    if(!batch.allowed(config.schedule) || nesting_possible || !p || p>=n || p%qwen_row_class_grid) return false;
+    QwenPlanCursor cursor;std::uint64_t pos=p;
+    try {
+        while(const auto u=qwen_prompt_next(config,cursor,pos,n,batch.windows)) {
+            if(!qwen_batch_unit_solo(*u,batch)) return false;
+            pos=u->end;
+        }
+    } catch(const std::logic_error&) {return false;}
+    return pos==n;
+}
+// L1 batch suffix (explicit --prefix-batch-cert l1). The batch scheduler may group a block (T or tail owner, whole or
+// partial: run_prompt_group) or cohort a window (run_prompt_windows) with other prompts' units; it runs each such unit
+// with the per-row arithmetic of that unit alone (the grouped prefill invariant: segmented prefill, window cohort).
+// L1 relies on that invariant, so a restore is exact iff the resumed plan from p issues exactly the units the cold plan
+// issues from p: the two runs then differ by scheduling only, whatever the other slots do. The cold reference run
+// groups its own units below p under the same invariant, so the units below p need only the entry proof (full-T
+// certificate, or class units: qwen_row_class_continuation). A full-T continuation resumes the cold cursor itself, so
+// its units are the cold units by construction; a row-class restore resumes a fresh cursor at p, so its units are
+// compared one by one (rows, owner, kind, priming, balance, merge). Nesting is not covered (the caller refuses it).
+inline bool qwen_l1_batch_suffix(const QwenTiledPlanConfig& config,std::uint64_t n,std::uint64_t p,
+    const QwenBatchConfig& batch,bool row_class) {
+    if(!batch.allowed(config.schedule) || !p || p>=n) return false;
+    if(!row_class) return qwen_full_t_continuation(config,n,p).has_value();
+    if(p%qwen_row_class_grid || !qwen_row_class_continuation(config,n,p)) return false;
+    QwenPlanCursor cold,resumed;std::uint64_t pos=0;
+    try {
+        while(pos<p) {
+            const auto u=qwen_prompt_next(config,cold,pos,n,batch.windows);
+            if(!u || u->end>p) return false;
+            pos=u->end;
+        }
+        while(pos<n) {
+            const auto a=qwen_prompt_next(config,cold,pos,n,batch.windows);
+            const auto b=qwen_prompt_next(config,resumed,pos,n,batch.windows);
+            if(!a || !b || !qwen_row_class_same_unit(*a,*b) || a->balanced!=b->balanced || a->merged!=b->merged) return false;
+            pos=a->end;
+        }
+    } catch(const std::logic_error&) {return false;}
+    return pos==n;
+}
+
 // Join boundaries are full-T certified boundaries. Any cache grid that divides T
 // (including the HTTP 1024-row checkpoint default) contains every such boundary,
 // so the producer's capture and the joiner's ordinary lookup meet there.
 inline bool qwen_prefix_join_grid(std::uint64_t cache_rows,std::uint64_t t_rows) {
     return cache_rows && t_rows && t_rows%cache_rows==0;
 }
-// A wait is tied to an admission generation, never just a reusable slot address.
-struct QwenPrefixJoinWait {
-    std::uint64_t generation=0,boundary=0;
-    bool pending(std::uint64_t current,bool active,bool prefilling,std::uint64_t position) const {
-        return boundary && current==generation && active && prefilling && position<=boundary;
-    }
-};
 inline std::uint64_t qwen_prefix_join_boundary(const QwenTiledPlanConfig& producer,std::uint64_t pn,
     const QwenTiledPlanConfig& consumer,std::uint64_t cn,std::uint64_t common,std::uint64_t from,
     const QwenBatchConfig& batch,bool nesting_possible) {

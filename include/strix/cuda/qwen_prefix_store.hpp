@@ -30,6 +30,15 @@ inline ModelContentIdentity segment_key(const ModelContentIdentity& chain, bool 
     return sha256_bytes(bytes);
 }
 
+// Rows a finished reply leaves in its session that a follow-up can resume from: the prompt and every emitted token
+// but the last (the last one is pending, as the last prompt token is after a prefill). 0 when the session holds any
+// other length (a verify window committed rows past a stop token: GDN state cannot be rolled back).
+inline std::uint64_t reply_frontier(std::uint64_t prompt, std::uint64_t emitted, std::uint64_t length) noexcept {
+    if (prompt < 2 || emitted < 1) return 0;
+    const auto frontier = prompt + emitted - 1;
+    return length == frontier ? frontier : 0;
+}
+
 inline bool boundary_matches(const PrefixCacheCheckpoint& cp, std::span<const std::uint32_t> tokens, bool mtp) {
     if (!mtp) return cp.metadata.empty();
     if (cp.position >= tokens.size() || cp.metadata.size() != 4) return false;
@@ -44,18 +53,19 @@ inline bool capture(PrefixStateCache& store, const ModelContentIdentity& identit
                     std::span<const std::uint32_t> tokens, std::uint32_t block, std::uint64_t position,
                     bool mtp, std::uint64_t row_bytes, std::uint64_t fixed_bytes,
                     const std::function<void(const std::vector<qwen_prefill::RowSegment>&, void*)>& export_segments,
-                    CaptureTiming* timing = nullptr) {
+                    CaptureTiming* timing = nullptr, bool intermediate = false) {
     CaptureTimer total{timing ? &timing->ms : nullptr};
     validate_block(block);
     if (!position || position % block || position > lookup_limit(tokens.size()))
         throw std::invalid_argument("prefix capture must precede the final prefill row");
     const auto chains = prefix_cache_block_digests(identity, tokens, block, position / block);
-    if (store.contains(chains.back())) return false;
+    if (store.contains(chains.back(), !intermediate)) return false;
     auto cp = std::make_shared<PrefixCacheCheckpoint>();
     cp->identity = identity;
     cp->digest = chains.back();
     cp->position = position;
     cp->block_rows = block;
+    cp->intermediate_mark = intermediate;
     if (mtp) {
         for (unsigned i = 0; i < 4; ++i) cp->metadata.push_back(static_cast<std::byte>((tokens[position] >> (8 * i)) & 255U));
     }
@@ -70,7 +80,7 @@ inline bool capture(PrefixStateCache& store, const ModelContentIdentity& identit
         if (!segment) need += block * row_bytes;
         cp->segments.push_back(std::move(segment));
     }
-    auto reservation = store.reserve(need);
+    auto reservation = store.reserve(need, intermediate ? cp.get() : nullptr);
     if (!reservation) return false;
     std::vector<qwen_prefill::RowSegment> exports;
     for (std::size_t k = 0; k < chains.size(); ++k) {

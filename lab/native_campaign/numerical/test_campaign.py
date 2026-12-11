@@ -276,7 +276,11 @@ class Tests(unittest.TestCase):
             with self.assertRaises(c.Invalid): c.evaluate(self.f.plan,self.f.observations)
 
     def test_private_git_symlink_and_fresh_output(self):
-        git = self.f.root / "checkout"; git.mkdir(); (git / ".git").mkdir()
+        git = self.f.root / "checkout"
+        marker = git / ".git"
+        marker.mkdir(parents=True)
+        c.write_new({}, git / "placeholder.json")
+        (marker / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
         with self.assertRaises(c.Invalid): c.write_new({},git / "out.json")
         outside = self.f.root / "fresh.json"; c.write_new({},outside)
         with self.assertRaises(FileExistsError): c.write_new({},outside)

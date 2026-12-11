@@ -83,7 +83,7 @@ sintaxis de shell, un `KEY=value` por línea, y puede editarlo. Cada nodo tiene 
 ### `check`
 
 Comprobación previa de solo lectura de este nodo, con una línea `PASS`, `WARN`, `FAIL` o `INFO` por elemento; el
-estado de salida es 1 si algo falla. `--no-peer` omite la parte de SSH.
+estado de salida es 1 si algo falla. `--no-peer` omite la parte de SSH. `doctor` es un alias de `check`.
 
 | Elemento | Comprueba |
 |---|---|
@@ -92,33 +92,37 @@ estado de salida es 1 si algo falla. `--no-peer` omite la parte de SSH.
 | `kernel`, `iommu` | el kernel en ejecución; el IOMMU está activado y los controladores USB4 se traducen (`DMA` / `DMA-FQ`); `iommu=pt` avisa, `amd_iommu=off` / `iommu=off` falla. Nunca sugiere desactivar el IOMMU |
 | `usb4`, `link` | `thunderbolt_stream` cargado, `thunderbolt_net` sin cargar, velocidad y carriles de cada cable según sysfs: Gen3 x2 (20 Gb/s por carril, 40 Gb/s por sentido) pasa; Gen2 o un solo carril avisa con "re-seat that cable with both nodes on" (vuelva a conectar ese cable con los dos nodos encendidos) |
 | `streams` | cuatro dispositivos `/dev/tbstream*` con lectura y escritura para usted, y el fichero de disposición de los streams |
+| `gpu_direct` | presencia del atributo y número de canales configfs que lo tienen activado. Si falta el atributo, se indica que los streams son de host |
 | `disk`, `models` | espacio libre frente a lo que `fetch` aún debe transferir; los ficheros de producción por nombre y tamaño |
 | `rocm`, `tools` | un compilador HIP, CMake 3.24+, Ninja, Git, Python 3.10+, las cabeceras de OpenSSL (hash más rápido) y las herramientas de compilación del kernel para `driver` |
 | `build`, `peer` | el binario del motor; el otro nodo es accesible por SSH, tiene el otro rank y ejecuta el mismo binario del motor (SHA-256) |
 
 ### `driver` y `driver-verify`
 
-El par usa la [serie del controlador USB4](https://github.com/hyukudan/strix-halo-usb4-driver): módulos `thunderbolt`
-y `thunderbolt_stream` parcheados para un kernel upstream fijado (Linux 7.3-rc5), más un servicio de arranque que crea
-dos streams por cable. `driver` (sin root) elige la vía para este nodo:
+El par usa `thunderbolt_stream` y un servicio de arranque que crea dos streams por cable. Consulte la
+[compatibilidad del kernel](pair.es.md#compatibilidad-del-kernel-con-usb4). `driver` prepara una de estas vías
+antes de los pasos de root.
 
-- **El módulo de streams de la serie fijada ya está cargado** (un kernel compilado a partir de la serie): no hay nada
+- **Los canales configurados ya exponen los atributos de la serie fijada:** no hay nada
   que compilar. Solo imprime los ajustes de memoria de abajo si faltan.
+- **Ya hay un módulo de streams instalado:** lo reutiliza y prepara el servicio para los streams USB4 de host.
+- **`driver --dkms`:** prepara las fuentes fijadas e imprime los pasos para compilar e instalar los módulos
+  sobre el kernel de distribución. Consulte [los requisitos, la verificación y la retirada](usb4-dkms.md).
 - **El kernel en ejecución es la versión de la serie pero no tiene el módulo:** obtiene el repositorio del controlador
   y el árbol upstream en sus commits fijados (un fetch superficial de Git, una vez), aplica la serie, configura el árbol
   con la configuración del kernel en ejecución más el fragmento del controlador, compila `thunderbolt`,
   `thunderbolt_stream` y `thunderbolt_net` contra el `Module.symvers` del kernel en ejecución (linux-headers; sin él se
   compila el árbol completo una vez, o puede forzarlo con `--full`), comprueba la version magic de cada módulo y los
   deja en `DEPS_DIR/usb4-modules/<kernel>/` con sus sumas SHA-256 y el srcversion de `thunderbolt_stream`.
-- **Cualquier otro kernel, o USB4 integrado en el kernel:** los módulos cargables no pueden coincidir con él. `driver`
-  lo indica y se detiene; `driver --kernel` compila entonces el kernel parcheado completo como un kernel nuevo junto al
-  actual (LOCALVERSION bajo `-strix-gpu-bosgame-`, comprobado con el `check_kconfig.py` del controlador; paquetes
+- **`driver --kernel`:** compila el kernel parcheado completo junto al actual. Use esta vía si necesita GPU-direct
+  y USB4 está integrado en el kernel o carece de un módulo compatible (LOCALVERSION bajo `-strix-gpu-bosgame-`,
+  comprobado con el `check_kconfig.py` del controlador; paquetes
   Debian con `bindeb-pkg` donde exista `dpkg-deb`), unos 30-60 min de compilación. `--localversion` fija su sufijo.
 
 Después imprime los pasos de root para este nodo: instalar los módulos o el paquete del kernel, una regla udev que da
 a su grupo lectura y escritura en `/dev/tbstream*`, una regla de modprobe que mantiene `thunderbolt_net` desactivado
-(tomaría un par de anillos por controlador de los streams), `usb4stream-describe` y `setup-usb4stream-lab` del
-repositorio del controlador y el servicio de streams, y, si faltan, los dos ajustes de memoria de la preparación del
+(tomaría un par de anillos por controlador de los streams), `usb4stream-describe` del controlador,
+`setup-usb4stream-lab` de este repositorio y el servicio de streams, y, si faltan, los dos ajustes de memoria de la preparación del
 nodo del controlador: `options ttm pages_limit=30720000` (permite a la GPU mapear 117 GiB de memoria del sistema; el
 par no cabe en la mitad de la RAM que se usa por defecto) y `kho=off` en la línea de comandos del kernel. Los módulos o
 el kernel nuevos surten efecto en el siguiente arranque; no se recarga nada con el sistema en marcha. Arranque un
@@ -129,9 +133,9 @@ respaldo y no desactive nunca el IOMMU. Con Secure Boot activado, firme antes lo
 `--yes-root` ejecuta esos pasos con `sudo`, imprimiendo cada uno antes de ejecutarlo y deteniéndose en el primer
 fallo. `--rebuild` vuelve a compilar los módulos; `--jobs N` fija el paralelismo.
 
-`driver-verify` (solo lectura) comprueba en este nodo: ambos módulos cargados (el módulo de streams de la serie fijada,
-y la compilación preparada si `driver` compiló una), sin `thunderbolt_net`, ambos cables activos a Gen3 x2, y los cuatro
-streams del fichero de disposición conectados y con lectura y escritura. `--link-test` además empareja los cuatro
+`driver-verify` también informa sobre `gpu_direct`. Comprueba los módulos cargados frente a la compilación preparada,
+si existe, la ausencia de `thunderbolt_net`, los dos cables activos a Gen3 x2 y los cuatro streams de la disposición.
+`--link-test` además empareja los cuatro
 streams con el otro nodo igual que lo hace el motor e intercambia datos comprobados (arranca el otro lado por SSH y usa
 `strix-dist-host-exchange-bench` de la compilación). Ejecútelo sin ningún motor en marcha en ninguno de los dos nodos.
 
@@ -139,7 +143,7 @@ streams con el otro nodo igual que lo hace el motor e intercambia datos comproba
 
 Obtiene la biblioteca [strix-trellis](https://github.com/hyukudan/strix-trellis) en un commit fijado, la compila para
 `gfx1151` con la API densa R1 TP y después configura y compila el motor con las opciones de producción de DeepSeek
-(`STRIX_FAMILY_DEEPSEEK41=ON`, `STRIX_DS41_TRELLIS=ON`, `STRIX_DS41_TRELLIS_API=dense_r1`, la biblioteca y sus
+(`STRIX_FAMILY_DEEPSEEK41=ON`, `STRIX_DS41_TRELLIS_API=dense_r1`, la biblioteca y sus
 cabeceras; hash con OpenSSL si están las cabeceras). Los objetivos son `strix-deepseek41-serve`,
 `strix-deepseek41-rank`, `strix-tokenize`, `strix-ds41-prepare-load` y `strix-dist-host-exchange-bench`. Escribe
 `BUILD_DIR/ds41-pair-build.json` con los commits del motor y de la biblioteca y el SHA-256 de cada binario. Compile el

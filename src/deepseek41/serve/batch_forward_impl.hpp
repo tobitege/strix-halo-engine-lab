@@ -1,0 +1,453 @@
+#pragma once
+
+// Internal state of the DeepSeek batch forward, shared by its native phases.
+#include "strix/env_flags.hpp"
+#include "strix/device/hip_dispatch_keepalive.hpp"
+#include "strix/file_snapshot.hpp"
+#include "strix/hip_check.hpp"
+#include "strix/deepseek41_batch_forward.hpp"
+#include "strix/hip_logprob_partials.hpp"
+#include "strix/hip_token_sampling.hpp"
+#include "strix/hip_token_sampling_device.hpp"
+#include "strix/serve/async_decode.hpp"
+#include "strix/serve/batch_sampling.hpp"
+#include "strix/serve/forward_graphs.hpp"
+
+#include "strix/deepseek41_attention_host.hpp"
+#include "strix/deepseek41_plan.hpp"
+#include "strix/dist/communicator_hip.hpp"
+#include "strix/dist/run_ahead.hpp"
+#include "hip_ds41_staged_ready.hpp"
+#include "xport/ds41_adapter.hpp"
+#include "hip_deepseek41_prefill_xport.hpp"
+#include "strix/ds41_decode_xport.hpp"
+#include "strix/ds41_engram.hpp"
+#include "strix/ds41_expert_tp.hpp"
+#include "strix/ds41_moe.hpp"
+#include "strix/ds41_weight_overlay.hpp"
+#include "strix/ds41_packed.hpp"
+#include "strix/ds41_shexp_tp.hpp"
+#include "strix/ds41_trellis.hpp"
+#include "strix/ds41_trellis_group.hpp"
+#include "strix/ds41_engram_tp.hpp"
+#include "strix/ds41_touch_batch.hpp"
+#include "strix/ds41_exact_flags.hpp"
+#include "strix/hip_ds41_attention.hpp"
+#include "strix/hip_ds41_expert_tp.hpp"
+#include "strix/hip_ds41_formats.hpp"
+#include "strix/hip_ds41_layer.hpp"
+#include "hip_ds41_step_trace.hpp"
+
+#include "hip_ds41_prepared_load.hpp"
+
+#include "core/hip_range_weight_loader.hpp"
+#include "exec/hip_run_ahead.hpp"
+#include "core/tp_join_sum.hpp"
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <optional>
+#include <cstring>
+#include <exception>
+#include <future>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace strix::deepseek41 {
+
+namespace batch_forward_detail {
+
+constexpr std::size_t control_bytes = 64U << 10U;
+
+inline void check(hipError_t e, const char* what) {
+    ::strix::hip_check_prefixed("deepseek41 batch forward: ", e, what);
+}
+
+template <typename T>
+struct Dev {
+    T* p = nullptr;
+    std::size_t n = 0;
+    Dev() = default;
+    // 256 bytes of slack past the end: the prefill split kernels' weight tiles read whole 4-group chunks, up to 252 bytes
+    // past a row's last group (never decoded); on the last row of the last expert that is past the tensor.
+    explicit Dev(std::size_t count) : n(count) {
+        check(hipMalloc(reinterpret_cast<void**>(&p), std::max<std::size_t>(count, 1) * sizeof(T) + 256U), "hipMalloc");
+    }
+    ~Dev() {
+        if (p != nullptr) (void)hipFree(p);
+    }
+    Dev(const Dev&) = delete;
+    Dev& operator=(const Dev&) = delete;
+    Dev(Dev&& o) noexcept : p(std::exchange(o.p, nullptr)), n(o.n) {}
+    Dev& operator=(Dev&& o) noexcept {
+        std::swap(p, o.p);
+        std::swap(n, o.n);
+        return *this;
+    }
+    [[nodiscard]] std::size_t bytes() const noexcept { return n * sizeof(T); }
+    template <typename C>
+    void upload(const C& host, hipStream_t s) {
+        check(hipMemcpyAsync(p, host.data(), host.size() * sizeof(T), hipMemcpyHostToDevice, s), "upload");
+    }
+};
+
+// Pinned host memory (asynchronous uploads of per-step inputs, asynchronous copies of per-layer counters).
+template <typename T>
+struct Pinned {
+    T* p = nullptr;
+    std::size_t n = 0;
+    Pinned() = default;
+    explicit Pinned(std::size_t count) : n(count) {
+        check(hipHostMalloc(reinterpret_cast<void**>(&p), std::max<std::size_t>(count, 1) * sizeof(T), hipHostMallocDefault), "hipHostMalloc");
+    }
+    ~Pinned() {
+        if (p != nullptr) (void)hipHostFree(p);
+    }
+    Pinned(const Pinned&) = delete;
+    Pinned& operator=(const Pinned&) = delete;
+    Pinned(Pinned&& o) noexcept : p(std::exchange(o.p, nullptr)), n(o.n) {}
+    Pinned& operator=(Pinned&& o) noexcept {
+        std::swap(p, o.p);
+        std::swap(n, o.n);
+        return *this;
+    }
+};
+
+class Mapped {
+public:
+    explicit Mapped(const std::filesystem::path& path) {
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd_ < 0) throw std::runtime_error("deepseek41 batch forward: cannot open " + path.string());
+        strix::LoaderCapture::record(path, fd_);
+        struct stat st {};
+        if (::fstat(fd_, &st) != 0) throw std::runtime_error("deepseek41 batch forward: cannot stat the model");
+        size_ = static_cast<std::uint64_t>(st.st_size);
+        void* p = ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
+        if (p == MAP_FAILED) throw std::runtime_error("deepseek41 batch forward: mmap failed");
+        base_ = static_cast<const std::uint8_t*>(p);
+    }
+    ~Mapped() {
+        if (base_ != nullptr) ::munmap(const_cast<std::uint8_t*>(base_), size_);
+        if (fd_ >= 0) ::close(fd_);
+    }
+    Mapped(const Mapped&) = delete;
+    Mapped& operator=(const Mapped&) = delete;
+    [[nodiscard]] std::span<const std::uint8_t> bytes(std::uint64_t offset, std::uint64_t size) const {
+        if (offset > size_ || size > size_ - offset) throw std::out_of_range("deepseek41 batch forward: tensor outside the file");
+        return {base_ + offset, static_cast<std::size_t>(size)};
+    }
+
+private:
+    int fd_ = -1;
+    std::uint64_t size_ = 0;
+    const std::uint8_t* base_ = nullptr;
+};
+
+inline double seconds_since(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+}
+
+// Bytes this rank keeps resident for `options` (the loader's slicing: its expert range, its vocabulary slice).
+// Per tensor: the bytes this rank keeps resident in file form before any load-time conversion.
+inline std::uint64_t pool_units(const BatchForwardOptions& options) {
+    return options.pool_positions == 0U ? 0U : std::uint64_t{options.pool_positions} + 16U * options.slots;
+}
+}  // namespace batch_forward_detail
+
+using batch_forward_detail::Dev;
+using batch_forward_detail::Mapped;
+using batch_forward_detail::Pinned;
+using batch_forward_detail::check;
+using batch_forward_detail::control_bytes;
+using batch_forward_detail::pool_units;
+using batch_forward_detail::seconds_since;
+
+struct BatchForward::Impl {
+    BatchForwardOptions options;
+    const std::uint32_t row_capacity = BatchForward::configured_row_limit();
+    TargetModel model;
+    Plan plan;
+    std::unique_ptr<Mapped> file;
+    std::map<std::string, const ManifestTensor*> tensors;
+    std::map<std::string, Dev<std::uint8_t>> weights;
+    // trellis sites (STRIX_DS41_TRELLIS=pack dir, STRIX_DS41_TRELLIS_SITES=classes; ds41_trellis.hpp, identity
+    // ds41-trellis-k5-v1): as DeviceForward, the same sites, slices and calls (a step of R <= max_rows rows is one window)
+    std::unique_ptr<ds41::TrellisPack> trellis_pack;
+    std::unique_ptr<ds41::TrellisContext> trellis;
+    std::vector<std::string> trellis_classes;
+    std::string trellis_announced;          // identity of the prepared sites (TrellisContext::announced_identity)
+    std::uint64_t trellis_device = 0;       // weights + staging + HEADOUT rows + o_a group staging (== footprint().trellis)
+    std::uint64_t trellis_library = 0;      // the library workspaces (queried at load; not in footprint())
+    std::map<std::string, const ds41::TrellisSite*> trellis_sites;
+    Dev<float> tr_gate, tr_up, tr_act;  // trellis shared expert [R][I] (F32)
+    // STRIX_DS41_SHEXP_TP=1 (ds41-trellis-k5-v1:shexp-tp, as DeviceForward): per layer the rank slices this process runs;
+    // tr_p1 = rank 1's partial when one process runs both
+    bool shexp_tp = false;
+    std::vector<std::vector<ds41::ShexpTpSlices>> trellis_shexp_tp;
+    Dev<float> tr_p1;
+    // trellis attention projections (as DeviceForward): per layer, this process's linears in rank-slice order
+    struct TrellisAttn { std::vector<const ds41::TrellisSite*> q_b, o_a, o_b; };
+    std::vector<TrellisAttn> trellis_attn;
+    std::map<int, std::vector<const ds41::TrellisSite*>> trellis_shared_halves;
+    std::unique_ptr<ds41::TrellisGroupRunner> trellis_oa;  // STRIX_DS41_TRELLIS_OA_GROUP=1|2: o_a groups in one staged call
+    // trellis LM head (ds41-trellis-k5-v1:head): as DeviceForward, the vocabulary slices this process computes
+    std::vector<std::pair<ds41::VocabSlice, const ds41::TrellisSite*>> trellis_head;
+    // STRIX_DS41_TRELLIS_HEADOUT (as DeviceForward): a step of R > 1 rows writes the head to head_rows ([slice k][max_rows]
+    // [count], in place, R5..7 as 8 rows; not in the workspace bytes, like the trellis weights), R1 writes logits in place
+    bool headout = false, head_rows_valid = false;
+    struct HeadBinding {
+        const float* stream_rows;
+        const float* residual;
+        const float* sub;
+        const float* low;
+        const float* high;
+        const ds41::HcMix* expand;
+        unsigned rows;
+        bool fused;
+        bool operator==(const HeadBinding&) const = default;
+    };
+    ::strix::serve::DecodeOverlapAfterSubmit<::strix::serve::ForwardGraphs<HeadBinding, 16>> head_graphs;
+    [[nodiscard]] std::pair<const float*, std::size_t> logits_rows(std::uint32_t first, std::uint32_t vocab) const {
+        if (head_rows_valid)
+            for (std::size_t k = 0; k < trellis_head.size(); ++k)
+                if (const auto& sl = trellis_head[k].first; sl.first == first)
+                    return {head_rows.p + k * row_capacity * sl.count, sl.count};
+        return {logits.p + first, vocab};
+    }
+    [[nodiscard]] const ds41::TrellisSite* trellis_site(const std::string& name) const {
+        const auto it = trellis_sites.find(name);
+        return it == trellis_sites.end() ? nullptr : it->second;
+    }
+    std::unique_ptr<ds41::StepTrace> trace;
+    struct TraceEvents {
+        std::vector<hipEvent_t> events;
+        ~TraceEvents() { for (auto e : events) (void)hipEventDestroy(e); }
+    } trace_events;
+    hipStream_t stream = nullptr;
+    std::array<ds41::attn::LayerAttention, 40> roles{};
+
+    // ---- per request (slot) ----
+    struct LayerState {
+        Dev<std::uint8_t> ring, kv_cache, idx_cache;  // the caches are owned only without a KV pool
+        std::uint8_t *kv = nullptr, *idx = nullptr;   // the slot's caches (its own, or its range of the pool's arenas)
+        std::size_t kv_bytes = 0, idx_bytes = 0;
+        Dev<float> carry[2];
+        Dev<std::uint32_t> carry_valid[2];
+        int carry_cur = 0;
+    };
+    struct Slot {
+        std::vector<LayerState> layers;
+        std::unique_ptr<ds41::EngramHasher> hasher;
+        std::uint32_t position = 0;
+        std::uint32_t capacity = 0;                    // positions the slot may hold
+        std::uint64_t pool_begin = 0, pool_units = 0;  // KV pool: its range of arena position units
+    };
+    std::vector<Slot> slots;
+    // KV pool: per KV-source layer one arena of pool_units(options) / ratio entries for the KV and one for the index
+    // keys; the free ranges of position units (begin -> length), merged on release
+    std::vector<Dev<std::uint8_t>> kv_arena, idx_arena;
+    std::map<std::uint64_t, std::uint64_t> pool_free;
+
+    // ---- per step (rows) ----
+    struct LayerScratch {
+        Dev<std::uint32_t> idx, idx_count;  // index sources: R x top-k selection read by later layers of the step
+    };
+    std::vector<LayerScratch> scratch;
+    std::vector<Dev<float>> ckv, cscore;  // per KV-owning layer: compressor inputs of the last step's rows (commit)
+    Dev<std::uint8_t> candidates;
+    std::size_t cand_bytes = 0, max_count = 1;  // per-row strides of the candidate pool and the index scores
+    Dev<float> index_scores, iq, iw, attn_partial;
+    Dev<std::uint32_t> select_keys;
+    Dev<std::uint8_t> index_qprep;
+    Dev<std::uint32_t> attn_tickets;
+    Dev<std::uint32_t> router_tickets;  // 1, zero between calls (STRIX_DS41_ROUTER_FAST: the last scores block selects)
+    Dev<std::uint64_t> pos64;
+    Dev<ds41::attn::RopeRow> rope_rows;  // [window @ pos][compressed @ pos][compressed @ even group start], W rows each
+    Dev<float> streams[2];
+    Dev<float> capture[3];  // capture_main_hidden: input streams of the last three layers, [R][hc][hidden]
+    int cur = 0;
+    bool identity_pre = true;
+    Dev<float> x, qr, q, kv, o, o_low, y, shared, raw, low, high, h, logits, emb, ekv, ekv_tx, ekv_rx, scores, route_w;
+    Dev<float> head_rows;  // STRIX_DS41_TRELLIS_HEADOUT (see headout)
+    Dev<std::uint8_t> erows, image_row;
+    Pinned<std::uint8_t> erows_pinned;
+    Pinned<std::uint32_t> token_pinned, pos_pinned;
+    Pinned<std::uint64_t> pos64_pinned;
+    Pinned<ds41::attn::RopeRow> rope_pinned;
+    Dev<std::uint32_t> token, pos, ids;
+    Dev<ds41::HcMix> mix_attn, mix_ffn;
+    Dev<float> mix_partial;
+    Dev<std::uint32_t> hc_counters;  // enqueue_hc_site's per-row counters, back at zero after every launch
+    Dev<std::int8_t> site_codes;
+    Dev<std::int8_t> o_codes;  // the attention output's A8 from its combine (STRIX_DS41_ATTN_A8=1)
+    Dev<float> o_deltas;
+    Dev<std::int32_t> o_sums;
+    Dev<float> site_deltas;
+    Dev<std::int32_t> site_sums;
+    Dev<std::int8_t> codes, act_codes, sh_act_codes;
+    Dev<float> deltas, act_deltas, sh_act_deltas;
+    Dev<std::int32_t> sums, act_sums, sh_act_sums;
+    Dev<ds41::ArgmaxCandidate> partial, cand0, cand1, best, cand_own, cand_other;
+    Pinned<ds41::ArgmaxCandidate> best_pinned;
+    Dev<float> sample_tx, sample_rx;
+    std::unique_ptr<HipTokenSamplerDevice> device_sampler;
+    std::vector<float> sample_host;
+
+    void gather_sampled_logits(prefill_xport::Communicator&, std::span<const std::uint32_t> indices);
+    void decide_sampled_logits(TokenSampler&, std::span<const DeviceSampleRow>, std::span<std::uint32_t>);
+    void publish_sampled_tokens(std::span<std::uint32_t>, std::uint32_t tag);
+    // logprob scoring (BatchForward::set_score_slots): [slice 0 rows | slice 1 rows] partials
+    Dev<LogprobPartial> score_own, score_other;
+    Pinned<LogprobPartial> score_pinned;
+    struct BuiltRoutes {
+        Dev<std::uint32_t> experts, begins, rows, slots, order, low_counts, counts;
+    } built;
+    Pinned<std::uint32_t> counts_pinned;  // [layer][2]: the rank's union of experts and the most rows of one expert
+    struct SharedRoutes {
+        Dev<std::uint32_t> experts, begins, rows, slots;
+        std::uint32_t count = 0, max_rows = 0;
+    };
+    std::map<std::uint32_t, SharedRoutes> shared_routes;  // per row count: the shared expert as expert 0
+    std::uint32_t expert_first = 0, expert_end = 0;
+    // STRIX_DS41_EXPERT_TP=1 (two ranks): every routed expert split by its intermediate rows over the ranks
+    // (ds41-expert-tp2-i1152-v1, ds41_expert_tp.hpp); expert_first/end then cover all experts.
+    bool expert_tp = false;
+    ds41::VocabSlice head_slice{};
+    std::unique_ptr<ds41::EngramRowReader> engram_reader;
+    std::vector<std::uint8_t> engram_bytes;
+    // STRIX_DS41_ENGRAM_ASYNC=1: the NVMe reads run on a host thread, one batch per Engram layer straight into its
+    // pinned staging, while the plan is enqueued; each layer's upload waits only for its own rows (same bytes).
+    // STRIX_DS41_COMPRESS_RING=1: commit restores every ratio-2 carry in one kernel and does not synchronise (the carries
+    // are only read by the stream's later work; host reads of them download, which synchronises).
+    bool engram_async = false, compress_ring = false;
+    // STRIX_DS41_ENGRAM_FROM_LEAD (default on, =0 off): on the pair only rank 0 reads the Engram rows from storage and
+    // sends each layer's rows to rank 1 in an exchange as soon as it has them (one read of the same file instead of two;
+    // rank 1 no longer waits for its own storage). The other direction of the exchange carries nothing that is used.
+    // half_other is free between combines; startup agreement checks the complete payload fits on both ranks.
+    bool engram_from_lead = false;
+    Dev<float> half_own, half_other;  // [R x H half sum][R x H/2 split shared down rows]
+    Dev<std::uint8_t> shx_own, shx_other;  // split shared expert: A8 activation halves [codes R x I/2][deltas]
+    // world 2, the shared expert (same kernels and bits in every form): 0 before the routed experts (default), 1 between
+    // the start and the finish of the half-sum exchange, 2 split by intermediate rows over the ranks (DeviceForward's
+    // split_shared). STRIX_DS41_BATCH_SHARED=overlap|split.
+    int shared_mode = 0;
+    // world 2: while an exchange travels, read ahead the weights of the next steps (at most prefetch_bytes) so they
+    // come from the MALL afterwards. STRIX_DS41_BATCH_PREFETCH=MB (0 off, default).
+    std::uint64_t prefetch_bytes = 0;
+    // STRIX_DS41_PREFETCH_SIDE=1 (with BATCH_PREFETCH): the read-ahead on a lowest-priority stream that joins the main
+    // one after the exchange start, so the exchange's copy back never queues behind it; trellis sites (read from their
+    // own pack) are skipped. Only reads: the same bits. The budget is then also capped at STRIX_DS41_PREFETCH_ROW_MB
+    // (default 3) per row of the step: the exchange wait grows with the rows (N=2 with the whole 24 MB: +3.2 %).
+    std::uint64_t prefetch_row_bytes = 0;
+    hipStream_t prefetch_stream = nullptr;
+    hipEvent_t prefetch_ready = nullptr;
+    Dev<std::uint32_t> never;
+    std::vector<float> logits_host;  // [row][slice or vocab]
+    std::uint64_t fixed_bytes = 0, expert_bytes = 0, state_bytes = 0, workspace = 0;
+    struct LastSegment {
+        std::uint32_t slot, first, count, position;  // rows [first, first + count) of the last step, from `position`
+    };
+    std::vector<LastSegment> last_segments;
+    std::uint32_t last_first_layer = 0;  // the last step's first layer (step_boundary: its cut; commit skips the layers before)
+    std::vector<LastSegment> front_segments;  // the segments of the last step_front (its TAIL half may follow in this process)
+    Dev<std::uint8_t> control;  // the serving control channel: [out][in], control_bytes each
+    // STRIX_DS41_DECODE_XPORT=channel (strix/ds41_decode_xport.hpp, agreed by both ranks at load): every exchange of a
+    // plain TP step runs on a Channel that leases the communicator's transport for the step (release_transport at the
+    // step start, drain at its end). The two never progress the transport together (as the prefill lease, prefill.hip).
+    bool decode_xport = false;
+    bool decode_eager = false;  // xport-decode-eager agreed at load: the decode Channel's frames on the eager loop
+    std::unique_ptr<::strix::device::HipDispatchKeepalive> keepalive;  // armed by run_step; nullptr = off
+    std::optional<exec::HipRunAhead> run_ahead;
+    std::optional<exec::HipHostReady> run_ahead_engram;
+    Pinned<float> run_ahead_logits;
+    bool run_ahead_reported = false;
+    std::unique_ptr<prefill_xport::Exchange> decode_channel;  // created at the first channel step (transport released)
+    prefill_xport::Runtime decode_runtime;
+    std::unique_ptr<prefill_xport::Communicator> decode_wire;
+    std::uint64_t decode_xport_steps = 0, decode_xport_declined = 0;
+
+    [[nodiscard]] bool distributed() const noexcept { return options.world == 2U; }
+    [[nodiscard]] double comm_seconds() const { return distributed() ? options.communicator->stats().seconds : 0.0; }
+    std::unique_ptr<ds41::WeightOverlay> overlay;  // weights_overlay (Q8_0 form)
+    // DeviceForward's exact storage forms (same env switches, same defaults): routers as their BF16 copy, engram_kv as
+    // its F8 rows, each only when the check at load finds every value representable. compact_saved = the bytes they
+    // save against the header (footprint() stays the F32/F16 size).
+    std::set<std::string> router_bf16, f8;
+    std::uint64_t compact_saved = 0;
+    // STRIX_DS41_BATCH_PACKED (default on since P11; =0 keeps the Q8_0 form): the overlay's Q8_0 x A8 sites and shared
+    // expert held as DeviceForward's exact packed rows (ds41_packed: CB4 + table, U5 / U6), read by the same products
+    // at every R <= max_rows.
+    std::map<std::string, std::array<std::uint32_t, 4>> cb4;  // weights packed to CB4 and their tables
+    std::map<std::string, std::uint32_t> uniform;              // weights packed to U5 / U6 (bits)
+    [[nodiscard]] const std::uint8_t* dev(const std::string& name) const { return weights.at(name).p; }
+    void site_weight(ds41::Q8A8View& v, const std::string& name) const {  // Q8_0 rows, or the packed rows of an overlay tensor
+        v.weight = dev(name);
+        const auto it = cb4.find(name);
+        v.packed = it != cb4.end() ? 4U : uniform.contains(name) ? uniform.at(name) : 0U;
+        if (it != cb4.end()) std::copy(it->second.begin(), it->second.end(), v.table);
+    }
+    [[nodiscard]] ds41::WeightFormat fmt_of(const std::string& name) const {  // storage format of a shared-expert tensor
+        return cb4.contains(name) ? ds41::WeightFormat::cb4
+            : uniform.contains(name) ? (uniform.at(name) == 5U ? ds41::WeightFormat::u5 : ds41::WeightFormat::u6)
+                                     : ds41::WeightFormat::q8_0;
+    }
+    template <typename View>
+    void set_table(View& v, const std::string& name) const {
+        if (const auto it = cb4.find(name); it != cb4.end()) std::copy(it->second.begin(), it->second.end(), v.table);
+    }
+    [[nodiscard]] const float* devf(const std::string& name) const { return reinterpret_cast<const float*>(weights.at(name).p); }
+    [[nodiscard]] const std::uint16_t* devh(const std::string& name) const {
+        return reinterpret_cast<const std::uint16_t*>(weights.at(name).p);
+    }
+    std::span<const std::uint8_t> host_tensor(const std::string& name) const {
+        const auto it = tensors.find(name);
+        if (it == tensors.end()) throw std::invalid_argument("deepseek41 batch forward: no tensor " + name);
+        if (overlay)
+            if (const auto* e = overlay->find(name)) return overlay->bytes(*e);
+        return file->bytes(it->second->absolute_offset, it->second->byte_size);
+    }
+    template <typename T>
+    Dev<T> track(std::size_t count) {
+        Dev<T> d(count);
+        workspace += d.bytes();
+        return d;
+    }
+    void zero_slot(Slot& s) {
+        for (auto& L : s.layers) {
+            check(hipMemsetAsync(L.ring.p, 0, L.ring.bytes(), stream), "ring");
+            if (L.carry[0].p != nullptr) {
+                if (L.kv != nullptr) {
+                    check(hipMemsetAsync(L.kv, 0, L.kv_bytes, stream), "kv cache");
+                    check(hipMemsetAsync(L.idx, 0, L.idx_bytes, stream), "index cache");
+                }
+                for (int k = 0; k < 2; ++k) {
+                    check(hipMemsetAsync(L.carry[k].p, 0, L.carry[k].bytes(), stream), "carry");
+                    check(hipMemsetAsync(L.carry_valid[k].p, 0, L.carry_valid[k].bytes(), stream), "carry");
+                }
+            }
+            L.carry_cur = 0;
+        }
+        s.hasher->reset();
+        s.position = 0;
+    }
+    ~Impl() {
+        head_graphs.clear();
+        trellis_oa.reset();
+        trellis.reset();
+    }
+};
+
+}  // namespace strix::deepseek41

@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::gpu {
 struct CaptureGuardState {
@@ -33,7 +34,7 @@ inline CaptureGuardState& capture_guard_state() {
     return state;
 }
 inline bool capture_guard_enabled() {
-    const auto* p = std::getenv("STRIX_G4_CAPTURE_GUARD");
+    const auto* p = ::strix::levers::raw("STRIX_G4_CAPTURE_GUARD");
     return !p || std::string_view(p) != "0";
 }
 // Held by a many-row prefill pass for its whole duration. It announces itself

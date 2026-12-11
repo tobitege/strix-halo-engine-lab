@@ -79,7 +79,9 @@ std::map<std::string, md::Value> flatten(const md::ModelDescription& model) {
     std::map<std::string, md::Value> result;
     const auto visit = [&](const auto& self, const md::Value::Table& table, const std::string& prefix) -> void {
         for (const auto& [key, value] : table) {
+            if (prefix.empty() && md::is_launch_metadata(key)) continue;
             const auto path = prefix + key;
+            if (path == "pair" || path == "moe.route") continue;  // bound by typed code from the generated constants
             if (const auto* child = std::get_if<md::Value::Table>(&value.data)) self(self, *child, path + '.');
             else result.emplace(path, value);
         }
@@ -106,8 +108,10 @@ void contract_tests(const std::string& path) {
     require(!model.fields.empty(), "load shipped contract");
     for (const auto& [field, value] : flatten(model)) {
         auto bad = model;
-        erase(bad, field);
-        refuses([&] { mm::validate(bad); }, field);
+        if (field != "attention.rotary_dim" && field != "attention.rope_theta" && field != "moe.prefill_operands") {
+            erase(bad, field);
+            refuses([&] { mm::validate(bad); }, field);
+        }
         bad = model;
         ::field(bad, field) = {std::string("wrong type/value")};
         refuses([&] { mm::validate(bad); }, field);
@@ -124,6 +128,16 @@ void contract_tests(const std::string& path) {
             refuses([&] { mm::validate(bad); }, field);
         }
     }
+    auto legacy = model;
+    erase(legacy, "attention.rotary_dim");
+    erase(legacy, "attention.rope_theta");
+    erase(legacy, "moe.prefill_operands");
+    mm::validate(legacy);
+    auto other_bands = model;
+    auto& bands = std::get<md::Value::Array>(field(other_bands, "moe.prefill_operands").data);
+    auto& first = std::get<md::Value::Table>(bands.at(0).data);
+    ++std::get<std::int64_t>(first.at("last").data);
+    refuses([&] { mm::validate(other_bands); }, "moe.prefill_operands");
     auto bad = model;
     field(bad, "dims.hidden") = {std::int64_t{1}};
     field(bad, "moe.experts") = {std::int64_t{2}};
@@ -231,22 +245,22 @@ void pack_header_tests() {
         root.set(name, value);
         next += bytes;
     };
-    const auto draft_linear = [&](const std::string& name, std::uint64_t in, std::uint64_t out) {
+    const auto drafter_output_projection = [&](const std::string& name, std::uint64_t in, std::uint64_t out) {
         add(name + ".suh", {in}, "F16");
         add(name + ".svh", {out}, "F16");
         add(name + ".trellis", {in / 16, out / 16, 64}, "I16");
     };
     for (unsigned layer = 0; layer < 5; ++layer) {
         const auto p = "language_model.model.dspark.layers." + std::to_string(layer) + ".decoder_layer.";
-        draft_linear(p + "self_attn.q_proj", 6144, 8192);
-        draft_linear(p + "self_attn.k_proj", 6144, 512);
-        draft_linear(p + "self_attn.v_proj", 6144, 512);
-        draft_linear(p + "self_attn.o_proj", 8192, 6144);
-        draft_linear(p + "mlp.gate_proj", 6144, 12288);
-        draft_linear(p + "mlp.up_proj", 6144, 12288);
-        draft_linear(p + "mlp.down_proj", 12288, 6144);
+        drafter_output_projection(p + "self_attn.q_proj", 6144, 8192);
+        drafter_output_projection(p + "self_attn.k_proj", 6144, 512);
+        drafter_output_projection(p + "self_attn.v_proj", 6144, 512);
+        drafter_output_projection(p + "self_attn.o_proj", 8192, 6144);
+        drafter_output_projection(p + "mlp.gate_proj", 6144, 12288);
+        drafter_output_projection(p + "mlp.up_proj", 6144, 12288);
+        drafter_output_projection(p + "mlp.down_proj", 12288, 6144);
     }
-    draft_linear("language_model.model.dspark.fc", 30720, 6144);
+    drafter_output_projection("language_model.model.dspark.fc", 30720, 6144);
     const auto json = root.dump();
     mm::PackHeaders draft;
     const auto parsed = draft.add(json, mm::header_payload_bytes(json.size(), 8 + json.size() + next));

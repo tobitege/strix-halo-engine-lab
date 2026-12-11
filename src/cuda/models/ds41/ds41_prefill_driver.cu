@@ -1,4 +1,5 @@
 #include "strix/weight/admission.hpp"
+#include "strix/levers.hpp"
 // deepseek41 CUDA prefill driver (cuda_ds41_prefill.hpp): the DevicePrefill plan on the CUDA layer kernels, with the
 // cone, the tiered routed-expert provider and the Engram rows from the model file.
 
@@ -30,6 +31,7 @@
 #include "strix/ds41_moe.hpp"
 #endif
 #include "strix/ds41_memory_budget.hpp"
+#include "strix/expert_stream_epoch.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -56,6 +58,7 @@
 #endif
 #include <windows.h>
 #endif
+#include "strix/device/graph_inspection.hpp"
 
 namespace strix::ds41::cuda {
 namespace {
@@ -341,9 +344,7 @@ public:
         run_ = true;
         ++run_id_;
         next_use_ = 0;
-        bytes_streamed_ = 0;
-        file_bytes_streamed_ = 0;
-        io_seconds_ = 0.0;
+        epochs_.open(run_id_);  // a preload still reading publishes into its own counters, never into this run's
         wait_seconds_ = 0.0;
         wake_.notify_all();
     }
@@ -390,6 +391,7 @@ public:
     // After the run: the next run's first layers are loaded while idle.
     void end_run() {
         std::lock_guard<std::mutex> lock(mutex_);
+        epochs_.close();  // the run's counters are final: the getters return them unchanged while the idle preload runs
         run_ = false;
         idle_ready_ = false;
         wake_.notify_all();
@@ -408,6 +410,7 @@ public:
             done_.wait(lock, [&] { return idle_ready_ || !error_.empty(); });
             if (!error_.empty()) throw std::runtime_error(error_);
         }
+        double io_s = 0.0;  // decode-residency reads: no run's I/O
         for (std::uint32_t l = std::max(first, first_); l < std::min(stop, end_); ++l) {
             if (tiers_[l] == ExpertTier::device || decode_view_[l] != nullptr) continue;
             for (const auto& s : slots_)
@@ -424,7 +427,7 @@ public:
                 if (tiers_[l] == ExpertTier::host)
                     STRIX_CUDA_CHECK(cudaMemcpyAsync(dst + at, host_view_[l] + at, x.bytes[k], cudaMemcpyHostToDevice, copy_));
                 else
-                    copy_file_to_device(x.offset[k], x.bytes[k], dst + at);
+                    copy_file_to_device(x.offset[k], x.bytes[k], dst + at, io_s);
                 at += x.bytes[k];
             }
             decode_view_[l] = dst;
@@ -450,10 +453,23 @@ public:
     [[nodiscard]] std::uint32_t host_pin_waits() const { return host_pin_waits_; }
     [[nodiscard]] double host_pin_seconds() const { return host_pin_s_; }
 
-    [[nodiscard]] std::uint64_t bytes_streamed() const { return bytes_streamed_; }
-    [[nodiscard]] std::uint64_t file_bytes_streamed() const { return file_bytes_streamed_; }
-    [[nodiscard]] double io_seconds() const { return io_seconds_; }
-    [[nodiscard]] double wait_seconds() const { return wait_seconds_; }
+    // the current run's counters, or the last ended run's final ones (never the idle preload's)
+    [[nodiscard]] std::uint64_t bytes_streamed() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return epochs_.run().bytes;
+    }
+    [[nodiscard]] std::uint64_t file_bytes_streamed() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return epochs_.run().file_bytes;
+    }
+    [[nodiscard]] double io_seconds() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return epochs_.run().io_seconds;
+    }
+    [[nodiscard]] double wait_seconds() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return wait_seconds_;
+    }
     [[nodiscard]] std::size_t device_bytes() const { return device_bytes_; }
     [[nodiscard]] std::size_t resident_bytes() const { return resident_bytes_; }  // resident layers (device_bytes - slots)
     [[nodiscard]] std::size_t pinned_bytes() const { return pinned_bytes_; }
@@ -482,8 +498,9 @@ private:
         return acquired_[layer];
     }
 
-    // file -> pinned staging -> device (the copy stream), aligned superset pieces; blocks until enqueued.
-    void copy_file_to_device(std::uint64_t offset, std::uint64_t bytes, std::uint8_t* dst) {
+    // file -> pinned staging -> device (the copy stream), aligned superset pieces; blocks until enqueued. io_s: the
+    // caller's job-local file-read time (published under mutex_ when the job is done; never a shared counter).
+    void copy_file_to_device(std::uint64_t offset, std::uint64_t bytes, std::uint8_t* dst, double& io_s) {
         if (staging_.empty()) throw std::logic_error("ds41 cuda prefill: file -> device copy without staging (no device tier and no slots)");
         const std::uint64_t A = FileReader::alignment;
         std::uint64_t done = 0;
@@ -495,7 +512,7 @@ private:
             const std::uint64_t a1 = std::min<std::uint64_t>((at + n + A - 1U) / A * A, file_.size());
             const auto t0 = std::chrono::steady_clock::now();
             file_.read_range(a0, static_cast<std::size_t>(a1 - a0), st.buf->get(), std::size_t{8} << 20);
-            io_seconds_ += seconds_since(t0);
+            io_s += seconds_since(t0);
             STRIX_CUDA_CHECK(cudaMemcpyAsync(dst + done, st.buf->get() + (at - a0), n, cudaMemcpyHostToDevice, copy_));
             STRIX_CUDA_CHECK(cudaEventRecord(st.done->e, copy_));
             st.used = true;
@@ -522,8 +539,9 @@ private:
     }
     void upload_layer(std::uint32_t l, std::uint8_t* dev) {
         std::uint64_t at = 0;
+        double io_s = 0.0;  // load-time reads: no run's I/O
         for (int k = 0; k < 3; ++k) {
-            copy_file_to_device(extents_[l].offset[k], extents_[l].bytes[k], dev + at);
+            copy_file_to_device(extents_[l].offset[k], extents_[l].bytes[k], dev + at, io_s);
             at += extents_[l].bytes[k];
         }
         STRIX_CUDA_CHECK(cudaStreamSynchronize(copy_));
@@ -555,20 +573,26 @@ private:
             if (!run_) {
                 // idle: preload the first S streamed layers for the next run (the previous run's kernels finished)
                 idle_prefetch_done = true;
+                // the preload's counters are its own (job-local, published below): a run that ends, reports or
+                // begins while it still reads never sees them
+                const ExpertStreamJob job = epochs_.start_preload();
                 lock.unlock();
+                ExpertStreamCounters pre{};
                 try {
                     STRIX_CUDA_CHECK(cudaDeviceSynchronize());
                     for (std::size_t j = 0; j < slots_.size(); ++j) {
                         auto& s = slots_[j];
                         if (s.layer == static_cast<std::int32_t>(streamed_[j])) continue;
-                        load_into(s, streamed_[j]);
+                        load_into(s, streamed_[j], pre);
                         STRIX_CUDA_CHECK(cudaStreamSynchronize(copy_));
                     }
                     std::lock_guard<std::mutex> g(mutex_);
+                    epochs_.publish(job, pre);
                     if (!run_) idle_ready_ = true;  // decode residency may adopt the slots now
                     done_.notify_all();
                 } catch (const std::exception& e) {
                     std::lock_guard<std::mutex> g(mutex_);
+                    epochs_.publish(job, pre);
                     error_ = e.what();
                     done_.notify_all();
                 }
@@ -579,12 +603,15 @@ private:
             auto& s = slots_[j % slots_.size()];
             const std::uint32_t layer = uses_[j];
             const bool wait_free = j >= slots_.size();
+            const ExpertStreamJob job = epochs_.run_job();  // captured under mutex_: published for this run only
             lock.unlock();
             try {
+                ExpertStreamCounters c{};
                 if (wait_free) STRIX_CUDA_CHECK(cudaStreamWaitEvent(copy_, s.free->e, 0));
-                if (s.layer != static_cast<std::int32_t>(layer)) load_into(s, layer);
+                if (s.layer != static_cast<std::int32_t>(layer)) load_into(s, layer, c);
                 STRIX_CUDA_CHECK(cudaEventRecord(s.ready->e, copy_));
                 std::lock_guard<std::mutex> g(mutex_);
+                epochs_.publish(job, c);
                 s.loaded_run = run_seen;
                 s.loaded_use = j;
             } catch (const std::exception& e) {
@@ -594,7 +621,8 @@ private:
             done_.notify_all();
         }
     }
-    void load_into(Slot& s, std::uint32_t layer) {
+    // acc: the calling job's local counters (loader thread; published under mutex_ by loop())
+    void load_into(Slot& s, std::uint32_t layer, ExpertStreamCounters& acc) {
         s.layer = -1;
         const auto& x = extents_[layer];
         std::uint64_t at = 0;
@@ -602,11 +630,11 @@ private:
             if (tiers_[layer] == ExpertTier::host)
                 STRIX_CUDA_CHECK(cudaMemcpyAsync(s.buf->get() + at, host_view_[layer] + at, x.bytes[k], cudaMemcpyHostToDevice, copy_));
             else
-                copy_file_to_device(x.offset[k], x.bytes[k], s.buf->get() + at);
+                copy_file_to_device(x.offset[k], x.bytes[k], s.buf->get() + at, acc.io_seconds);
             at += x.bytes[k];
         }
-        bytes_streamed_ += x.total();
-        if (tiers_[layer] == ExpertTier::file) file_bytes_streamed_ += x.total();
+        acc.bytes += x.total();
+        if (tiers_[layer] == ExpertTier::file) acc.file_bytes += x.total();
         s.layer = static_cast<std::int32_t>(layer);
     }
 
@@ -628,14 +656,14 @@ private:
     std::size_t next_staging_ = 0;
     cudaStream_t copy_ = nullptr;
     std::thread worker_;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable wake_, done_;
     bool stop_ = false, run_ = false;
     std::uint64_t run_id_ = 0;
     std::size_t next_use_ = 0;
     std::string error_;
-    std::atomic<std::uint64_t> bytes_streamed_{0}, file_bytes_streamed_{0};
-    double io_seconds_ = 0.0, wait_seconds_ = 0.0;
+    ExpertStreamEpochs epochs_;  // bytes / file bytes / I/O time of the run and of the idle preload, kept apart
+    double wait_seconds_ = 0.0;
     std::size_t device_bytes_ = 0, pinned_bytes_ = 0, resident_bytes_ = 0;
     // decode residency
     bool idle_ready_ = false;                    // the idle preload after the last run (or the load) is done
@@ -2636,7 +2664,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
             capturing = false;
             cudaGraph_t graph = nullptr;
             STRIX_CUDA_CHECK(cudaStreamEndCapture(st, &graph));
-            const cudaError_t inst = cudaGraphInstantiate(&exec, graph, 0ULL);
+            const cudaError_t inst = ::strix::device::native::instantiate_segment_graph(&exec, graph, 0ULL);
             cudaGraphDestroy(graph);
             STRIX_CUDA_CHECK(inst);
             ++result.graph_captures;
@@ -2813,7 +2841,9 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
                 e.k_norm = lw.engram_k_norm;
                 e.stream = stream + std::size_t{r0} * SR;
                 e.workspace = m.ws.get();
-                if (pk_rows(n)) pk::enqueue_engram(e, st);
+                static const bool tensor_engram = ::strix::env_flag_default_off("STRIX_CUDA_ENGRAM_BF16");
+                e.fast_tensor_projection = fa && tensor_engram && n >= 16U;
+                if (pk_rows(n) || e.fast_tensor_projection) pk::enqueue_engram(e, st);
                 else enqueue_engram(e, st);
             });
         }
@@ -2980,7 +3010,9 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
             if (fa) {
                 // chunk-wide index scores and selection, then one attention call writing the A8 rows of o
                 op("index");
-                if (r.owns_index && m.fast_index) {
+                static const bool bf16_index = ::strix::env_flag_default_off("STRIX_DS41_CUDA_INDEX_BF16");
+                const bool tensor_index = bf16_index && !r.candidate_user;
+                if (r.owns_index && m.fast_index && !tensor_index) {
                     const std::uint32_t IC = o.pass_rows ? std::min<std::uint32_t>(256U, C) : C;
                     for (std::uint32_t ir = 0; ir < n; ir += IC) {
                     const std::uint32_t nr = std::min(IC, n - ir), row = r0 + ir;
@@ -3023,7 +3055,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
                         at::enqueue_select(sv, st);
                     }
                     }  // index query tiles
-                } else if (r.owns_index) {  // no FP8 tensor cores: the exact indexer per window
+                } else if (r.owns_index) {  // BF16 candidate or the exact indexer per window
                     const auto& src = m.plan[static_cast<std::size_t>(r.kv_source)];
                     const auto& sc = Q->attn->caches(static_cast<std::uint32_t>(r.kv_source));
                     for (std::uint32_t w0 = r0; w0 < r0 + n; w0 += W) {
@@ -3034,7 +3066,8 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
                         }
                         at::IndexView iv{wn, src.ratio, max_count, m.iq.get() + std::size_t{w0 - r0} * at::kIdxHeads * at::kIdxDim,
                                          m.iw.get() + std::size_t{w0 - r0} * at::kIdxHeads, rope, pos + w0, sc.idx_cache, m.scores.get(), m.qprep.get()};
-                        at::enqueue_index_scores(iv, st);
+                        if (tensor_index) at::enqueue_index_scores_bf16(iv, st);
+                        else at::enqueue_index_scores(iv, st);
                         at::SelectView sv{};
                         sv.long_context = o.pass_rows != 0U;
                         sv.rows = wn;
@@ -4538,7 +4571,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             capturing = false;
             cudaGraph_t graph = nullptr;
             STRIX_CUDA_CHECK(cudaStreamEndCapture(st, &graph));
-            const cudaError_t inst = cudaGraphInstantiate(&exec, graph, 0ULL);
+            const cudaError_t inst = ::strix::device::native::instantiate_segment_graph(&exec, graph, 0ULL);
             cudaGraphDestroy(graph);
             STRIX_CUDA_CHECK(inst);
             ++result.graph_captures;
@@ -4836,7 +4869,7 @@ void CudaPrefill::commit_window(std::uint32_t kept, std::uint32_t next_token) {
         D->engram_io->wait_idle();
     }
     // STRIX_DS41_CUDA_COMMIT_NEGATIVE_CONTROL=1 (tests only): leave the carries of the rejected rows (must fail the gates)
-    static const bool negative = std::getenv("STRIX_DS41_CUDA_COMMIT_NEGATIVE_CONTROL") != nullptr;
+    static const bool negative = ::strix::levers::raw("STRIX_DS41_CUDA_COMMIT_NEGATIVE_CONTROL") != nullptr;
     if (!negative) m.seq0().attn->commit_rows(m.o.first_layer, m.o.end_layer, T - 1U, kept - 1U, m.st);
     m.seq0().last_T = T;
     m.seq0().last_tokens.resize(T);

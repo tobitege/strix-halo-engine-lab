@@ -1,0 +1,5 @@
+prefill ple host phase=inline-hash first=0 rows=2 begin_ns=10 end_ns=25 ms=0.000015
+prefill ple host phase=inline-gather first=0 rows=2 begin_ns=22 end_ns=30 ms=0.000008
+prefill ple host phase=serve-hash first=2 rows=2 begin_ns=33 end_ns=44 ms=0.000011
+prefill ple host phase=staged-gather first=2 rows=2 begin_ns=58 end_ns=88 ms=0.000030
+prefill ple host phase=stage-join first=2 rows=2 begin_ns=59 end_ns=91 ms=0.000032

@@ -1,13 +1,10 @@
 #pragma once
 
 #include "strix/minimax/prefill_types.hpp"
-#include "strix/pair/lockstep.hpp"
-#include <array>
+#include "strix/pair/control_channel.hpp"
 #include <cstddef>
+#include <iterator>
 #include <span>
-#include <cstring>
-#include <cstddef>
-#include <type_traits>
 #include <stdexcept>
 
 namespace strix::minimax::serve {
@@ -43,14 +40,12 @@ static_assert(offsetof(Control, task_id) == 16 && offsetof(Control, active) == 4
 // Version 3 retains the native field offsets/widths, with little-endian scalar
 // values. Struct padding is not a protocol field: never copy its indeterminate
 // bytes. This also zeros the reserved tail of the fixed 512-byte packet.
-inline std::array<std::byte, 512> control_wire(const Control& c) {
-    std::array<std::byte, 512> out{};
+using ControlFrame = strix::pair::ControlFrame<512>;
+
+inline ControlFrame::Block control_wire(const Control& c) {
+    ControlFrame::Block out{};
     const auto put = [&out](std::size_t offset, auto value) {
-        using T = decltype(value);
-        std::uint64_t bits = static_cast<std::uint64_t>(value);
-        for (std::size_t i = 0; i < sizeof(T); ++i) {
-            out[offset + i] = static_cast<std::byte>(bits & 255U); bits >>= 8;
-        }
+        strix::pair::put_control_le(out, offset, value);
     };
 #define MM_CONTROL_FIELD(f) put(offsetof(Control, f), c.f)
     MM_CONTROL_FIELD(magic); MM_CONTROL_FIELD(version); MM_CONTROL_FIELD(command);
@@ -105,6 +100,10 @@ inline constexpr std::uint32_t kHelloPrefixVote = 2U;
 // Conversation mode (needs the prefix vote): a prefill may also restart at a row inside a chunk, at the frontier a
 // finished reply left in the slot. Both ranks must vote; one missing vote keeps chunk-aligned reuse (or none).
 inline constexpr std::uint32_t kHelloConversationVote = 4U;
+inline constexpr std::uint32_t kHelloSamplingVote = 8U;
+// The shared multi-request decoder route (default; STRIX_MM_SERVE_COHORT=0 votes no; minimax_cohort.hpp). Both ranks must vote; one
+// missing vote keeps the private lead / follower. A rank that does not vote sends the previous hello bytes.
+inline constexpr std::uint32_t kHelloCohortVote = 16U;
 
 // Additive runner seam: old runners still execute identical cold commands.
 template<class Runner>
@@ -140,55 +139,55 @@ std::uint32_t control_rank(const Engine& eng) {
     else return static_cast<std::uint32_t>(eng.rank);
 }
 
+// Startup votes use the legacy round supplied by the caller. Service rounds
+// stamp and acknowledge through Lockstep after the task checkpoints agree.
 template<class Engine>
-Control exchange(Engine& eng, const Control& out) try {
-    std::array<std::byte, 512> o{}, i{};
-    Control local = out;
-    local.active = eng.prefill_progress();
-    local.parked = eng.prefill_progress(true);
-    local.rank = control_rank(eng);
-    o = control_wire(local);
-    eng.exchange_bytes(o.data(), i.data(), o.size());
-    Control in;
-    std::memcpy(&in, i.data(), sizeof(Control));
-    if (in.magic != out.magic) {
-        eng.abort("control channel: bad magic");
-        throw std::runtime_error("control channel: bad magic from the peer");
-    }
-    if (in.version != local.version || in.active != local.active || in.parked != local.parked) {
-        eng.abort("control channel: protocol / task checkpoint mismatch");
-        throw std::runtime_error("control channel: protocol / task checkpoint mismatch");
-    }
-    try {
-        strix::pair::check_pair({local.round, local.ack_round, local.rank}, {in.round, in.ack_round, in.rank});
-    } catch (const strix::pair::ProtocolError& e) {
-        eng.abort(e.what());
-        throw;
-    }
-    return in;
-} catch (...) {
-    eng.abort("control channel: protocol failure");
-    throw;
+Control exchange(Engine& eng, Control local, strix::pair::Lockstep* lock = nullptr) {
+    using PairControl = strix::pair::ControlChannel;
+    return PairControl::with_failure_notice([&] {
+        local.active = eng.prefill_progress();
+        local.parked = eng.prefill_progress(true);
+        local.rank = control_rank(eng);
+        if (lock) PairControl::stamp(local, lock->header());
+        const auto in = ControlFrame::exchange(control_wire(local), [&](auto out, auto peer) {
+            eng.exchange_bytes(out.data(), peer.data(), out.size());
+        });
+        constexpr std::size_t open = offsetof(engine::PfProgress, open);
+        if (in[offsetof(Control, active) + open] > std::byte{1} ||
+            in[offsetof(Control, parked) + open] > std::byte{1})
+            throw strix::pair::ProtocolError("control channel: invalid task checkpoint flag");
+        const auto peer = ControlFrame::decode<Control>(in);
+        strix::pair::check_control_magic(local.magic, peer.magic);
+        strix::pair::check_control_version(local.version, peer.version);
+        const auto validate = [&] {
+            if (peer.active != local.active || peer.parked != local.parked)
+                throw strix::pair::ProtocolError("control channel: task checkpoint mismatch");
+            if (peer.rows > std::size(peer.row) || peer.dslots > std::size(peer.dslot))
+                throw strix::pair::ProtocolError("control channel: row count out of range");
+        };
+        if (lock) PairControl::accept(*lock, PairControl::header(peer), validate);
+        else {
+            strix::pair::check_pair(PairControl::header(local), PairControl::header(peer));
+            validate();
+        }
+        return peer;
+    }, [&](const char* reason) { eng.abort(reason); });
 }
 
-// One lockstep round: stamps out's round / ack_round from lock, exchanges, then checks the peer's header and advances.
 template<class Engine>
-Control exchange(Engine& eng, Control out, strix::pair::Lockstep& lock) {
-    const auto header = lock.header();
-    out.round = header.round;
-    out.ack_round = header.ack_round;
-    Control in = exchange(eng, out);
-    lock.accept({in.round, in.ack_round, in.rank});
-    return in;
+Control exchange(Engine& eng, Control local, strix::pair::Lockstep& lock) {
+    return exchange(eng, local, &lock);
 }
 
 // prefix: this rank's prefix-reuse vote; *prefix_agreed (when given) is true only if both ranks voted for it.
 template<class Engine>
 bool session_hello(Engine& eng, bool requested, bool prefix = false, bool* prefix_agreed = nullptr,
-                   std::uint64_t prefix_rows = 1, bool conversation = false, bool* conversation_agreed = nullptr) {
+                   std::uint64_t prefix_rows = 1, bool conversation = false, bool* conversation_agreed = nullptr,
+                   bool* sampling_agreed = nullptr, bool cohort = false, bool* cohort_agreed = nullptr) {
     Control hello;
     hello.pflags = (requested ? kHelloSessionVote : 0U) | (prefix ? kHelloPrefixVote : 0U) |
-                   (prefix && conversation ? kHelloConversationVote : 0U);
+                   (prefix && conversation ? kHelloConversationVote : 0U) | (sampling_agreed ? kHelloSamplingVote : 0U) |
+                   (cohort ? kHelloCohortVote : 0U);
     hello.dpos[0] = prefix ? prefix_rows : 0U;  // OFF keeps the legacy frame; ON agrees group alignment too
     const auto peer = exchange(eng, hello);
     if (prefix_agreed != nullptr) *prefix_agreed = (hello.pflags & peer.pflags & kHelloPrefixVote) != 0 &&
@@ -196,6 +195,9 @@ bool session_hello(Engine& eng, bool requested, bool prefix = false, bool* prefi
     if (conversation_agreed != nullptr)
         *conversation_agreed = prefix && (hello.pflags & peer.pflags & kHelloConversationVote) != 0 &&
             hello.dpos[0] != 0 && hello.dpos[0] == peer.dpos[0] && (hello.pflags & peer.pflags & kHelloPrefixVote) != 0;
+    if (sampling_agreed != nullptr)
+        *sampling_agreed = (hello.pflags & peer.pflags & kHelloSamplingVote) != 0;
+    if (cohort_agreed != nullptr) *cohort_agreed = (hello.pflags & peer.pflags & kHelloCohortVote) != 0;
     return ((hello.pflags | peer.pflags) & kHelloSessionVote) != 0;
 }
 }  // namespace strix::minimax::serve

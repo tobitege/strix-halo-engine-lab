@@ -1,8 +1,10 @@
+#include "strix/session/paired_disk_quota.hpp"
 #include "strix/minimax/session_cache.hpp"
 #include "strix/session/checkpoint_io.hpp"
 #include "strix/minimax/model_assets.hpp"
 #include "strix/minimax/asset_input.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/file_snapshot.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -99,13 +101,7 @@ std::string strict_file_sha(const std::filesystem::path &path) {
 #endif
   const auto digest = model_content_identity_hex(sha256_file_content(path));
 #if defined(__linux__)
-  require(::stat(path.c_str(), &after) == 0 && before.st_dev == after.st_dev &&
-              before.st_ino == after.st_ino &&
-              before.st_size == after.st_size &&
-              before.st_mtim.tv_sec == after.st_mtim.tv_sec &&
-              before.st_mtim.tv_nsec == after.st_mtim.tv_nsec &&
-              before.st_ctim.tv_sec == after.st_ctim.tv_sec &&
-              before.st_ctim.tv_nsec == after.st_ctim.tv_nsec,
+  require(::stat(path.c_str(), &after) == 0 && file_identity(before) == file_identity(after),
           "asset identity changed during SHA-256 lookup/hash");
 #endif
   return digest;
@@ -116,7 +112,7 @@ std::string random_generation() {
   Writer w;
   for (int i = 0; i < 8; ++i)
     w.u64(r());
-  w.u64(std::chrono::steady_clock::now().time_since_epoch().count());
+  w.u64(static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
   return sha(w.b);
 }
 void frontier(Writer &w, const Frontier &f) {
@@ -537,7 +533,7 @@ Bytes encode_with(const Checkpoint &c, std::vector<std::string> &digests,
   for (std::size_t i = 0, o = header; i < c.sections.size(); o += c.sections[i].bytes.size(), ++i)
     at[i] = o;
   for_each_section(c.sections.size(), [&](std::size_t i) {
-    std::copy(c.sections[i].bytes.begin(), c.sections[i].bytes.end(), w.b.begin() + at[i]);
+    std::copy(c.sections[i].bytes.begin(), c.sections[i].bytes.end(), w.b.begin() + static_cast<std::ptrdiff_t>(at[i]));
   });
   root = sha(w.b);
   w.text(root);
@@ -852,49 +848,27 @@ void Cache::checkpoint(Checkpoint c) {
   agree(ok, exchange_, "session_budget: disk-lock");
   // Keep the lock through admission, eviction, payload write and manifest
   // publication. Existing generations remain charged during replacement.
-  // Rank 0 selects the disk LRU victim; both ranks delete the same id. Orphan
-  // generations are pruned too, so interrupted publication cannot bypass the cap.
-  for (;;) {
-    bool fits = true;
-    std::string victim;
-    try {
-      fits = stats().disk_bytes <= disk_budget_ - b.size();
-      if (!fits && rank_ == 0) {
-        auto oldest = std::filesystem::file_time_type::max();
-        for (const auto& e : std::filesystem::directory_iterator(directory_)) {
-          if (e.path().extension() != ".session") continue;
-          const auto name = e.path().filename().string();
-          const auto dot = name.find('.');
-          if (dot == std::string::npos || name.substr(0,dot)==c.id) continue;
-          if (e.last_write_time() < oldest) { oldest = e.last_write_time(); victim = name.substr(0, dot); }
-        }
-      }
-    } catch (...) { ok = false; }
-    agree(ok, exchange_, "session_budget: disk-scan");
-    const auto peer_fit = exchange_(Bytes{static_cast<std::uint8_t>(fits)});
-    if (fits && !peer_fit.empty() && peer_fit[0]) break;
-    if (rank_ == 0 && victim.empty()) {
-      // The peer may have more orphan bytes. Select its oldest id if local fits.
-      victim = "";
+  // Both ranks delete the same victim, including any orphaned generations.
+  const auto fits = [&] { return stats().disk_bytes <= disk_budget_ - b.size(); };
+  const auto scan = [&] {
+    namespace fs = std::filesystem;
+    ::strix::session::OldestDiskEntry<fs::file_time_type, std::string> oldest;
+    for (const auto& entry : fs::directory_iterator(directory_)) {
+      if (entry.path().extension() != ".session") continue;
+      const auto filename = entry.path().filename().string();
+      const auto dot = filename.find('.');
+      if (dot == std::string::npos) continue;
+      auto candidate = filename.substr(0, dot);
+      if (candidate != c.id) oldest.offer(entry.last_write_time(), std::move(candidate));
     }
-    std::string local_victim = victim;
-    try {
-    if (rank_ != 0 && !fits) {
-      auto oldest = std::filesystem::file_time_type::max();
-      for (const auto& e : std::filesystem::directory_iterator(directory_))
-        if (e.path().extension() == ".session" && e.path().filename().string().substr(0,e.path().filename().string().find('.')) != c.id && e.last_write_time() < oldest) {
-          oldest = e.last_write_time(); local_victim = e.path().filename().string().substr(0, e.path().filename().string().find('.'));
-        }
-    }
-    } catch (...) { ok = false; }
-    agree(ok, exchange_, "session_budget: peer-disk-scan");
-    auto peer_victim = exchange_(string_bytes(local_victim));
-    if (rank_ == 0 && victim.empty()) victim.assign(peer_victim.begin(), peer_victim.end());
-    peer_victim = exchange_(string_bytes(victim));
-    if (rank_ != 0) victim.assign(peer_victim.begin(), peer_victim.end());
-    require(!victim.empty(), "session_budget: no disk LRU victim");
-    erase_locked(victim); ++evictions_;
-  }
+    return std::move(oldest).victim();
+  };
+  const auto remove = [&](const std::string& victim) { erase_locked(victim); ++evictions_; };
+  const auto disk_peer = ::strix::session::disk_quota_peer(rank_ == 0,
+      ::strix::session::DiskQuotaWire::lead_scan_before_fit,
+      {"session_budget: disk-scan", "session_budget: peer-disk-scan"},
+      exchange_, [&](bool success, const char* phase) { agree(success, exchange_, phase); });
+  require(::strix::session::paired_disk_reserve(fits, scan, remove, disk_peer), "session_budget: no disk LRU victim");
   ok = true;
   try {
     const auto write_start = std::chrono::steady_clock::now();

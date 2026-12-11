@@ -1,5 +1,5 @@
 #pragma once
-#include "state_cache_stats.hpp"
+#include "strix/serve/state_cache_stats.hpp"
 // Serialized by the bridge request mutex. Uses the existing prefix-cache allocator/LRU.
 #include "strix/session_state_cache.hpp"
 #include "strix/session/checkpoint_io.hpp"
@@ -22,6 +22,22 @@ inline bool session_prompt_extends(const SessionFrontier& f, std::span<const std
         !std::equal(f.tokens.begin(), f.tokens.end(), prompt.begin())) return false;
     return !f.pending || prompt[f.tokens.size()] == *f.pending;
 }
+// Tokens of `prompt` the frontier (its pending token included) shares with it from the start.
+inline std::uint64_t session_common_prefix(const SessionFrontier& f, std::span<const std::uint32_t> prompt) {
+    std::uint64_t n = 0;
+    while (n < f.tokens.size() && n < prompt.size() && f.tokens[n] == prompt[n]) ++n;
+    if (n == f.tokens.size() && f.pending && n < prompt.size() && prompt[n] == *f.pending) ++n;
+    return n;
+}
+// A lookup of a named turn. `anchor`: the checkpoint is the session's anchor (the state before the reply header of
+// its last turn), not its reply-end frontier. `diverged`: a reply-end frontier of `frontier` tokens was stored and
+// the prompt leaves it after `common` tokens (a re-rendered reply: reasoning the client did not send back, stripped
+// whitespace). The reply-end frontier is tried first: it is always the deeper one.
+struct SessionLookup {
+    std::optional<SessionCheckpoint> checkpoint;
+    bool anchor = false, diverged = false;
+    std::uint64_t common = 0, frontier = 0;
+};
 using serve::SessionApiError;
 // Fresh observation is supplied by the caller after resident and retained owners exist.
 // This pure admission seam refuses before any checkpoint allocation or device work.
@@ -45,12 +61,18 @@ public:
 class HttpSessionStore final {
 public:
     HttpSessionStore(std::filesystem::path directory, std::uint64_t bytes, std::uint64_t count,
-        PrefixCacheAllocator allocator, SessionCompatibility compatibility, std::uint64_t disk_bytes = UINT64_MAX)
+        PrefixCacheAllocator allocator, SessionCompatibility compatibility, std::uint64_t disk_bytes = UINT64_MAX,
+        std::uint64_t anchor_bytes = 0)
         : directory_(std::move(directory)), disk_bytes_(disk_bytes), count_(count),
           dirty_limit_(directory_.empty() ? 0U : std::min(count, bytes / sizeof(Tombstone))),
           metadata_bytes_(dirty_limit_ * sizeof(Tombstone)), allocator_(std::move(allocator)),
-          compatibility_(std::move(compatibility)), cache_({bytes - metadata_bytes_, {}, 0, PrefixCacheRetention::lru}, allocator_) {
+          compatibility_(std::move(compatibility)),
+          anchor_bytes_(std::min(anchor_bytes, bytes - metadata_bytes_)),
+          cache_({bytes - metadata_bytes_ - anchor_bytes_, {}, 0, PrefixCacheRetention::lru}, allocator_) {
         // Named-session parking stays LRU pending agreement on a separate policy change.
+        // Anchors: `anchor_bytes` of the same RAM budget, their own LRU, RAM only (0 = no anchors, the store as before).
+        if (anchor_bytes_) anchors_ = std::make_unique<PrefixStateCache>(
+            PrefixStateCachePolicy{anchor_bytes_, {}, 0, PrefixCacheRetention::lru}, allocator_);
         dirty_.reserve(static_cast<std::size_t>(dirty_limit_));
         disk_gauge_=disk_usage();
     }
@@ -88,14 +110,46 @@ public:
         }
     }
     std::optional<SessionCheckpoint> matching(const std::string& id, std::span<const std::uint32_t> prompt, bool promote = true) {
-        auto buffer = get(id, false, promote);
-        if (!buffer.data) { ++misses_; return {}; }
-        try {
-            auto checkpoint = decode_session_checkpoint(buffer, compatibility_);
-            if (session_prompt_extends(checkpoint.frontier, prompt)) { ++hits_; return checkpoint; }
-        } catch (...) {}
-        ++misses_; return {};
+        return lookup(id, prompt, promote, false).checkpoint;
     }
+    // The reply-end frontier when the prompt extends it; else, with `anchors`, the session's anchor when the prompt
+    // extends that (counted apart: `anchor_hits`, neither a hit nor a miss); else a miss. A stored frontier the
+    // prompt leaves is counted (`diverged`) and described in the result either way.
+    SessionLookup lookup(const std::string& id, std::span<const std::uint32_t> prompt, bool promote = true, bool anchors = true) {
+        SessionLookup out;
+        if (auto buffer = get(id, false, promote); buffer.data) try {
+            auto checkpoint = decode_session_checkpoint(buffer, compatibility_);
+            if (session_prompt_extends(checkpoint.frontier, prompt)) { ++hits_; out.checkpoint = std::move(checkpoint); return out; }
+            out.diverged = true;
+            out.frontier = checkpoint.frontier.tokens.size() + (checkpoint.frontier.pending ? 1U : 0U);
+            out.common = session_common_prefix(checkpoint.frontier, prompt);
+            ++diverged_;
+        } catch (...) {}
+        if (anchors && anchors_) {
+            if (auto buffer = anchors_->resume_session(id);
+                buffer.data && buffer.bytes <= UINT64_MAX / 4U && cache_.admit_session_working_bytes(buffer.bytes * 3U)) try {
+                auto checkpoint = decode_session_checkpoint(buffer, compatibility_);
+                // An anchor has no pending token and leaves at least one prompt token to run.
+                if (!checkpoint.frontier.pending && checkpoint.frontier.tokens.size() < prompt.size() &&
+                    session_prompt_extends(checkpoint.frontier, prompt)) {
+                    ++anchor_hits_; out.checkpoint = std::move(checkpoint); out.anchor = true; return out;
+                }
+            } catch (...) {}
+        }
+        ++misses_; return out;
+    }
+    [[nodiscard]] bool anchors() const noexcept { return static_cast<bool>(anchors_); }
+    // The state at a prefix of the turn's prompt that the next turn's prompt repeats whatever the reply renders to.
+    // It replaces the session's previous anchor. Not stored (false) without an anchor budget or when it does not fit.
+    bool park_anchor(const std::string& id, PrefixCacheBuffer buffer) {
+        validate_http_session_id(id);
+        if (!anchors_ || !buffer.data || buffer.bytes > anchor_bytes_) return false;
+        try {
+            if (anchors_->park_session(id, std::move(buffer), count_)) { ++anchor_parks_; return true; }
+        } catch (const std::exception&) {}
+        return false;
+    }
+    // A cancelled turn forgets its reply-end frontier. The anchor is a state of the prompt alone: it stays.
     void invalidate_turn(const std::string& id) {
         validate_http_session_id(id); (void)cache_.delete_session(id); mark_dirty(id);
     }
@@ -170,11 +224,22 @@ public:
                 out.set("engine", std::move(engine));
                 out.set("disk_bytes", Json(disk_gauge_)); out.set("refusals", Json(refusals_));
                 out.set("hits", Json(hits_)); out.set("misses", Json(misses_));
+                // A stored frontier the next prompt left (a miss, or an anchor hit when anchors are on).
+                out.set("diverged", Json(diverged_));
+                if (anchors_) {
+                    const auto held = anchors_->counters();
+                    Json anchor = Json::object();
+                    anchor.set("hits", Json(anchor_hits_)); anchor.set("parks", Json(anchor_parks_));
+                    anchor.set("ram_bytes", Json(held.host_bytes)); anchor.set("ram_budget", Json(anchor_bytes_));
+                    anchor.set("parked", Json(static_cast<std::uint64_t>(anchors_->list_sessions().size())));
+                    out.set("anchors", std::move(anchor));
+                }
             } else {
                 validate_http_session_id(id);
                 out.set("id", Json(id));
                 if (op == "delete") {
                     bool removed = cache_.delete_session(id);
+                    if (anchors_) removed = anchors_->delete_session(id) || removed;
                     const auto old_disk=directory_.empty() ? std::filesystem::path{} : directory_/id/"session.bin";
                     if (!old_disk.empty() && std::filesystem::exists(old_disk)) disk_gauge_-=std::min(disk_gauge_,std::filesystem::file_size(old_disk));
                     // Delete only the validated session's published file; never recursively remove directories.
@@ -290,9 +355,12 @@ private:
     std::filesystem::path directory_;
     std::uint64_t disk_bytes_;
     std::uint64_t count_, dirty_limit_, metadata_bytes_, hits_ = 0, misses_ = 0, refusals_ = 0;
+    std::uint64_t diverged_ = 0, anchor_hits_ = 0, anchor_parks_ = 0;
     PrefixCacheAllocator allocator_;
     SessionCompatibility compatibility_;
+    std::uint64_t anchor_bytes_;
     PrefixStateCache cache_;
+    std::unique_ptr<PrefixStateCache> anchors_;
     std::vector<Tombstone> dirty_;
     bool disk_fallback_disabled_ = false;
 };

@@ -1,3 +1,4 @@
+#include "strix/serve/forward_graphs.hpp"
 #include <hip/hip_runtime.h>
 #include "device.hpp"
 #include "internal.hpp"
@@ -6,6 +7,10 @@
 #include "capture_guard.hpp"
 #include "gemma4/exl3/device.hpp"
 #include "attention_fast_decode.hpp"
+#include "core/null_perturb.hpp"
+#include "strix/env_flags.hpp"
+#include <array>
+#include <cstdio>
 #include <atomic>
 #include <iostream>
 #include <algorithm>
@@ -17,9 +22,28 @@
 #include <optional>
 #include <set>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::gpu {
 namespace {
+// STRIX_DENSE_NULL=LAYER:POS:ELEM (gate v2 null control, test hook; shared grammar core/null_perturb.hpp): one FP16 ulp
+// on residual element ELEM of the row at absolute position POS at the input of layer 0 (the embedding row, which the
+// PLE projection and layer 0's input norm read). Layer 0 only: every later layer's input norm is fused into the
+// previous layer's epilogue (layer_norm_fusion), so no unfused residual read exists there. Unset = nullptr.
+const strix::core::NullSite* dense_null_site(unsigned layers, unsigned width) {
+    static const std::optional<strix::core::NullSite> site = [&]() -> std::optional<strix::core::NullSite> {
+        const char* v = strix::envcfg::text("STRIX_DENSE_NULL");
+        if (v == nullptr || *v == 0) return std::nullopt;
+        const auto n = strix::core::parse_null_site(v, layers, width, "STRIX_DENSE_NULL");
+        if (n.layer != 0U)
+            throw std::invalid_argument("STRIX_DENSE_NULL: gemma4 takes layer 0 only (later input norms are fused into the "
+                                        "previous layer's epilogue)");
+        std::fprintf(stderr, "gemma4: gate null control: one FP16 ulp at layer 0 pos %llu elem %u (STRIX_DENSE_NULL)\n",
+                     static_cast<unsigned long long>(n.pos), n.elem);
+        return n;
+    }();
+    return site ? &*site : nullptr;
+}
 bool enabled(const char* name) {
     const auto* p = std::getenv(name);
     return !p || std::string_view(p) != "0";
@@ -28,18 +52,18 @@ bool enabled(const char* name) {
 // cap of 8. Keys are (rows, attention stride bucket, single_rows); drafting windows of several sizes otherwise
 // recapture.
 std::size_t graph_cache_entries() {
-    const auto* p = std::getenv("STRIX_G4_GRAPH_CACHE");
+    const auto* p = ::strix::levers::raw("STRIX_G4_GRAPH_CACHE");
     return p && std::string_view(p) == "0" ? 8 : 32;
 }
 bool output_tiling() {
-    const auto* p = std::getenv("STRIX_G4_OUTPUT_TILE");
+    const auto* p = ::strix::levers::raw("STRIX_G4_OUTPUT_TILE");
     return p && std::string_view(p) == "1";
 }
 bool prefetch_matrix(LinearView v) {
     return v.data && v.inputs >= 1024U && v.inputs % 16U == 0 && v.format == WeightFormat::bf16;
 }
 bool input_cache(const HostWeights& weights, bool fusion) {
-    const auto* p = std::getenv("STRIX_G4_INPUT_CACHE");
+    const auto* p = ::strix::levers::raw("STRIX_G4_INPUT_CACHE");
     if (!p || std::string_view(p) != "1")
         return false;
     const auto eligible = [](LinearView v) {
@@ -57,7 +81,7 @@ bool input_cache(const HostWeights& weights, bool fusion) {
     return false;
 }
 bool chunk_prefetch(const HostWeights& weights) {
-    const auto* p = std::getenv("STRIX_G4_CHUNK_PREFETCH");
+    const auto* p = ::strix::levers::raw("STRIX_G4_CHUNK_PREFETCH");
     if (p)
         return std::string_view(p) == "1";
     if (prefetch_matrix(weights.embedding) || prefetch_matrix(weights.ple_model))
@@ -69,7 +93,7 @@ bool chunk_prefetch(const HostWeights& weights) {
     return false;
 }
 bool packed_headers(const HostWeights& weights) {
-    const auto* p = std::getenv("STRIX_G4_PACKED_HEADER");
+    const auto* p = ::strix::levers::raw("STRIX_G4_PACKED_HEADER");
     if (p && std::string_view(p) == "0")
         return false;
     for (const auto v : {weights.embedding, weights.ple_model})
@@ -174,29 +198,27 @@ struct DeviceTarget::Impl {
     Buffer tokens, positions, reads, writes, scores, maxima, partials, failure, candidates, winners, attention_counters;
     Buffer tickets;
     // g4-dattn-f1 (STRIX_G4_DECODE_ATTN, FAST): per (layer, row) FP16 mirror descriptors and split-K scratch.
+    // fast_decode = the process can run a FAST decode attention for some stream: STRIX_G4_DECODE_ATTN (every stream
+    // not bound otherwise) or the server's per-request band rows (DeviceOptions::decode_attention_bands); fast_format
+    // = the process form (none when only the bands may select one). The form of a row is its stream's.
     bool fast_decode = false;
     MirrorFormat fast_format = MirrorFormat::none;
     Buffer fast_mirrors, fast_scratch;
     PinnedBuffer host_fast_mirrors;
     PinnedBuffer host_tokens, host_positions, host_reads, host_writes, host_failure, host_logits, host_taps, host_winners,
         host_hidden;
+    std::vector<KvRead> read_descriptors;
+    std::vector<KvWrite> write_descriptors;
+    std::vector<Fp16MirrorRead> mirror_descriptors;
     std::vector<Candidate> selected;
     hipEvent_t start = nullptr, stop = nullptr;
     hipStream_t queue = nullptr;
     struct Graph {
-        hipGraph_t graph = nullptr;
-        hipGraphExec_t executable = nullptr;
+        ::strix::serve::ForwardGraph executable;
         std::size_t traffic = 0;
     };
     std::map<std::pair<unsigned, unsigned>, Graph> graphs;
-    void clear_graphs() {
-        for (auto& [key, g] : graphs) {
-            (void)key;
-            (void)hipGraphExecDestroy(g.executable);
-            (void)hipGraphDestroy(g.graph);
-        }
-        graphs.clear();
-    }
+    void clear_graphs() { graphs.clear(); }
 
     ~Impl() {
         clear_graphs();
@@ -400,12 +422,12 @@ DeviceTarget::DeviceTarget(const HostWeights& host, RopeTables tables, DeviceOpt
     b.options.fusion &= enabled("STRIX_G4_FUSION");
     b.options.graphs &= enabled("STRIX_G4_GRAPHS") && !options.profile;
     // Named identity: the option, else STRIX_G4_IDENTITY, else g4-v1. Unknown names are refused.
-    const auto* identity = options.identity ? options.identity : std::getenv("STRIX_G4_IDENTITY");
+    const auto* identity = options.identity ? options.identity : ::strix::levers::raw("STRIX_G4_IDENTITY");
     if (identity && std::string_view(identity) != arithmetic_id && std::string_view(identity) != a8::arithmetic_id)
         throw std::runtime_error(std::string("unknown gemma4 numerical identity: ") + identity);
     b.stats.a8 = identity && std::string_view(identity) == a8::arithmetic_id;
     // ON by default under g4-a8-v1 (DeviceOptions); STRIX_G4_A8_FFN_PLE_FUSE=0 (or off) runs the separate epilogue.
-    if (const auto* fuse = std::getenv("STRIX_G4_A8_FFN_PLE_FUSE"))
+    if (const auto* fuse = ::strix::levers::raw("STRIX_G4_A8_FFN_PLE_FUSE"))
         b.options.a8_ffn_ple_fuse &= std::string_view(fuse) != "0" && std::string_view(fuse) != "off";
     b.stats.a8_ffn_ple_fuse = b.stats.a8 && b.options.a8_ffn_ple_fuse;
     // Witness once per distinct resolved state (on, off) in the process.
@@ -435,7 +457,7 @@ DeviceTarget::DeviceTarget(const HostWeights& host, RopeTables tables, DeviceOpt
     b.stats.norm_finite = enabled("STRIX_G4_NORM_FINITE");
     b.stats.pinned_io = enabled("STRIX_G4_PINNED_IO");
     b.stats.norm_bounds = b.stats.norm_search && enabled("STRIX_G4_NORM_BOUNDS");
-    const auto* norm_intervals = std::getenv("STRIX_G4_NORM_INTERVALS");
+    const auto* norm_intervals = ::strix::levers::raw("STRIX_G4_NORM_INTERVALS");
     b.stats.norm_intervals = b.stats.norm_bounds && norm_intervals && std::string_view(norm_intervals) == "1";
     b.stats.norm_stage = enabled("STRIX_G4_NORM_STAGE") && host.config.hidden <= 4096U &&
                          (b.stats.norm_group || b.options.fusion);
@@ -445,7 +467,7 @@ DeviceTarget::DeviceTarget(const HostWeights& host, RopeTables tables, DeviceOpt
                                        (layer.attention == AttentionKind::sliding && layer.head_dim == 256U);
                             });
     b.stats.chunk_prefetch = b.stats.chunk_decode && chunk_prefetch(host) && !output_tiling();
-    b.stats.chunk_prefetch_bf16_only = b.stats.chunk_prefetch && !std::getenv("STRIX_G4_CHUNK_PREFETCH");
+    b.stats.chunk_prefetch_bf16_only = b.stats.chunk_prefetch && !::strix::levers::raw("STRIX_G4_CHUNK_PREFETCH");
     b.stats.packed_header = b.stats.chunk_decode && packed_headers(host);
     b.stats.streaming_weights = b.stats.chunk_decode && streaming_matrices(host, 1U);
     b.stats.streaming_weights_auto = b.stats.chunk_decode && streaming_override() < 0;
@@ -517,11 +539,13 @@ DeviceTarget::DeviceTarget(const HostWeights& host, RopeTables tables, DeviceOpt
     b.tickets.zero();
     b.candidates.resize(8ULL * ((c.vocab + 255U) / 256U) * sizeof(Candidate));
     b.fast_format = fast_decode_attention_format();
-    b.fast_decode = b.fast_format != MirrorFormat::none;
+    b.fast_decode = b.fast_format != MirrorFormat::none || options.decode_attention_bands;
     {
         static const bool witnessed = [&] {
             std::cerr << "gemma4 decode attention identity "
-                      << fast_decode_attention_name(b.fast_format) << std::endl;
+                      << (options.decode_attention_bands && b.fast_format == MirrorFormat::none
+                              ? "per-request bands (exact or g4-dattn-f2)" : fast_decode_attention_name(b.fast_format))
+                      << std::endl;
             return true;
         }();
         (void)witnessed;
@@ -606,7 +630,7 @@ namespace {
 // taps reach the host only when a row of the pass exports them; every pass
 // returns the device greedy winners and reports its device finite fence.
 bool decode_export_trim() {
-    const auto* p = std::getenv("STRIX_G4_DECODE_EXPORT");
+    const auto* p = ::strix::levers::raw("STRIX_G4_DECODE_EXPORT");
     return !p || std::string_view(p) != "0";
 }
 } // namespace
@@ -660,7 +684,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
     b.stats.chunk_prefetch = n == 1U && b.stats.chunk_decode && chunk_prefetch(b.w) && !output_tiling();
     b.stats.input_cache = (n == 1U || !b.options.shared_weights) && b.stats.chunk_decode && !output_tiling() &&
                           input_cache(b.w, b.options.fusion);
-    b.stats.chunk_prefetch_bf16_only = b.stats.chunk_prefetch && !std::getenv("STRIX_G4_CHUNK_PREFETCH");
+    b.stats.chunk_prefetch_bf16_only = b.stats.chunk_prefetch && !::strix::levers::raw("STRIX_G4_CHUNK_PREFETCH");
     b.stats.kernel_ms.clear();
     b.stats.gpu_pass_ms = 0.0;
     b.stats.pass_weight_bytes = 0;
@@ -679,17 +703,23 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
     if (!n)
         return result;
     unsigned stride = 0;
-    std::vector<unsigned> tokens;
-    std::vector<std::uint64_t> positions;
-    for (const auto* r : rows) {
-        tokens.push_back(r->token);
-        positions.push_back(r->position);
+    std::array<unsigned, 8> tokens;
+    std::array<std::uint64_t, 8> positions;
+    for (unsigned i = 0; i < n; ++i) {
+        const auto* r = rows[i];
+        tokens[i] = r->token;
+        positions[i] = r->position;
         stride = std::max(stride, unsigned(r->position + 1));
     }
+    // Gate null row of this pass (STRIX_DENSE_NULL); its pass runs eagerly: no graph replay, no capture (host round trip).
+    int null_row = -1;
+    if (const auto* site = dense_null_site(c.layers, c.hidden))
+        for (unsigned i = 0; i < n; ++i)
+            if (positions[i] == site->pos) null_row = int(i);
     // Stable 64-position buckets alter storage/launch bounds only. Visible-key
     // iteration in every reduction still comes from the absolute row descriptor.
     stride = ((stride + attention_chunk - 1U) / attention_chunk) * attention_chunk;
-    const auto* one_chunk = std::getenv("STRIX_G4_ONE_CHUNK_ATTN");
+    const auto* one_chunk = ::strix::levers::raw("STRIX_G4_ONE_CHUNK_ATTN");
     b.stats.one_chunk_attention = b.options.fusion && stride <= attention_chunk && one_chunk &&
                                   std::string_view(one_chunk) == "1";
     const auto chunks = stride / attention_chunk;
@@ -704,7 +734,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
     }
     bool capturing = false;
     std::optional<CaptureSlot> capture_slot; // held from the capture's begin to its end
-    Impl::Graph pending;
+    hipGraph_t recording = nullptr;
     b.a8_source[0] = b.a8_source[1] = nullptr;
     try {
         for (auto& [tx, p] : transactions) {
@@ -720,12 +750,14 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                 }
             }
         }
-        b.input(b.tokens, b.host_tokens, tokens.data(), tokens.size() * sizeof(unsigned));
-        b.input(b.positions, b.host_positions, positions.data(), positions.size() * sizeof(std::uint64_t));
+        b.input(b.tokens, b.host_tokens, tokens.data(), n * sizeof(unsigned));
+        b.input(b.positions, b.host_positions, positions.data(), n * sizeof(std::uint64_t));
         hip_checked(hipMemsetAsync(b.failure.data(), 0, b.failure.size(), b.queue));
         hip_checked(hipMemsetAsync(b.taps.data(), 0, b.taps.size(), b.queue));
-        std::vector<KvRead> descriptors(8ULL * c.layers);
-        std::vector<KvWrite> destinations(8ULL * c.layers);
+        auto& descriptors = b.read_descriptors;
+        auto& destinations = b.write_descriptors;
+        descriptors.assign(8ULL * c.layers, KvRead{});
+        destinations.assign(descriptors.size(), KvWrite{});
         for (unsigned l = 0; l < c.layers; ++l)
             for (unsigned r = 0; r < n; ++r) {
                 auto* tx = static_cast<DeviceStream::Impl::Txn*>(rows[r]->transaction);
@@ -736,16 +768,37 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
             }
         b.input(b.reads, b.host_reads, descriptors.data(), descriptors.size() * sizeof(KvRead));
         b.input(b.writes, b.host_writes, destinations.data(), destinations.size() * sizeof(KvWrite));
-        if (b.fast_decode) {
-            // g4-dattn-f1: bring each stream's FP16 mirror to its committed frontier (64-row steps; the kernel
+        // The decode attention form of every row: its stream's (bound at admission), else the process form. Rows of
+        // one pass may differ; each equal-form run of rows is attended by its own kernel. In a pass with a fast row the
+        // exact rows of the producer layer take kv_store + fused_attention instead of fused_attention_store: their bytes
+        // are expected equal to an all-exact pass (each row attends its own cache rows), a device identity check of
+        // the wave, not proven here. A run the kernels refuse sends the whole pass to exact attention (stderr notice).
+        std::array<MirrorFormat, 8> row_form{};
+        unsigned fast_mask = 0; // bit 2r (f16) / 2r+1 (kv8) per fast row: part of the graph key
+        const auto stream_form = [&](const DeviceStream::Impl& s) {
+            if (!b.fast_decode)
+                return MirrorFormat::none;
+            return s.decode_attention >= 0 ? static_cast<MirrorFormat>(s.decode_attention) : b.fast_format;
+        };
+        for (unsigned r = 0; r < n; ++r) {
+            row_form[r] = stream_form(*static_cast<DeviceStream::Impl::Txn*>(rows[r]->transaction)->stream);
+            if (row_form[r] != MirrorFormat::none)
+                fast_mask |= (row_form[r] == MirrorFormat::kv8 ? 2U : 1U) << (2U * r);
+        }
+        if (fast_mask) {
+            // g4-dattn-f1/f2: bring each fast stream's mirror to its committed frontier (64-row steps; the kernel
             // rounds every later row itself, so the bytes do not depend on this schedule), then one descriptor
-            // per (global layer, row).
+            // per (global layer, row); rows of exact streams keep an empty descriptor.
             for (auto& entry : transactions)
-                fp16_mirror_sync(*entry.first->stream, b.fast_format, b.failure.as<unsigned>(), b.queue);
-            std::vector<Fp16MirrorRead> mirrors(8ULL * c.layers);
+                if (const auto form = stream_form(*entry.first->stream); form != MirrorFormat::none)
+                    fp16_mirror_sync(*entry.first->stream, form, b.failure.as<unsigned>(), b.queue);
+            auto& mirrors = b.mirror_descriptors;
+            mirrors.assign(descriptors.size(), Fp16MirrorRead{});
             for (unsigned l = 0; l < c.layers; ++l)
                 if (c.layer[l].attention == AttentionKind::global)
                     for (unsigned r = 0; r < n; ++r) {
+                        if (row_form[r] == MirrorFormat::none)
+                            continue;
                         const auto* tx = static_cast<DeviceStream::Impl::Txn*>(rows[r]->transaction);
                         mirrors[8ULL * l + r] = fp16_mirror_read(*tx->stream, c.layer[l].producer);
                     }
@@ -755,21 +808,21 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
         // transaction's only new position; the schedule is part of the graph key.
         const bool single_rows = std::all_of(transactions.begin(), transactions.end(),
                                              [](const auto& t) { return t.second.size() == 1U; });
-        const auto key = std::make_pair(n, stride * 2U + (single_rows ? 1U : 0U));
+        const auto key = std::make_pair(n | (fast_mask << 4U), stride * 2U + (single_rows ? 1U : 0U));
         const auto cached = b.graphs.find(key);
         b.stats.graphs = b.options.graphs;
         if (b.options.graph_timing)
             hip_checked(hipEventRecord(b.start, b.queue));
         auto& counters = capture_guard_state();
         auto capture_begin = std::chrono::steady_clock::now();
-        if (b.options.graphs && cached != b.graphs.end()) {
+        if (b.options.graphs && null_row < 0 && cached != b.graphs.end()) {
             counters.target_replays.fetch_add(1);
             b.stats.pass_weight_bytes = cached->second.traffic;
-            hip_checked(hipGraphLaunch(cached->second.executable, b.queue));
+            cached->second.executable.launch(b.queue);
         } else {
             // No new capture while a prefill pass runs on another thread: this pass then runs the same
             // kernels with the same arguments eagerly (bitwise identical) and caches no graph.
-            if (b.options.graphs) {
+            if (b.options.graphs && null_row < 0) {
                 capture_slot.emplace();
                 if (!capture_slot->granted()) capture_slot.reset();
             }
@@ -784,6 +837,18 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                 embedding(w.embedding, b.tokens.as<unsigned>(), n, b.residual.as<float>(), embedding_scale, b.queue);
                 b.finite(b.residual, std::size_t(n) * c.hidden);
             });
+            if (null_row >= 0) {
+                const auto* site = dense_null_site(c.layers, c.hidden);
+                float* at = b.residual.as<float>() + std::size_t(null_row) * c.hidden + site->elem;
+                std::uint32_t bits = 0;
+                hip_checked(hipMemcpyAsync(&bits, at, sizeof bits, hipMemcpyDeviceToHost, b.queue));
+                hip_checked(hipStreamSynchronize(b.queue));
+                bits = strix::core::fp16_ulp_up_bits(bits);
+                hip_checked(hipMemcpyAsync(at, &bits, sizeof bits, hipMemcpyHostToDevice, b.queue));
+                hip_checked(hipStreamSynchronize(b.queue));
+                std::fprintf(stderr, "gemma4: gate null control applied at pos %llu\n",
+                             static_cast<unsigned long long>(site->pos));
+            }
             b.dot("ple_model", w.ple_model, b.residual, b.ple, n);
             b.run("ple_combine", [&] {
                 ple_combine(b.ple.as<float>(), w.ple_table, w.ple_model_norm, b.tokens.as<unsigned>(), n, c.layers,
@@ -831,7 +896,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                 }
                 bool attended = false;
                 const bool attention_a8 = b.stats.a8 && a8::quantized(y.o.format) && (c.heads * dim) % 256U == 0;
-                const bool fast_global = b.fast_decode && global;
+                const bool fast_global = fast_mask != 0 && global;
                 if (a.producer == l && single_rows && !fast_global)
                     b.run("attention_kv_store", [&] {
                         attended = fused_attention_store(
@@ -851,7 +916,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                     });
                     if (!stored) {
                         b.run("kv_norm_rope", [&] {
-                            head_norm_rope(b.k.as<float>(), y.k_norm, n, c.kv_heads, dim,
+                            normalize_and_rotate_heads(b.k.as<float>(), y.k_norm, n, c.kv_heads, dim,
                                            b.positions.as<std::uint64_t>(), table, global, b.queue,
                                            b.stats.norm_finite ? b.failure.as<unsigned>() : nullptr);
                             norm(b.v.as<float>(), {}, b.v.as<float>(), n * c.kv_heads, dim, b.queue,
@@ -867,15 +932,49 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                         });
                     }
                 }
-                if (!attended && fast_global)
-                    b.run("fast_decode_attention", [&] {
-                        attended = fast_decode_attention(
-                            b.q.as<float>(), y.q_norm, b.positions.as<std::uint64_t>(), table,
-                            b.reads.as<KvRead>() + 8ULL * l, b.fast_mirrors.as<Fp16MirrorRead>() + 8ULL * l, n, c.heads,
-                            dim, stride, b.att.as<float>(), b.fast_scratch.as<float>(), b.fast_scratch.size(),
-                            b.failure.as<unsigned>(), b.queue, b.stats.norm_search, b.stats.norm_bounds,
-                            b.stats.norm_intervals, b.fast_format, attention_a8 ? b.a8_output(c.heads * dim) : A8Rows{});
-                    });
+                if (!attended && fast_global) {
+                    // One launch set per run of rows with the same form; the run's rows start at r0 of every
+                    // row-indexed operand (queries, positions, descriptors, outputs, quantized rows).
+                    attended = true;
+                    for (unsigned r0 = 0, r1 = 0; r0 < n && attended; r0 = r1) {
+                        for (r1 = r0 + 1; r1 < n && row_form[r1] == row_form[r0];)
+                            ++r1;
+                        const unsigned count = r1 - r0;
+                        const std::size_t row_floats = std::size_t(c.heads) * dim;
+                        A8Rows run_a8 = attention_a8 ? b.a8_output(c.heads * dim) : A8Rows{};
+                        if (run_a8.codes) {
+                            run_a8.codes += std::size_t(r0) * run_a8.width;
+                            run_a8.meta += std::size_t(r0) * (run_a8.width / 32U);
+                        }
+                        if (row_form[r0] != MirrorFormat::none)
+                            b.run("fast_decode_attention", [&] {
+                                attended = fast_decode_attention(
+                                    b.q.as<float>() + r0 * row_floats, y.q_norm, b.positions.as<std::uint64_t>() + r0, table,
+                                    b.reads.as<KvRead>() + 8ULL * l + r0, b.fast_mirrors.as<Fp16MirrorRead>() + 8ULL * l + r0,
+                                    count, c.heads, dim, stride, b.att.as<float>() + r0 * row_floats, b.fast_scratch.as<float>(),
+                                    b.fast_scratch.size(), b.failure.as<unsigned>(), b.queue, b.stats.norm_search,
+                                    b.stats.norm_bounds, b.stats.norm_intervals, row_form[r0], run_a8);
+                            });
+                        else
+                            b.run("fused_attention", [&] {
+                                attended = fused_attention(
+                                    b.q.as<float>() + r0 * row_floats, y.q_norm, b.positions.as<std::uint64_t>() + r0, table,
+                                    b.reads.as<KvRead>() + 8ULL * l + r0, count, c.heads, dim, stride, global,
+                                    b.att.as<float>() + r0 * row_floats, b.failure.as<unsigned>(), b.queue, b.stats.norm_search,
+                                    b.stats.norm_bounds, b.stats.norm_intervals, b.scores.as<float>(), b.maxima.as<float>(),
+                                    b.partials.as<float>(), b.attention_counters.as<unsigned>(), run_a8);
+                            });
+                    }
+                }
+                if (!attended && fast_global) {
+                    // The per-row form runs were refused: every row of this pass (fast ones too) attends exact below.
+                    static const bool notice = [] {
+                        std::fprintf(stderr, "gemma4 decode attention: a per-row form pass was refused; that pass attends "
+                                             "every row with the exact kernel\n");
+                        return true;
+                    }();
+                    (void)notice;
+                }
                 if (!attended)
                     b.run("fused_attention", [&] {
                         attended = fused_attention(b.q.as<float>(), y.q_norm, b.positions.as<std::uint64_t>(), table,
@@ -890,7 +989,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                     b.a8_produced(0, b.att);
                 if (!attended) {
                     b.run("q_norm_rope", [&] {
-                        head_norm_rope(b.q.as<float>(), y.q_norm, n, c.heads, dim, b.positions.as<std::uint64_t>(),
+                        normalize_and_rotate_heads(b.q.as<float>(), y.q_norm, n, c.heads, dim, b.positions.as<std::uint64_t>(),
                                        table, global, b.queue,
                                        b.stats.norm_finite ? b.failure.as<unsigned>() : nullptr);
                         if (!b.stats.norm_finite)
@@ -1045,18 +1144,20 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                 });
             }
             if (capturing) {
-                const auto status = hipStreamEndCapture(b.queue, &pending.graph);
+                const auto status = hipStreamEndCapture(b.queue, &recording);
                 capturing = false;
                 capture_slot.reset();
                 hip_checked(status);
-                hip_checked(hipGraphInstantiate(&pending.executable, pending.graph, nullptr, nullptr, 0));
+                Impl::Graph pending;
+                hip_checked(pending.executable.install(recording, true));
+                (void)hipGraphDestroy(recording);
+                recording = nullptr;
                 counters.target_captures.fetch_add(1);
                 counters.target_capture_ns.fetch_add(std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - capture_begin).count()));
                 pending.traffic = b.stats.pass_weight_bytes;
-                b.graphs.emplace(key, pending);
-                pending = {};
-                hip_checked(hipGraphLaunch(b.graphs.at(key).executable, b.queue));
+                const auto graph = b.graphs.emplace(key, std::move(pending)).first;
+                graph->second.executable.launch(b.queue);
             }
         }
         if (b.options.graph_timing)
@@ -1092,9 +1193,10 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
             b.failure.download(&failure, sizeof(failure));
         if (failure)
             throw std::runtime_error("nonfinite execution or missing device KV tag");
-        if (b.fast_decode)
+        if (fast_mask)
             for (auto& entry : transactions)
-                fp16_mirror_confirm(*entry.first->stream);
+                if (stream_form(*entry.first->stream) != MirrorFormat::none)
+                    fp16_mirror_confirm(*entry.first->stream);
         if (want_hidden) {
             std::vector<float> normalized;
             const float* hidden_data = b.host_hidden.as<float>();
@@ -1141,11 +1243,9 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
         }
     } catch (...) {
         if (capturing)
-            (void)hipStreamEndCapture(b.queue, &pending.graph);
-        if (pending.executable)
-            (void)hipGraphExecDestroy(pending.executable);
-        if (pending.graph)
-            (void)hipGraphDestroy(pending.graph);
+            (void)hipStreamEndCapture(b.queue, &recording);
+        if (recording)
+            (void)hipGraphDestroy(recording);
         (void)hipStreamSynchronize(b.queue);
         for (auto& [tx, p] : transactions) {
             (void)p;

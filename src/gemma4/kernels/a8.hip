@@ -1,16 +1,19 @@
 // g4-a8-v1 device kernels: A8G32 activation quantization and integer-dot linears (contract: a8.hpp).
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "internal.hpp"
 #include "chunk.hpp"
 #include "a8_ops.hpp"
 #include "a8_device.hpp"
 #include <cstdlib>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::gpu {
 namespace {
 using a8::Meta;
 
-__device__ inline int dot4(int w, int a, int c) { return __builtin_amdgcn_sudot4(true, w, true, a, c, false); }
+__device__ inline int dot4(int w, int a, int c) { return STRIX_HIP_SUDOT4(true, w, true, a, c, false); }
 
 // One decoded 32-element weight group: eight words of signed bytes plus its FP32 scale fields.
 // The integers equal the scalar decoders of a8.hpp; only their evaluation is vectorized.
@@ -476,14 +479,14 @@ __global__ void __launch_bounds__(256) a8_quantize_kernel(const float* x, unsign
 }
 bool split_tree_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_A8_SPLIT_TREE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_A8_SPLIT_TREE");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool hardware_half() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_HARDWARE_HALF");
+        const auto* p = ::strix::levers::raw("STRIX_G4_HARDWARE_HALF");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -491,7 +494,7 @@ bool hardware_half() {
 // Opt-in half-group schedule (same bytes): one output per wave instead of two.
 bool half_groups() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_A8_HALF");
+        const auto* p = ::strix::levers::raw("STRIX_G4_A8_HALF");
         return p && std::string_view(p) == "1";
     }();
     return enabled;
@@ -500,8 +503,8 @@ bool half_groups() {
 // 2 = nontemporal weight loads (STRIX_G4_A8_STREAM=1). Measured: pipe C1 -2 %, C8 -2.4 %; stream C1 -13 %.
 unsigned pair_mode() {
     static const unsigned mode = [] {
-        const auto* p = std::getenv("STRIX_G4_A8_PIPE");
-        const auto* s = std::getenv("STRIX_G4_A8_STREAM");
+        const auto* p = ::strix::levers::raw("STRIX_G4_A8_PIPE");
+        const auto* s = ::strix::levers::raw("STRIX_G4_A8_STREAM");
         return (p && std::string_view(p) == "1" ? 1U : 0U) | (s && std::string_view(s) == "1" ? 2U : 0U);
     }();
     return mode;
@@ -516,7 +519,7 @@ void pair(LinearView w, LinearView up, A8Rows x, float* out, unsigned* failure, 
     const auto stream = static_cast<hipStream_t>(q);
     const dim3 threads(Quant ? 512 : 128);
     const auto run = [&](auto kernel) {
-        hipLaunchKernelGGL(kernel, dim3(blocks), threads, 0, stream, w, up, x, out, failure, ep, quant, FfnPrologue{});
+        STRIX_HIP_LAUNCH_GGL(Wave32, kernel, dim3(blocks), threads, 0, stream, w, up, x, out, failure, ep, quant, FfnPrologue{});
     };
     switch (pair_mode()) {
     case 0:
@@ -539,7 +542,7 @@ void launch(LinearView w, LinearView up, A8Rows x, unsigned rows, float* out, un
 #define G4_A8_LAUNCH(R)                                                                                                    \
     case R:                                                                                                                \
         if (half_groups())                                                                                                 \
-            hipLaunchKernelGGL((a8_half_kernel<R, Gate, Format, Quant>), dim3(blocks), dim3(Quant ? 1024 : 128), 0,       \
+            STRIX_HIP_LAUNCH_GGL(Wave32, (a8_half_kernel<R, Gate, Format, Quant>), dim3(blocks), dim3(Quant ? 1024 : 128), 0,       \
                                static_cast<hipStream_t>(q), w, up, x, out, failure, ep, quant);                            \
         else                                                                                                               \
             pair<R, Gate, Format, Quant>(w, up, x, out, failure, ep, blocks, q, quant);                                    \
@@ -588,7 +591,7 @@ void launch_ffn(LinearView gate, A8Rows input, unsigned rows, float* out, unsign
                 LinearEpilogue ep, Queue q, A8Rows quant, const FfnPrologue& p) {
 #define G4_A8_FFN(R)                                                                                                    \
     case R:                                                                                                             \
-        hipLaunchKernelGGL((a8_linear_kernel<R, false, Format, Quant, 0, true>),                                           \
+        STRIX_HIP_LAUNCH_GGL(Wave32, (a8_linear_kernel<R, false, Format, Quant, 0, true>),                                           \
                            dim3(Quant ? gate.outputs / 32U : (gate.outputs + 7U) / 8U),                                  \
                            dim3(Quant ? 512 : 128), 0, static_cast<hipStream_t>(q), gate, LinearView{}, input, out,      \
                            failure, ep, quant, p);                                                                      \
@@ -633,7 +636,7 @@ bool a8_ffn_ple_gate(const float* branch, LinearView norm, float* residual, Line
         const auto* v = std::getenv(name);
         return !v || std::string_view(v) != "0";
     };
-    const auto* early = std::getenv("STRIX_G4_EPILOGUE_EARLY_LOADS");
+    const auto* early = ::strix::levers::raw("STRIX_G4_EPILOGUE_EARLY_LOADS");
     const auto overlap = [](const void* a, std::size_t na, const void* b, std::size_t nb) {
         const auto x = reinterpret_cast<std::uintptr_t>(a), y = reinterpret_cast<std::uintptr_t>(b);
         return x < y + nb && y < x + na;
@@ -659,7 +662,7 @@ bool a8_ffn_ple_gate(const float* branch, LinearView norm, float* residual, Line
     ep.product_stride = product_stride;
     ep.hardware_half = hardware_half();
     ep.split_tree = split_tree_enabled();
-    const auto* intervals = std::getenv("STRIX_G4_NORM_INTERVALS");
+    const auto* intervals = ::strix::levers::raw("STRIX_G4_NORM_INTERVALS");
     const FfnPrologue p{branch, norm, residual, ticket, on("STRIX_G4_NORM_PREFETCH"), on("STRIX_G4_NORM_BOUNDS"),
                          intervals && std::string_view(intervals) == "1", on("STRIX_G4_SEEDED_RSQRT")};
     return quant.codes ? dispatch_ffn<true>(gate, input, rows, out, failure, ep, q, quant, p)
@@ -670,7 +673,7 @@ void a8_quantize(const float* x, unsigned rows, unsigned width, A8Rows out, Queu
     if (!width || width % 256U || out.width != width || !out.codes || !out.meta)
         throw std::runtime_error("g4-a8-v1 quantization geometry");
     const unsigned groups = rows * (width / 32U);
-    hipLaunchKernelGGL(a8_quantize_kernel, dim3((groups + 7U) / 8U), dim3(256), 0, static_cast<hipStream_t>(q), x, groups,
+    STRIX_HIP_LAUNCH_GGL(Wave32, a8_quantize_kernel, dim3((groups + 7U) / 8U), dim3(256), 0, static_cast<hipStream_t>(q), x, groups,
                        width, out);
     launch_checked();
 }

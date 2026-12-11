@@ -1,13 +1,18 @@
 #pragma once
+#include "minimax/serve/minimax_device_draft.hpp"
 // Native command execution only. Scheduling and publication belong to Lead's shared runtime.
 #include "minimax/serve/minimax_lead.hpp"
+#include "strix/dist/communicator_hip.hpp"
 #include "strix/minimax/engine.hpp"
 #include "minimax/dspark/hip_minimax_dspark.hpp"
 #include "minimax/session/runtime.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/lockstep.hpp"
+#include "strix/spec/verify/pair_round.hpp"
+#include "strix/serve/cohort_decode.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include "strix/levers.hpp"
 namespace strix::minimax::serve::native {
 namespace mm = strix::minimax::engine;
 namespace sv = strix::serve;
@@ -24,7 +29,7 @@ struct Runner {
     strix::dist::Communicator& comm;
     void quiesce() { comm.release_transport(nullptr); }
     ds::DeviceDrafter* dd = nullptr;  // DSpark drafter (both ranks), nullptr = none
-    std::uint32_t v0 = 0, vn = 0;     // this rank's vocabulary half (drafter Markov steps)
+    bool grouped_draft = true;
 
     bool prefix_reuse = false;
     bool conversation = false;  // both ranks voted: resident prefills may restart mid-chunk at a reply-end frontier
@@ -32,10 +37,24 @@ struct Runner {
     struct ResidentFrontier { std::uint64_t rows = 0, generation = 0, total = 0; };
     std::vector<ResidentFrontier> resident_frontiers;
     void invalidate_residents() noexcept { for (auto& f : resident_frontiers) f.rows = 0; }
+    // Rows installed into a slot from a captured state (the shared KV home): a resident frontier the slot's next prefill
+    // may restart at, as if its last prefill had written them (callers restore reuse-aligned prefixes only).
+    void install_resident(std::uint32_t slot, std::uint64_t rows) {
+        if (!prefix_reuse) throw std::runtime_error("MiniMax resident vote OFF");
+        if (resident_frontiers.empty()) resident_frontiers.resize(eng.slots());
+        auto& f = resident_frontiers.at(slot);
+        f.rows = rows; f.total = rows;
+    }
     std::uint64_t local_id = 0, control_round = 0;
-    std::uint32_t last_next = 0, contexts = 0;
+    std::uint32_t last_next = 0;
+    std::uint64_t contexts = 0;
+    std::size_t sampling_vocab = 0;
+    void sample_outputs(std::size_t rows, std::uint32_t mask, std::span<const sv::PairSamplingRow> choices = {},
+                        std::span<std::uint32_t> out = {});
+    void sample_cohort_outputs(std::size_t rows, const sv::SamplingRowMask& mask,
+                               std::span<const sv::PairSamplingRow> choices, std::span<std::uint32_t> out);
     // STRIX_MM_SERVE_DSPARK_STAGE=0 (or STRIX_MM_BASELINE=1 when unset) appends every cycle's rows at once (previous form).
-    const bool stage = std::getenv("STRIX_MM_SERVE_DSPARK_STAGE") != nullptr ? env_num("STRIX_MM_SERVE_DSPARK_STAGE", 1) != 0
+    const bool stage = ::strix::levers::raw("STRIX_MM_SERVE_DSPARK_STAGE") != nullptr ? env_num("STRIX_MM_SERVE_DSPARK_STAGE", 1) != 0
                                                                      : env_num("STRIX_MM_BASELINE", 0) != 1;
     // Typed operator/library activation only; ordinary service construction is OFF.
     std::shared_ptr<ms::paired::Endpoint> state_endpoint;
@@ -70,7 +89,7 @@ struct Runner {
             throw strix::session::UnsupportedOperation("MiniMax native input OFF/profile");
         std::vector<std::uint32_t> next;
         const auto ok=state_endpoint->input(rows,handles,[&] {
-            auto result=eng.step(rows);synchronize();
+            auto result = eng.step(rows);
             if(input_witness)input_witness(rows,result);
             return result;
         },next);
@@ -82,7 +101,7 @@ struct Runner {
         for(std::size_t i=0;i<c.rows;++i)handles[i]={c.row[i].slot,c.dpos[i],c.parent_task_id};
         (void)input(std::span(c.row,c.rows),std::span(handles.data(),c.rows),true);
     }
-    void retire_contexts(std::uint32_t mask) {
+    void retire_contexts(std::uint64_t mask) {
         contexts &= ~mask;
         if (dd != nullptr) for (std::uint32_t s = 0; s < eng.slots(); ++s)
             if ((mask >> s) & 1U) dd->drop_staged(s);
@@ -102,7 +121,7 @@ struct Runner {
                 throw strix::session::UnsupportedOperation("MiniMax state plain quiescent profile required");
             state_endpoint->begin(slot,generation,prompt);
         }
-        contexts = (contexts & ~(1U << slot)) | (context ? 1U << slot : 0U);
+        contexts = (contexts & ~(std::uint64_t{1} << slot)) | (context ? std::uint64_t{1} << slot : 0U);
         if (dd != nullptr) dd->drop_staged(slot);  // a new sequence: the previous one's staged rows are never read
         mm::Engine::PrefillTapSink sink;
         if (dd != nullptr && context)
@@ -110,6 +129,31 @@ struct Runner {
         if (id == 0) throw std::runtime_error("prefill begin: missing task ID");
         eng.prefill_begin_task(id, parent, generation, slot, prompt, resident, std::move(sink));
     }
+    // Whole prompts of several slots in grouped units (Engine::prefill_slots): cold prompts (pos0 0), no drafter
+    // context, no paired state endpoint; each member's slot bookkeeping is that of prefill_begin + a completed
+    // prefill_unit (generation0 + i: the member's task generation). Returns each member's greedy first id.
+    std::vector<std::uint32_t> prefill_slots(std::span<const mm::Engine::PrefillMember> members, std::uint64_t generation0) try {
+        if (state_endpoint) throw strix::session::UnsupportedOperation("MiniMax state: one prompt per prefill");
+        if (prefix_reuse && resident_frontiers.empty()) resident_frontiers.resize(eng.slots());
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            const auto& m = members[i];
+            if (m.pos0 != 0) throw std::runtime_error("MiniMax grouped prefill: a member restarts a resident prefix");
+            if (prefix_reuse) {
+                auto& f = resident_frontiers.at(m.slot);
+                f.rows = 0; f.generation = generation0 + i; f.total = m.tokens.size();
+            }
+            contexts &= ~(std::uint64_t{1} << m.slot);
+            if (dd != nullptr) dd->drop_staged(m.slot);  // a new sequence: the previous one's staged rows are never read
+        }
+        auto next = eng.prefill_slots(members);
+        if (prefix_reuse)
+            for (const auto& m : members) {
+                auto& f = resident_frontiers.at(m.slot);
+                f.rows = conversation ? f.total : f.total - f.total % eng.prefill_reuse_rows();
+            }
+        last_next = next.back();
+        return next;
+    } catch (...) { invalidate_residents(); throw; }
     void prefill_check(std::uint64_t id, std::uint32_t next) const {
         const auto p = eng.prefill_progress();
         const auto result = eng.prefill_result();
@@ -141,29 +185,95 @@ struct Runner {
         if (eng.prefill_active()) prefill_cancel(eng.prefill_progress().id);
         if (eng.prefill_progress(true).open) prefill_cancel(eng.prefill_progress(true).id);
     }
-    // DSpark block + Markov chain (one 8-byte candidate exchange per step) + confidences, as strix-minimax-rank --spec auto.
+    // DSpark block + Markov chain (one 8-byte candidate exchange per step).
     Drafts draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t pos) {
         if (slot >= eng.slots() || ((contexts >> slot) & 1U) == 0) throw std::runtime_error("draft: retired drafter context");
         Drafts out;
-        dd->forward_block(slot, eng.embed_row(anchor), eng.embed_row(ds::noise_token), pos, nullptr);
-        const float* logits = eng.head_logits(dd->y(), ds::block);
-        std::array<std::uint32_t, ds::block> prev{};
-        std::uint32_t t = anchor;
-        for (std::uint32_t i = 0; i < ds::block; ++i) {
-            prev[i] = t;
-            const ds::Candidate mine = dd->markov_step_host(t, logits + static_cast<std::size_t>(i) * vn, v0, v0 + vn, nullptr);
-            const auto theirs = eng.peer2(__builtin_bit_cast(std::uint32_t, mine.value), mine.id);
-            t = ds::combine(mine, ds::Candidate{__builtin_bit_cast(float, theirs[0]), theirs[1]}).id;
-            out.tokens[i] = t;
-        }
-        out.confidence = dd->confidence_host(prev, nullptr);
+        out.tokens = ms::draft_block(eng, *dd, slot, anchor, pos, ds::block);
         return out;
     }
+    void draft_owned_slots(std::span<const strix::spec::pair_round::SlotDraft> lanes,
+                           std::span<std::array<std::uint32_t, ds::block>> results) {
+        if (dd == nullptr) throw std::logic_error("slot draft needs DSpark");
+        for (const auto& lane : lanes)
+            if (lane.slot >= eng.slots() || ((contexts >> lane.slot) & 1U) == 0)
+                throw std::runtime_error("slot draft: retired drafter context");
+        // Each owner has only a vocabulary shard. The target verifies these proposals just like paired-head drafts.
+        strix::spec::pair_round::draft_from_slot_owners<ds::block>(eng.rank(), lanes, results,
+            [&](const auto& lane) { return ms::draft_block(eng, *dd, lane.slot, lane.anchor, lane.position, ds::block, false); },
+            [&](auto local, auto peer) { eng.exchange_bytes(local.data(), peer.data(), local.size()); });
+    }
+    void draft_batch(std::span<const sv::CohortProposal> lanes,
+                     std::span<std::array<std::uint32_t, ds::block>> results) {
+        if (!dd) throw std::logic_error("packed slot draft needs DSpark");
+        for (const auto& lane : lanes)
+            if (lane.lane >= eng.slots() || lane.lane >= results.size() || ((contexts >> lane.lane) & 1U) == 0 ||
+                lane.room == 0U || lane.room > ds::block)
+                throw std::invalid_argument("packed slot draft: invalid lane, depth or retired context");
+        constexpr auto kBatch = ds::DeviceDrafter::kBatchBlocks;
+        for (std::size_t first = 0; first < lanes.size(); first += kBatch) {
+            const auto part = lanes.subspan(first, std::min(kBatch, lanes.size() - first));
+            namespace pair = strix::spec::pair_round;
+            std::array<ds::DeviceDrafter::BlockInput, kBatch> block{};
+            std::array<pair::SlotDraft, kBatch> chain{};
+            for (std::size_t i = 0; i < part.size(); ++i) {
+                const auto& lane = part[i];
+                block[i] = {lane.lane, eng.embed_row(lane.pending), lane.position};
+                chain[i] = {lane.lane, lane.pending, lane.position, lane.room};
+            }
+            dd->forward_blocks(std::span(block).first(part.size()), eng.embed_row(ds::noise_token), nullptr);
+            const auto [base, width] = eng.vocab_range();
+            if (grouped_draft) {
+                eng.head_logits_blocks(dd->y(), part.size() * ds::block, ds::block, dd->packed_logits());
+            } else {
+                for (std::size_t i = 0; i < part.size(); ++i) {
+                    const float* logits = eng.head_logits(dd->y() + i * ds::block * ds::hidden, ds::block);
+                    dd->save_block_logits(i, logits, width, nullptr);
+                }
+            }
+            static_assert(sizeof(ds::Candidate) == 2U * sizeof(std::uint32_t));
+            pair::draft_packed_chain<ds::block, kBatch, ds::Candidate>(std::span(chain).first(part.size()), results,
+                [&](std::uint32_t depth, std::span<const std::size_t> active,
+                    std::span<const std::uint32_t> prev, std::span<ds::Candidate> out) {
+                    if (grouped_draft) {
+                        std::uint32_t mask = 0U;
+                        for (const auto i : active) mask |= 1U << i;
+                        dd->apply_packed_transition_bias(depth, mask, prev, out, base, base + width, nullptr);
+                        ++packed_pick_fences;
+                    } else {
+                        for (const auto i : active)
+                            out[i] = dd->apply_transition_bias_host(prev[i], dd->block_logits_row(i, depth, width),
+                                                                    base, base + width, nullptr);
+                        packed_pick_fences += active.size();
+                    }
+                },
+                [&](auto local, auto peer) {
+                    eng.exchange_bytes(local.data(), peer.data(), local.size());
+                    ++packed_depth_exchanges;
+                },
+                [](auto local, auto peer) { return ds::combine(local, peer).id; });
+            ++packed_draft_passes;
+            packed_draft_lanes += part.size();
+            packed_draft_max = std::max(packed_draft_max, part.size());
+        }
+        packed_round_max = std::max(packed_round_max, lanes.size());
+    }
+    void report_packed_drafts() const {
+        std::printf("rank %u: MiniMax packed-dspark passes=%llu lanes=%llu max-blocks=%zu max-round-lanes=%zu "
+                    "grouped=%u pick-fences=%llu depth-exchanges=%llu\n",
+                    eng.rank(), static_cast<unsigned long long>(packed_draft_passes),
+                    static_cast<unsigned long long>(packed_draft_lanes), packed_draft_max, packed_round_max,
+                    grouped_draft ? 1U : 0U, static_cast<unsigned long long>(packed_pick_fences),
+                    static_cast<unsigned long long>(packed_depth_exchanges));
+    }
+    std::uint64_t packed_draft_passes = 0, packed_draft_lanes = 0;
+    std::uint64_t packed_pick_fences = 0, packed_depth_exchanges = 0;
+    std::size_t packed_draft_max = 0, packed_round_max = 0;
     // One step; then each slot of `append` gets its committed rows appended (its anchor + the drafts the target accepted:
     // the window's contiguous tap rows, before the next call overwrites them). The rows are staged and appended in one
     // batch by the slot's next block pass or after 32 rows (measurement: with the gate mostly shut every 1-row append
     // cost ~3 ms per cycle; batching changes only the drafter context's bits, the emitted tokens are target-greedy).
-    std::vector<std::uint32_t> step(std::span<const mm::Row> rows, std::uint32_t append) {
+    std::vector<std::uint32_t> step(std::span<const mm::Row> rows, std::uint64_t append) {
         if (state_endpoint) {
             if (dd || append || eng.prefill_open())
                 throw strix::session::UnsupportedOperation("MiniMax state plain quiescent rows required");
@@ -181,11 +291,8 @@ struct Runner {
                 std::size_t i1 = i0 + 1;
                 while (i1 < rows.size() && rows[i1].slot == rows[i0].slot) ++i1;
                 if ((append >> rows[i0].slot) & 1U) {
-                    std::vector<std::uint32_t> d;
-                    for (std::size_t i = i0 + 1; i < i1; ++i) d.push_back(rows[i].token);
-                    const auto v = ds::verify_greedy(d, std::span<const std::uint32_t>(g.data() + i0, i1 - i0));
-                    if (stage) dd->append_deferred(rows[i0].slot, taps + i0 * ds::taps * 6144, v.accepted + 1, rows[i0].pos, nullptr);
-                    else dd->append(rows[i0].slot, taps + i0 * ds::taps * 6144, v.accepted + 1, rows[i0].pos, nullptr);
+                    const auto keep = ms::kept_rows(rows.subspan(i0, i1 - i0), std::span(g).subspan(i0, i1 - i0));
+                    ms::append_draft_taps(*dd, rows[i0], taps + i0 * ds::taps * 6144, keep, stage);
                 }
                 i0 = i1;
             }

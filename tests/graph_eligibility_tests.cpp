@@ -1,7 +1,7 @@
 #include "rotary_mock.hpp"
 #include "strix/graph_eligibility.hpp"
 #include "strix/compiled_execution.hpp"
-#include "strix/compiled_speculative_verify.hpp"
+#include "strix/spec/verify/compiled_speculative_verify.hpp"
 
 #include <cstdint>
 #include <iostream>

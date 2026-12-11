@@ -98,6 +98,33 @@ int main() {
     strix::validate_model_runtime_binding(
         manifest, binding);
 
+    auto packed_manifest = manifest;
+    auto& packed_tensor = packed_manifest.tensors[0];
+    packed_tensor.name = "blk.0.attn_qkv.weight";
+    packed_tensor.role = strix::TensorRole::dense_projection;
+    packed_tensor.ggml_type = 8U;
+    packed_tensor.byte_size = 128U * 2U * 34U;
+    packed_tensor.source_q8_layout = strix::q8_decode::Layout::planes4;
+    packed_manifest.total_tensor_bytes = packed_tensor.byte_size + packed_manifest.tensors[1].byte_size;
+    packed_manifest.layout_identity = strix::model_manifest_layout_identity(packed_manifest);
+    auto packed_binding = binding;
+    packed_binding.manifest_layout_identity = packed_manifest.layout_identity;
+    packed_binding.tensors[0].q8_planes4_address = local.address + 0x10000U;
+    strix::validate_model_runtime_binding(packed_manifest, packed_binding);
+    expect(strix::find_runtime_tensor_binding(packed_binding, 0)->address == local.address,
+        "standard consumers still resolve the native address with planes4 resident");
+    const auto refuses_packed = [&](const strix::ModelManifest& candidate, std::uintptr_t address) {
+        auto view = packed_binding;
+        view.manifest_layout_identity = candidate.layout_identity;
+        view.tensors[0].q8_planes4_address = address;
+        try { strix::validate_model_runtime_binding(candidate, view); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    expect(refuses_packed(manifest, local.address + 0x10000U), "alternate address requires the tensor label");
+    expect(refuses_packed(packed_manifest, local.address + 32U), "alternate address cannot overlap the native copy");
+    expect(refuses_packed(packed_manifest, local.address + 0x10001U), "alternate address requires alignment");
+
     const auto* embedding =
         strix::find_runtime_tensor_binding(
             manifest,

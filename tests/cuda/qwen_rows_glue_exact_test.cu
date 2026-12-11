@@ -3,6 +3,7 @@
 //   qwen_rows_glue_exact_test [--time]  > log      prints "HASH <case> rows=<r> <fnv64 of every output byte>" and (--time) "TIME ..."
 //   qwen_rows_glue_exact_test --compare old.log new.log   (host only) -> PASS/FAIL counts
 #include <cuda_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -67,7 +68,7 @@ int main(int argc, char** argv) {
     const std::uint32_t pitch = 16;
     cudaStream_t st; CK(cudaStreamCreate(&st));
     cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
-    const char* only = std::getenv("STRIX_T_ONLY"); const char* onlyr = std::getenv("STRIX_T_ROWS");
+    const char* only = ::strix::levers::raw("STRIX_T_ONLY"); const char* onlyr = ::strix::levers::raw("STRIX_T_ROWS");
     for (auto& c : cases) {
         if (only && std::strcmp(only, c.name)) continue;
         const std::uint32_t nb = c.width / 32;

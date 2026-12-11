@@ -14,7 +14,7 @@ __device__ __forceinline__ float butterfly_sum(float v) {
     return v;
 }
 
-// Lane l holds dims 4l..4l+3 of one head in x[4]. Norm + RoPE in place (host head_norm_rope order); identical to the
+// Lane l holds dims 4l..4l+3 of one head in x[4]. Norm + RoPE in place (host normalize_and_rotate_heads order); identical to the
 // K1 helper.
 __device__ __forceinline__ void norm_rope_lane(float* x, const float* w, const RopeRow& rope, unsigned lane) {
     float acc = 0.0F;

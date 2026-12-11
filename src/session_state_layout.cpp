@@ -180,6 +180,10 @@ std::uint64_t build_identity(
     if (model.recurrent_state != RecurrentStateType::f32) {  // f32 keeps its identity bytes; 16-bit types are tagged
         hash_u64(hash, 0x5253543136524e45ULL); // "RST16RNE" (recurrent_state_contract tag)
         hash_u64(hash, static_cast<std::uint32_t>(model.recurrent_state));
+        if (model.recurrent_state_cadence == RecurrentStateCadence::window) {  // row keeps its identity bytes
+            hash_u64(hash, 0x5253543136574e44ULL); // "RST16WND" (window-accumulate cadence)
+            hash_u64(hash, static_cast<std::uint32_t>(model.recurrent_state_cadence));
+        }
     }
     return hash;
 }

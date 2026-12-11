@@ -1,9 +1,9 @@
-// Bit-exact tests of the CUDA Qwen PLE step and MTP cache rows (src/cuda/models/qwen/qwen_plemtp.cu) against literal host
-// references of the HIP kernels and, for the host PLE code, against the engine's own C++ (src/ple_lookup.cpp).
+// Bit-exact tests of the CUDA Qwen PLE step (IQ4_NL, Q5_1 and Q8_0 gathers) and MTP cache rows (src/cuda/models/qwen/qwen_plemtp.cu) against literal host
+// references of the HIP kernels and, for the host PLE code, against the engine's own C++ (src/ple_embedding_lookup.cpp).
 //   qwen_plemtp_tests [--tables DIR] [--gguf PATH] [--fixture DIR]
-// Build: tests\cuda\build_qwen_test.bat <wt> qwen_plemtp_tests <out> <wt>\src\cuda\models\qwen\qwen_plemtp.cu <wt>\src\ple_lookup.cpp
-//        <wt>\src\model_contract.cpp <wt>\src\iq4_nl.cpp <wt>\src\model_runtime_binding.cpp
-//        <wt>\tests\cuda\qwen_ple_lookup_link_stubs.cpp
+// Build: tests\cuda\build_qwen_test.bat <wt> qwen_plemtp_tests <out> <wt>\src\cuda\models\qwen\qwen_plemtp.cu <wt>\src\ple_embedding_lookup.cpp
+//        <wt>\src\model_contract.cpp <wt>\src\iq4_nl.cpp <wt>\src\model_runtime_binding.cpp <wt>\src\ggml_dequant.cpp
+//        <wt>\tests\cuda\qwen_ple_embedding_lookup_link_stubs.cpp
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -21,10 +21,11 @@
 #include "strix/iq4_nl.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/model_runtime_binding.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/cuda/amd_math_tables.hpp"
 #include "qwen_fixture.hpp"
 #include "qwen_gguf_host.hpp"
+#include "../ple_gather_fixture.hpp"
 
 namespace pm = strix::cuda::qwen_plemtp;
 namespace am = strix::cuda::amdmath;
@@ -91,10 +92,10 @@ static std::vector<float> oracle(int op, const std::vector<float>& in) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// PLE hashing: the port vs the engine's build_ple_hash_contract / hash_ple_token.
-static void test_ple_hash() {
-    const auto engine = strix::build_ple_hash_contract(strix::ModelContract{});
-    const auto port = pm::ple_hash_contract();
+// PLE hashing: the port vs the engine's build_ple_history_hash_contract / hash_ple_token.
+static void test_ple_history_hash() {
+    const auto engine = strix::build_ple_history_hash_contract(strix::ModelContract{});
+    const auto port = pm::ple_history_hash_contract();
     bool same = engine.minimum_table_rows == port.minimum_table_rows && engine.head_count == 16 && engine.ngram_size == 3 &&
         engine.eos_token_id == pm::kPleEos;
     for (int i = 0; i < 3; ++i) same = same && engine.multipliers[i] == port.multipliers[i];
@@ -123,7 +124,7 @@ static void test_ple_hash() {
         std::uint32_t at = 0;
         while (at < n) {
             const std::uint32_t len = std::min<std::uint32_t>(n - at, 1 + static_cast<std::uint32_t>(rng() % 70));
-            pm::ple_hash_rows(port, tokens.data() + at, len, position0 + at, history, ids.data() + static_cast<size_t>(at) * 16);
+            pm::ple_history_hash_rows(port, tokens.data() + at, len, position0 + at, history, ids.data() + static_cast<size_t>(at) * 16);
             at += len;
         }
         for (std::uint32_t r = 0; r < n; ++r) {
@@ -139,7 +140,7 @@ static void test_ple_hash() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// IQ4_NL gather: port (host threads and device kernel over mapped memory) vs the engine's FileMappedPleLookupBackend.
+// IQ4_NL gather: port (host threads and device kernel over mapped memory) vs the engine's FileMappedPleEmbeddingLookupBackend.
 static std::vector<std::uint16_t> engine_gather(const std::vector<std::uint8_t>& table, std::uint64_t table_rows,
     const std::vector<std::uint64_t>& ids, std::uint32_t rows) {
     strix::ManifestTensor m;
@@ -147,10 +148,10 @@ static std::vector<std::uint16_t> engine_gather(const std::vector<std::uint8_t>&
     m.byte_size = table_rows * 90; m.role = strix::TensorRole::ngram_table;
     strix::RuntimeTensorBinding b;
     b.storage = strix::RuntimeTensorStorage::file_mapped; b.address = reinterpret_cast<std::uintptr_t>(table.data()); b.bytes = table.size();
-    strix::FileMappedPleLookupBackend backend;
+    strix::FileMappedPleEmbeddingLookupBackend backend;
     std::vector<std::uint16_t> out(static_cast<size_t>(rows) * 2560);
     for (std::uint32_t r = 0; r < rows; ++r) {
-        strix::PleLookupRequest q;
+        strix::PleEmbeddingLookupRequest q;
         q.row_ids = std::span<const std::uint64_t>(ids.data() + static_cast<size_t>(r) * 16, 16);
         q.row_bytes = 320; q.table_manifest = &m; q.table_runtime = &b;
         const auto h = backend.start(q);
@@ -200,12 +201,12 @@ static void test_ple_gather(const std::string& gguf_path) {
     try {
         strix::qwen_gguf::Model model(gguf_path);
         const auto& t = model.tensor("per_layer_token_embd.weight");
-        const auto contract = pm::ple_hash_contract();
+        const auto contract = pm::ple_history_hash_contract();
         const std::uint32_t tokens[] = {248044, 9707, 11, 1879, 0, 248319, 314, 314, 314, 248044, 77, 12345, 220, 13, 198, 151643};
         const std::uint32_t n = 16;
         std::uint32_t history[2] = {0, 0};
         std::vector<std::uint64_t> real_ids(static_cast<size_t>(n) * 16);
-        pm::ple_hash_rows(contract, tokens, n, 0, history, real_ids.data());
+        pm::ple_history_hash_rows(contract, tokens, n, 0, history, real_ids.data());
         // compact table of only the referenced rows, ids remapped
         std::vector<std::uint8_t> small(static_cast<size_t>(n) * 16 * 90);
         std::vector<std::uint64_t> local(real_ids.size());
@@ -222,7 +223,89 @@ static void test_ple_gather(const std::string& gguf_path) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Q8_0 projection: literal host reference of project_wave8_q8_bf16_to_fp32_rows_kernel (hip_ple_launcher.hip:496-538).
+// Q5_1 / Q8_0 gather (core::lookup::enqueue_ple_heads through launch_ple_gather) vs the shared scalar oracle of
+// tests/ple_gather_fixture.hpp, whose host test pins it against FileMappedPleEmbeddingLookupBackend and the converter bytes.
+// BF16 bits are compared; the F32 decode stage is only seen through them (see the fixture's rounding contract).
+static void ple_gather_typed_case(std::uint32_t type, const char* label) {
+    namespace pg = strix::test::ple_gather;
+    constexpr std::uint64_t kPleWidthCase = static_cast<std::uint64_t>(pg::kCaseHeads) * pg::kCaseHeadDim;
+    const auto c = pg::standard_case(type);
+    const auto digest = pg::case_digest(c);
+    std::printf("  %s fixture digest 0x%016llx (pinned 0x%016llx)\n", label, static_cast<unsigned long long>(digest),
+        static_cast<unsigned long long>(type == pg::kTypeQ8_0 ? pg::kCaseDigestQ8_0 : pg::kCaseDigestQ5_1));
+    report(digest == (type == pg::kTypeQ8_0 ? pg::kCaseDigestQ8_0 : pg::kCaseDigestQ5_1), std::string(label) + " fixture digest");
+    constexpr std::uint64_t pad = 64;
+    const std::uint64_t stride = kPleWidthCase + pad;
+    const auto run = [&](const std::uint8_t* d_table, std::uint64_t table_rows, const std::vector<std::uint64_t>& ids,
+                         std::uint32_t tokens, const std::string& name, std::vector<std::uint16_t>& out, std::uint32_t& status) {
+        auto* d_ids = dev(ids);
+        std::uint16_t* d_out = nullptr;
+        CK(cudaMalloc(&d_out, static_cast<size_t>(tokens) * stride * 2));
+        CK(cudaMemset(d_out, 0xff, static_cast<size_t>(tokens) * stride * 2));
+        std::uint32_t* d_status = dev(std::vector<std::uint32_t>{0});
+        pm::launch_ple_gather(type, d_table, table_rows, d_ids, tokens, d_out, stride, d_status, nullptr);
+        CK(cudaDeviceSynchronize());
+        out = host(d_out, static_cast<size_t>(tokens) * stride);
+        status = host(d_status, 1)[0];
+        bool padding = true;
+        for (std::uint32_t t = 0; t < tokens; ++t)
+            for (std::uint64_t e = kPleWidthCase; e < stride; ++e) padding = padding && out[t * stride + e] == 0xffffU;
+        report(padding, name + " output stride padding untouched");
+        CK(cudaFree(d_ids)); CK(cudaFree(d_out)); CK(cudaFree(d_status));
+    };
+    const auto oracle = [&](const pg::Table& table, const std::vector<std::uint64_t>& ids, std::uint32_t tokens,
+                            std::vector<std::uint16_t>& out) {
+        out.assign(static_cast<size_t>(tokens) * stride, 0xffffU);
+        return pg::gather(table, ids, tokens, c.heads, out.data(), stride);
+    };
+    std::vector<std::uint16_t> want, got;
+    std::uint32_t status = 0;
+    const auto want_status = oracle(c.table, c.ids, c.tokens, want);
+    // device-resident table
+    auto* d_table = dev(c.table.bytes);
+    run(d_table, c.table.rows, c.ids, c.tokens, std::string(label) + " device table", got, status);
+    compare(std::string(label) + " device table gather == oracle", got, want);
+    report(status == 0 && want_status == 0, std::string(label) + " device table status clean");
+    // mapped pinned host table (the PLE rolling / host-resident path reads through this view)
+    void* pinned = nullptr;
+    CK(cudaHostAlloc(&pinned, c.table.bytes.size(), cudaHostAllocMapped));
+    std::memcpy(pinned, c.table.bytes.data(), c.table.bytes.size());
+    void* view = nullptr; CK(cudaHostGetDevicePointer(&view, pinned, 0));
+    run(static_cast<const std::uint8_t*>(view), c.table.rows, c.ids, c.tokens, std::string(label) + " mapped table", got, status);
+    compare(std::string(label) + " mapped table gather == oracle", got, want);
+    report(status == 0, std::string(label) + " mapped table status clean");
+    CK(cudaFreeHost(pinned));
+    // guard: one id at the table end -> status 2 and a zero head, every other head unchanged
+    const auto bad_ids = pg::make_ids(c.table.rows, c.tokens, c.heads, 0x0036'5157ULL + type, true);
+    const auto bad_want_status = oracle(c.table, bad_ids, c.tokens, want);
+    run(d_table, c.table.rows, bad_ids, c.tokens, std::string(label) + " row past the end", got, status);
+    compare(std::string(label) + " row past the end == oracle (zero head)", got, want);
+    report(status == pg::kStatusBadRow && bad_want_status == pg::kStatusBadRow, std::string(label) + " row past the end: status 2");
+    // guard: a non-finite scale (Q5_1: and minimum) in the first gathered row -> status 1 (values not compared)
+    for (const std::uint32_t field : {0U, 2U}) {
+        if (field == 2U && type == pg::kTypeQ8_0) continue;
+        auto bad_table = c.table;
+        pg::store_u16_le(bad_table.bytes.data() + c.ids[0] * bad_table.row_bytes() + field, 0x7c00U);
+        auto* d_bad = dev(bad_table.bytes);
+        run(d_bad, bad_table.rows, c.ids, c.tokens, std::string(label) + " non-finite", got, status);
+        report(status == pg::kStatusBadScale, std::string(label) + (field ? " non-finite minimum" : " non-finite scale") + ": status 1");
+        CK(cudaFree(d_bad));
+    }
+    CK(cudaFree(d_table));
+}
+static void test_ple_gather_typed() {
+    namespace pg = strix::test::ple_gather;
+    if (pm::kPleHeads != pg::kCaseHeads || pm::kPleHeadDim != pg::kCaseHeadDim) {
+        std::printf("SKIP ple gather Q5_1/Q8_0: build shape %u x %u is not the fixture's %u x %u\n", pm::kPleHeads,
+            pm::kPleHeadDim, pg::kCaseHeads, pg::kCaseHeadDim);
+        return;
+    }
+    ple_gather_typed_case(pg::kTypeQ8_0, "ple gather Q8_0");
+    ple_gather_typed_case(pg::kTypeQ5_1, "ple gather Q5_1");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Q8_0 projection: literal host reference of project_wave8_bf16_to_fp32_rows_kernel<q8_0> (hip_ple_launcher.hip:496-538).
 static std::vector<float> ref_project(const std::vector<std::uint16_t>& x, std::uint32_t rows, std::uint32_t stride,
     const std::vector<std::uint8_t>& w, std::uint32_t width, std::uint32_t outputs) {
     std::vector<float> out(static_cast<size_t>(rows) * outputs);
@@ -969,10 +1052,10 @@ static void test_fixture(const std::string& dir, const std::string& gguf_path) {
         }
         std::printf("d64 tokens:"); for (auto t : tokens) std::printf(" %u", t); std::printf("\n");
         // host hash + gather (rows read from the GGUF on C:)
-        const auto contract = pm::ple_hash_contract();
+        const auto contract = pm::ple_history_hash_contract();
         std::uint32_t history[2] = {0, 0};
         std::vector<std::uint64_t> ids(static_cast<size_t>(rows) * 16);
-        pm::ple_hash_rows(contract, tokens.data(), rows, position0, history, ids.data());
+        pm::ple_history_hash_rows(contract, tokens.data(), rows, position0, history, ids.data());
         const auto& tt = model.tensor("per_layer_token_embd.weight");
         std::vector<std::uint8_t> small(ids.size() * 90);
         std::vector<std::uint64_t> local(ids.size());
@@ -1039,8 +1122,9 @@ int main(int argc, char** argv) {
         std::printf("qwen_plemtp_tests (mma only): %d passed, %d failed\n", g_pass, g_fail);
         return g_fail ? 1 : 0;
     }
-    test_ple_hash();
+    test_ple_history_hash();
     test_ple_gather(gguf);
+    test_ple_gather_typed();
     test_ple_project(gguf);
     g_tables = am::load_tables(tables);
     test_ple_tail(gguf);

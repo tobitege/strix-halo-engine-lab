@@ -9,13 +9,13 @@ namespace strix::weight::detail {
 namespace {
 // Original canonical table fragments retain their existing provenance/notices.
 constexpr std::uint64_t iq2s_grid[] = {
-#include "strix/qwen_iq2_s_grid.inc"
+#include "strix/ggml_iq2_s_grid.inc"
 };
 constexpr std::uint32_t iq3xxs_grid[] = {
-#include "strix/qwen_iq3_xxs_grid.inc"
+#include "strix/ggml_iq3_xxs_grid.inc"
 };
 constexpr std::uint32_t iq3s_grid[] = {
-#include "strix/qwen_iq3_s_grid.inc"
+#include "strix/ggml_iq3_s_grid.inc"
 };
 std::uint16_t u16(const std::uint8_t* p) { return std::uint16_t(p[0]) | (std::uint16_t(p[1])<<8); }
 std::uint32_t u32(const std::uint8_t* p) { return std::uint32_t(p[0]) | (std::uint32_t(p[1])<<8) | (std::uint32_t(p[2])<<16) | (std::uint32_t(p[3])<<24); }

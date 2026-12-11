@@ -1,4 +1,5 @@
 #include "strix/launch_dispatch.hpp"
+#include "strix/step_fold.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -248,7 +249,8 @@ LauncherCoverage audit_launcher_coverage(
 
 CompiledLaunchPlan compile_launch_plan(
     const CompiledSerialExecution& compiled,
-    const ExecutionLauncherRegistry& launchers) {
+    const ExecutionLauncherRegistry& launchers,
+    SerialLauncherBinder bind) {
     if (compiled.execution_identity == 0 ||
         compiled.bindings.bindings.size() !=
             compiled.execution.steps.size()) {
@@ -297,6 +299,10 @@ CompiledLaunchPlan compile_launch_plan(
                     *binding.kernel_id);
         }
 
+        if (bind) {
+            launcher = bind(binding, compiled.logical_rows, launcher);
+            if (launcher) ++plan.catalogued_steps;
+        }
         if (launcher == nullptr) {
             throw std::invalid_argument(
                 "compiled step has no registered launcher");
@@ -465,6 +471,16 @@ void DirectLaunchDispatcher::dispatch_kernel(
 void DirectLaunchDispatcher::dispatch_runtime_step(
     const ExecutionDispatchContext& context) {
     dispatch(context, true);
+}
+
+bool DirectLaunchDispatcher::dispatch_kernel_pair(
+    const ExecutionDispatchContext& first,
+    const ExecutionDispatchContext& second) {
+    if (telemetry_ || current_execution_telemetry()) return false;
+    const auto& a = launcher_for(first, false);
+    const auto& b = launcher_for(second, false);
+    const auto pair = step_fold::pair_launch_for(a.function, b.function);
+    return pair && pair(first, a.user_data, second, b.user_data);
 }
 
 void DirectLaunchDispatcher::dispatch(const ExecutionDispatchContext& context, bool runtime_step) {

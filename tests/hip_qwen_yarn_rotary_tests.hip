@@ -1,7 +1,7 @@
 #include "hip_qwen_rotary_watchdog.hpp"
 #include "strix/hip_qwen_rotary_diagnostic.hpp"
-#include "strix/hip_mtp_resources.hpp"
-#include "strix/mtp_sidecar_binding.hpp"
+#include "strix/spec/mtp/hip_mtp_resources.hpp"
+#include "strix/spec/mtp/mtp_sidecar_binding.hpp"
 #include "rotary_mock.hpp"
 #include "strix/hip_qwen_rotary_table.hpp"
 #include <hip/hip_runtime.h>

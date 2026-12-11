@@ -84,16 +84,16 @@ PreparedEagerExecutionResult execute_prepared_serial_token(
     auto next_lineage = prepare_serial_row_lineage(session.arithmetic_lineage,
         session.next_position, compiled.execution_identity, compiled.kernel_plan_identity);
 
-    if (resources.ple_lookup != nullptr &&
-        resources.ple_hash_contract != nullptr &&
+    if (resources.ple_embedding_lookup != nullptr &&
+        resources.ple_history_hash_contract != nullptr &&
         resources.ple_prefetch != nullptr) {
         const auto ple_step = prepared.ple_step_id();
         if (!ple_step) {
             throw std::logic_error(
                 "PLE prefetch resources supplied to plan without PLE step");
         }
-        start_ple_lookup_prefetch(
-            *resources.ple_hash_contract,
+        start_ple_embedding_lookup_prefetch(
+            *resources.ple_history_hash_contract,
             *ple_step,
             input_token_id,
             session.next_position,
@@ -102,7 +102,7 @@ PreparedEagerExecutionResult execute_prepared_serial_token(
             *resources.tensor_access,
             *resources.session_state_layout,
             *resources.session_state_memory,
-            *resources.ple_lookup,
+            *resources.ple_embedding_lookup,
             *resources.ple_prefetch);
     }
 
@@ -112,8 +112,8 @@ PreparedEagerExecutionResult execute_prepared_serial_token(
             prepared.run_admitted(resources, request, dispatcher);
         if (resources.ple_prefetch != nullptr &&
             resources.ple_prefetch->active) {
-            cancel_ple_lookup_prefetch(
-                *resources.ple_lookup,
+            cancel_ple_embedding_lookup_prefetch(
+                *resources.ple_embedding_lookup,
                 *resources.ple_prefetch);
             throw std::logic_error(
                 "serial execution completed without consuming PLE prefetch");
@@ -122,10 +122,10 @@ PreparedEagerExecutionResult execute_prepared_serial_token(
         // generations, lineage, position and committed-token publication.
         if (before_commit) before_commit();
     } catch (...) {
-        if (resources.ple_lookup != nullptr &&
+        if (resources.ple_embedding_lookup != nullptr &&
             resources.ple_prefetch != nullptr) {
-            cancel_ple_lookup_prefetch(
-                *resources.ple_lookup,
+            cancel_ple_embedding_lookup_prefetch(
+                *resources.ple_embedding_lookup,
                 *resources.ple_prefetch);
         }
         session.health =

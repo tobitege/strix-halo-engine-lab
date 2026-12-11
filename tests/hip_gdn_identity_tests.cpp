@@ -2,8 +2,13 @@
 #include "strix/compiled_execution.hpp"
 
 #include <array>
+#include <initializer_list>
 #include <iostream>
 #include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace {
 void require(bool condition, const char* message) {
@@ -147,9 +152,36 @@ void binding_and_launch_identity_tests() {
 }
 } // namespace
 
+// GDN one-row decode step trait `wave`: code default, explicit opt-in/out, and the baseline masters.
+void gdn_step_wave_switch_tests() {
+    namespace q = strix::qpf2k;
+    auto env = [](std::initializer_list<std::pair<const char*, const char*>> values) {
+        std::vector<std::pair<std::string, std::string>> table;
+        for (const auto& [k, v] : values) table.emplace_back(k, v);
+        return [table](const char* name) -> const char* {
+            for (const auto& [k, v] : table) if (k == name) return v.c_str();
+            return nullptr;
+        };
+    };
+    const auto none = env({});
+    require((q::gdn_step_wave_suppression(none, false, false) != nullptr) && q::gdn_step_wave_suppression(none, false, true) == nullptr,
+        "wave step code default decides without a switch");
+    require(q::gdn_step_wave_suppression(env({{"STRIX_GDN_STEP_WAVE", "1"}}), false, false) == nullptr, "wave step opt-in");
+    require(std::string_view(q::gdn_step_wave_suppression(env({{"STRIX_GDN_STEP_WAVE", "0"}}), false, true)) == "explicit-off",
+        "wave step explicit off");
+    require(std::string_view(q::gdn_step_wave_suppression(env({{"STRIX_GDN_STEP_WAVE", "1"}, {"STRIX_BASELINE", "1"}}), false, true)) == "baseline",
+        "baseline keeps the block form");
+    require(std::string_view(q::gdn_step_wave_suppression(env({{"STRIX_GDN_STEP_WAVE", "1"}}), true, true)) == "baseline",
+        "baseline flag keeps the block form");
+    require(std::string_view(q::gdn_step_wave_suppression(env({{"STRIX_GDN_STEP_WAVE", "1"}, {"STRIX_QPF2K_DEFAULTS", "0"}}), false, true)) ==
+            "STRIX_QPF2K_DEFAULTS=0", "defaults master keeps the block form");
+    require(q::gdn_step_wave_suppression(env({{"STRIX_GDN_STEP_WAVE", "10"}}), false, false) != nullptr, "malformed value keeps the default");
+}
+
 int main(int argc, char** argv) try {
     require(argc == 2 && strix::qpf2k::decode_fuse_enabled() == (std::string_view(argv[1]) == "1"),
         "CTest must exercise the requested fusion environment");
+    gdn_step_wave_switch_tests();
     projection_tests();
     binding_and_launch_identity_tests();
     std::cout << "GDN host identity tests passed\n";

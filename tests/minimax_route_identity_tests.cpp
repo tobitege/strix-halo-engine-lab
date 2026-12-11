@@ -3,9 +3,17 @@
 // source fingerprints, which force a re-audit after any MiniMax source edit, even
 // for new selectors that do not use the shared pure policy header.
 #include "minimax/engine/route_identity.hpp"
+#include "core/trellis_tile_policy.hpp"
+#include "core/trellis_wmma_tile.hpp"
+#define STRIX_TRELLIS_WMMA_TILE_LINKED 1 // The test supplies both C hooks below.
+#include "core/trellis_wmma_tile_scope.hpp"
+#undef STRIX_TRELLIS_WMMA_TILE_LINKED
+#include "strix/sparse_select_policy.hpp"
 #include "minimax/engine/mm_defaults.hpp"
 #include "minimax/rtxpf/fp32_identity.hpp"
 #include "strix/session/prefill_session.hpp"
+#include "strix/serve/pair_lane_spec.hpp"
+#include "moe_core/grouped_policy.hpp"
 
 #include <array>
 #include <filesystem>
@@ -18,6 +26,13 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+extern "C" int strix_trellis_set_wmma_tile(int config) noexcept {
+    return strix::core::trellis_tile::wmma_tile_override.set(config);
+}
+extern "C" int strix_trellis_last_wmma_tile() noexcept {
+    return strix::core::trellis_tile::wmma_tile_override.applied;
+}
 
 namespace {
 namespace route = strix::minimax::route;
@@ -49,14 +64,19 @@ std::uint64_t fingerprint(const fs::path& path) {
 // libraries remain under their own gates. Recursive rules fail closed on adds.
 struct ScopeRule { const char* dir; const char* prefix; bool recursive; const char* why; };
 constexpr ScopeRule scope_rules[] = {
+    {"tests/minimax/dspark", "", true, "MiniMax DSpark qualification"},
+    {"tools/minimax/dspark/ref", "", true, "MiniMax DSpark reference tools"},
+    {"tools/bench/minimax", "", true, "MiniMax HIP qualification and shared identity fixtures"},
+    {"tools/bench/cuda/minimax", "", true, "MiniMax CUDA qualification and benchmarks"},
     {"src/minimax", "", true, "strix_minimax_{engine,assets,defaults,session,serve,pfx,dspark,moe_opt_hip,model_description}"},
     {"src/moe_core", "", true, "shared MoE device core included by the MiniMax engine kernels"},
     {"src/cuda/models/minimax", "", true, "MiniMax RTX prefill (CUDA backend, was src/minimax/rtxpf/cuda)"},
-    {"src/dspark_common", "", true, "drafter kernels included by strix_minimax_dspark"},
     {"src/xport", "", true, "strix_xport INTERFACE linked by strix_minimax_engine (xfer)"},
     {"include/strix/minimax", "", true, "public headers of the strix_minimax_* libraries"},
     {"include/strix/session", "", true, "shared contracts and storage APIs consumed by MiniMax"},
     {"include/strix/serve", "session_runtime", false, "shared SessionRuntime API consumed by MiniMax"},
+    {"include/strix/serve", "cohort_", false, "shared cohort scheduler and request state APIs"},
+    {"src/serve", "cohort_", false, "shared cohort scheduler and request state"},
     {"src/session", "", true, "shared queue, storage, backend and prefix owners used by MiniMax"},
     {"apps", "minimax_", false, "strix-minimax-rank / strix-minimax-serve mains"},
     {"src", "minimax_", false, "strix_minimax_msa (minimax_msa.cpp, minimax_moe.cpp)"},
@@ -67,12 +87,62 @@ constexpr ScopeRule scope_rules[] = {
     {"include/strix", "bp_codec.", false, "header of bp_codec.cpp"},
 };
 constexpr const char* exact_scope_files[] = {
+    "include/strix/serve/decode_route.hpp",
+    "include/strix/pair/control_channel.hpp",
+    "include/strix/pair/replicated_state.hpp",
+    "include/strix/serve/fixed_kv_cohort.hpp",
+    "include/strix/serve/forward_graphs.hpp",
+    "include/strix/serve/pair_lane_spec.hpp",
+    "include/strix/serve/prefill_group.hpp",
+    "include/strix/serve/proposal_depth.hpp",
+    "include/strix/serve/tail_round_depth.hpp",
+    "include/strix/serve/speculation_grant.hpp",
+    "include/strix/serve/replicated_cohort.hpp",
+    "include/strix/serve/slot_windows.hpp",
+    "src/spec/dspark/device/markov_cand_kernels.hpp",
+    "src/spec/dspark/markov_wave_dot.hpp",
+    "include/strix/qwen35/mtp/mtp_draft_discovery.hpp",
+    "include/strix/spec/draft/drafter_discovery.hpp",
+    "include/strix/spec/draft/speculation_default.hpp",
+    "include/strix/spec/verify/draft_verify_runner.hpp",
+    "include/strix/spec/verify/linear_verify_step.hpp",
+    "src/ernie/hip/dspark/ernie_dspark_binding.hpp",
+    "src/ernie/hip/dspark/ernie_dspark_device.hpp",
+    "src/spec/dspark/device/tap_mean_device.hpp",
+    "include/strix/spec/lookup/consensus_copy.hpp",
+    "src/spec/lookup/consensus_copy.cpp",
+    "include/strix/spec/lookup/context_proposer.hpp",
+    "src/spec/lookup/context_proposer.cpp",
+    "include/strix/spec/lookup/index.hpp",
+    "src/spec/lookup/index.cpp",
+    "include/strix/spec/selector/drafting.hpp",
+    "src/spec/selector/drafting.cpp",
+    "include/strix/spec/lane/draft_width.hpp",
+    "include/strix/spec/lane/propose_round.hpp",
+    "include/strix/spec/lane/round_depth.hpp",
+    "src/serve/cohort_decode.cpp",
+    "include/strix/serve/mixed_prompt_windows.hpp",  // included by cohort_decode.hpp
+
+    "src/core/cycle_pack.hip", "src/core/embed_splice.hip",
+    "src/core/trellis_tile_policy.hpp",
+    "src/core/trellis_wmma_tile.hpp", "src/core/trellis_wmma_tile_scope.hpp",
     "include/strix/prefill_headless.hpp",
     "include/strix/pinned_host.hpp", "include/strix/lever.hpp", "src/dist_communicator.cpp",
     // The MoE input transforms and their local helpers moved out of moe_core.
     "src/hip/weight/trellis_sources.hpp",
+    "src/core/fma_rows_chunked.hpp", "src/core/fma_rows_chunked_view.hpp", "src/core/pointwise.hpp",
     "cmake/StrixSession.cmake", "include/strix/serve/engine.hpp",
-    "src/serve/engine.cpp", "src/serve/session_runtime.cpp"};
+    "src/serve/engine.cpp", "src/serve/session_runtime.cpp",
+    "include/strix/serve/replicated_cohort.hpp", "src/serve/replicated_cohort.cpp",
+    "include/strix/dist/block_partials.hpp", "include/strix/dist/deadline.hpp", "include/strix/weight/shard_integrity.hpp",
+    "src/weight/posix_read.hpp", "src/weight/readers/pack_integrity.hpp",
+    "src/weight/readers/pack_safetensors.hpp", "src/weight/readers/posix_safetensors.hpp",
+    "include/strix/model_data/minimax_m3_1_flash.hpp", "models/minimax-m3.1-flash.toml",
+    "include/strix/pair/tp_binding.hpp",
+    "include/strix/spec/lane/lane_speculation.hpp", "src/spec/lane/lane_speculation.cpp",
+    "include/strix/spec/selector/arm_selector.hpp", "include/strix/spec/block/block_drafter.hpp",
+    "include/strix/spec/selector/block_setup.hpp", "include/strix/spec/verify/greedy_prefix.hpp",
+    "include/strix/spec/verify/pair_round.hpp", "src/spec/selector/arm_selector.cpp", "src/spec/block/block_drafter.cpp"};
 void source_coverage(const fs::path& source_root = fs::path(STRIX_ROUTE_SOURCE_DIR)) {
     const fs::path root = source_root;
     std::set<std::string> found, expected;
@@ -212,8 +282,11 @@ void decode_and_verify() {
     gated_difference("decode-layout", "MSA fused attend -> per-row K1-K4 (mixed slots)");
     const std::array<Row, 1> alone{{{0, 2047}}};
     const std::array<Row, 2> companions{{{0, 2047}, {1, 2048}}};
-    require(route::step_dense(std::span<const Row>(alone), 2048) &&
-            !route::step_dense(std::span<const Row>(companions), 2048), "dense/sparse companion boundary");
+    constexpr strix::sparse_select::Geometry mm_sparse{128, 16, true};
+    const auto pos_of = [](const Row& row) { return row.pos; };
+    require(strix::sparse_select::step_selection_is_identity(mm_sparse, std::span<const Row>(alone), pos_of) &&
+            !strix::sparse_select::step_selection_is_identity(mm_sparse, std::span<const Row>(companions), pos_of),
+            "dense/sparse companion boundary");
     gated_difference("msa-dense", "MSA dense -> sparse entry (row at 2047; companion at 2048)");
     gated_difference("index-proj", "index proj ring32 -> ring16, row-pair scheduling");
     gated_difference("decode-wide", "router_shared/gate_up wide columns at N2..4");
@@ -274,8 +347,52 @@ void prefill_cuts() {
                 "split divergence changed; re-audit first operation");
         gated_difference(id, "L3 gate/up WMMA k-tile24: split1 reset vs split0 continuation (group rows1->9, S16->8)");
     }
-    require(route::kv_tile_config(2047, -2) == 7 && route::kv_tile_config(2048, -2) == 1 &&
-            route::kv_tile_config(2049, -2) == 1, "K/V auto boundary");
+    namespace tile = strix::core::trellis_tile;
+    require(tile::select(2047, tile::kAuto) == 7 && tile::select(2048, tile::kAuto) == 1 &&
+            tile::select(2049, tile::kAuto) == 1, "K/V auto boundary");
+    require(tile::select(4096, 7) == 7 && tile::select(4096, tile::kOff) == tile::kOff, "explicit K/V tiles win");
+    constexpr auto tile_control = "STRIX_MM_AB_KVTILE";
+    const auto arms = tile::parse_arms("auto,7", tile_control);
+    const auto legacy_arms = tile::parse_arms("1", tile_control);
+    require(arms.a == tile::kAuto && arms.b == 7 && legacy_arms.a == tile::kOff && legacy_arms.b == 1,
+            "K/V A/B arm parsing");
+    for (const char* invalid : {"", "-1", "auto,", "auto,auto", "off,off", "1,7,8", "2147483648"}) {
+        bool tile_rejected = false;
+        try { (void)tile::parse_arms(invalid, tile_control); } catch (const std::invalid_argument&) { tile_rejected = true; }
+        require(tile_rejected, std::string("invalid K/V A/B mode accepted: ") + invalid);
+    }
+    struct Config { int bn; };
+    constexpr Config configs[] = {{128}, {128}, {64}, {64}, {128}, {128}, {256}, {128}};
+    auto& override = tile::wmma_tile_override;
+    require(override.requested == tile::kOff, "Wmma override initially off");
+    {
+        const tile::WmmaTileScope outer(1);
+        require(override.compatible(2048, 256, configs) == 1 && outer.applied() == -1, "Wmma override starts unobserved");
+        override.applied = 1;
+        require(outer.applied() == 1, "Wmma launch receipt");
+        try {
+            const tile::WmmaTileScope inner(6);
+            require(inner.applied() == -1 && override.compatible(2048, 384, configs) == -1 &&
+                    override.compatible(2048, 512, configs) == 6, "Wmma tile column admission");
+            require(override.compatible(8, 512, configs) == -1, "Wmma override excludes GEMV rows");
+            throw std::runtime_error("unwind");
+        } catch (const std::runtime_error& e) {
+            require(std::string_view(e.what()) == "unwind", e.what());
+        }
+        require(override.requested == 1 && outer.applied() == -1, "Nested Wmma override restored on unwind");
+    }
+    require(override.requested == tile::kOff && override.compatible(4096, 256, configs) == -1, "Wmma override restored off");
+    {
+        const tile::WmmaTileScope unsupported(8);
+        require(unsupported.applied() == -1 && override.compatible(4096, 256, configs) == -1, "Unsupported Wmma tile");
+    }
+    const tile::Witness before{3, 3};
+    auto after = before;
+    require(before.verifies(tile::kOff, after) && !before.verifies(tile::kAuto, after), "K/V no-op arm");
+    after.observe(7, 7, 7);
+    require(before.verifies(7, after) && !before.verifies(tile::kOff, after), "K/V observed pair");
+    after.observe(7, 7, 1);
+    require(!before.verifies(7, after), "K/V partial tile activation");
     for (unsigned rows : {15U, 16U, 17U}) {
         const unsigned nw = (rows + 15) / 16;
         const auto dense = route::dense_windows(2040, rows, nw, 16, 2048);
@@ -314,12 +431,89 @@ void prefill_cuts() {
             "deferred append boundary");
     compare_tuple("draft-append", {8,0,0,0}, {static_cast<unsigned>(route::append_rows(32)),0,0,0});
 }
+// Contract check. The host route fixture evaluates the engine branches and launch planners.
+void fixed_split_default() {
+    using namespace strix::minimax::defaults;
+    namespace mc = strix::moe_core;
+    const Lookup empty = [](const char*) -> const char* { return nullptr; };
+    // The default resolves to the invariant contract: S = 1 whatever the adaptive policy would choose.
+    const auto& order = mc::resolve_grouped_order(linear_order(empty).c_str());
+    require(linear_order(empty) == "invariant" && order.invariant(), "default prefill order must be invariant");
+    for (unsigned rows : {1U, 2U, 8U, 9U, 16U, 17U, 96U, 97U, 256U, 1024U, 4096U}) {  // expert occupancy or chunk/max_rows
+        for (unsigned bits : {4U, 5U, 6U}) {
+            const unsigned adaptive = route::gemm_splits(6144, 1536, bits, rows);
+            require(order.gate.resolve(adaptive) == 1 && order.up.resolve(adaptive) == 1 && order.down.resolve(adaptive) == 1,
+                    "routed/shared gate/up/down split must not follow occupancy or max_rows under the default");
+        }
+    }
+    require(!mc::resolve_grouped_order("adaptive").invariant() &&
+            mc::resolve_grouped_order("adaptive").gate.resolve(route::gemm_splits(6144, 1536, 4, 1)) == 16 &&
+            mc::resolve_grouped_order("adaptive").gate.resolve(route::gemm_splits(6144, 1536, 4, 9)) == 8,
+            "adaptive stays the explicit rows-dependent lever");
+}
 void config_receipts() {
     using namespace strix::minimax::defaults;
     const Lookup empty = [](const char*) -> const char* { return nullptr; };
     const Lookup baseline_env = [](const char* key) -> const char* {
         return std::string_view(key) == kBaselineEnv ? "1" : nullptr;
     };
+    const auto wide_serve = parse_cli("serve", {"MODEL", "--slots", "32", "--dspark-mode", "on"});
+    for (const char* arm : {"1", "plain"}) {
+        const Lookup wide_env = [arm](const char* key) -> const char* {
+            if (std::string_view(key) == "STRIX_MM_SERVE_LANE_SPEC") return arm;
+            if (std::string_view(key) == "STRIX_MM_SERVE_DSPARK_INFLIGHT") return "32";
+            return nullptr;
+        };
+        const auto config = effective_config(wide_serve, wide_env);
+        const bool plain = std::string_view(arm) == "plain";
+        require(config.find(plain ? "serve.lane_spec=plain\n" : "serve.lane_spec=on\n") != std::string::npos &&
+                    config.find(plain ? "serve.dspark_inflight=0\n" : "serve.dspark_inflight=32\n") != std::string::npos,
+                "32-slot serve prints the same DSpark admission policy as runtime");
+    }
+    {
+        namespace sv = strix::serve;
+        auto pair = parse_cli("serve", {"MODEL", "--slots", "4", "--dspark-mode", "on", "--dspark", "DRAFT"});
+        std::map<std::string, std::string> options;
+        const Lookup env = [&](const char* key) -> const char* {
+            const auto it = options.find(key);
+            return it == options.end() ? nullptr : it->second.c_str();
+        };
+        const auto legacy = effective_config(pair, empty);
+        options = {{sv::kPairLaneSpecRegimeEnv, "0"}, {sv::kDrafterInflightEnv, "0"}};
+        require(effective_config(pair, env) == legacy, "explicit OFF preserves MiniMax effective config byte for byte");
+        options[sv::kPairLaneSpecRegimeEnv] = "1";
+        options[sv::kDrafterInflightEnv] = "2";
+        const auto on = effective_config(pair, env);
+        require(on.find("serve.lane_spec_policy=regime\n") != std::string::npos &&
+                on.find("serve.dspark_inflight=2\n") != std::string::npos,
+                "the explicit MiniMax regime and context cap use the same startup resolver");
+        pair.slots = 1U;
+        const auto singleton = effective_config(pair, env);
+        require(singleton.find("serve.lane_spec=") == std::string::npos &&
+                singleton.find("serve.lane_spec_reason=native-single-slot\n") != std::string::npos &&
+                singleton.find("serve.drafter_inflight_cap_reason=native-single-slot\n") != std::string::npos,
+                "both controls preserve MiniMax native C1");
+        pair.slots = 4U;
+        options["STRIX_MM_SERVE_COHORT"] = "0";
+        require(effective_config(pair, env).find("serve.lane_spec_reason=cohort-disabled\n") != std::string::npos,
+                "regime preserves an explicit native route");
+        options.erase("STRIX_MM_SERVE_COHORT");
+        options["STRIX_MM_SERVE_LANE_SPEC"] = "plain";
+        require(effective_config(pair, env).find("serve.lane_spec_reason=explicit-lane-spec\n") != std::string::npos,
+                "explicit MiniMax lane mode takes precedence over opt-in default");
+        options.erase("STRIX_MM_SERVE_LANE_SPEC");
+        pair.dspark_dir.clear();
+        require(effective_config(pair, env).find("serve.lane_spec_reason=drafter-assets-missing\n") != std::string::npos,
+                "a missing drafter keeps the existing lane policy");
+        pair.dspark_mode = "off";
+        require(effective_config(pair, env).find("serve.lane_spec_reason=drafter-disabled\n") != std::string::npos,
+                "server draft opt-out keeps the existing lane policy");
+        pair.dspark_mode = "auto";
+        pair.dspark_dir = "DRAFT";
+        pair.dspark_prior = "unqualified-v1";
+        require(effective_config(pair, env).find("serve.lane_spec_reason=drafter-disabled\n") != std::string::npos,
+                "the unqualified automatic prior cannot select a new lane policy");
+    }
     for (const char* asked : {static_cast<const char*>(nullptr), "", "adaptive", "invariant"}) {
         const Lookup order_env = [asked](const char* key) -> const char* {
             return std::string_view(key) == "STRIX_MMX_PF_ORDER" ? asked : nullptr;
@@ -333,6 +527,10 @@ void config_receipts() {
         require(config.find(std::string("STRIX_MMX_PF_ORDER.effective=") +
                             (invariant ? "invariant" : "adaptive") + "\n") != std::string::npos,
                 "effective chunk order inspection");
+        require(config.find(std::string("STRIX_MMX_PF_ORDER.batch_invariant=") + (invariant ? "yes" : "no") + "\n") !=
+                    std::string::npos &&
+                config.find("STRIX_MMX_PF_ORDER.scope=exl3-prefill-k-order:q/k/v/o,routed/shared\n") !=
+                    std::string::npos, "chunk order inspection must name its operator scope");
     }
     require(resolve(empty).size() == items().size(), "defaults registry");
     const auto& dense_mlp = allow("prefill-dense-mlp");
@@ -436,12 +634,21 @@ void refreshed_selector_proofs() {
         {"prefill-pipe-tail", "src/minimax/moe/mmx_prefill.hip", "v == 1U ? 0x7FU : v >> 1U"},
         {"serve-conversation", "src/minimax/serve/minimax_lead.hpp", R"(flag("STRIX_MM_SERVE_CONVERSATION", false, strix::EnvFlagMatch::exact))"},
         {"serve-conversation", "src/minimax/serve/serve_runtime.cpp", "eng.set_unaligned_resume(conversation_agreed)"},
+        // Default by slot count: one slot keeps the private lead (its lane speculator), two or more take the shared route.
+        {"serve-cohort", "src/minimax/serve/serve_runtime.cpp", R"(flag("STRIX_MM_SERVE_COHORT", cohort::default_route(slots), strix::EnvFlagMatch::exact))"},
+        {"serve-cohort", "src/minimax/serve/minimax_cohort.hpp", "default_route(std::uint32_t slots) noexcept { return slots >= 2U; }"},
+        {"serve-cohort", "src/minimax/serve/minimax_control.hpp", "(hello.pflags & peer.pflags & kHelloCohortVote) != 0"},
+        {"serve-cohort", "src/minimax/serve/serve_runtime.cpp", "cohort_route = refused == nullptr;"},
+        {"serve-cohort-prefix", "src/minimax/serve/serve_runtime.cpp", "cohort_route && prefix_agreed ? eng.prefill_reuse_rows() : 0U"},
+        {"serve-adaptive-draft-depth", "src/serve/cohort_decode.cpp", R"(envcfg::flag("STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", config_.adaptive_draft_depth))"},
         {"serve-token-memo", "src/minimax/serve/minimax_api.cpp", "TokenMemo::enabled_by_default()"},
         {"serve-token-memo", "src/minimax/serve/minimax_api.cpp", "tokenizer->encode_marked(tail,true,marks)"},
-        {"route-receipt", "apps/minimax_rank_main.cpp", "strix::route::compare_ranks("},
-        {"route-receipt", "apps/minimax_rank_main.cpp", "strix::minimax::defaults::check_peer("},
-        {"route-receipt", "src/minimax/serve/serve_runtime.cpp", "strix::route::compare_ranks("},
-        {"route-receipt", "src/minimax/serve/serve_runtime.cpp", "strix::minimax::defaults::check_peer("},
+        // Both pair entry points agree through the shared pair hello, which carries the route and profile fingerprints.
+        {"route-receipt", "apps/minimax_rank_main.cpp", "eng.agree_pair(pair_model_identity, false, decode_protocol)"},
+        {"route-receipt", "src/minimax/serve/serve_runtime.cpp", "eng.agree_pair(pair_model_identity, true, dspark_config)"},
+        {"route-receipt", "src/minimax/engine/engine.hip", "hello.route = strix::route::fingerprint();"},
+        {"route-receipt", "src/minimax/engine/engine.hip", "hello.profile = defaults::profile_resolution(strix::envcfg::text).fingerprint();"},
+        {"route-receipt", "src/minimax/engine/engine.hip", "strix::pair::exchange_hello(hello,"},
     };
     for (const auto& row : wiring) {
         (void)allow(row.id);
@@ -482,8 +689,10 @@ void host_pin_selector() {
 }
 void selector_boundary_proofs() {
     using namespace strix::minimax::defaults;
-    const Cli serve = parse_cli("serve", {});
-    require(serve.transport == "usb4gpu", "serve direct transport construction default");
+    // The serve default is the host route; the direct route is an explicit --transport usb4gpu, still refused below.
+    require(parse_cli("serve", {}).transport == "usb4-auto", "serve host transport construction default");
+    const Cli serve = parse_cli("serve", {"M", "--transport", "usb4gpu"});
+    require(serve.transport == "usb4gpu", "serve explicit direct transport construction");
     const Lookup explicit_cache = [](const char* key) -> const char* {
         return std::string_view(key) == "STRIX_SESSION_CACHE" ? "on" : nullptr;
     };
@@ -515,7 +724,7 @@ int main(int argc, char** argv) {
         require(argc == 1 || (argc == 2 && (mode == "--require-identity" || mode == "--audit-sources")) ||
                 (argc == 3 && mode == "--audit-sources"),
                 "usage: [--require-identity | --audit-sources [source-root]]");
-        // Source fingerprints are an audit aid, not a CI gate: any edit to a MiniMax source would fail them.
+        // The source gate also runs independently of native identity qualification.
         if (argc >= 2) source_coverage(argc == 3 ? fs::path(argv[2]) : fs::path(STRIX_ROUTE_SOURCE_DIR));
         selector_boundary_proofs();
         refreshed_selector_proofs();
@@ -544,6 +753,7 @@ int main(int argc, char** argv) {
         decode_and_verify();
         prefill_cuts();
         config_receipts();
+        fixed_split_default();
         for (const auto& selector : selectors)
             if (selector.category == 'c' && std::string_view(selector.id) != "prefill-routed-split" &&
                 std::string_view(selector.id) != "prefill-shared-split")

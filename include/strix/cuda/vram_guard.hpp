@@ -5,6 +5,7 @@
 //   STRIX_QRTX_VRAM_HEADROOM_MIB (default 256): free VRAM that must remain after the allocation
 //   STRIX_QRTX_ALLOW_SYSMEM=1: no check (the old behaviour)
 #include <cuda_runtime.h>
+#include "strix/levers.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -14,13 +15,13 @@
 namespace strix::cuda {
 
 inline bool vram_guard_enabled() {
-    static const bool on = [] { const char* v = std::getenv("STRIX_QRTX_ALLOW_SYSMEM"); return !(v && v[0] == '1'); }();
+    static const bool on = [] { const char* v = ::strix::levers::raw("STRIX_QRTX_ALLOW_SYSMEM"); return !(v && v[0] == '1'); }();
     return on;
 }
 
 inline std::uint64_t vram_headroom_bytes() {
     static const std::uint64_t bytes = [] {
-        const char* v = std::getenv("STRIX_QRTX_VRAM_HEADROOM_MIB");
+        const char* v = ::strix::levers::raw("STRIX_QRTX_VRAM_HEADROOM_MIB");
         return (v && v[0] ? std::strtoull(v, nullptr, 10) : 256ULL) << 20U;
     }();
     return bytes;

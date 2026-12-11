@@ -296,7 +296,7 @@ int main(int argc, char** argv) {
             w.router_ready = router_ready;
             lt[site.layer] = host.run_layer(res.layer(site.layer), w, site.stream, false, site.shared_expert);
             seen[site.layer] = 1;
-            for (std::uint32_t r = 0; r < site.rows; ++r) res.after_layer(site.layer, host.last_host_ids() + std::size_t{r} * K, K, host.last_done_event());
+            res.after_window(site.layer, host.last_host_ids(), site.rows, K, host.last_done_event());
         };
         const std::map<std::uint32_t, RefStep> ref = ref_file.empty() ? std::map<std::uint32_t, RefStep>{} : read_ref(ref_file);
 

@@ -12,7 +12,9 @@ from pathlib import Path
 PREFIX = "qwen-pair-profile "
 
 
-def calibrate(records, context):
+def calibrate(records, context, layers=48):
+    if not isinstance(layers, int) or not 2 <= layers <= 64:
+        raise ValueError("invalid model depth")
     groups = {}
     transfers = {}
     for row in records:
@@ -24,7 +26,7 @@ def calibrate(records, context):
             raise ValueError("invalid measured duration")
         if kind == "layer":
             layer = row["layer"]
-            if layer != "lm_head" and (not layer.isdigit() or not 0 <= int(layer) < 48):
+            if layer != "lm_head" and (not layer.isdigit() or not 0 <= int(layer) < layers):
                 raise ValueError("invalid layer")
             # Weight by actually measured rows; head records occur on terminal chunks only.
             sample = groups.setdefault(layer, [0.0, 0])
@@ -34,9 +36,9 @@ def calibrate(records, context):
             transfers.setdefault(rows, {}).setdefault(rank, []).append(ms)
         elif kind != "transfer":
             raise ValueError("unknown profile kind")
-    expected = {str(layer) for layer in range(48)} | {"lm_head"}
+    expected = {str(layer) for layer in range(layers)} | {"lm_head"}
     if set(groups) != expected:
-        raise ValueError("require measured layers 0..47 and terminal head from both ranks")
+        raise ValueError(f"require measured layers 0..{layers - 1} and terminal head from both ranks")
     if len(transfers) < 2:
         raise ValueError("require transfer samples at two or more chunk sizes")
     # Require both measured endpoints: receiver excludes header wait and includes H2D.
@@ -52,7 +54,7 @@ def calibrate(records, context):
     if not math.isfinite(slope + fixed) or slope < 0 or fixed < 0:
         raise ValueError("nonphysical transfer fit; collect more interleaved samples (do not clamp)")
     return {"buckets": [{"context": context,
-        "layers": {str(layer): groups[str(layer)][0] / groups[str(layer)][1] for layer in range(48)},
+        "layers": {str(layer): groups[str(layer)][0] / groups[str(layer)][1] for layer in range(layers)},
         "lm_head": groups["lm_head"][0] / groups["lm_head"][1],
         "transfer_ms_per_row": slope, "fixed_ms": fixed}],
         "provenance": {"source": "STRIX_QWEN_PF_PIPE_PROFILE=1", "transfer_sizes": sorted(transfers),
@@ -63,6 +65,8 @@ def calibrate(records, context):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context", type=int, required=True)
+    parser.add_argument("--layers", type=int, default=48,
+                        help="decoder depth of the profiled model (48: Flash Next, 40: Qwen4 35B-A3B)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("logs", type=Path, nargs="+")
     args = parser.parse_args()
@@ -74,7 +78,7 @@ def main():
             for line in stream:
                 if line.startswith(PREFIX):
                     records.append(json.loads(line[len(PREFIX):]))
-    result = calibrate(records, args.context)
+    result = calibrate(records, args.context, args.layers)
     with args.output.open("x", encoding="utf-8") as stream:
         json.dump(result, stream, indent=2, allow_nan=False)
         stream.write("\n")

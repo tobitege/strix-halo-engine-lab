@@ -7,10 +7,11 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include "strix/cuda/qwen_exp_shape.hpp"
 
 namespace strix::cuda::qwen_mtp_draft {
 
-inline constexpr std::uint32_t kHidden = 2560, kFfn = 640, kTopK = 10;
+inline constexpr std::uint32_t kHidden = ::strix::cuda::qwen_exp::kShape.hidden, kFfn = ::strix::cuda::qwen_exp::kShape.ffn, kTopK = ::strix::cuda::qwen_exp::kShape.top_k;
 
 // out[i] = scale * code of Q8_0 blocks (34 B: FP16 scale, 32 int8), elements a multiple of 32.
 void q8_to_f32(const void* q8, std::uint64_t elements, float* out, cudaStream_t stream);

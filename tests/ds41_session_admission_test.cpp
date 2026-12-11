@@ -170,7 +170,79 @@ static void temporary_accounting(const fs::path& root) {
         check(restore(retry.path("A"),s.compat,1024).committed_generation==next.committed_generation);
     }
 }
+// Golden trace captured against the original CUDA session LRU.
+static void ram_retention_trace() {
+    Snapshot original;
+    original.compat = "compat";
+    original.attention = {1, 2, 3};
+    original.drafter = {4, 5};
+    auto replacement = original;
+    replacement.attention.back() = 9;
+    const auto charge = original.size();
+    struct Step {
+        std::vector<std::string> ids, victims;
+        std::uint64_t entries, evictions;
+    };
+    for (const bool by_bytes : {true, false}) {
+        Names names;
+        Lru cache((by_bytes ? 3 : 100) * charge, by_bytes ? 8 : 2, &names);
+        const auto inspect = [&](const Step& expected) {
+            check(cache.list() == expected.ids);
+            check(cache.used() == expected.entries * charge);
+            check(cache.evicted() == expected.evictions);
+            std::vector<std::string> victims;
+            for (const std::string id : {"aa", "bb", "cc", "dd", "ee", "ff", "gg"})
+                if (names.known(id)) victims.push_back(id);
+            check(victims == expected.victims);
+        };
+        cache.put("aa", original);
+        cache.put("bb", original);
+        inspect({{"aa", "bb"}, {}, 2, 0});
+        cache.activate("bb");
+        const auto old_active = cache.stage("bb");
+        if (by_bytes) {
+            cache.put("cc", original);
+            inspect({{"aa", "bb", "cc"}, {}, 3, 0});
+            cache.admit("aa", cache.stage("aa"));
+            cache.put("dd", original);
+            inspect({{"aa", "cc", "dd"}, {"bb"}, 3, 1});
+            check(cache.active().empty() && !cache.keep_live("bb", old_active));
+            cache.put("cc", replacement);
+            inspect({{"aa", "cc", "dd"}, {"bb"}, 3, 1});
+            check(cache.stage("cc").snapshot.attention == replacement.attention);
+            cache.put("ee", original);
+            inspect({{"cc", "dd", "ee"}, {"aa", "bb"}, 3, 2});
+            check(cache.erase("dd"));
+            inspect({{"cc", "ee"}, {"aa", "bb"}, 2, 2});
+            cache.admit("cc", cache.stage("cc"));
+            cache.put("ff", original);
+            cache.put("gg", original);
+            inspect({{"cc", "ff", "gg"}, {"aa", "bb", "ee"}, 3, 3});
+        } else {
+            cache.admit("aa", cache.stage("aa"));
+            cache.put("cc", original);
+            inspect({{"aa", "cc"}, {"bb"}, 2, 1});
+            check(cache.active().empty() && !cache.keep_live("bb", old_active));
+            cache.put("aa", replacement);
+            inspect({{"aa", "cc"}, {"bb"}, 2, 1});
+            cache.put("dd", original);
+            inspect({{"aa", "dd"}, {"bb", "cc"}, 2, 2});
+        }
+        auto oversized = replacement;
+        oversized.attention.resize(static_cast<std::size_t>(cache.budget()));
+        const auto before = cache.list();
+        refuses([&] { cache.put("aa", oversized); });
+        check(cache.list() == before && cache.used() == before.size() * charge);
+    }
+    std::cout << "PASS CUDA DS41 RAM retention golden trace\n";
+}
+
 int main(int argc,char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--ram-retention") {
+        try { ram_retention_trace(); }
+        catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+        return 0;
+    }
     // Start before Config, paths or test fixtures. Trivial getenv/small strings
     // are allowed; no session I/O, resource construction or allocation >4 KiB.
     const auto shared_start=io::activity();

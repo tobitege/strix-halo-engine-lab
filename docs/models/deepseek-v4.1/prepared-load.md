@@ -30,26 +30,40 @@ these through options, set the preparation environment to those effective values
 
 ```sh
 # Once on each node, in the effective production identity environment:
+strix-ds41-prepare-load --dry-run MODEL.gguf - RANK tp OVERLAY.gguf 40 packed
 strix-ds41-prepare-load MODEL.gguf - RANK tp OVERLAY.gguf 40 packed
-# NEW_DIRECTORY can also be omitted:
+# DIRECTORY can also be omitted:
 # strix-ds41-prepare-load MODEL.gguf RANK tp OVERLAY.gguf 40 packed
 # mode: ep|tp; overlay: file or -; final argument: packed|dup
 # Serve with expert TP + device prefill needs tp + dup; EP prefill needs an ep pack.
 unset STRIX_DS41_PREPARED_LOAD
 # Explicit directory remains supported:
-# export STRIX_DS41_PREPARED_LOAD=NEW_DIRECTORY
+# export STRIX_DS41_PREPARED_LOAD=DIRECTORY
 # Original loader:
 # export STRIX_DS41_PREPARED_LOAD=0
 ```
 
-With omitted NEW_DIRECTORY or `-`, preparation uses the default root above and a
+With omitted DIRECTORY or `-`, preparation uses the default root above and a
 name `rankR-tp|ep-packed|dup-HASH` (for example `rank0-tp-packed-0123456789abcdef`).
 HASH is the first 16 lowercase hex digits of SHA-256 of the full namespace, including
 source stamps. The tool prints the committed path. The name is only a convenience;
 runtime always validates the manifest, including for manually named directories.
-The destination must not exist. Prepare a new directory for a new version; a failed
-preparation removes its own `.incomplete` directory. An interrupted process can leave
-that directory for operator cleanup. Runtime never creates or repairs artifacts.
+`--dry-run` validates the model and overlay layouts and prints the planned destination,
+tensor count, padded payload size, minimum free bytes and available bytes on the
+destination filesystem. It estimates a fresh pack before computing its namespace hash
+and leaves the filesystem untouched. The free-space minimum adds 4 MiB for the
+manifest and 64 MiB of filesystem headroom. A new preparation that falls below the
+minimum exits with the required and available byte counts. Use a larger filesystem
+via `STRIX_DS41_PREPARED_ROOT` on both the preparer and the runtime when needed.
+
+Before publishing a new pack or reusing an existing one, the tool checks the full
+source namespace, every expected tensor name and size, every payload chunk SHA-256
+and the zero alignment padding. Rerunning a verified pack reuses it in place and
+requires no space for a second copy. If verification fails, move the existing pack
+outside the discovery root before retrying. A failed preparation removes its own
+`.incomplete` directory. After an interruption, move aside the staging directory once
+its writer has exited. Preparation in the discovery root requires a full-depth
+pack. Diagnostic packs for fewer layers require an explicit destination elsewhere.
 
 The manifest binds the actual model SHA-256 and structural layout identity, overlay
 SHA-256, trellis source SHA-256s and environment mapping (including mix-B), world size,
@@ -60,7 +74,7 @@ the existing stat-validated identity cache; initial hashing is an offline cost. 
 or artifacts copied to another node should be prepared there, rather than reusing
 another node's source stamps. Sources must remain stable during preparation.
 
-Each tensor holds the final rank-local bytes, padded to 4096 bytes. The manifest has
+Each tensor shard holds the final rank-local bytes, padded to 4096 bytes. The manifest has
 its own SHA-256 and a SHA-256 for every unpadded 16 MiB payload chunk. Files are synced
 before the complete directory is published by rename. Version, namespace, inventory,
 length and full chunk checks are mandatory. An explicit-directory namespace rejection prints the first

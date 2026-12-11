@@ -7,7 +7,7 @@
 #include "strix/mapped_model_file.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/model_tensor_index.hpp"
-#include "strix/q8_projection_manifest.hpp"
+#include "strix/q8_weight_projection_manifest.hpp"
 #include "strix/serial_session.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/hip_gdn_islands.hpp"
@@ -199,9 +199,9 @@ struct Owners {
     std::shared_ptr<strix::HipRuntimeAllocator> allocator;
     std::shared_ptr<strix::RuntimeExecutionMemoryOwner> memory;
     strix::ExecutionMemoryBinding window_memory;
-    strix::FileMappedPleLookupBackend ple;
-    strix::PleHashContract ple_hash;
-    strix::PleLookupPrefetchState prefetch;
+    strix::FileMappedPleEmbeddingLookupBackend ple;
+    strix::PleHistoryHashContract ple_history_hash;
+    strix::PleEmbeddingLookupPrefetchState prefetch;
     strix::ExecutionRuntimeResources resources;
     ~Owners() {
         guard->recover_or_fail_stop();
@@ -269,7 +269,7 @@ std::shared_ptr<Owners> load(const Options& args, const strix::HipLauncherCatalo
         owner->manifest, owner->access, {true, true, true, args.rows});
     require_mixed_window(owner->window);
     }
-    const auto projections = strix::q8_projection_organization::build_manifest_plan(
+    const auto projections = strix::q8_weight_projection_organization::build_manifest_plan(
         owner->model, owner->manifest, false, true, true, false);
     strix::SerialSessionStateLayoutRequest state_request;
     state_request.context_tokens = context_tokens;
@@ -277,11 +277,11 @@ std::shared_ptr<Owners> load(const Options& args, const strix::HipLauncherCatalo
     require(owner->layout.allocations.size() == 7, "qualification requires all seven canonical state components");
     owner->resident = std::make_shared<strix::HipModelResidency>(strix::HipModelResidency::create(
         *owner->mapped, owner->manifest, owner->generations));
-    strix::q8_projection_organization::validate_resident_weights(projections, owner->resident->binding());
+    strix::q8_weight_projection_organization::validate_resident_weights(projections, owner->resident->binding());
     owner->allocator = std::make_shared<strix::HipRuntimeAllocator>(strix::HipHostAllocationMode::pageable_aligned);
     owner->memory = std::make_shared<strix::RuntimeExecutionMemoryOwner>(strix::RuntimeExecutionMemoryOwner::allocate(
         owner->serial, owner->layout, *owner->allocator, owner->generations));
-    strix::q8_projection_organization::validate_output_steps(projections, owner->model, owner->serial,
+    strix::q8_weight_projection_organization::validate_output_steps(projections, owner->model, owner->serial,
         owner->access, owner->memory->scratch(), owner->resident->binding());
     if (!args.islands_overlap_composition) {
     owner->window_memory = {owner->window.window_execution_identity, 0,
@@ -294,9 +294,9 @@ std::shared_ptr<Owners> load(const Options& args, const strix::HipLauncherCatalo
         if (owner->window_memory.arena_base) hip_check(hipMemsetAsync(reinterpret_cast<void*>(owner->window_memory.arena_base), 0,
             static_cast<std::size_t>(owner->window_memory.arena_bytes), owner->stream), "initialize window scratch");
     });
-    owner->ple_hash = strix::build_ple_hash_contract(owner->model);
+    owner->ple_history_hash = strix::build_ple_history_hash_contract(owner->model);
     owner->resources = {&owner->memory->scratch(), &owner->manifest, &owner->resident->binding(),
-        &owner->access, &owner->layout, &owner->memory->state(), &owner->ple, &owner->ple_hash, &owner->prefetch};
+        &owner->access, &owner->layout, &owner->memory->state(), &owner->ple, &owner->ple_history_hash, &owner->prefetch};
     return owner;
 }
 

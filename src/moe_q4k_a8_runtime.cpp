@@ -2,6 +2,7 @@
 #include "strix/q6p_registry.hpp"
 #include "strix/moe_q4k_a8_contract.hpp"
 #include "strix/gsq_a8_groups.hpp"
+#include "strix/moe_slot_merge.hpp"
 #include <array>
 #include <limits>
 #include <stdexcept>
@@ -58,9 +59,10 @@ RuntimeWorkspace build_runtime_workspace(std::uint64_t hidden, std::uint64_t row
 }
 RuntimeWorkspace build_runtime_workspace(std::uint64_t hidden, std::uint64_t rows,
     std::uint64_t experts, std::uint64_t top_k, bool q51_slot_rawdots, bool a8_down) {
-    if (hidden < 256 || hidden > 2560 || hidden % 256 != 0 ||
-        rows < 32 || rows > 640 || rows % 32 != 0 ||
-        experts == 0 || experts > 512 || top_k == 0 || top_k > 10 || top_k > experts)
+    // C1 envelope (moe_q4k_a8_contract.hpp geometry presets); the multi-row forms keep max_rows / max_top_k themselves.
+    if (hidden < 256 || hidden > max_hidden || hidden % 256 != 0 ||
+        rows < 32 || rows > c1_max_rows || rows % 32 != 0 ||
+        experts == 0 || experts > max_experts || top_k == 0 || top_k > c1_max_top_k || top_k > experts)
         throw std::invalid_argument("Q4K A8 runtime unsupported H/I/E/K geometry");
     if (a8_down && (rows % 128U != 0 || hidden % 64U != 0))
         throw std::invalid_argument("A8 down runtime requires I divisible by 128 and H divisible by 64");
@@ -91,6 +93,12 @@ RuntimeWorkspace build_runtime_workspace(std::uint64_t hidden, std::uint64_t row
         l.down_sums_offset = align256(l.down_deltas_offset + l.down_deltas_bytes);
         l.down_sums_bytes = l.down_deltas_bytes;
         l.total_bytes = align256(l.down_sums_offset + l.down_sums_bytes);
+        // Slot-merge tickets in the pad between status and codes: one ordered clear covers accumulation, status
+        // and tickets (H <= 2560 -> 42 words <= the 63-word pad).
+        l.ticket_offset = l.status_offset + 4U;
+        l.ticket_bytes = 4ULL * moe_slot_merge::ticket_words(static_cast<std::uint32_t>(hidden));
+        if (l.ticket_offset + l.ticket_bytes > l.codes_offset)
+            throw std::invalid_argument("Q4K A8 runtime slot-merge tickets exceed the status pad");
     }
     return l;
 }
@@ -154,7 +162,24 @@ GsqPrefillRows& gsq_prefill_rows() {
 bool q20_manifest(const RuntimeLayerClassification& c) {
     return q20_a8_enabled() && !c.q20_layers.empty() && c.quantized_layers.empty() && c.legacy_q5k_layers.empty();
 }
-void validate_slot_parallel_manifest(const ModelContract& model, const RuntimeLayerClassification& classification) {
+void validate_slot_parallel_manifest(const ModelContract& model, const RuntimeLayerClassification& classification,
+    bool capability_contracts) {
+    // Another described Qwen contract, only under the capability lever set (fast / turbo tier, or the switch): the kernels take runtime H/I/E/K and pick
+    // slot-parallel per layer by its down type (hip_moe_experts_launcher prepare: down Q5_1 only), so admission is the
+    // Q5_1 grouped/slot-parallel contract envelope (q51_*_contract: H <= 2560, I <= 640, I % 32, E <= 512, K <= 10)
+    // over a uniform pack: every Q4_K layer carries a Q5_1 down. The Flash Next contract keeps its exact layer map below.
+    if (capability_contracts && model.validate().empty() && !model.is_qwen38_flash_next()) {
+        if (model.hidden_size == 0U || model.hidden_size > 2560U || model.moe_intermediate_size == 0U ||
+            model.moe_intermediate_size > 640U || model.moe_intermediate_size % 32U != 0U ||
+            model.num_experts == 0U || model.num_experts > 512U || model.num_experts_per_token == 0U ||
+            model.num_experts_per_token > 10U || model.bytes_fp32 != 4U)
+            throw std::invalid_argument("Q5_1 slot-parallel down requires H <= 2560, I <= 640 (I % 32), E <= 512, K <= 10");
+        if (q20_manifest(classification)) return;
+        if (classification.q4k_with_q51_down_layers.empty() ||
+            classification.q4k_with_q51_down_layers != classification.quantized_layers)
+            throw std::invalid_argument("Q5_1 slot-parallel down requires every Q4_K layer to carry a Q5_1 down");
+        return;
+    }
     if (!model.validate().empty() || model.hidden_layers != 48U || model.hidden_size != 2560U ||
         model.moe_intermediate_size != 640U || model.num_experts != 512U ||
         model.num_experts_per_token != 10U || model.bytes_fp32 != 4U)

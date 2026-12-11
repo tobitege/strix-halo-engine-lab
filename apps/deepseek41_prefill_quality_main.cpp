@@ -1,6 +1,6 @@
 #include "strix/device/hip_gate.hpp"
 #include "strix/deepseek41_prefill.hpp"
-#include "strix/dist/communicator.hpp"
+#include "strix/dist/communicator_hip.hpp"
 #include "strix/deepseek41_model.hpp"
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/model_content_hash.hpp"
@@ -21,6 +21,7 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 
 namespace {
 using strix::deepseek41::PrefillOptions;
@@ -115,6 +116,7 @@ std::string numerical_config(const PrefillOptions& a, const PrefillOptions& load
       << "\nrow_split=" << load.row_split << "\nquality_head_rows=" << load.quality_head_rows << "\nmax_positions=" << load.max_positions
       << "\nwindow_rows=" << load.window_rows << "\nworld=" << load.world
       << "\nfast_dense_min_rows=" << strix::ds41::fast_profile::dense_min_rows() << "\n";
+    if (a.prompt_q8_f16) o << "prompt_q8=q8-prompt-f16-v1\n";
     std::vector<std::string> env;
     for (char** e = environ; e && *e; ++e)
         if (std::strncmp(*e, "STRIX_", 6) == 0) env.emplace_back(*e);
@@ -162,15 +164,17 @@ int main(int argc,char** argv) try {
     if(budget && budget<60)throw std::runtime_error("budget must be >=60 seconds");
     unsigned rank=static_cast<unsigned>(std::stoul(argv[4]));
     if(rank>1)throw std::runtime_error("rank");
-    const char* te=std::getenv("STRIX_QUALITY_TRACE");const bool trace=te && std::string(te)=="1";
+    const char* te=::strix::levers::raw("STRIX_QUALITY_TRACE");const bool trace=te && std::string(te)=="1";
     // STRIX_QUALITY_DUMP: unset/1 every arm, 0 exact only, 2 exact and the non-null arms (no n_* noise samples)
-    const char* de=std::getenv("STRIX_QUALITY_DUMP");const bool dump_all=!(de && (std::string(de)=="0"||std::string(de)=="2"));
+    const char* de=::strix::levers::raw("STRIX_QUALITY_DUMP");const bool dump_all=!(de && (std::string(de)=="0"||std::string(de)=="2"));
     const bool dump_candidates=de && std::string(de)=="2";
     strix::dist::Usb4AutoOptions u;u.rank=rank;u.timeout=std::chrono::seconds(20);
     auto transport=strix::dist::usb4_host_auto(u,nullptr);
     strix::dist::Communicator comm(strix::dist::Group{rank,2,1,0x616d647072656669ULL},std::move(transport),std::size_t(32)<<20);
     strix::deepseek41::PrefillOptions o;o.rank=rank;o.world=2;o.communicator=&comm;
-    o.max_positions=8192;o.row_split=false;o.cone=false;o.quality_head_rows=64;
+    // Sized for the longest manifest prompt (a fixed 8192 refused every 32K gate window).
+    {std::ifstream scan(argv[2]);o.max_positions=strix::deepseek41::quality::manifest_max_positions(scan);}
+    o.row_split=false;o.cone=false;o.quality_head_rows=64;
     const strix::LoaderCapture gate_capture(!gate_dir.empty());
     strix::deepseek41::DevicePrefill prefill(argv[1],o);
     const auto gate_files=strix::LoaderCapture::snapshot();
@@ -226,6 +230,9 @@ int main(int argc,char** argv) try {
         for(const auto& label:arms){
             if(label.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_")!=std::string::npos)throw std::runtime_error("arm label "+label);
             auto precision=arm_precision(label);precision.trace=trace;
+            // null arms: the measured nudge record of the run lines (empty for every other arm)
+            const auto null_field=[&](std::uint64_t nudged)->std::string{
+                return precision.null_ulp_layer<0?std::string():",\"null\":"+strix::deepseek41::quality::null_record_json(precision.null_ulp_layer,precision.null_seed,nudged);};
             const double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
             std::uint32_t stop=budget && elapsed+(n>4096?45:15)>budget,peer_stop=0;
             if(hipMemcpy(flags.p,&stop,4,hipMemcpyHostToDevice)!=hipSuccess)throw std::runtime_error("budget flag upload");
@@ -237,6 +244,7 @@ int main(int argc,char** argv) try {
                 if(!gate_dir.empty() && rank==0)write_witnesses(gate_dir,gate_arms,rank,gate_binary,gate_model);
                 return 0;
             }
+            strix::deepseek41::quality::verify_i4_scope(precision,comm,strix::dist::TagKind::control);
             prefill.set_precision_for_new_sequence(precision);
             if(!gate_dir.empty()){
                 if(n<192)throw std::runtime_error("gate mode: prompts of at least 192 tokens");
@@ -246,13 +254,17 @@ int main(int argc,char** argv) try {
                 std::uint32_t next=0;
                 auto executed=precision;
                 bool replay_oracle=false;
+                std::uint64_t nudged=0;
                 auto pass=[&]{
+                    nudged=0;
                     prefill.set_cone(true);  // the prefill as served (exact suffix replay, or the arm's bounded plan)
                     auto a=prefill.run(all.first(P));
+                    nudged+=a.null_nudged;
                     executed=strix::deepseek41::quality::executed_precision(precision,a);
                     replay_oracle=a.decoder_replay_oracle;
                     prefill.set_cone(false);  // the 64 teacher rows: every row of every layer
                     auto b=prefill.extend(all.subspan(P,64));
+                    nudged+=b.null_nudged;
                     const std::size_t V=a.logits.size();
                     if(b.teacher_logits.size()!=64*V || b.logits.size()!=V)throw std::runtime_error("gate mode: teacher logit shape");
                     std::vector<float> z(65*V);
@@ -292,8 +304,8 @@ int main(int argc,char** argv) try {
                      <<dump_name<<"\",\"bytes\":"<<z.size()*4<<",\"sha256\":\""<<sha_hex(z.data(),z.size()*4)<<"\",\"width\":"<<V<<"}}}";
                     g.prompts[name]=e.str();
                 }
-                std::printf("{\"case\":\"%s\",\"arm\":\"%s\",\"rank\":%u,\"tokens\":%u,\"prefill\":%u,\"rows\":65,\"seconds\":%.6f,\"next\":%u,\"nonfinite\":%u,\"hash\":\"%016llx\"}\n",
-                            name.c_str(),label.c_str(),rank,total,P,seconds,next,nonfinite,static_cast<unsigned long long>(hash));
+                std::printf("{\"case\":\"%s\",\"arm\":\"%s\",\"rank\":%u,\"tokens\":%u,\"prefill\":%u,\"rows\":65,\"seconds\":%.6f,\"next\":%u,\"nonfinite\":%u,\"hash\":\"%016llx\"%s}\n",
+                            name.c_str(),label.c_str(),rank,total,P,seconds,next,nonfinite,static_cast<unsigned long long>(hash),null_field(nudged).c_str());
                 if(label=="exact"){gate_ref=std::move(z);std::fflush(stdout);continue;}
                 if(gate_ref.size()!=z.size() || rank!=0){std::fflush(stdout);continue;}
                 double sum=0;unsigned top=0;std::ostringstream kl;kl.precision(9);
@@ -322,7 +334,7 @@ int main(int argc,char** argv) try {
             unsigned nonfinite=0;for(float v:r.teacher_logits)nonfinite+=!std::isfinite(v);
             if(nonfinite)throw std::runtime_error("nonfinite teacher logits");
             if(rank==0 && (dump_all || label=="exact" || (dump_candidates && label.rfind("n_",0)!=0))){std::ofstream out(std::string(argv[3])+"/"+name+"-"+label+".f32",std::ios::binary);out.write(reinterpret_cast<const char*>(r.teacher_logits.data()),static_cast<std::streamsize>(r.teacher_logits.size()*4));if(!out)throw std::runtime_error("write logits");}
-            std::printf("{\"case\":\"%s\",\"arm\":\"%s\",\"rank\":%u,\"tokens\":%u,\"rows\":64,\"seconds\":%.6f,\"next\":%u,\"nonfinite\":%u,\"hash\":\"%016llx\"}\n",name.c_str(),label.c_str(),rank,n,r.seconds,r.next_token,nonfinite,static_cast<unsigned long long>(hash));std::fflush(stdout);
+            std::printf("{\"case\":\"%s\",\"arm\":\"%s\",\"rank\":%u,\"tokens\":%u,\"rows\":64,\"seconds\":%.6f,\"next\":%u,\"nonfinite\":%u,\"hash\":\"%016llx\"%s}\n",name.c_str(),label.c_str(),rank,n,r.seconds,r.next_token,nonfinite,static_cast<unsigned long long>(hash),null_field(r.null_nudged).c_str());std::fflush(stdout);
             if(label=="exact"){ref=std::move(r);have_ref=true;continue;}
             if(!have_ref || rank!=0)continue;
             // In-process KL(exact || arm) and top-1 per position (the strict gate re-computes it from the dumps).

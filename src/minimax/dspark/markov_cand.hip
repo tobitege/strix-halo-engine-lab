@@ -1,8 +1,9 @@
 // DSpark Markov chain over a candidate set (contract: markov_cand.hpp). Kernels qualified bitwise against CPU replicas in
 // the selection benchmark (selection fixtures, canonical top-C sets, pick ids and score bits).
 #include "markov_cand.hpp"
+#include "strix/levers.hpp"
 
-#include "../../dspark_common/markov_cand_kernels.hpp"
+#include "../../spec/dspark/device/markov_cand_kernels.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -28,8 +29,8 @@ CandMarkov::CandMarkov(const std::uint16_t* w1, const std::uint16_t* w2, std::ui
     : w1_(w1), w2_(w2), v0_(v0), vn_(vn), C_(C), nh_(nh) {
     if (C == 0 || C > vn || C > vocab_size - vn || nh == 0 || nh > vocab_size) throw std::invalid_argument("markov cand: bad C / |H|");
     if (vn > (1U << kIdBits)) throw std::invalid_argument("markov cand: vn > 2^22 (topc v2 id width)");
-    const char* e = std::getenv("STRIX_MM_MARKOV_TOPC");
-    const char* b = std::getenv("STRIX_MM_BASELINE");
+    const char* e = ::strix::levers::raw("STRIX_MM_MARKOV_TOPC");
+    const char* b = ::strix::levers::raw("STRIX_MM_BASELINE");
     const bool base = b != nullptr && *b != '\0' && std::strcmp(b, "0") != 0;  // as mm_defaults::baseline()
     const std::string tm = e && *e ? e : (base ? "v1" : "v2");  // default v2 (exact, t12); apps export it via mm_defaults
     if (tm != "v1" && tm != "v2") throw std::invalid_argument("STRIX_MM_MARKOV_TOPC must be v1 or v2");

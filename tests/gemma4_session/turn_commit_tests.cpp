@@ -16,6 +16,7 @@ void legacy_run(e::SessionEngine& engine,s::KvHandle h,const e::Request& r,std::
     auto p=sampler(r.sampling.temperature!=0,r.sampling.draws);
     p.parameters.temperature=r.sampling.temperature;p.parameters.top_p=r.sampling.top_p;
     p.parameters.top_k=r.sampling.top_k;p.parameters.seed=r.sampling.seed;p.stop_tokens=r.stop_ids;
+    p.parameters.min_p=r.sampling.min_p;
     while(engine.result(h).status==e::Status::running) {
         p.max_tokens=std::uint32_t(r.max_tokens-engine.result(h).ids.size());
         s::AdvanceItem item{h,std::span(r.prompt).subspan(offset),p,{}};
@@ -196,7 +197,7 @@ void eos_and_legacy_capacity() {
         bool found=false;
         for(std::uint64_t seed=0;seed<10000;++seed) {
             p.parameters.seed=seed;auto draws=p.rng_draws;
-            if(e::select_token(ref.logits,policy(p),draws)==1){found=true;break;}
+            if(gemma4_test::reference_token(ref.logits,policy(p),ids.size(),draws)==1){found=true;break;}
         }
         CHECK(found);ref.sampling=policy(p);CHECK(ref.decode()==1);
         const auto r=request(ids,p,4);
@@ -287,11 +288,127 @@ void commit_refusal_and_rollback() {
     e::DraftFactory factory=[]()->std::unique_ptr<e::DraftSession>{throw std::runtime_error("configured factory must not run");};
     e::SessionEngine drafted(backend,factory,{},mutex,1,0,0);auto a=drafted.store().acquire();
     auto req=request(ids,p,1);drafted.prepare(a,req);drafted.start(a);legacy_run(drafted,a,req);
-    CHECK(!drafted.caps().turn_commit);const auto calls=backend.calls;refuses([&]{drafted.commit_pending(a);});CHECK(backend.calls==calls);
+    // A configured drafter does not refuse the commit of a request lane (drafter_bound_reuse covers the reuse).
+    CHECK(drafted.caps().turn_commit);const auto calls=backend.calls;drafted.commit_pending(a);
+    CHECK(backend.calls==calls+1 && drafted.turn_cache_candidate(a));
     // Failed legacy lanes are terminal but never eligible for commit.
     auto f=engine.store().acquire();engine.prepare(f,req);engine.start(f);backend.fail_call=backend.calls+1;
     refuses([&]{legacy_run(engine,f,req);});
     backend.fail_call=0;CHECK(engine.result(f).status==e::Status::failed);refuses([&]{engine.commit_pending(f);});
+}
+// A drafter the tests can observe: it proposes a fixed token, counts what the engine asks of it and records the
+// context it is seeded with.
+struct DraftLog {
+    int created=0,seeded=0,proposals=0,live=0;
+    std::vector<std::uint32_t> seed_tokens;std::vector<float> seed_hidden;
+};
+class CountingDraft final:public e::DraftSession {
+public:
+    CountingDraft(std::shared_ptr<DraftLog> log,bool hidden,bool seedable=true):log_(std::move(log)),hidden_(hidden),seedable_(seedable){++log_->created;++log_->live;}
+    ~CountingDraft() override {--log_->live;}
+    std::array<std::uint32_t,7> propose(std::uint32_t,std::uint64_t) override {
+        ++log_->proposals;std::array<std::uint32_t,7> out;out.fill(5);return out;
+    }
+    g::HiddenDemand hidden_demand() const override {return hidden_?g::HiddenDemand::last_committed:g::HiddenDemand::none;}
+    bool wants_taps() const override {return false;}
+    void append(std::span<const float>,std::span<const std::uint64_t>) override {}
+    bool seed(std::span<const std::uint32_t> tokens,std::span<const float> hidden) override {
+        if(!seedable_) return false;
+        ++log_->seeded;log_->seed_tokens.assign(tokens.begin(),tokens.end());log_->seed_hidden.assign(hidden.begin(),hidden.end());
+        return true;
+    }
+private:
+    std::shared_ptr<DraftLog> log_;bool hidden_,seedable_;
+};
+// Complete-turn reuse with a drafter bound (the Nemotron default): the finished request's drafter is released at the
+// commit, the turn is kept, and the follow-up restores it with a fresh drafter seeded at the restored frontier. The
+// follow-up evaluates only its new rows and equals both the causal reference and a cold run of the same request.
+void drafter_bound_reuse() {
+    auto model=tiny();Tables tables;
+    for(bool hidden:{false,true})for(auto mode:{e::DraftMode::on,e::DraftMode::automatic}) {
+        Observed backend(model,tables.view());std::mutex mutex;auto log=std::make_shared<DraftLog>();
+        e::DraftFactory factory=[log,hidden]()->std::unique_ptr<e::DraftSession>{return std::make_unique<CountingDraft>(log,hidden);};
+        e::SessionEngine engine(backend,factory,{},mutex,3,0,0);
+        CHECK(engine.caps().turn_commit && engine.turn_work_bound());
+        auto h=engine.store().acquire();auto p=sampler(false);p.max_tokens=4;auto ids=input(17);
+        Reference old(model,tables.view(),policy(p));old.append(ids);for(int i=0;i<4;++i)old.decode();
+        auto r=request(ids,p,4);r.dflash=mode;
+        engine.prepare(h,r);engine.start(h);legacy_run(engine,h,r);
+        CHECK(log->created==1 && log->live==1 && log->seeded==0);
+        equivalent(engine,h,old);CHECK(!engine.turn_cache_candidate(h));
+        const auto bound=engine.turn_retained_bound(h);CHECK(bound);
+        const auto before=engine.result(h);
+        engine.commit_pending(h);seal_reference(old);compare_committed(engine,h,old);
+        CHECK(log->live==0);                                  // the finished request's drafter is released
+        CHECK(engine.result(h).ids==before.ids && engine.result(h).windows==before.windows);
+        CHECK(engine.turn_cache_candidate(h));
+        const auto saved=engine.store().capture_prompt(h);
+        CHECK(saved.sealed() && saved.tokens==old.consumed && saved.tokens.size()==ids.size()+4);
+        if(bound) CHECK(saved.bytes<=*bound);
+        const auto prefix=std::static_pointer_cast<const e::PrefixSnapshot>(saved.ranks[0].owner);
+        CHECK(prefix->purpose==e::PrefixSnapshot::Purpose::complete_turn && bits(prefix->hidden,old.hidden));
+        const auto frozen=prefix->state->digest();
+        engine.commit_pending(h);CHECK(engine.store().capture_prompt(h).tokens==saved.tokens); // idempotent
+        engine.store().release(h);
+
+        // the follow-up: the kept turn plus new input, drafter requested
+        auto full=saved.tokens;const auto suffix=input(9);full.insert(full.end(),suffix.begin(),suffix.end());
+        auto next=sampler(false);next.max_tokens=3;auto follow=request(full,next,3);follow.dflash=mode;
+        Reference ref(model,tables.view(),policy(next));ref.append(full);for(int i=0;i<3;++i)ref.decode();
+        h=engine.store().acquire();engine.prepare(h,follow);
+        const auto calls=backend.calls,trace_before=backend.trace.size();
+        CHECK(engine.store().restore_prompt(h,saved));engine.start(h);
+        CHECK(backend.calls==calls && digest(engine,h)==frozen);
+        CHECK(engine.result(h).status==e::Status::running && engine.result(h).cached_tokens==saved.consumed);
+        // exactly one fresh drafter, seeded with the restored rows and the token after them
+        CHECK(log->created==2 && log->live==1 && log->seeded==1);
+        CHECK(log->seed_tokens.size()==saved.tokens.size()+1);
+        CHECK(std::equal(saved.tokens.begin(),saved.tokens.end(),log->seed_tokens.begin()) && log->seed_tokens.back()==suffix.front());
+        CHECK(hidden ? bits(log->seed_hidden,old.hidden) : log->seed_hidden.empty());
+        legacy_run(engine,h,follow,std::size_t(saved.consumed));
+        equivalent(engine,h,ref);
+        // not one restored row is evaluated again
+        for(std::size_t i=trace_before;i<backend.trace.size();++i)CHECK(backend.trace[i].position>=saved.consumed);
+        CHECK(backend.trace.size()>trace_before && backend.trace[trace_before].position==saved.consumed);
+        const auto warm=engine.result(h);
+
+        // a cold run of the same request (no restore) gives the same tokens and the same state
+        auto cold=engine.store().acquire();engine.prepare(cold,follow);engine.start(cold);legacy_run(engine,cold,follow);
+        CHECK(engine.result(cold).ids==warm.ids && engine.result(cold).status==warm.status);
+        CHECK(engine.result(cold).cached_tokens==0 && digest(engine,cold)==digest(engine,h));
+        CHECK(log->seeded==1 && log->created==3);
+
+        // the follow-up is itself kept: the conversation stays reusable turn after turn
+        engine.commit_pending(h);seal_reference(ref);compare_committed(engine,h,ref);
+        CHECK(engine.turn_cache_candidate(h) && engine.store().capture_prompt(h).tokens==ref.consumed);
+        CHECK(prefix->state->digest()==frozen && log->live==1);  // only the cold lane's drafter is left
+        engine.store().release(h);engine.store().release(cold);CHECK(log->live==0);
+        std::cout<<"  drafter "<<(hidden?"hidden":"taps")<<" mode "<<int(mode)<<": proposals "<<log->proposals<<'\n';
+    }
+}
+// A drafter that cannot be seeded at a restored frontier: the kept turn is declined by name (Result::prefix_decline,
+// receipt key prefix_decline), the request prefills from row 0 with a fresh drafter and gives the reference tokens.
+void drafter_unseedable_decline() {
+    auto model=tiny();Tables tables;Observed backend(model,tables.view());std::mutex mutex;auto log=std::make_shared<DraftLog>();
+    e::DraftFactory factory=[log]()->std::unique_ptr<e::DraftSession>{return std::make_unique<CountingDraft>(log,false,false);};
+    e::SessionEngine engine(backend,factory,{},mutex,2,0,0);
+    auto h=engine.store().acquire();auto p=sampler(false);p.max_tokens=4;auto ids=input(17);
+    auto r=request(ids,p,4);r.dflash=e::DraftMode::on;engine.prepare(h,r);engine.start(h);legacy_run(engine,h,r);
+    CHECK(engine.result(h).prefix_decline==nullptr && !engine.lane_receipt(h).find("prefix_decline"));
+    engine.commit_pending(h);CHECK(engine.turn_cache_candidate(h));
+    const auto saved=engine.store().capture_prompt(h);engine.store().release(h);
+    auto full=saved.tokens;const auto suffix=input(9);full.insert(full.end(),suffix.begin(),suffix.end());
+    auto next=sampler(false);next.max_tokens=3;auto follow=request(full,next,3);follow.dflash=e::DraftMode::on;
+    Reference ref(model,tables.view(),policy(next));ref.append(full);for(int i=0;i<3;++i)ref.decode();
+    h=engine.store().acquire();engine.prepare(h,follow);
+    CHECK(!engine.store().restore_prompt(h,saved));engine.start(h);
+    const auto& declined=engine.result(h);
+    CHECK(declined.cached_tokens==0 && declined.prefix_decline && std::string_view(declined.prefix_decline).find("seeded")!=std::string_view::npos);
+    CHECK(log->seeded==0 && log->live==1);
+    legacy_run(engine,h,follow);equivalent(engine,h,ref);
+    const auto receipt=engine.lane_receipt(h);
+    CHECK(receipt.find("prefix_decline") && !receipt.find("cached_tokens"));
+    engine.store().release(h);CHECK(log->live==0);
 }
 void publication_rollback() {
     auto model=tiny();Tables tables;
@@ -337,6 +454,8 @@ int main() {
         std::cout<<"unknown native accounting (host wrapper)\n";unknown_native_accounting();
         std::cout<<"refusal/evaluation rollback\n";commit_refusal_and_rollback();
         std::cout<<"publication rollback\n";publication_rollback();
+        std::cout<<"drafter-bound complete-turn reuse\n";drafter_bound_reuse();
+        std::cout<<"drafter-bound decline by name"<<std::endl;drafter_unseedable_decline();
         std::cout<<"real host final-turn commit and complete prompt reuse PASS\n";return 0;
     }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
 }

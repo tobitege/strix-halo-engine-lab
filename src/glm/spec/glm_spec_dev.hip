@@ -2,7 +2,11 @@
 // kda_prep / kda_update / kda_out, glm_dsa.hip dsa_store), unchanged; only the row loop and what is stored differ.
 // Build with -ffp-contract=off -fno-fast-math -fno-gpu-flush-denormals-to-zero.
 #include "glm/spec/glm_spec_dev.hpp"
+#include "attn_core/recurrent_gated_rms.hpp"
 #include "glm/kernels/glm_tree.hpp"
+#include "strix/attn/group_pool.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdlib>
 #include <stdexcept>
@@ -41,7 +45,7 @@ template <unsigned L> __device__ __forceinline__ float lds_tree(float* s, float 
 // Process-wide switch read once. The rank app's resolver sets 2 by default (item spec-kda-tree-2); unset = tree 1.
 bool kda_tree2() {
     static const bool enabled = [] {
-        const char* e = std::getenv("STRIX_GLM_SPEC_KDA_TREE");
+        const char* e = ::strix::levers::raw("STRIX_GLM_SPEC_KDA_TREE");
         return e && std::string(e) == "2";
     }();
     return enabled;
@@ -50,12 +54,8 @@ bool kda_tree2() {
 // Both schedules compute b[l] = (a[l] + a[l+64]) + (a[l+32] + a[l+96]), l < 32,
 // then b[l] = b[l] + b[l+h] at h = 16,8,4,2,1, always lower index on the left.
 // In particular b[0] starts as ((a0+a64)+(a32+a96)); neither schedule reassociates it.
-// Tree 2 uses a separate result slot: its second barrier retires all input reads; the next
-// call's first barrier retires all result reads before wave 0 overwrites that slot.
-template <bool kTr> __device__ __forceinline__ float kda_tree(float* s, float part) {
-    if constexpr (kTr) return detail::tree128_w0(s, s + 128, threadIdx.x, true, part);
-    else return lds_tree<128>(s, part);
-}
+// Tree 1 is lds_tree<128>, one sum at a time; tree 2 reduces the 32 column sums of a row together
+// (detail::tree128_w0_cols, kda_row_update) with tree128_w0's lanes and shuffles.
 
 constexpr unsigned kMaxRows = 8;
 
@@ -114,24 +114,60 @@ __global__ __launch_bounds__(128) void kda_verify_prep_kernel(KdaDev k, const fl
     }
 }
 
+constexpr unsigned kKdaRowLds = 32 * kKdaDim + 32;  // tree 2 row update: [32 columns][128 keys] terms + 32 results
+static_assert(kKdaDim == 128, "kda_row_update: one participant per key lane (tree128_w0_cols)");
+
 // 4b: grid (head, value tile of 32); lane = key index. The tile S[:, tile] lives in registers for the whole call: the
 // replay rows update it and it is stored once; the new rows update the register copy and emit o.
+// Tree 2 (kTr): the 32 columns' sums of a row are independent, so their terms go to LDS together (s = [32][128] + 32
+// results) and tree128_w0_cols reduces them in tree128_w0's order: 2 barriers per row for u and 2 more for o, instead
+// of 2 per sum (128 per row). Same terms, same tree, same bits; s needs kKdaRowLds floats.
 template <bool kTr>
 __device__ __forceinline__ void kda_row_update(float (&Sr)[32], float* s, const float* sc, float bt, unsigned tile, unsigned kk,
                                                unsigned* flag, float* o_row) {
     const float q = sc[kk], key = sc[kKdaDim + kk], dec = declared_exp(sc[3 * kKdaDim + kk]);
+    if constexpr (kTr) {
+        float* const res = s + 32 * kKdaDim;
+        float sp[32];
 #pragma unroll
-    for (unsigned c = 0; c < 32; ++c) {
-        const unsigned vv = tile * 32 + c;
-        const float sp = Sr[c] * dec;
-        const float u = kda_tree<kTr>(s, 0.0F + sp * key);  // host tree_sum: lane = +0 + term
-        const float dlt = (sc[2 * kKdaDim + vv] - u) * bt;
-        const float sn = __builtin_fmaf(key, dlt, sp);
-        flag_if(flag, sn);
-        Sr[c] = sn;
+        for (unsigned c = 0; c < 32; ++c) {
+            sp[c] = Sr[c] * dec;
+            s[c * kKdaDim + kk] = 0.0F + sp[c] * key;  // host tree_sum: lane = +0 + term
+        }
+        __syncthreads();
+        detail::tree128_w0_cols<32>(s, res, kk);
+        __syncthreads();
+#pragma unroll
+        for (unsigned c = 0; c < 32; ++c) {
+            const float dlt = (sc[2 * kKdaDim + tile * 32 + c] - res[c]) * bt;
+            const float sn = __builtin_fmaf(key, dlt, sp[c]);
+            flag_if(flag, sn);
+            Sr[c] = sn;
+        }
         if (o_row) {
-            const float ov = kda_tree<kTr>(s, 0.0F + sn * q);
-            if (kk == 0) o_row[vv] = ov;
+            // Reuse of s: the u trees read it before the barrier above. The o trees write global o, not res; the barrier
+            // below retires their s reads before the next row's term stores (res is next stored after that row's
+            // first barrier, which every res reader of this row has passed).
+#pragma unroll
+            for (unsigned c = 0; c < 32; ++c) s[c * kKdaDim + kk] = 0.0F + Sr[c] * q;
+            __syncthreads();
+            detail::tree128_w0_cols<32>(s, o_row + tile * 32, kk);
+            __syncthreads();
+        }
+    } else {
+#pragma unroll
+        for (unsigned c = 0; c < 32; ++c) {
+            const unsigned vv = tile * 32 + c;
+            const float sp = Sr[c] * dec;
+            const float u = lds_tree<128>(s, 0.0F + sp * key);  // host tree_sum: lane = +0 + term
+            const float dlt = (sc[2 * kKdaDim + vv] - u) * bt;
+            const float sn = __builtin_fmaf(key, dlt, sp);
+            flag_if(flag, sn);
+            Sr[c] = sn;
+            if (o_row) {
+                const float ov = lds_tree<128>(s, 0.0F + sn * q);
+                if (kk == 0) o_row[vv] = ov;
+            }
         }
     }
 }
@@ -139,7 +175,7 @@ template <bool kTr>
 __global__ __launch_bounds__(128) void kda_verify_update_kernel(unsigned H, float* S, const float* scr_rep, const float* beta_rep,
                                                                 unsigned n_rep, const float* scr, const float* beta, unsigned n_new,
                                                                 float* o, unsigned* flag, unsigned* row_flag) {
-    __shared__ float s[kTr ? 129 : 128];
+    __shared__ float s[kTr ? kKdaRowLds : 128];
     const unsigned h = blockIdx.x, tile = blockIdx.y, kk = threadIdx.x;
     float* Sh = S + static_cast<std::size_t>(h) * kKdaDim * kKdaDim + static_cast<std::size_t>(kk) * kKdaDim + tile * 32;
     float Sr[32];
@@ -155,17 +191,6 @@ __global__ __launch_bounds__(128) void kda_verify_update_kernel(unsigned H, floa
     for (unsigned r = 0; r < n_new; ++r)
         kda_row_update<kTr>(Sr, s, scr + (static_cast<std::size_t>(r) * H + h) * 4 * kKdaDim, beta[static_cast<std::size_t>(r) * H + h], tile,
                        kk, GLMSPEC_MUTANT == 4 ? flag : (row_flag ? row_flag + r : nullptr), o + (static_cast<std::size_t>(r) * H + h) * kKdaDim);
-}
-
-// 4c: one block per (head, row): R10 (glm_tier_a.hip kda_out_kernel, verbatim).
-__global__ __launch_bounds__(128) void kda_verify_out_kernel(KdaDev k, const float* o, const float* gate, float* y) {
-    __shared__ float s[128];
-    const unsigned h = blockIdx.x, r = blockIdx.y, i = threadIdx.x, H = k.heads;
-    const std::size_t at = (static_cast<std::size_t>(r) * H + h) * kKdaDim + i;
-    const float v = o[at];
-    const float ms = lds_tree<128>(s, __builtin_fmaf(v, v, 0.0F)) / static_cast<float>(kKdaDim);
-    const float rr = inv_sqrt(ms + kEps);
-    y[at] = ((v * rr) * bf16_to_float(k.o_norm[i])) * sigmoid(gate[at]);
 }
 
 // DSA rows: store (dsa_store_kernel's per-row part, verbatim) ...
@@ -190,21 +215,24 @@ __global__ __launch_bounds__(128) void dsa_rows_store_kernel(DsaSlot sl, unsigne
     }
 }
 // ... then the pools closed inside the block (separate launch: a pool may span rows stored by other blocks).
+template <bool SharedPool>
 __global__ __launch_bounds__(128) void dsa_rows_pool_kernel(DsaSlot sl, unsigned t0, IndexerDev w, unsigned* row_flag) {
     const unsigned r = blockIdx.x, i = threadIdx.x, t = t0 + r;
     if ((t + 1) % kKpool != 0) return;
     const unsigned tp = t + 1 - kKpool;
-    float l4[kKpool], kv[kKpool], e[kKpool], p[kKpool];
-    for (unsigned j = 0; j < kKpool; ++j) {
-        l4[j] = bf16_to_float(sl.igate[static_cast<std::size_t>(tp + j) * kIdxDim + i]) + w.ape[j * kIdxDim + i];
-        kv[j] = bf16_to_float(sl.ikey[static_cast<std::size_t>(tp + j) * kIdxDim + i]);
+    float K;
+    if constexpr (SharedPool) {
+        const auto offset = static_cast<std::size_t>(tp) * kIdxDim;
+        K = strix::attn::group_pool::gated_bf16_channel<kKpool>(
+            sl.ikey + offset, sl.igate + offset, w.ape, i, kIdxDim, strix::attn::group_pool::Fn<declared_exp>{});
+    } else {
+        float l4[kKpool], kv[kKpool];
+        for (unsigned j = 0; j < kKpool; ++j) {
+            l4[j] = bf16_to_float(sl.igate[static_cast<std::size_t>(tp + j) * kIdxDim + i]) + w.ape[j * kIdxDim + i];
+            kv[j] = bf16_to_float(sl.ikey[static_cast<std::size_t>(tp + j) * kIdxDim + i]);
+        }
+        K = strix::attn::group_indexer::gated_pool_channel<kKpool>(l4, kv, strix::attn::group_pool::Fn<declared_exp>{});
     }
-    float m = l4[0];
-    for (unsigned j = 1; j < kKpool; ++j) m = l4[j] > m ? l4[j] : m;
-    for (unsigned j = 0; j < kKpool; ++j) e[j] = declared_exp(l4[j] - m);
-    const float sum = ((e[0] + e[1]) + e[2]) + e[3];
-    for (unsigned j = 0; j < kKpool; ++j) p[j] = e[j] / sum;
-    const float K = ((p[0] * kv[0] + p[1] * kv[1]) + p[2] * kv[2]) + p[3] * kv[3];
     if (GLMSPEC_MUTANT != 3 && !is_finite(K)) atomicOr(row_flag + r, 1U);
     sl.pooled[static_cast<std::size_t>(t / kKpool) * kIdxDim + i] = K;
 }
@@ -229,7 +257,7 @@ void kda_verify(const KdaDev& k, const float* qkv_rep, const float* scr_rep, con
     }
     ok(hipGetLastError(), "glm kda_verify_update");
     if (n_new > 0) {
-        kda_verify_out_kernel<<<dim3(k.heads, n_new), 128, 0, s>>>(k, o, gate, y);
+        attn_core::recurrent_gated_rms_kernel<KdaReadout><<<dim3(k.heads, n_new), kKdaDim, 0, s>>>(k.heads, k.o_norm, o, gate, y);
         ok(hipGetLastError(), "glm kda_verify_out");
     }
 }
@@ -242,7 +270,9 @@ void dsa_append_rows(const DsaSlot& slot, unsigned t0, unsigned R, const float* 
     dense(x, w.gate, WType::F16, kHidden, 0, kIdxDim, gate_scratch, R, s);
     dsa_rows_store_kernel<<<R, 128, 0, s>>>(slot, t0, latent, w, key_scratch, gate_scratch, row_flag);
     ok(hipGetLastError(), "glm dsa_rows_store");
-    dsa_rows_pool_kernel<<<R, 128, 0, s>>>(slot, t0, w, row_flag);
+    static const bool shared_pool = strix::envcfg::flag("STRIX_GLM_DSA_SHARED_POOL", false);
+    if (shared_pool) dsa_rows_pool_kernel<true><<<R, 128, 0, s>>>(slot, t0, w, row_flag);
+    else dsa_rows_pool_kernel<false><<<R, 128, 0, s>>>(slot, t0, w, row_flag);
     ok(hipGetLastError(), "glm dsa_rows_pool");
 }
 

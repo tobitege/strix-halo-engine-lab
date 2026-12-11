@@ -19,6 +19,7 @@
 #include "strix/gguf_reader.hpp"
 
 #include <cuda_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -161,7 +162,7 @@ std::vector<double> fp64_routed(std::ifstream& in, const strix::gguf::TensorInfo
 
 // STRIX_FMOE_ARMS: the fast arms to run (digits, e.g. "1"; default all)
 bool arm_on(int arm) {
-    const char* e = std::getenv("STRIX_FMOE_ARMS");
+    const char* e = ::strix::levers::raw("STRIX_FMOE_ARMS");
     return !e || std::strchr(e, '0' + arm) != nullptr;
 }
 
@@ -238,7 +239,7 @@ int main(int argc, char** argv) {
         s.experts = static_cast<std::uint32_t>(tg.dimensions[2]);
         // A prefix of the real experts permits small portability checks on a shared device without changing the
         // production dimensions of either matrix. Use uniform routes for this diagnostic (no trace truncation).
-        if (const char* limit = std::getenv("STRIX_FMOE_EXPERT_COUNT")) {
+        if (const char* limit = ::strix::levers::raw("STRIX_FMOE_EXPERT_COUNT")) {
             const auto n = static_cast<std::uint32_t>(std::stoul(limit));
             if (n < s.top_k || n > s.experts || routes_path != "-") throw std::runtime_error("invalid expert prefix diagnostic");
             s.experts = n;
@@ -323,11 +324,11 @@ int main(int argc, char** argv) {
                 }
                 dc::MoeFastLayerView v = fv;
                 if (arm == 1 && !legacy)
-                    if (const char* entries = std::getenv("STRIX_FMOE_SIGN_LUT"))
+                    if (const char* entries = ::strix::levers::raw("STRIX_FMOE_SIGN_LUT"))
                         v.signed_lut = std::stoul(entries) != 0U;
                 if (arm != 2) v.xa = xa8;
                 if (arm == 1 && !legacy)
-                    if (const char* wide = std::getenv("STRIX_FMOE_WIDE_TILES")) v.wide_tiles = std::stoul(wide) != 0U;
+                    if (const char* wide = ::strix::levers::raw("STRIX_FMOE_WIDE_TILES")) v.wide_tiles = std::stoul(wide) != 0U;
                 v.down_i8 = arm == 1;
                 dc::enqueue_moe_fast_layer(v, stream.get());
             };
@@ -360,15 +361,15 @@ int main(int argc, char** argv) {
                 expect(finite, "fast output finite");
                 expect(deterministic, "fast output repeatable");
                 expect(er.rel < 0.05 && er.cos_min > 0.99, "fast routed sum close to the exact path");
-                if (arm == 1 && (std::getenv("STRIX_FMOE_SIGN_LUT") || std::getenv("STRIX_FMOE_WIDE_TILES"))) {
+                if (arm == 1 && (::strix::levers::raw("STRIX_FMOE_SIGN_LUT") || ::strix::levers::raw("STRIX_FMOE_WIDE_TILES"))) {
                     const auto baseline = run(arm, true);
                     const bool identical = std::memcmp(y_fast.data(), baseline.data(), y_fast.size() * sizeof(float)) == 0;
                     std::printf("           specialized vs legacy fast bytes: %s\n", identical ? "IDENTICAL" : "DIFFERENT");
                     expect(identical, "signed LUT preserves legacy fast output bytes");
                     dc::MoeFastLayerView v = fv;
                     v.xa = xa8;
-                    if (const char* lut = std::getenv("STRIX_FMOE_SIGN_LUT")) v.signed_lut = std::stoul(lut) != 0U;
-                    if (const char* wide = std::getenv("STRIX_FMOE_WIDE_TILES")) v.wide_tiles = std::stoul(wide) != 0U;
+                    if (const char* lut = ::strix::levers::raw("STRIX_FMOE_SIGN_LUT")) v.signed_lut = std::stoul(lut) != 0U;
+                    if (const char* wide = ::strix::levers::raw("STRIX_FMOE_WIDE_TILES")) v.wide_tiles = std::stoul(wide) != 0U;
                     // Ranges have local tensor bases and an explicit identity map. The trace order and the caller's
                     // route weights stay untouched; the final combine must match the whole-layer launch exactly.
                     std::vector<std::uint32_t> identity(s.experts);
@@ -435,7 +436,7 @@ int main(int argc, char** argv) {
                 }
                 // A frozen baseline can be compared byte for byte across kernel builds. Opt-in diagnostic artifacts
                 // belong outside the source tree; no dump or extra synchronization in the production driver.
-                if (const char* prefix = std::getenv("STRIX_FMOE_DUMP_PREFIX")) {
+                if (const char* prefix = ::strix::levers::raw("STRIX_FMOE_DUMP_PREFIX")) {
                     const auto name = std::string(prefix) + "-" + std::to_string(layer) + "-" + std::to_string(rows) + "-" +
                                       std::to_string(arm) + ".f32";
                     std::ofstream out(name, std::ios::binary);

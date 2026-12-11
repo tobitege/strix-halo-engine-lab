@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
+#include "strix/levers.hpp"
 
 namespace strix {
 // Compact tiled-prefill memory items follow the qpf2k defaults policy: off under --baseline / STRIX_BASELINE=1,
@@ -24,8 +25,8 @@ inline bool qsa_score_ring_enabled() {
     // These diagnostic routes replay or inspect the complete score image.
     for (const char* name : {"STRIX_QSA_PREFILL_SELFCHECK", "STRIX_QSA_PREFILL_TILES", "STRIX_QSA_POOLED_CHECK"})
         if (const char* v=std::getenv(name);v && v[0]!='0') return false;
-    if(const char* v=std::getenv("STRIX_QRTX_STEP_DUMP");v && *v) return false;
-    if(const char* v=std::getenv("STRIX_PREFILL_FULL_QSA");v && v[0]=='0') return false;
+    if(const char* v=::strix::levers::raw("STRIX_QRTX_STEP_DUMP");v && *v) return false;
+    if(const char* v=::strix::levers::raw("STRIX_PREFILL_FULL_QSA");v && v[0]=='0') return false;
     return true;
 }
 inline bool qsa_score_ring_rows_valid(std::uint32_t rows) {

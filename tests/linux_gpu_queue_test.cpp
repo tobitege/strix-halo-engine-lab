@@ -15,11 +15,12 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "strix/levers.hpp"
 using namespace strix::transport;
 namespace {
 template<class Function> void rejects(Function fn) { bool threw=false;try{fn();}catch(const std::exception&){threw=true;}assert(threw); }
 // STRIX_TEST_GPU_QUEUE_LEAN=1 runs every case on the lean hot path (GpuQueueExpected::lean).
-bool lean_mode() { const char* v=std::getenv("STRIX_TEST_GPU_QUEUE_LEAN");return v&&v[0]=='1'; }
+bool lean_mode() { const char* v=::strix::levers::raw("STRIX_TEST_GPU_QUEUE_LEAN");return v&&v[0]=='1'; }
 struct Fixture {
     std::shared_ptr<void> driver;
     bool gpu_idle=true,change_identity=false,auto_complete=false;

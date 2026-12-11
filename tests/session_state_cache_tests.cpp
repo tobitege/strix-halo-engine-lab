@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <iterator>
 #include <optional>
+#include "strix/levers.hpp"
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -302,11 +303,11 @@ void unbuffered_session_io_tests(const std::filesystem::path& root,const strix::
     // saved file itself is not left in the page cache (direct writes, or the fallback's drops).
     for(const bool refuse:{false,true}) {
         faults.refuse_direct=refuse;
+        const auto blob=strix::encode_session_checkpoint(large_checkpoint(compat,std::uint64_t{256}<<20,7),heap);
         const auto table=root/"resident-table.bin";
         { std::ofstream t(table,std::ios::binary); std::vector<char> z(1U<<20,'p'); for(int i=0;i<64;++i) t.write(z.data(),static_cast<std::streamsize>(z.size())); }
         { auto bytes=file_bytes(table); check(bytes.size()==(64U<<20),"table size"); }  // make it resident
         const auto before=resident_pages(table);
-        const auto blob=strix::encode_session_checkpoint(large_checkpoint(compat,std::uint64_t{256}<<20,7),heap);
         set_env("STRIX_SESSION_DIRECT_IO","1");
         const auto writes=strix::state_file_io::io_counters().direct_writes.load();
         strix::publish_session_checkpoint(root/"big",blob);
@@ -511,7 +512,7 @@ int main() {
         { std::ofstream f(model,std::ios::binary|std::ios::trunc); f<<"second complete file, different length"; }
         check(first!=strix::session_cached_file_hash(model),"file identity cache failed to invalidate");
         EnvGuard restore_test_env("STRIX_SESSION_CPU_TEST");
-        const char* old_env = std::getenv("STRIX_SESSION_CPU_TEST");
+        const char* old_env = ::strix::levers::raw("STRIX_SESSION_CPU_TEST");
         const std::optional<std::string> old_value = old_env ? std::optional<std::string>{old_env} : std::nullopt;
         const auto set_test_env = [](const char* value) {
 #ifdef _WIN32
@@ -542,7 +543,8 @@ int main() {
             set(saved ? saved->c_str() : nullptr);
         }
         for(const auto* key:{"STRIX_PREFIX_CACHE_INFLIGHT","STRIX_PREFIX_CACHE_DISK","STRIX_PREFIX_CACHE_DURABLE","STRIX_PREFIX_FAIR_RECLAIM_IDLE",
-                "STRIX_SESSION_DIRECT_IO","STRIX_SESSION_READAHEAD","STRIX_SESSION_CHUNKED"}) {
+                "STRIX_SESSION_DIRECT_IO","STRIX_SESSION_READAHEAD","STRIX_SESSION_CHUNKED",
+                "STRIX_SERVE_RECEIPT","STRIX_HTTP_SLOT_TIMING"}) {
             EnvGuard restore_operational_env(key);
             const char* previous=std::getenv(key);
             const std::optional<std::string> saved=previous?std::optional<std::string>{previous}:std::nullopt;
@@ -558,7 +560,24 @@ int main() {
             set("1");check(absent==strix::session_numerical_config("same CLI"),"operational on must preserve numerical signature");
             set(saved ? saved->c_str() : nullptr);
         }
-        for (const char* key : {"STRIX_QPF2K_T16K", "STRIX_QPF2K_INDEX_BATCH", "STRIX_EAGER_CODE_LOAD", "HIP_ENABLE_DEFERRED_LOADING", "STRIX_QPF2K_EARLY_SETUP", "STRIX_QPF2K_HC_LOWBAND", "STRIX_QPF2K_COMPACT_IMAGES", "STRIX_QSA_CACHE_ONLY", "STRIX_PREFILL_FINAL_CONE", "STRIX_HOST_WAIT"}) {
+        // Scheduling and device selection are not observers: they stay in the signature.
+        for(const auto* key:{"STRIX_BATCH_SERVICE_MS","ROCR_VISIBLE_DEVICES","GPU_DEVICE_ORDINAL","STRIX_SERVE_RECEIPT_TEST"}) {
+            EnvGuard restore_bound_env(key);
+            const char* previous=std::getenv(key);
+            const std::optional<std::string> saved=previous?std::optional<std::string>{previous}:std::nullopt;
+            const auto set=[&](const char* value) {
+#ifdef _WIN32
+                check(_putenv_s(key,value?value:"")==0,"bound environment update");
+#else
+                check((value?setenv(key,value,1):unsetenv(key))==0,"bound environment update");
+#endif
+            };
+            set(nullptr);const auto absent=strix::session_numerical_config("same CLI");
+            set("1");check(absent!=strix::session_numerical_config("same CLI"),"a variable that is not an observer left the numerical signature");
+            set(saved ? saved->c_str() : nullptr);
+        }
+        for (const char* key : {"STRIX_QPF2K_T16K", "STRIX_QPF2K_INDEX_BATCH", "STRIX_EAGER_CODE_LOAD", "HIP_ENABLE_DEFERRED_LOADING", "STRIX_QPF2K_EARLY_SETUP", "STRIX_QPF2K_HC_LOWBAND", "STRIX_QPF2K_COMPACT_IMAGES", "STRIX_QSA_CACHE_ONLY", "STRIX_PREFILL_FINAL_CONE", "STRIX_HOST_WAIT",
+                "STRIX_QPF2K_HC_WEIGHT_CACHE", "STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES"}) {
             EnvGuard restore_startup_env(key);
             const char* old = std::getenv(key);
             const std::optional<std::string> saved = old ? std::optional<std::string>{old} : std::nullopt;
@@ -574,6 +593,26 @@ int main() {
                 set(value);
                 check(before == strix::session_numerical_config("cli"),"exact startup setting changed numerical session identity");
             }
+            set(saved ? saved->c_str() : nullptr);
+        }
+        // Opt-in schedules without a state-digest receipt stay in the identity when requested; unset and OFF do not move it.
+        for (const char* key : {"STRIX_QSA_FINAL_CONE", "STRIX_QSA_CACHE_ONLY_SKIP_Q", "STRIX_QPF2K_T16K_SINGLE_PASS",
+                "STRIX_QPF2K_HC_OUT16_VEC8", "STRIX_QPF2K_GDN_OUT_TILED_PREFIX"}) {
+            EnvGuard restore_opt_in_env(key);
+            const char* old = std::getenv(key);
+            const std::optional<std::string> saved = old ? std::optional<std::string>{old} : std::nullopt;
+            const auto set = [&](const char* value) {
+#ifdef _WIN32
+                check(_putenv_s(key,value?value:"")==0,"opt-in environment update failed");
+#else
+                check((value?setenv(key,value,1):unsetenv(key))==0,"opt-in environment update failed");
+#endif
+            };
+            set(nullptr); const auto unset = strix::session_numerical_config("cli");
+            set("0"); check(unset == strix::session_numerical_config("cli"),"an opt-in schedule set to 0 changed the numerical session identity");
+            set("1"); const auto requested = strix::session_numerical_config("cli");
+            check(unset != requested,"a requested opt-in schedule must be part of the numerical session identity");
+            check(requested.find(std::string(key)+"=1") != std::string::npos,"the requested opt-in schedule is named in the identity");
             set(saved ? saved->c_str() : nullptr);
         }
         std::filesystem::remove_all(dir);

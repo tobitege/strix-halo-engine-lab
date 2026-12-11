@@ -9,6 +9,22 @@ This page keeps every published Qwen measurement with its build and conditions, 
 the tuning switches. How the tables are read and what "exact" covers: [methodology](../../methodology.md). Build
 instructions: [getting started](../../getting-started/README.md).
 
+## Tier defaults
+
+| Tier | HIP | CUDA |
+|---|---|---|
+| EXACT | Dense-A8 reference prefill with exact tiled scheduling where admitted. MTP auto with a matching draft bundle | Reference arithmetic with the exact expert decode tile |
+| FAST (model preset) | Eligible FP16 WMMA prefill and HC output WMMA. BF16 routing, FP16 GDN chunks and the reduced QSA budget in the admitted short prefill band | Eligible HC and QSA tensor-core prefill, deferred prompt work for MTP and the FAST expert arithmetic with compatible weights |
+| TURBO | Admitted FAST, measured `cap9` MoE route pruning at 4,096–32,768 prompt tokens on the one-lane gfx1151 prefill route, plus the calibrated low-bit decode pack when admitted | Native profile admission can select the integer expert prefill with a compatible pack and enough rows |
+
+The HIP tiled route enables expert union and router rows in all tiers where they fit.
+The TURBO HIP preset discovers the named calibrated pack beside the model. It replaces
+the GDN input/output projections and shared-expert decode rows. Attention projections
+retain their native weights. An absent pack falls back to native weights with a recorded
+reason. Explicit weight settings take precedence. `--turbo-weights off` keeps native weights.
+MTP remains asset- and route-dependent. Two full-model workers can use the
+[replica router](../../engine/serving/serving.md#replica-routing).
+
 <a id="qwen-recommended-command"></a>
 
 ## Run
@@ -27,7 +43,9 @@ Recommended run: the plain command selects the production defaults, 256 tokens.
 Add `--print-effective-config` to inspect before HIP initialization. See [Defaults and off switches](../../methodology.md#defaults-and-off-switches) for baseline scope.
 
 Eligible plain CLI prompts automatically select known-prefix tiled prefill (T8192 for long prompts,
-T4096 at 4K), expert union, router rows and `fast-prefill-f16wmma-v1`. Context is sized automatically;
+T4096 at 4K), expert union, router rows and the tier's prefill arithmetic: `--profile fast` and `--profile turbo` run
+`fast-prefill-f16wmma-v1` with `hc_output_wmma`; `--profile exact` runs the bit-exact dense-A8 reference
+prefill with `hc_output_wmma` off; a run without `--profile` resolves the FAST preset (the model's `presets.default`, as `strix run` does). Context is sized automatically;
 beyond 8192 the resolver adds `--unqualified-context`. Registered residency (`--residency register`)
 is the default on UMA; automatic page locking warns and continues unlocked on failure, as before.
 An explicit `STRIX_MODEL_REGISTER_MLOCK=1` refuses startup if locking fails; `STRIX_MODEL_REGISTER_MLOCK=0` disables locking, see [Registered page lock](../../operations/model-weight-residency.md#registered-page-lock). FP16 prefill has its own exact reference and is not bit-identical to dense-A8 serial prefill.
@@ -40,13 +58,41 @@ See [HTTP prefill](../../engine/serving/serving.md#default-prompt-prefill). See 
 `prompt.ids` holds the prompt as token IDs from the model's tokenizer; the engine prints a JSON receipt with
 `generated_tokens` and timings. The plain command decodes with exact MTP speculation when the
 [drafter bundle](../../engine/speculative/mtp-native-cli.md#default-mtp-drafter-bundle) (bundle JSON, distilled
-sidecar, draft vocabulary) is beside the model; `--no-mtp` or `STRIX_MTP=0` gives plain decode with the same
-tokens, and a missing bundle gives plain decode with one notice. Same binary, one node, plain (`--no-mtp`) against the default command, identical tokens: 22.1 -> 73.3 tok/s after a 1K prompt (300 tokens; 81.3 tok/s over 1,200 tokens) and 16.9 -> 62.8 tok/s after an 8K prompt (300 tokens). The explicit
+sidecar, draft vocabulary) is beside the model, or when a registered drafter sidecar is found under the model
+directory (for example the mirror's `MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`; the recommended distilled head
+is preferred when present). The process prints the file it took (`mtp: drafter ...`) and calibrates on first use,
+caching the golden under `~/.cache/strix-engine/goldens`. `--no-mtp` or `STRIX_MTP=0` gives plain decode with the
+same tokens, and no drafter gives plain decode with one notice. Same binary, one node, plain (`--no-mtp`) against the default command, identical tokens: 22.1 -> 73.3 tok/s after a 1K prompt (300 tokens; 81.3 tok/s over 1,200 tokens) and 16.9 -> 62.8 tok/s after an 8K prompt (300 tokens). The explicit
 speculative command (every option spelled out) is in **[docs/getting-started/engine-reference.md → Command line](../../getting-started/engine-reference.md#command-line)**
 and [docs/engine/speculative/mtp-native-cli.md](../../engine/speculative/mtp-native-cli.md). The HTTP server, batched slots (`--http-batch`) and the
 prefix cache are in [docs/engine/serving/serving.md](../../engine/serving/serving.md); several requests in one process in
 [docs/engine/scheduling/multi-request-cohort.md](../../engine/scheduling/multi-request-cohort.md) (automatic per-cycle policy, on by default: 8 requests 69.3 tok/s aggregate, 62.9 tok/s before); sampling in
 [docs/engine/decode/sampled-decoding.md](../../engine/decode/sampled-decoding.md).
+
+### Serving quick start
+
+```bash
+strix-serve --model qwen3.8-flash-next --profile fast --asset MODEL.gguf --bind 127.0.0.1 --port 8080 -- \
+  --prompt-ids calibration.ids --generate 64
+```
+
+- `calibration.ids`: at least 17 token IDs (16 calibration rows and one more) of representative text, for example
+  the first 64 IDs of a `prompt.ids`. The server serves exact MTP decode only, so it needs a calibration prompt; the
+  command-line tools have no tokenizer to make one. Without it the server stops at startup ("at least one token id
+  or --reference is required"). `--generate` is ignored while serving but must be positive.
+- The drafter is found as for the CLI (bundle JSON beside the model, else a registered sidecar under the model
+  directory). On the first start the server generates the calibration golden before it listens (about two minutes
+  on one node) and caches it; later starts reuse it.
+- The server selects the slot count from available memory and prints it on startup. This admits 16 or more requests
+  when the model, context and device fit that many slots. Use `--http-batch N` for a specific upper bound.
+- `STRIX_SERVE_WIDE_VERIFY=1` selects the HIP cohort candidate for rounds of five or more decoding requests.
+  Greedy pending rows can join the same target pass as MTP windows. The routed experts in a pass share one union
+  when the model's A8 decode route admits it, with up to 32 physical rows and 16 windows. Padding outside the
+  selected greedy prefixes does not enter that union. `STRIX_SERVE_WIDE_VERIFY=0` selects the qualified schedule.
+- No `--known-prefix-*` flags: the server resolves its tiled prefill (T8192, smaller tiles under memory pressure).
+- The served context is the qualified 8192 tokens unless you pass one: a longer prompt answers HTTP 400 ("does not fit the
+  context of 8192 tokens"). Add `--context 36864` (or `--context=36864`) after the `--` for 8K..32K prompts; an explicit
+  context other than 8192 implies `--unqualified-context`, as the command-line resolver decides beyond 8192.
 
 Qwen's [prefix-state cache](../../engine/serving/prefix-state-cache.md) restores complete attention/GDN
 state at admitted boundaries and reads only the suffix. Configure `--prefix-cache-host-bytes N` and
@@ -169,6 +215,55 @@ See [YaRN MTP and bundles](../../engine/speculative/mtp-native-cli.md#explicit-y
 <a id="how-fast"></a>
 
 ## Measured results
+
+### Strix Halo decode
+
+These Strix Halo measurements use Radeon 8060S graphics, 128 GB per node and factory power limits.
+
+Measured on `697e0a9296`, 2026-11-30. FAST with default settings. One HTTP request (C1), up to 256 greedy
+output tokens, after warm-up. Decode rates exclude time to first token (TTFT). Each triplet follows the
+listed prompt lengths.
+
+| Model | Hardware | Content | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| Qwen3.8-Flash-Next | 1 node | Code | MTP | 1,879 / 6,486 / 21,153 | 34.8 / 55.8 / 45.9 | — / — / — |
+| Qwen3.8-Flash-Next | 1 node | Prose | MTP | 1,951 / 6,631 / 25,155 | 42.2 / 51.6 / 39.6 | — / — / — |
+| Qwen3.8-Flash-Next | 1 node | Chat | MTP | 1,921 / 7,000 / 25,835 | 37.8 / 37.0 / 37.3 | — / — / — |
+
+Measured on `697e0a9296`, 2026-11-30. CLI in FAST with default settings, one request and up to 256 output
+tokens. Prose prompts.
+
+| Model | Hardware | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| Qwen3.8-Flash-Next | 1 node | MTP | 2,048 / 8,192 / 32,500 | 40.6 / 48.0 / — | 23.3 / 23.8 / 23.6 |
+
+### Strix Halo prefill
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings except where marked TURBO. Measured
+pairs used host-only USB4 transport with the 2bq layout. CLI rows at 32,500 tokens come from one run.
+HTTP runs discarded warm-up.
+
+| Model | Hardware | Route | Profile | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| Qwen3.8-Flash-Next | 1 node | CLI | FAST | 2,048 / 8,192 / 32,500 | 322.5 / 1,202.2 (varies) · 1,895.5 / 1,897.1 · 1,566.6 |
+| Qwen3.8-Flash-Next | 1 node | HTTP | FAST | 2,136 | 929.0 |
+
+The Qwen Flash CLI row lists repeat values within each prompt length. At 2,048 tokens the rate varied
+with page-cache residency. Pair prefill requires a measurement on the admitted deployment.
+
+### Strix Halo HTTP cohorts
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings. C denotes concurrent clients. Aggregate
+wall-clock tok/s include TTFT, with up to 128 output tokens per request after warm-up. Runs used short
+prompts and the listed slot settings.
+
+| Model | Hardware | Server | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8-Flash-Next | 1 node | `--http-batch 8` | 31.8 | 45.7 | 62.1 | 75.7 | 59.9 |
+
+[CUDA measurements](rtx-serve.md#performance-measurements) cover one RTX PRO 6000.
+
+### Earlier measurements
 
 Sources: [prefill/default measurements](../../performance.md#qwen-prefill-and-defaults) and [decode/serving results](../../performance.md).
 
@@ -321,11 +416,15 @@ serial route, `--profile default` vs `--profile fast`, two interleaved pairs) pr
 (−2.9 %, 1,371 → 1,412 tok/s)**, every fast run faster than every default run; decode is unchanged. See the
 [catalog](../../optimizations.md#qwen-moe-route-bf16).
 
-**MoE route pruning — optional toggle, default OFF, in no profile.** `STRIX_QPF2K_MOE_ROUTE_PRUNE=cap9` (or
+**MoE route pruning — optional toggle; TURBO band row on the prefill CLI.** `STRIX_QPF2K_MOE_ROUTE_PRUNE=cap9` (or
 `--prefill-moe-route-prune cap9`) drops the lowest-weight expert of every prefill row before the route plan is built:
 about 2 % less prefill time at 8,192 and 32,768 tokens, inside the composite FAST gate at both lengths. `cap8` gives
 4-5 % and leaves the gate at 32,768 tokens. It changes logits and adds `+rp<spec>` to the prefill identity; unset it and
-restart to roll back. Numbers and grammar: [moe-route-prune](../../engine/kernels/moe-route-prune.md).
+restart to roll back. EXACT and FAST never apply it. `--profile turbo` applies cap9 per run on gfx1151 for
+4,096-8,192 and 8,193-32,768 prompt tokens (band receipts: 8K 4,020.9 → 3,919.3 ms, 32K 16,140.4 → 15,846.1 ms against
+FAST; quality measured at 8K only: KL 0.00528, top-1 0.9707). It is CLI-only: the HTTP server resolves its startup
+regime, not each request's prompt, so served TURBO keeps the FAST rows. Numbers and grammar:
+[moe-route-prune](../../engine/kernels/moe-route-prune.md).
 
 **Chunked GDN prefill on FP16 WMMA — opt-in candidate, pending qualification.** `STRIX_QPF2K_GDN_FP16_CHUNK=1`
 (or `--gdn-fp16-chunk 1`) runs the GDN layers' conv, recurrence and gated norm as 32-row chunks on FP16 WMMA with FP32
@@ -496,6 +595,12 @@ OFF is required to preserve public-main logits and all seven state components ac
 The [native release gate commands](../../engine/prefill/hc-output-wmma-qualification.md) cover public-main/OFF restoration, ON repeatability, full state exports, MTP, HTTP and nested scheduling.
 
 ## Every shipped Qwen default
+
+Qwen4 decode levers are admitted by model capability and are on by default per tier (same rule for every Qwen model):
+EXACT and quality take only the levers bitwise equal to their off path; FAST takes the same EXACT set until its gate v2
+PASS is recorded; TURBO adds the A8 routed set (lossy). Qwen3.8 Flash Next stays bit-identical. Off switch:
+`STRIX_QWEN_LEVER_CAPABILITY=0`, read once at startup (`exact` and `fast` force a set; `fast` under `--profile exact` or
+`quality` is refused at startup).
 
 The changelog of every default-on Qwen lever with its measured gain, exactness evidence and off switch is in
 [measured gains](../../measured-gains.md); the full catalog with preconditions and notices is

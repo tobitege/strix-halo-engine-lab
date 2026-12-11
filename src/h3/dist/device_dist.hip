@@ -1,9 +1,12 @@
 // MiniMax H3 two-node schedule on the device (see device_dist.hpp).
 // The HIP runtime first: gemm/ref.hpp (via the block headers) uses device intrinsics in its host/device helpers.
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
+#include "core/pointwise.hpp"
 #include <hip/hip_runtime.h>
 
 #include "h3/dist/device_dist.hpp"
-#include "h3/gemm/dense.hpp"
+#include "core/bf16_wmma_rows.hpp"
 
 #include <algorithm>
 #include <map>
@@ -25,7 +28,7 @@
 #include "h3/levers/lora/turbo.hpp"
 #include "h3/levers/sparse/attn_sparse.hpp"
 #include "h3/levers/sparse/router.hpp"
-#include "strix/dist/communicator.hpp"
+#include "strix/dist/communicator_hip.hpp"
 
 namespace strix::h3::dist {
 
@@ -99,7 +102,7 @@ __global__ void fill_bf16_kernel(std::uint16_t* p, std::size_t n, std::uint64_t 
     p[i] = static_cast<std::uint16_t>(__float_as_uint(u * scale) >> 16);
 }
 void fill_bf16(std::uint16_t* p, std::size_t n, std::uint64_t seed, float scale, hipStream_t s) {
-    hipLaunchKernelGGL(fill_bf16_kernel, dim3(static_cast<unsigned>((n + 255) / 256)), dim3(256), 0, s, p, n, seed, scale);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, fill_bf16_kernel, dim3(static_cast<unsigned>((n + 255) / 256)), dim3(256), 0, s, p, n, seed, scale);
     ck(hipGetLastError(), "fill launch");
 }
 
@@ -144,24 +147,20 @@ __global__ void max_abs_v_kernel(const std::uint16_t* qkv, std::uint64_t rows, u
     atomicMax(out, m);
 }
 // x[i] = x[i] + d[i] (fp32, the adaLN E-grid injection's plain add)
-__global__ void add_f32_kernel(float* x, const float* d, std::uint64_t n) {
-#pragma clang fp contract(off)
-    for (std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += std::uint64_t{gridDim.x} * blockDim.x)
-        x[i] = x[i] + d[i];
-}
 void launch_add_f32(float* x, const float* d, std::uint64_t n, hipStream_t s) {
     if (!n) return;
-    hipLaunchKernelGGL(add_f32_kernel, dim3(256), dim3(256), 0, s, x, d, n);
+    STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<true><<<dim3(256), 256, 0, s>>>(
+        n, core::pointwise::Add{x, d, x}));
     ck(hipGetLastError(), "add launch");
 }
 void launch_max_abs_v(const std::uint16_t* qkv, std::uint64_t rows, unsigned* out, hipStream_t s) {
     if (!rows) return;
-    hipLaunchKernelGGL(max_abs_v_kernel, dim3(512), dim3(256), 0, s, qkv, rows, out);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, max_abs_v_kernel, dim3(512), dim3(256), 0, s, qkv, rows, out);
     ck(hipGetLastError(), "v scan launch");
 }
 void launch_max_norm(const std::uint16_t* v, std::uint64_t vectors, unsigned* out, hipStream_t s) {
     if (!vectors) return;
-    hipLaunchKernelGGL(max_norm_kernel, dim3(static_cast<unsigned>((vectors + 255) / 256)), dim3(256), 0, s, v, vectors, out);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, max_norm_kernel, dim3(static_cast<unsigned>((vectors + 255) / 256)), dim3(256), 0, s, v, vectors, out);
     ck(hipGetLastError(), "norm launch");
 }
 // Order-free digest of LUT lists: sum over lists l (global list id = list0 + l, x 2 + key block) and positions e of
@@ -179,12 +178,12 @@ __global__ void lut_digest_kernel(const std::int32_t* entries, const std::uint32
 void launch_lut_digest(const std::int32_t* entries, const std::uint32_t* offsets, std::uint32_t lists, std::uint64_t list0, unsigned kb,
     unsigned long long* out, hipStream_t s) {
     if (!lists) return;
-    hipLaunchKernelGGL(lut_digest_kernel, dim3(64), dim3(256), 0, s, entries, offsets, lists, list0, kb, out);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, lut_digest_kernel, dim3(64), dim3(256), 0, s, entries, offsets, lists, list0, kb, out);
     ck(hipGetLastError(), "lut digest launch");
 }
 void launch_digest(const std::uint16_t* x, std::uint64_t n, std::uint64_t index0, unsigned long long* out, hipStream_t s) {
     if (!n) return;
-    hipLaunchKernelGGL(digest_kernel, dim3(512), dim3(256), 0, s, x, n, index0, out);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, digest_kernel, dim3(512), dim3(256), 0, s, x, n, index0, out);
     ck(hipGetLastError(), "digest launch");
 }
 
@@ -409,6 +408,8 @@ struct DeviceDistRank::Impl {
     DistAccel* acc = nullptr;  // FAST-class accelerators of the current forward (nullptr = dense)
     std::int64_t last_started = -1;
     std::uint64_t request = 0;
+    Buf rope_c, rope_s;          // uploaded ForwardTables::rope, valid while rope_id matches (0 = none)
+    std::uint64_t rope_id = 0;
     Buf digests;             // [nblocks][2] unsigned long long (device digests of the owned key blocks)
     Buf norms;               // [nblocks][3] unsigned: max ||q||, max ||k|| (fp32 bits), max |V| (bf16 bits) of the rank's rows
 
@@ -613,7 +614,15 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
     };
     DeviceRunResult res;
     // per-forward tables (all S rows on both ranks; the rank reads its own rows)
-    Buf d_temb = upload(t.t_emb), d_rc = upload(t.rope.c), d_rs = upload(t.rope.s), d_mrow = upload(t.mod_row);
+    // The rope depends only on the layout: keep the uploaded copy while ForwardTables::rope_id is unchanged.
+    if (!t.rope_id || t.rope_id != I.rope_id) {
+        I.rope_id = 0;
+        I.rope_c = upload(t.rope.c);
+        I.rope_s = upload(t.rope.s);
+        I.rope_id = t.rope_id;
+    }
+    const Buf &d_rc = I.rope_c, &d_rs = I.rope_s;
+    Buf d_temb = upload(t.t_emb), d_mrow = upload(t.mod_row);
     const std::uint32_t nt = t.n_t, mrows = nt * 3U;
     Buf d_ada(std::size_t{nt} * 6U * kHidden * 3U * 4U);
     Buf d_mod[6];
@@ -838,7 +847,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             // attention half: K3, QKV (local rows)
             block::gpu::launch_rmsnorm_mod(x, W.norm1.as<std::uint16_t>(), mr, mod[1], mod[0], n, kHidden, kNormEps, h, sv);
             pm(kpNorm);
-            if (W.dense_bf16) gemm::dense_bf16(h,W.qkv_c.as<std::uint16_t>(),n,3U*kInner,kHidden,qkv,sv);
+            if (W.dense_bf16) core::bf16_wmma_rows::dense_bf16(h,W.qkv_c.as<std::uint16_t>(),n,3U*kInner,kHidden,qkv,sv);
             else gemm::linear(h, kHidden, n, W.qkv, I.ws, qkv, 3U * kInner, s);
             pm(kpQkv);
             if (turbo) A->T->device().apply(lora::Site::kQkv, i, h, kHidden, n, qkv, 3U * kInner, s);
@@ -967,7 +976,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             attn::launch_merge(P, 2, attn::Output{ao, nullptr, kInner}, sv);
             rec(i, 4);
             pm(kpAttnRemote);
-            if (W.dense_bf16) gemm::dense_bf16(ao,W.out_c.as<std::uint16_t>(),n,kHidden,kInner,o,sv);
+            if (W.dense_bf16) core::bf16_wmma_rows::dense_bf16(ao,W.out_c.as<std::uint16_t>(),n,kHidden,kInner,o,sv);
             else gemm::linear(ao, kInner, n, W.out, I.ws, o, kHidden, s);
             pm(kpOut);
             if (turbo) A->T->device().apply(lora::Site::kOut, i, ao, kInner, n, o, kHidden, s);
@@ -979,7 +988,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             pm(kpNorm);
             if (unfused) {  // fc1 in checkpoint order [rows][28672], Turbo branch, K5 SwiGLU (== the fused epilogue's bits)
                 std::uint16_t* f1 = d_f1.as<std::uint16_t>();
-                if (W.dense_bf16) gemm::dense_bf16(h,W.fc1_c.as<std::uint16_t>(),n,2U*kFfn,kHidden,f1,sv);
+                if (W.dense_bf16) core::bf16_wmma_rows::dense_bf16(h,W.fc1_c.as<std::uint16_t>(),n,2U*kFfn,kHidden,f1,sv);
                 else gemm::linear(h, kHidden, n, W.fc1, I.ws, f1, 2U * kFfn, s);
                 pm(kpFc1);
                 if (turbo) A->T->device().apply(lora::Site::kFc1, i, h, kHidden, n, f1, 2U * kFfn, s);
@@ -990,7 +999,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                 gemm::linear_fc1_swiglu(h, kHidden, n, W.fc1, I.ws, sw, kFfn, s);
                 pm(kpFc1);
             }
-            if (W.dense_bf16) gemm::dense_bf16(sw,W.fc2_c.as<std::uint16_t>(),n,kHidden,kFfn,o,sv);
+            if (W.dense_bf16) core::bf16_wmma_rows::dense_bf16(sw,W.fc2_c.as<std::uint16_t>(),n,kHidden,kFfn,o,sv);
             else gemm::linear(sw, kFfn, n, W.fc2, I.ws, o, kHidden, s);
             pm(kpFc2);
             if (turbo_fc2) {  // step LoRAs: run-time fc2 branch right after the int8 fc2 GEMM (local rows), before the gate

@@ -1,7 +1,5 @@
 #include "model.hpp"
-#include "strix/gguf_reader.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <map>
 #include <stdexcept>
@@ -44,7 +42,12 @@ std::string gguf_tensor_name(const std::string& name) { return canonical_name(na
 ModelManifest load_gguf_model(const std::filesystem::path& path) {
     strix::gguf::Limits limits;
     limits.max_retained_array_elements = 64;
-    const auto info = strix::gguf::read_file(path, limits);
+    const auto storage = std::make_shared<MappedFile>(path);
+    const auto source = weight::view_source(std::as_bytes(std::span(storage->data(), storage->size())),
+                                            storage, path.filename().generic_string());
+    gguf::FileInfo info;
+    auto status = weight::load_gguf(source, info, limits);
+    if (!status) throw std::runtime_error("gemma4 GGUF: " + status.detail);
     const auto* arch = info.find_metadata("general.architecture");
     if (!arch || arch->string_value != "gemma4") throw std::runtime_error("GGUF architecture is not gemma4");
     const std::map<std::string, double> fields = {{"block_count",42},{"context_length",65536},{"embedding_length",2560},
@@ -61,10 +64,8 @@ ModelManifest load_gguf_model(const std::filesystem::path& path) {
     const auto* pattern = info.find_metadata("gemma4.attention.sliding_window_pattern");
     if (!pattern || pattern->unsigned_array.size() != layers) throw std::runtime_error("missing GGUF layer schedule");
     ModelManifest m;
-    std::shared_ptr<const weight::Source> source;
-    auto status = weight::open_source(path.string(), source);
     weight::TensorIndex index;
-    if (status) status = weight::index_gguf(info, source, index);
+    status = weight::index_gguf(info, source, index);
     if (status) status = weight::bind_gemma4(index, m.weights);
     if (!status) throw std::runtime_error("gemma4 admission: " + status.detail);
     for (std::uint32_t l = 0; l < layers; ++l) {
@@ -72,14 +73,13 @@ ModelManifest load_gguf_model(const std::filesystem::path& path) {
         if (pattern->unsigned_array[l] != (g ? 0U : 1U)) throw std::runtime_error("unsupported GGUF attention schedule");
         m.config.layer.push_back({g ? AttentionKind::global : AttentionKind::sliding, g ? 512U : 256U, l < 24 ? l : (g ? 23U : 22U)});
     }
-    const auto storage = std::make_shared<MappedFile>(path);
     m.storage.push_back(storage);
     m.model_hash = hash_bytes(storage->data(), storage->size());
     if (info.find_metadata("general.file_type")) m.gguf_file_type = std::int32_t(numeric(info.find_metadata("general.file_type")));
     std::size_t frozen = 0, rope_markers = 0;
-    for (const auto& t : info.tensors) {
+    for (const auto& t : index.tensors) {
         WeightFormat format;
-        switch (t.ggml_type) {
+        switch (t.wire_type) {
         case 0: format = WeightFormat::f32; break;
         case 8: format = WeightFormat::q8_0; break;
         case 12: format = WeightFormat::q4_k; break;
@@ -87,9 +87,8 @@ ModelManifest load_gguf_model(const std::filesystem::path& path) {
         case 30: format = WeightFormat::bf16; break;
         default: throw std::runtime_error("unsupported gemma4 per-tensor GGUF format");
         }
-        auto shape = t.dimensions;
-        std::reverse(shape.begin(), shape.end()); // GGUF ne[0] is the contiguous input width.
-        const auto view = model_detail::make_view(storage->data() + t.absolute_offset, format, shape);
+        const auto& shape = t.extents;
+        const auto view = model_detail::make_view(storage->data() + t.payload.range.offset, format, shape);
         if (t.name == "rope_freqs.weight") {
             // The admitted proportional marker denotes 64 active pairs, then zero frequencies.
             // Its large divisors are metadata, not approximate rotations of the inactive coordinates.

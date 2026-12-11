@@ -1,11 +1,13 @@
 #pragma once
 #include "strix/qwen_prefill_pair.hpp"
+#include "strix/pair/state_staging.hpp"
 #include <limits>
 #include <future>
+#include "strix/levers.hpp"
 
 namespace strix::qwen_pp {
 inline bool decode_enabled() {
-    const char* value = std::getenv("STRIX_QWEN_PF_PIPE_DECODE");
+    const char* value = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_DECODE");
     return value && std::string_view(value) == "1";
 }
 // pair handoff v1: ordered, bounded pieces. All header words are compared before any
@@ -16,9 +18,12 @@ struct StatePart { std::uint32_t layer; std::uint32_t component; std::uint64_t b
 // KV/raw-index row strides, numerical profile and relocatable drafter binding.
 using MtpStateDescriptor = std::array<std::uint64_t, 9>;
 inline constexpr std::uint64_t mtp_state_magic = 0x3150544d335050ULL;
-inline constexpr std::uint32_t mtp_state_layer = 49U;
 inline std::array<StatePart, 4> mtp_state_parts(std::uint64_t position,
-    const MtpStateDescriptor& descriptor) {
+    const MtpStateDescriptor& descriptor, std::uint32_t target_layers = PairGeometry::flash_next().layers) {
+    if (target_layers < 2U || target_layers > max_pair_layers)
+        throw std::invalid_argument("pair handoff MTP invalid target layer count");
+    // Reserve target_layers for logits, then use the next wire slot for the MTP state.
+    const auto mtp_state_layer = target_layers + 1U;
     if (descriptor[0] != mtp_state_magic || descriptor[1] != 1U || !position ||
         descriptor[2] != position - 1U || descriptor[3] > std::numeric_limits<std::uint32_t>::max() ||
         !descriptor[4] || !descriptor[5] || !descriptor[6])
@@ -50,11 +55,11 @@ inline StateHeader state_header(const StatePart& part, std::uint64_t identity,
 template<class Send, class Receive, class Copy>
 std::uint64_t handoff(bool producer, std::span<const StatePart> parts,
     std::uint64_t identity, std::uint64_t position, std::uint32_t cut,
-    Send send, Receive receive, Copy copy) {
-    // Synthetic layer 48 carries only terminal logits. The shared input PLE
+    Send send, Receive receive, Copy copy, std::uint32_t terminal_layer) {
+    // Synthetic layer `terminal_layer` (the model depth) carries only terminal logits. The shared input PLE
     // history belongs to stage A. Check before transport or device copies.
     for (const auto& part : parts)
-        if (part.layer == 48U && part.component != 0xffffffffU)
+        if (part.layer == terminal_layer && part.component != 0xffffffffU)
             throw std::invalid_argument("pair handoff shared input state is owned by stage A");
     std::vector<std::byte> staging(seam_piece_bytes);
     std::uint64_t total = 0, sequence = 0;
@@ -96,24 +101,20 @@ std::uint64_t handoff(bool producer, std::span<const StatePart> parts,
     return total;
 }
 
-// Each slot stays owned until both its copy and blocking wire operation finish.
-struct StateStaging {
-    virtual ~StateStaging() = default;
-    virtual std::span<std::byte> buffer(std::size_t slot) = 0;
-    virtual void copy_device(bool save, void* device, std::span<std::byte> host) = 0;
-};
+using pair::StateStaging;
 std::unique_ptr<StateStaging> make_hip_state_staging();
 
 template<class Send, class Receive, class Copy, class Checksum, class Abort>
 std::uint64_t handoff_overlap(bool producer, std::span<const StatePart> parts,
     std::uint64_t identity, std::uint64_t position, std::uint32_t cut,
-    StateStaging& staging, Send send, Receive receive, Copy copy, Checksum checksum, Abort abort) {
+    StateStaging& staging, Send send, Receive receive, Copy copy, Checksum checksum, Abort abort,
+    std::uint32_t terminal_layer) {
     struct Piece { std::size_t part; std::uint64_t offset; StateHeader header; };
     std::vector<Piece> pieces;
     std::uint64_t total = 0;
     for (std::size_t index = 0; index < parts.size(); ++index) {
         const auto& part = parts[index];
-        if (part.layer == 48U && part.component != 0xffffffffU)
+        if (part.layer == terminal_layer && part.component != 0xffffffffU)
             throw std::invalid_argument("pair handoff shared input state is owned by stage A");
         for (std::uint64_t offset = 0; offset < part.bytes;) {
             const auto size = std::min<std::uint64_t>(seam_piece_bytes, part.bytes - offset);

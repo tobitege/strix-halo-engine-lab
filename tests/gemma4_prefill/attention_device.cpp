@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <vector>
+#include "strix/levers.hpp"
 
 using namespace strix::gemma4;
 namespace pf = strix::gemma4::prefill;
@@ -23,7 +24,7 @@ int bench() {
     struct Shape { unsigned dim, context; bool global; };
     std::vector<Shape> shapes;
     std::vector<unsigned> contexts{7680U, 32256U, 65024U};
-    if (const char* e = std::getenv("STRIX_G4_BENCH_CONTEXTS")) {
+    if (const char* e = ::strix::levers::raw("STRIX_G4_BENCH_CONTEXTS")) {
         contexts.clear();
         for (const char* p = e; *p;) { contexts.push_back(unsigned(std::strtoul(p, nullptr, 10))); while (*p && *p != ',') ++p; if (*p) ++p; }
     }
@@ -108,10 +109,10 @@ int chunkinv(unsigned n) {
     const unsigned stride = (n + 63U) / 64U * 64U, rows_max = 512;
     gpu::Buffer packed(pf::attention_packed_bytes(stride, width)), ws(pf::flash_workspace_bytes(rows_max, head_count, dim) * 2U);
     gpu::Buffer dr(rows_max * sizeof(gpu::KvRead));
-    const char* env = std::getenv("STRIX_G4_PREFILL_FLASH_ABSSEG");
+    const char* env = ::strix::levers::raw("STRIX_G4_PREFILL_FLASH_ABSSEG");
     const bool absseg = env && std::string_view(env) == "1";
-    const char* nc = std::getenv("STRIX_CHUNKINV_NO_CARRY");
-    const char* qk = std::getenv("STRIX_CHUNKINV_QUICK"); // timing runs: skip the c64 / c16 plans
+    const char* nc = ::strix::levers::raw("STRIX_CHUNKINV_NO_CARRY");
+    const char* qk = ::strix::levers::raw("STRIX_CHUNKINV_QUICK"); // timing runs: skip the c64 / c16 plans
     const bool quick = qk && *qk == '1';
     const unsigned commit_block = nc && *nc == '1' ? 1U : strix::chunk_contract::kWmmaKPairRows;
     struct Plan { const char* name; unsigned first, chunk; };

@@ -17,8 +17,11 @@ public:
     void send(std::span<const std::byte> m) override { t_.send(m); }
     void receive(std::span<std::byte> m) override { t_.receive(m); }
     void exchange(std::span<const std::byte> o, std::span<std::byte> i) override { t_.exchange(o, i); }
+    void exchange_eager(std::span<const std::byte> o, std::span<std::byte> i, std::size_t eager_bytes) override { t_.exchange_eager(o, i, eager_bytes); }
     // Inherit exchange-then-callback, even when the backend supports overlap.
     [[nodiscard]] std::string name() const override { return t_.name(); }
+    [[nodiscard]] bool verifies_delivery() const noexcept override { return t_.verifies_delivery(); }
+    [[nodiscard]] bool in_process() const noexcept override { return t_.in_process(); }
     void abort(const std::string& why) override {
         if constexpr (Abort == BorrowedAbort::forward) t_.abort(why);
         else dist::Transport::abort(why);

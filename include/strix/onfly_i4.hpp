@@ -8,17 +8,22 @@
 //   --turbo-onfly-groups LIST                STRIX_TURBO_ONFLY_GROUPS    gdn_in,gdn_out,qsa_io,shared_expert (default: all)
 //   --turbo-onfly-scale-rule legacy|full|mse STRIX_TURBO_ONFLY_SCALE    default full (core/iu4.hpp fast full range;
 //                                            mse = per-group clip search at load, same nibble grid and kernel)
+//   --turbo-onfly-keep-layers LIST           STRIX_TURBO_ONFLY_KEEP_LAYERS  blocks (0..63, "a-b" ranges) whose
+//                                            candidate tensors keep their Q8_0 rows (per-layer bit allocation:
+//                                            sensitive layers stay 8-bit); default none. Enters the identity.
 #include <cstdint>
 #include <functional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include "core/iu4_rows_plan.hpp"
+#include "core/iu4r_a8.hpp"
 
 namespace strix::onfly_i4 {
 
 enum Group : unsigned { gdn_in = 1U, gdn_out = 2U, qsa_io = 4U, shared_expert = 8U, all_groups = 15U };
 inline constexpr std::string_view kIdentity = "qwen-turbo-plus-onfly-i4g64-v2";
+inline constexpr std::string_view kConvertedIdentity = "qwen-turbo-plus-converted-i4g64-v1";
 inline constexpr std::string_view kScopeNote = "decode/window dense projections i4g64; cohort/batching unqualified; prefill (rows >= 16) q8_0";
 inline constexpr int kScaleLegacy = 0, kScaleFullRange = 2001, kScaleMse = 2002;
 inline constexpr bool dispatch_width(std::uint64_t k) {
@@ -33,31 +38,70 @@ inline void require_serial(bool active, bool window_route) {
 inline void require_serial_projection(unsigned rows, bool from_a8_slot) {
     require_serial(true, rows < 1U || rows > 8U || from_a8_slot);
 }
+// The sub-switches select weight bytes, not a decode route: the speculation default treats them like --turbo-weights.
+inline constexpr std::string_view kGroupsOption = "--turbo-onfly-groups", kScaleRuleOption = "--turbo-onfly-scale-rule",
+                                  kKeepLayersOption = "--turbo-onfly-keep-layers";
+inline bool weight_format_value_option(std::string_view a) {
+    return a == kGroupsOption || a == kScaleRuleOption || a == kKeepLayersOption;
+}
+inline bool weight_format_inline_option(std::string_view a) {
+    return (a.starts_with(kGroupsOption) && a.size() > kGroupsOption.size() && a[kGroupsOption.size()] == '=') ||
+        (a.starts_with(kScaleRuleOption) && a.size() > kScaleRuleOption.size() && a[kScaleRuleOption.size()] == '=') ||
+        (a.starts_with(kKeepLayersOption) && a.size() > kKeepLayersOption.size() && a[kKeepLayersOption.size()] == '=');
+}
 inline std::string_view scale_rule_name(int rule) { return rule == kScaleLegacy ? "legacy" : rule == kScaleMse ? "mse" : "full"; }
 
 enum class Source : unsigned { native = 0, onfly = 1, converted = 2 };
 
 struct Request {  // as typed (empty = not given)
-    std::string groups, scale_rule;
+    std::string groups, scale_rule, keep_layers;
 };
 struct Resolved {
     Source source = Source::native;
     unsigned bits = 4, groups = all_groups;
+    // Bit b set: the candidate tensors of block b keep their Q8_0 rows (blk.<b>.*).
+    std::uint64_t keep_layers = 0;
     int scale_rule = kScaleFullRange;
     core::iu4_rows::SingleDecodeResolution row_decode;
     core::iu4_rows::RowReductionResolution row_reduction;
-    [[nodiscard]] bool active() const { return source == Source::onfly; }
+    bool rotated_a8 = false;
+    bool rotated_a8_experts = false;
+    // The plain one-row decode step reads the copies too (decode_iu4); off keeps the incumbent window-only binding.
+    bool single_row = false;
+    // converted: the calibrated pack (strix-lowbit-pack, strix.q4_g64 matrices) read instead of rounding at load; the
+    // tensors it holds (within `groups`) get the INT4 rows, every other tensor keeps its Q8_0 rows.
+    std::string pack;
+    [[nodiscard]] bool active() const { return source == Source::onfly || source == Source::converted; }
+    [[nodiscard]] bool converted() const { return source == Source::converted; }
     // Identity for cache keys / receipts; empty for native (byte-identical to the unmodified engine).
     [[nodiscard]] std::string identity() const {
         if (!active()) return {};
-        auto value = std::string(kIdentity) + "-g" + std::to_string(groups) + "-" + std::string(scale_rule_name(scale_rule));
+        auto value = converted() ?
+            std::string(kConvertedIdentity) + "-g" + std::to_string(groups) + "-" + pack_name() :
+            std::string(kIdentity) + "-g" + std::to_string(groups) + "-" + std::string(scale_rule_name(scale_rule));
         if (row_reduction.effective == core::iu4_rows::RowReduction::canonical)
             value += "-" + std::string(core::iu4_rows::row_reduction_contract(row_reduction.effective));
+        if (rotated_a8) value += "-" + std::string(core::iu4r_a8::kIdentity);
+        if (rotated_a8_experts) value += "-routed";
+        if (single_row) value += "-r1";
+        if (keep_layers) value += "-k" + keep_hex();
         return value;
     }
+    [[nodiscard]] std::string keep_hex() const {
+        static constexpr char hex[] = "0123456789abcdef";
+        std::string out;
+        for (int shift = 60; shift >= 0; shift -= 4) out += hex[(keep_layers >> shift) & 15U];
+        return out;
+    }
+    [[nodiscard]] bool keeps_layer(std::uint32_t block) const { return block < 64U && ((keep_layers >> block) & 1U); }
     [[nodiscard]] std::string json() const {
         return "{\"identity\":\"" + identity() + "\",\"group_mask\":" + std::to_string(groups) +
-            ",\"scale_rule\":\"" + std::string(scale_rule_name(scale_rule)) + "\"}";
+            ",\"keep_layers\":\"" + keep_hex() + "\"" +
+            ",\"scale_rule\":\"" + (converted() ? std::string("pack") : std::string(scale_rule_name(scale_rule))) + "\"}";
+    }
+    [[nodiscard]] std::string pack_name() const {
+        const auto slash = pack.find_last_of("/\\");
+        return slash == std::string::npos ? pack : pack.substr(slash + 1U);
     }
 };
 
@@ -84,6 +128,39 @@ inline unsigned parse_groups(std::string_view list) {
     }
     return mask;
 }
+// "3,7,20-23" -> bit mask over blocks 0..63 (empty or "none" = 0).
+inline std::uint64_t parse_keep_layers(std::string_view list) {
+    if (list.empty() || list == "none") return 0;
+    const auto number = [](std::string_view s) {
+        if (s.empty() || s.size() > 2U) throw std::invalid_argument("--turbo-onfly-keep-layers: bad block '" + std::string(s) + "'");
+        unsigned v = 0;
+        for (const char c : s) {
+            if (c < '0' || c > '9') throw std::invalid_argument("--turbo-onfly-keep-layers: bad block '" + std::string(s) + "'");
+            v = v * 10U + static_cast<unsigned>(c - '0');
+        }
+        if (v > 63U) throw std::invalid_argument("--turbo-onfly-keep-layers: block " + std::string(s) + " > 63");
+        return v;
+    };
+    std::uint64_t mask = 0;
+    while (!list.empty()) {
+        const auto comma = list.find(',');
+        const auto item = list.substr(0, comma);
+        const auto dash = item.find('-');
+        const unsigned lo = number(item.substr(0, dash)), hi = dash == std::string_view::npos ? lo : number(item.substr(dash + 1U));
+        if (hi < lo) throw std::invalid_argument("--turbo-onfly-keep-layers: empty range '" + std::string(item) + "'");
+        for (unsigned b = lo; b <= hi; ++b) mask |= std::uint64_t{1} << b;
+        list = comma == std::string_view::npos ? std::string_view{} : list.substr(comma + 1U);
+    }
+    return mask;
+}
+// Block index of a GGUF tensor name "blk.<N>.<role>" (-1 when the name has no block).
+inline int block_of(std::string_view name) {
+    if (!name.starts_with("blk.")) return -1;
+    int v = 0;
+    std::size_t i = 4;
+    for (; i < name.size() && name[i] >= '0' && name[i] <= '9' && i < 7U; ++i) v = v * 10 + (name[i] - '0');
+    return i > 4U && i < name.size() && name[i] == '.' ? v : -1;
+}
 inline std::string groups_text(unsigned mask) {
     std::string out;
     for (unsigned b : {gdn_in, gdn_out, qsa_io, shared_expert})
@@ -93,15 +170,21 @@ inline std::string groups_text(unsigned mask) {
 
 // CLI > environment > default; `env(name)` returns nullptr when unset.
 // `onfly`: the profile resolution's effective weight source is onfly at 4 bits (turbo::Weights).
-inline Resolved resolve(const Request& cli, const std::function<const char*(const char*)>& env, bool onfly) {
+inline Resolved resolve(const Request& cli, const std::function<const char*(const char*)>& env, Source source,
+                        std::string pack = {}) {
     const auto pick = [&](const std::string& typed, const char* name) {
         if (!typed.empty()) return typed;
         const char* v = env(name);
         return v ? std::string(v) : std::string{};
     };
     Resolved r;
-    r.source = onfly ? Source::onfly : Source::native;
+    r.source = source;
+    if (source == Source::converted) {
+        if (pack.empty()) throw std::invalid_argument("converted low-bit weights need --turbo-weights-pack PATH");
+        r.pack = std::move(pack);
+    }
     r.groups = parse_groups(pick(cli.groups, "STRIX_TURBO_ONFLY_GROUPS"));
+    r.keep_layers = parse_keep_layers(pick(cli.keep_layers, "STRIX_TURBO_ONFLY_KEEP_LAYERS"));
     const auto rule = pick(cli.scale_rule, "STRIX_TURBO_ONFLY_SCALE");
     if (rule.empty() || rule == "full") r.scale_rule = kScaleFullRange;
     else if (rule == "legacy") r.scale_rule = kScaleLegacy;
@@ -110,6 +193,10 @@ inline Resolved resolve(const Request& cli, const std::function<const char*(cons
     r.row_decode = core::iu4_rows::resolve_single_decode_policy(r.active(), pick({}, "STRIX_IU4_R8_SINGLE_DECODE"));
     r.row_reduction = core::iu4_rows::resolve_row_reduction(r.active(), pick({}, "STRIX_IU4_ROW_REDUCTION"));
     return r;
+}
+
+inline Resolved resolve(const Request& cli, const std::function<const char*(const char*)>& env, bool onfly) {
+    return resolve(cli, env, onfly ? Source::onfly : Source::native);
 }
 
 // Group of a Q8_0 dense projection by tensor name (0 = not an onfly candidate).

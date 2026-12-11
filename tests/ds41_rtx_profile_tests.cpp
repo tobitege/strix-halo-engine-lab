@@ -1,11 +1,13 @@
 // CPU tests of the DS RTX --profile resolver (strix/profiles/ds41_rtx.hpp): the table, precedence (CLI > environment >
 // profile > builtin, --baseline in order), pending refusal and listing, --allow-pending stamping, the selection.
+#include "strix/fnv.hpp"
 #include "strix/profiles/ds41_rtx.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <memory>
+#include <utility>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -14,6 +16,10 @@ namespace pf = strix::ds41::rtx::profile;
 
 namespace {
 int failures = 0;
+struct Case {
+    std::vector<std::string> args;
+    std::map<std::string, std::string> env;
+};
 #define CHECK(cond)                                                              \
     do {                                                                         \
         if (!(cond)) {                                                           \
@@ -160,9 +166,9 @@ int main() {
     // a synthetic table: a runnable pending column is refused unless --allow-pending, then stamped; a ready column applies
     static constexpr pf::Lever synthetic[] = {
         {.name = "ready_lever", .options = {{{"--ready", "on"}}}, .value = {"off", "on", "off"}, .builtin = "off",
-         .ready = {true, true, true}, .runnable = {true, true, true}, .apps = 1U, .source = "test"},
+         .ready = {true, true, true}, .runnable = {true, true, true}, .apps = 1U, .source = "test", .identity = {{{"off", "v1"}, {"on", "v1"}}}},
         {.name = "runnable_pending", .env = "TEST_RP", .value = {"", "on", ""}, .builtin = "off", .ready = {false, false, false},
-         .runnable = {false, true, false}, .kind = pf::Kind::bit_changing, .apps = 1U, .source = "pending: test band"},
+         .runnable = {false, true, false}, .kind = pf::Kind::bit_changing, .apps = 1U, .source = "pending: test band", .identity = {{{"off", "v1"}, {"on", "v1"}}}},
     };
     const auto syn = [&](std::vector<std::string> args, bool allow, pf::Name n = pf::Name::fast,
                          std::map<std::string, std::string> env = {}) {
@@ -172,11 +178,51 @@ int main() {
     CHECK(value(syn({}, false, pf::Name::standard), "ready_lever") == "off");
     CHECK(status(syn({}, false), "runnable_pending") == "pending" && value(syn({}, false), "runnable_pending") == "off");
     CHECK(syn({}, false).qualification() == "qualified");
+    // Ladder rule (the shared resolver's contract): --allow-pending runs a runnable pending cell as an unqualified
+    // benchmark arm where no timing row decides the regime, and where a timing row shows its gain; never where a row
+    // measured it slower or within noise.
     CHECK(status(syn({}, true), "runnable_pending") == "unqualified" && value(syn({}, true), "runnable_pending") == "on");
     CHECK(syn({}, true).qualification() == "unqualified: runnable_pending");
+    {
+        // The reference the FAST cell is measured over: ready_lever (exact, earlier in the table) already at FAST.
+        constexpr std::string_view over = "ladder-arm/v4;fixture-exec;ready_lever=on{v1},runnable_pending=off{v1};candidate=runnable_pending=on{v1};tier=fast";
+        const auto timed = [&](double speedup, double noise) {
+            strix::profile::LadderRow row{"runnable_pending", "on", strix::profile::Name::fast,
+                                          strix::profile::Phase::prefill, "fixture", 8, 8, 1, 1, speedup, noise, "test"};
+            row.over = over;
+            return row;
+        };
+        const auto run_with = [&](const strix::profile::LadderRow& timing) {
+            auto measured = in({});
+            measured.regime = {strix::profile::Phase::prefill, 8, 1, "fixture", "fixture-exec"};
+            measured.ladder = std::span(&timing, 1);
+            return pf::resolve(pf::Name::fast, true, pf::App::replica, std::move(measured), synthetic);
+        };
+        const auto slower = timed(0.90, 0.01), noise = timed(1.005, 0.01);
+        for (const auto* refused : {&slower, &noise}) {
+            const auto r = run_with(*refused);
+            CHECK(status(r, "runnable_pending") == "pending" && value(r, "runnable_pending") == "off");
+            CHECK(r.qualification() == "qualified");
+        }
+        const auto gain = timed(1.1, 0.01);
+        const auto r = run_with(gain);
+        CHECK(status(r, "runnable_pending") == "unqualified" && value(r, "runnable_pending") == "on");
+        CHECK(r.qualification() == "unqualified: runnable_pending");
+        auto band = gain;
+        band.over = {};
+        band.band_bound = true;
+        band.identity = "v1";
+        band.band_evidence.timed = {8};  // the band's own timing (a band row with no in-band timing matches nothing)
+        const auto band_result = run_with(band);
+        CHECK(band_result.find("runnable_pending")->ladder.find("applies x1.100") != std::string::npos);
+    }
     CHECK(syn({}, true, pf::Name::standard).find("runnable_pending") == nullptr);  // default leaves it alone
     CHECK(status(syn({}, true, pf::Name::fast, {{"TEST_RP", "0"}}), "runnable_pending") == "explicit-env");
     CHECK(syn({}, true, pf::Name::fast, {{"TEST_RP", "0"}}).qualification() == "qualified");
+    const auto explicit_pending = syn({}, false, pf::Name::standard, {{"TEST_RP", "1"}});
+    CHECK(status(explicit_pending, "runnable_pending") == "explicit-env");
+    CHECK(explicit_pending.qualification() == "unqualified: runnable_pending");
+    CHECK(explicit_pending.json().find("\"unqualified\":[\"runnable_pending\"]") != std::string::npos);
 
     // the receipt JSON carries the app's effective value when given
     const auto j = none.json([](std::string_view l) { return l == "wb_stream" ? std::string("on") : std::string(); });
@@ -243,11 +289,52 @@ int main() {
     for (const bool ready : {false, true}) for (const bool runnable : {false, true})
     for (const bool allow : {false, true}) for (const auto profile : {pf::Name::standard, pf::Name::fast}) {
         pf::Lever row{.name = "same_builtin", .value = {"off", "off", "off"}, .builtin = "off",
-                      .ready = {ready, ready, ready}, .runnable = {runnable, runnable, runnable}, .apps = 1U, .source = {}};
+                      .ready = {ready, ready, ready}, .runnable = {runnable, runnable, runnable}, .apps = 1U, .source = {}, .identity = {{{"off", "v1"}}}};
         const auto r = pf::resolve(profile, allow, pf::App::replica, in({}), std::span(&row, 1));
         const auto expected = ready ? pf::Status::profile : allow && runnable ? pf::Status::unqualified : pf::Status::pending;
         CHECK(r.find("same_builtin")->status == expected && r.find("same_builtin")->value == "off");
         CHECK(r.find("same_builtin")->wanted == (ready ? "" : "off"));
+    }
+
+    // Identity pins, captured from the resolver before it was shared with the service: no word, `--profile exact`,
+    // `--profile default` and STRIX_DS41_PROFILE=exact all give today's receipt JSON byte for byte, for both apps.
+    {
+        const std::string service_json =
+            R"J({"profile":"default","app":"prefill-service","qualification":"qualified","allow_pending":false,"levers":{"host_promote":{"value":"on","status":"profile","switch":"--host-promote --no-host-promote STRIX_DS41_HOST_PROMOTE","kind":"exact","source":"lazy host promotion of streamed file-tier expert layers (exact: the same file bytes; above the host floor)"}},"pending":[],"unqualified":[]})J";
+        const std::vector<Case> words = {
+            Case{{}, {}}, Case{{"--profile", "exact"}, {}}, Case{{"--profile", "default"}, {}}, Case{{}, {{"STRIX_DS41_PROFILE", "exact"}}}};
+        for (const auto& [args, env] : words) {
+            const auto rep = pf::resolve(pf::App::replica, in(args, env));
+            CHECK(rep.json().size() == 3501U && strix::host_fnv::text(rep.json()) == 0x31f78efb211de9a0ULL);
+            CHECK(pf::resolve(pf::App::prefill_service, in(args, env)).json() == service_json);
+            CHECK(rep.qualification() == "qualified" && rep.pending().empty() == false);  // prompt_layer_major pending, as today
+        }
+        // fast: the replica's receipt is today's; the service lists its fast rows as pending and applies nothing new
+        CHECK(strix::host_fnv::text(run({"--profile", "fast"}).json()) == 0xfc25babb029d49fdULL);
+        const auto sf = run({"--profile", "fast"}, {}, pf::App::prefill_service);
+        CHECK(sf.on("host_promote") && !sf.on("batch_long") && !sf.on("fp16_dense_prefill"));
+        CHECK(status(sf, "batch_long") == "pending" && status(sf, "fp16_dense_prefill") == "pending");
+        CHECK(sf.qualification() == "qualified");
+    }
+    // Replica and service resolve the same word through the same function: same name / allow-pending, the same
+    // --baseline and STRIX_DS41_RTX_BASELINE=1 reading, turbo refused by both.
+    {
+        const std::vector<Case> cases = {
+            Case{{"--profile", "fast"}, {}}, Case{{"--profile", "exact", "--allow-pending"}, {}}, Case{{}, {{"STRIX_DS41_PROFILE", "fast"}}},
+            Case{{"--profile", "quality"}, {{"STRIX_DS41_PROFILE_ALLOW_PENDING", "1"}}}, Case{{"--profile", "fast", "--baseline"}, {}}};
+        for (const auto& [args, env] : cases) {
+            const auto r = pf::resolve(pf::App::replica, in(args, env));
+            const auto sv = pf::resolve(pf::App::prefill_service, in(args, env));
+            const auto sel = pf::select(in(args, env));
+            CHECK(r.name == sv.name && r.name == sel.name && r.allow_pending == sv.allow_pending && r.allow_pending == sel.allow_pending);
+        }
+        CHECK(!run({"--baseline"}, {}, pf::App::prefill_service).on("host_promote") && !run({"--baseline"}).on("lean_state"));
+        CHECK(!run({}, {{"STRIX_DS41_RTX_BASELINE", "1"}}, pf::App::prefill_service).on("host_promote"));
+        CHECK(!run({}, {{"STRIX_DS41_RTX_BASELINE", "1"}}).on("lean_state"));
+        CHECK(run({"--baseline", "--host-promote"}, {}, pf::App::prefill_service).on("host_promote"));
+        CHECK(throws({"--profile", "turbo"}) && throws({"--profile", "bogus"}) && throws({"--profile"}));
+        CHECK(pf::parse("exact") == pf::Name::standard && pf::parse("default") == pf::Name::standard);
+        CHECK(pf::shared_rows().size() == pf::levers().size());
     }
 
     if (failures) {

@@ -1,3 +1,5 @@
+#include "device/hip_cost_identity.hpp"
+#include "strix/profile/promotion_scope.hpp"
 #include "strix/device/hip_gate.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/deepseek41_batch_forward.hpp"
@@ -6,15 +8,17 @@
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/repeat_digests.hpp"
-#include "strix/dist/communicator.hpp"
+#include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/ds41_expert_tp.hpp"
 #include "deepseek41_prefill_resident.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -222,8 +226,8 @@ void print_result(const char* who, const strix::deepseek41::PrefillResult& r, st
     std::printf("  sum      %8.2f  attention %8.2f  moe %8.2f  other %7.2f  | exchange wall %7.2f blocked %7.2f\n", tot * 1e3, at * 1e3,
                 mo * 1e3, (tot - at - mo) * 1e3, ex * 1e3, bl * 1e3);
     const auto& ap = r.attention_parts;
-    std::printf("  attention parts: projections %.2f  window K/V + compressor %.2f  q_b %.2f  windows %.2f  o_a + wo_b %.2f ms\n",
-                ap[0] * 1e3, ap[1] * 1e3, ap[2] * 1e3, ap[3] * 1e3, ap[4] * 1e3);
+    std::printf("  attention parts: projections %.2f  window K/V + compressor %.2f  q_b %.2f  windows %.2f  o_a + wo_b %.2f  entries exchange %.2f ms\n",
+                ap[0] * 1e3, ap[1] * 1e3, ap[2] * 1e3, ap[3] * 1e3, ap[4] * 1e3, ap[5] * 1e3);
 }
 
 void write_receipts(const Args& a, const strix::deepseek41::DevicePrefill& pre,
@@ -257,8 +261,19 @@ void write_receipts(const Args& a, const strix::deepseek41::DevicePrefill& pre,
     }
 }
 
+// The promotion scope of this process's run (route "cli"): read once, only when the run spells the promotion key.
+const strix::profile::PromotionScope& cli_promotion_scope(const Args& a) {
+    static const auto scope = [&] {
+        const bool wanted = strix::deepseek41::pair_defaults::promotion_key_wanted(strix::profile::promotion_key_request());
+        return strix::profile::promotion_scope(wanted, wanted ? strix::device::hip_cost_device_identity() : std::string{}, a.model, "cli",
+                                               a.world);
+    }();
+    return scope;
+}
+
 strix::deepseek41::PrefillOptions options(const Args& a, std::size_t rows) {
     strix::deepseek41::PrefillOptions o;
+    o.promotion = cli_promotion_scope(a);
     o.layers = a.layers;
     o.draft_rows = a.draft_rows;
     o.max_positions = static_cast<std::uint32_t>(rows);
@@ -285,11 +300,11 @@ strix::deepseek41::PrefillOptions options(const Args& a, std::size_t rows) {
 strix::deepseek41::PrefillResult ttft_runs(const Args& a, strix::deepseek41::DevicePrefill& pre, const std::vector<std::uint32_t>& prompt,
                                            strix::dist::Communicator* comm, bool print, const std::string& loads_out) {
     strix::deepseek41::PrefillResult r;
-    const auto one = [&](std::span<const std::uint32_t> rows, std::uint32_t round, const char* label) {
+    const auto one = [&](std::span<const std::uint32_t> rows, std::uint32_t round, const char* label, bool full_prompt) {
         if (comm != nullptr) barrier(*comm, round);
         ttft_clock.line("barrier");
         const auto t0 = std::chrono::steady_clock::now();
-        r = pre.run(rows);
+        r = full_prompt ? pre.run_full_prompt(rows) : pre.run(rows);
         const double wall = TtftClock::ms(std::chrono::steady_clock::now() - t0);
         ttft_clock.line(label);
         if (print) {
@@ -300,12 +315,12 @@ strix::deepseek41::PrefillResult ttft_runs(const Args& a, strix::deepseek41::Dev
         }
     };
     if (a.ttft_warmup != 0U)
-        one(std::span<const std::uint32_t>(prompt).first(std::min<std::size_t>(a.ttft_warmup, prompt.size())), 900U, "warm-up run");
+        one(std::span<const std::uint32_t>(prompt).first(std::min<std::size_t>(a.ttft_warmup, prompt.size())), 900U, "warm-up run", false);
     strix::RepeatDigests repeats;  // the short warm-up is not a measured repetition
     for (std::uint32_t k = 0; k < a.repeat; ++k) {
         char label[32];
         std::snprintf(label, sizeof(label), "run %u", k);
-        one(prompt, k, label);
+        one(prompt, k, label, comm != nullptr && a.ttft_decode == 0U && a.extend_check == 0U);
         repeats.add(repeat_run(k, {}, r));
         if (print) print_result(comm == nullptr ? "prefill" : "rank prefill", r, prompt.size(), a.timing, loads_out);
     }
@@ -943,7 +958,9 @@ void run_rank(const Args& a, const std::vector<std::uint32_t>& prompt, std::uint
                 arm = on ? "SEL" : "OFF";
                 if (print) std::printf("arm %s (run %u)\n", on ? "SEL" : "OFF", k);
             }
-            r = pre.run(prompt);
+            const bool whole = !a.select_ab && !a.embed_identity && a.extend_check == 0U &&
+                               !decode_reference && out_state == nullptr && a.task_levels.empty();
+            r = whole ? pre.run_full_prompt(prompt) : pre.run(prompt);
             repeats.add(repeat_run(k, arm, r));
             if (print) {
                 print_result(rank == 0U ? "rank 0 prefill" : "rank 1 prefill", r, prompt.size(), a.timing, rank == 0U ? a.loads_out : std::string{});
@@ -980,6 +997,7 @@ void run_rank(const Args& a, const std::vector<std::uint32_t>& prompt, std::uint
             if (a.select_ab) pre.set_dense_select(true);
             barrier(comm, a.repeat);
             strix::deepseek41::PrefillResult e;
+            pre.set_prompt_rows(prompt.size());  // the pieces run the whole prompt's route pin (the explicit prompt tile)
             for (std::size_t p0 = 0; p0 < prompt.size(); p0 += a.extend_check) {
                 const std::span<const std::uint32_t> part(prompt.data() + p0, std::min<std::size_t>(a.extend_check, prompt.size() - p0));
                 e = p0 == 0U ? pre.run(part) : pre.extend(part);
@@ -1122,7 +1140,7 @@ int main(int argc, char** argv) try {
     }
     if (a.model.empty() || a.prompt_path.empty()) throw std::invalid_argument("usage: strix-deepseek41-prefill MODEL.gguf --prompt FILE ...");
     validate_embed_identity_args(a);
-    if (!a.task_levels.empty() && a.mem_guard_gib > 0.0 && std::getenv("STRIX_DS41_PREFILL_MEM_GUARD_GIB") == nullptr)  // the prefill checks its exact bytes too
+    if (!a.task_levels.empty() && a.mem_guard_gib > 0.0 && ::strix::levers::raw("STRIX_DS41_PREFILL_MEM_GUARD_GIB") == nullptr)  // the prefill checks its exact bytes too
         ::setenv("STRIX_DS41_PREFILL_MEM_GUARD_GIB", std::to_string(a.mem_guard_gib).c_str(), 1);
     ttft_clock.on = a.ttft;
     ttft_clock.exec_to_main();

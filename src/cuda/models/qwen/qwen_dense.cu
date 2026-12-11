@@ -18,7 +18,9 @@
 //             ascending (:281); LDS tree strides 128..1, v_add_f32 (:301-401); 1/(1 + expf(-s)) (:416-457, IEEE div).
 #include "strix/env_flags.hpp"
 #include "strix/lever.hpp"
+#include "../../core/chain/collective.cuh"
 #include "../../core/imma_tile.cuh"
+#include "../../core/dense/a8_quad_quantize.cuh"
 #include "strix/cuda/core/decode_rows.hpp"
 #include "strix/cuda/qwen_dense.hpp"
 #include "strix/cuda/core/nvfp4_a8.cuh"
@@ -107,37 +109,8 @@ template <Input I>
 __global__ __launch_bounds__(256) void quantize_kernel(std::uint32_t rows, std::uint32_t width, const void* input,
                                                        std::uint64_t stride, std::int8_t* codes, float* deltas,
                                                        std::uint32_t pitch) {
-    const std::uint32_t groups = width / 8U;
-    const std::uint64_t item = static_cast<std::uint64_t>(blockIdx.x) * 256U + threadIdx.x;
-    const bool valid = item < static_cast<std::uint64_t>(rows) * groups;
-    const std::uint32_t r = valid ? static_cast<std::uint32_t>(item / groups) : 0U;
-    const std::uint32_t g = valid ? static_cast<std::uint32_t>(item % groups) : 0U;
-    float x[8];
-#pragma unroll
-    for (unsigned l = 0; l < 8U; ++l) {
-        const std::uint64_t at = static_cast<std::uint64_t>(r) * stride + 8U * g + l;
-        if (!valid) x[l] = 0.0F;
-        else if constexpr (I == Input::bf16) x[l] = bf16_float(static_cast<const std::uint16_t*>(input)[at]);
-        else x[l] = static_cast<const float*>(input)[at];
-    }
-    int bad = 0;
-    float amax = 0.0F;
-#pragma unroll
-    for (unsigned l = 0; l < 8U; ++l) { bad |= !isfinite(x[l]); amax = fmaxf(amax, fabsf(x[l])); }
-    bad |= __shfl_xor_sync(0xffffffffU, bad, 1); bad |= __shfl_xor_sync(0xffffffffU, bad, 2);
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 1)); amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 2));
-    const bool tiny = amax > 0.0F && amax < 0x1p-119F;
-    const float delta = bad ? __uint_as_float(kCanonicalNan) : (amax == 0.0F || tiny) ? 1.0F : __fdiv_rn(amax, 127.0F);
-    unsigned word[2] = {0U, 0U};
-#pragma unroll
-    for (unsigned l = 0; l < 8U; ++l) {
-        const float rounded = bad || tiny ? 0.0F : rintf(__fdiv_rn(x[l], delta));
-        const int code = static_cast<int>(fminf(127.0F, fmaxf(-127.0F, rounded)));
-        word[l / 4U] |= (static_cast<unsigned>(code) & 0xffU) << (8U * (l % 4U));
-    }
-    if (!valid) return;
-    *reinterpret_cast<uint2*>(codes + static_cast<std::uint64_t>(r) * width + 8U * g) = make_uint2(word[0], word[1]);
-    if (!(g & 3U)) deltas[static_cast<std::uint64_t>(g / 4U) * pitch + r] = delta;
+    using Element = std::conditional_t<I == Input::bf16, std::uint16_t, float>;
+    core::dense_a8::encode_activation<kCanonicalNan>(rows, width, static_cast<const Element*>(input), stride, codes, deltas, pitch);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -229,33 +202,33 @@ struct DenseNumeric {
     }
 };
 // ---------------------------------------------------------------------------------------------------------------------
-// rows_shared_activation_scalar_kernel (src/hip_shared_expert_launcher.hip:535-562), 256 threads, blockIdx.y = row.
-__global__ __launch_bounds__(256) void shared_activation_kernel(float* workspace_base, std::uint64_t workspace_stride,
-                                                                const std::uint16_t* input_base, std::uint64_t input_stride,
-                                                                const float* scalar, std::uint32_t intermediate,
-                                                                std::uint32_t hidden, amdmath::Tables tables) {
-    __shared__ float scratch[256];
+namespace chain = ::strix::cuda::core::chain;
+using SharedSilu = chain::ActivationStep<chain::Form::act_silu_mul, 0, chain::Math::gfx1151_v1>;
+using SharedScalar = chain::List<chain::ActivationStep<chain::Form::gate_sigmoid_mul, 0, chain::Math::gfx1151_v1,
+                                                       chain::Fold::descending_upper_first_side_output>>;
+
+// Adapt Qwen's strided, in-place gate/up workspace to the shared chain entries.
+__global__ __launch_bounds__(chain::kThreads) void shared_activation_site(
+    float* workspace_base, std::uint64_t workspace_stride, const std::uint16_t* input_base, std::uint64_t input_stride,
+    const float* scalar, std::uint32_t intermediate, std::uint32_t hidden, amdmath::Tables tables) {
+    __shared__ float scratch[chain::kThreads];
     float* workspace = workspace_base + blockIdx.y * workspace_stride;
     const std::uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    float* up = workspace + intermediate;
+    chain::ChainArgs args{};
     if (index < intermediate) {
-        const float gate = workspace[index];
-        const float up = workspace[intermediate + index];
-        const float den = __fadd_rn(1.0F, amdmath::amd_expf(tables, -gate));
-        workspace[index] = __fmul_rn(__fdiv_rn(gate, den), up);
+        const chain::Gfx1151Silu silu{up, tables};
+        args.aux[0] = &silu;
+        float gate = workspace[index];
+        chain::apply_element(SharedSilu{}, gate, index, args, {intermediate, 0});
+        workspace[index] = gate;
     }
     if (blockIdx.x != 0) return;
-    const std::uint16_t* input = input_base + blockIdx.y * input_stride;
-    float sum = 0.0F;
-    for (std::uint32_t feature = threadIdx.x; feature < hidden; feature += 256U)
-        sum = __fmaf_rn(scalar[feature], bf16_float(input[feature]), sum);   // v_dual_fmac_f32 (contracted in the ISA)
-    scratch[threadIdx.x] = sum;
-    __syncthreads();
-    for (std::uint32_t stride = 128U; stride > 0U; stride >>= 1U) {   // HIP :555-558, v_add_f32 upper + lower
-        if (threadIdx.x < stride) scratch[threadIdx.x] = __fadd_rn(scratch[threadIdx.x + stride], scratch[threadIdx.x]);
-        __syncthreads();
-    }
-    if (threadIdx.x == 0)
-        workspace[intermediate] = __fdiv_rn(1.0F, __fadd_rn(1.0F, amdmath::amd_expf(tables, -scratch[0])));
+    // Lane zero has consumed up[0]. Store the row sigmoid there for the down projection.
+    const chain::Gfx1151FoldedGate folded{input_base + blockIdx.y * input_stride, scalar, input_stride, hidden, tables, up};
+    args.aux[0] = &folded;
+    chain::RegisterRow<1> empty{};
+    chain::apply(SharedScalar{}, empty, args, {0, 0, 0, 0, 0, scratch});
 }
 
 
@@ -321,19 +294,19 @@ template <Store S> cudaError_t launch_nvfp4(cudaStream_t stream, const K4Site& s
                      : launch_nvfp4_rw<S, 2>(stream, p, rw, rows, codes, deltas, pitch);
 }
 
-std::unordered_map<const void*, OnflyImage>& onfly_images() {
-    static std::unordered_map<const void*, OnflyImage> images;
+OnflyImages& onfly_images() {
+    static OnflyImages images;
     return images;
 }
-thread_local bool onfly_scope = false;
+thread_local const OnflyImages* onfly_scope = nullptr;
 
 // Every segment registered with the site's shape -> the NVFP4 operands; any miss keeps the whole site on Q8_0.
 bool onfly_site(const Site& site, const KSite& k, K4Site& out) {
-    if (!onfly_scope || onfly_images().empty() || site.width % 32U != 0U) return false;
+    if (!onfly_scope || onfly_scope->empty() || site.width % 32U != 0U) return false;
     out.k = k;
     for (std::uint32_t m = 0; m < site.segments; ++m) {
-        const auto it = onfly_images().find(site.segment[m].weight);
-        if (it == onfly_images().end() || it->second.width != site.width || it->second.outputs != site.segment[m].outputs)
+        const auto it = onfly_scope->find(site.segment[m].weight);
+        if (it == onfly_scope->end() || it->second.width != site.width || it->second.outputs != site.segment[m].outputs)
             return false;
         out.codes[m] = it->second.codes;
         out.scales[m] = it->second.scales;
@@ -351,7 +324,9 @@ void onfly_set_launch(std::uint32_t rows_per_warp, std::uint32_t outputs_per_war
     onfly_rw_hook = rows_per_warp;
     onfly_out_hook = outputs_per_warp;
 }
-OnflyScope::OnflyScope(bool on) : previous_(onfly_scope) { onfly_scope = on; }
+OnflyScope::OnflyScope(bool on, const OnflyImages* owner) : previous_(onfly_scope) {
+    onfly_scope = on ? (owner ? owner : &onfly_images()) : nullptr;
+}
 OnflyScope::~OnflyScope() { onfly_scope = previous_; }
 
 cudaError_t quantize(cudaStream_t stream, std::uint32_t rows, std::uint32_t width, Input type, const void* input,
@@ -370,7 +345,8 @@ cudaError_t project_observed(cudaStream_t stream, const Site& site, std::uint32_
                     std::uint32_t pitch) {
     if (!rows) return cudaSuccess;
     if (site.width == 0U || site.width % 64U != 0U || site.segments == 0U || site.segments > kMaxSegments || pitch < rows ||
-        (reinterpret_cast<std::uintptr_t>(codes) & 15U) != 0U)
+        !codes || !deltas || (reinterpret_cast<std::uintptr_t>(codes) & 15U) != 0U ||
+        reinterpret_cast<std::uintptr_t>(deltas) % alignof(float) != 0U)
         return cudaErrorInvalidValue;
     if (site.store == Store::bf16_gated && !site.gate) return cudaErrorInvalidValue;
     KSite k{};
@@ -460,9 +436,9 @@ cudaError_t shared_activation(cudaStream_t stream, std::uint32_t rows, float* wo
                               std::uint32_t intermediate, std::uint32_t hidden, const amdmath::Tables& tables) {
     if (!rows) return cudaSuccess;
     if (!intermediate || workspace_stride < 2ULL * intermediate || !workspace || !input || !scalar) return cudaErrorInvalidValue;
-    const dim3 grid((intermediate + 255U) / 256U, rows);
-    shared_activation_kernel<<<grid, 256, 0, stream>>>(workspace, workspace_stride, input, input_stride, scalar, intermediate,
-                                                       hidden, tables);
+    const dim3 grid((intermediate + chain::kThreads - 1U) / chain::kThreads, rows);
+    shared_activation_site<<<grid, chain::kThreads, 0, stream>>>(workspace, workspace_stride, input, input_stride, scalar,
+                                                                intermediate, hidden, tables);
     return cudaGetLastError();
 }
 

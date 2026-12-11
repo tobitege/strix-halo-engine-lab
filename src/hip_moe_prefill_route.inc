@@ -27,7 +27,7 @@ inline ::strix::moe_core::RoutePrune prefill_route_prune_state(){return prefill_
 inline unsigned& prefill_moe_gsq_off(){static thread_local unsigned v=0U;return v;}
 inline unsigned prefill_route() {
     static const unsigned env=[]{
-        const char* v=std::getenv("STRIX_QPF2K_MOE_ROUTE");
+        const char* v=::strix::qpf2k::raw("STRIX_QPF2K_MOE_ROUTE");
         unsigned n=0U;
         if(v) {
             if(!*v)throw std::invalid_argument("STRIX_QPF2K_MOE_ROUTE must be a mask in 0..15");

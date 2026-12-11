@@ -1,6 +1,6 @@
 #include "strix/compiled_execution.hpp"
-#include "strix/qsa_selection_plan.hpp"
-#include "strix/q8_projection_organization.hpp"
+#include "strix/sparse_key_selection_plan.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 #include "strix/qsa_input_prefetch.hpp"
 #include "strix/lane_chain_hyper_output.hpp"
 #include <algorithm>
@@ -207,6 +207,8 @@ std::uint64_t build_execution_identity(
     hash_u64(
         hash,
         buffer_request.activation_element_bytes);
+    if (buffer_request.stream_element_bytes != 0U) hash_u64(hash, 0x5354524d00000000ULL | buffer_request.stream_element_bytes);
+    if (buffer_request.fp32_router_input) hash_u64(hash, 0x5254524633320001ULL);
     hash_u64(
         hash,
         buffer_request.control_element_bytes);
@@ -223,6 +225,7 @@ std::uint64_t build_execution_identity(
     if (buffer_request.parallel_moe_router) hash_u64(hash, 0x524f555445525057ULL);
     if (buffer_request.q4k_a8g32_gate_up) hash_u64(hash, 0x51344b4138473332ULL);
     if (buffer_request.grouped_exact_q51_down) hash_u64(hash, 0x5135314752505631ULL);
+    if (buffer_request.moe_wave_rows) hash_u64(hash, 0x5741564552305731ULL);
     if (buffer_request.q51_slot_parallel_down) hash_u64(hash, 0x5135315350415231ULL);
     if (buffer_request.a8_down_q51) hash_u64(hash, 0x5135314138444e31ULL);
     if (buffer_request.a8_down_q80) hash_u64(hash, 0x5138304138444e31ULL);
@@ -233,6 +236,7 @@ std::uint64_t build_execution_identity(
         hash_u64(hash, 0x5153414751417631ULL);
         hash_u64(hash, buffer_request.qsa_gqa_heads_per_block);
     }
+    if (buffer_request.qsa_split_partials) hash_u64(hash, 0x51534153504b5032ULL); // QSASPKP2
 
     hash_u64(hash, compiled.arena.alignment);
     hash_u64(hash, compiled.arena.total_bytes);
@@ -423,6 +427,7 @@ CompiledSerialExecution compile_serial_execution(
         throw std::invalid_argument("device graph topology requires explicit graph-safe C1 selection");
     }
     compiled.device_graph_inputs = binding_request.device_graph_inputs;
+    compiled.qsa_split_partials = buffer_request.qsa_split_partials;
     compiled.logical_rows =
         binding_request.logical_rows;
     compiled.request_concurrency =
@@ -489,13 +494,13 @@ CompiledSerialExecution compile_serial_execution(
                 throw std::invalid_argument("bound GDN recurrent LDS layout marker is missing or ambiguous");
         }
         if (binding.op == SerialOp::gated_delta_net && binding.kernel_id &&
-            (binding.kernel_id->find(q8_projection_organization::gdn_wave8_marker) != std::string::npos) != binding_request.wave8_q8_gdn_input)
+            (binding.kernel_id->find(q8_weight_projection_organization::gdn_wave8_marker) != std::string::npos) != binding_request.wave8_q8_gdn_input)
             throw std::invalid_argument("bound GDN wave8 organization differs from request");
         if (binding.op == SerialOp::gated_delta_net && binding.kernel_id &&
-            (binding.kernel_id->find(q8_projection_organization::gdn_output_wave8_marker) != std::string::npos) != binding_request.wave8_q8_gdn_output)
+            (binding.kernel_id->find(q8_weight_projection_organization::gdn_output_wave8_marker) != std::string::npos) != binding_request.wave8_q8_gdn_output)
             throw std::invalid_argument("bound GDN output wave8 organization differs from request");
         if (binding.op == SerialOp::indexed_attention && binding.kernel_id &&
-            (binding.kernel_id->find(q8_projection_organization::qsa_output_wave8_marker) != std::string::npos) != binding_request.wave8_q8_qsa_output)
+            (binding.kernel_id->find(q8_weight_projection_organization::qsa_output_wave8_marker) != std::string::npos) != binding_request.wave8_q8_qsa_output)
             throw std::invalid_argument("bound QSA output wave8 organization differs from request");
         if (binding.op == SerialOp::indexed_attention && binding.kernel_id) {
             const auto expected = qsa_gqa_organization_marker(binding_request.qsa_gqa_heads_per_block);
@@ -514,17 +519,17 @@ CompiledSerialExecution compile_serial_execution(
             (binding.kernel_id->find(qsa_hierarchical_selection_marker) != std::string::npos) != binding_request.qsa_hierarchical_selection)
             throw std::invalid_argument("bound hierarchical QSA selection differs from request");
         if (binding.kernel_id) {
-            const auto first = binding.kernel_id->find(q8_projection_organization::dense_a8_marker);
+            const auto first = binding.kernel_id->find(q8_weight_projection_organization::dense_a8_marker);
             const bool dense_op = binding.op == SerialOp::gated_delta_net || binding.op == SerialOp::indexed_attention ||
                 binding.op == SerialOp::shared_expert;
             if ((first != std::string::npos) != (dense_op && binding_request.dense_a8) ||
                 (first != std::string::npos &&
-                 binding.kernel_id->find(q8_projection_organization::dense_a8_marker, first + 1U) != std::string::npos))
+                 binding.kernel_id->find(q8_weight_projection_organization::dense_a8_marker, first + 1U) != std::string::npos))
                 throw std::invalid_argument("bound dense A8 identity differs from request");
         }
         if (binding.op == SerialOp::lm_head && binding.kernel_id) {
-            const bool p1 = binding.kernel_id->find(q8_projection_organization::lm_prefetch_marker) != std::string::npos;
-            const bool p8 = binding.kernel_id->find(q8_projection_organization::lm_wave8_marker) != std::string::npos;
+            const bool p1 = binding.kernel_id->find(q8_weight_projection_organization::lm_prefetch_marker) != std::string::npos;
+            const bool p8 = binding.kernel_id->find(q8_weight_projection_organization::lm_wave8_marker) != std::string::npos;
             if ((p1 && p8) || (p1 || p8) != binding_request.prefetch_q8_lm_head || p8 != binding_request.wave8_q8_lm_head)
                 throw std::invalid_argument("bound LM prefetch organization differs from request");
         }
@@ -584,7 +589,7 @@ CompiledSerialExecution compile_serial_execution(
 
     compiled.io =
         build_serial_execution_io_plan(
-            compiled.execution, buffer_request.parallel_moe_router);
+            compiled.execution, buffer_request.parallel_moe_router, buffer_request.fp32_router_input);
     compiled.arena =
         build_serial_execution_arena_plan(
             model,

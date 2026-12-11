@@ -106,8 +106,10 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::vector<std::string> pos_args;
     int device = 0;
+    bool bf16_index = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--bf16-index") == 0) bf16_index = true;
         else pos_args.emplace_back(argv[i]);
     }
     const unsigned T = !pos_args.empty() ? static_cast<unsigned>(std::atoi(pos_args[0].c_str())) : 4096U;
@@ -144,7 +146,7 @@ int main(int argc, char** argv) {
         const unsigned stride = (T + a::kCandBlockSize - 1) / a::kCandBlockSize + 1;
         DeviceBuffer<float> scores(std::size_t{W} * (T + 1)), fscores(std::size_t{C} * (T + 1)), partial(std::size_t{W} * 64 * ca::kPartialFloats);
         DeviceBuffer<float> o_exact(std::size_t{C} * QH), o_fast(std::size_t{C} * QH);
-        DeviceBuffer<std::uint8_t> qprep(std::size_t{W} * ca::kIdxPrepBytes), fqprep(std::size_t{C} * ca::kFastIdxPrepBytes), cand(std::size_t{C} * stride);
+        DeviceBuffer<std::uint8_t> qprep(std::size_t{W} * ca::kIdxPrepBytes), fqprep(std::size_t{C} * (bf16_index ? ca::kIdxPrepBytes : ca::kFastIdxPrepBytes)), cand(std::size_t{C} * stride);
         DeviceBuffer<std::uint32_t> bkeys(std::size_t{C} * stride), idx(std::size_t{T} * a::kTopK), cnt(T), fidx(std::size_t{T} * a::kTopK), fcnt(T);
         DeviceBuffer<std::uint32_t> surv(std::max<std::size_t>(1, ca::select_survivor_words(C, T + 1, a::kTopK)));
         DeviceBuffer<std::uint8_t> k8(std::size_t{T + 1} * a::kIdxDim);
@@ -204,18 +206,25 @@ int main(int argc, char** argv) {
             // fast index: FP8 keys once, scores and selection per chunk of C rows; overlap with the exact selection
             if (k.ratio != 0U && fast_index) {
                 const ca::FastIndexKeysView kk{idxc.get(), T / k.ratio, k8.get(), kscale.get()};
-                ca::enqueue_fast_index_keys(kk, nullptr);
-                tm.start();
-                ca::enqueue_fast_index_keys(kk, nullptr);
-                t_fkeys = tm.stop();
+                if (!bf16_index) {
+                    ca::enqueue_fast_index_keys(kk, nullptr);
+                    tm.start();
+                    ca::enqueue_fast_index_keys(kk, nullptr);
+                    t_fkeys = tm.stop();
+                }
                 for (unsigned c0 = 0; c0 < T; c0 += C) {
                     const unsigned n = std::min(C, T - c0), max_count = (c0 + n) / k.ratio;
                     if (max_count == 0U) continue;
                     ca::FastIndexView fv{n, k.ratio, max_count, iq.get(), iw.get(), rope_t, dpos.get() + c0, k8.get(), kscale.get(), fscores.get(), fqprep.get()};
+                    const ca::IndexView iv{n, k.ratio, max_count, iq.get(), iw.get(), rope_t, dpos.get() + c0,
+                                           idxc.get(), fscores.get(), fqprep.get()};
                     const ca::SelectView sv = select_view(n, c0, max_count, fscores.get(), fidx.get(), fcnt.get());
                     double bs = 1e30, bl = 1e30;
                     for (int rep = 0; rep < reps; ++rep) {
-                        tm.start(); ca::enqueue_fast_index_scores(fv, nullptr); bs = std::min<double>(bs, tm.stop());
+                        tm.start();
+                        if (bf16_index) ca::enqueue_index_scores_bf16(iv, nullptr);
+                        else ca::enqueue_fast_index_scores(fv, nullptr);
+                        bs = std::min<double>(bs, tm.stop());
                         tm.start(); ca::enqueue_select(sv, nullptr); bl = std::min<double>(bl, tm.stop());
                     }
                     t_fscores += bs;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/lever_cache.hpp"
+#include "strix/levers.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -26,7 +27,7 @@ inline bool engram_tp(std::uint32_t rows) {
     int mode = engram_tp_override().load(std::memory_order_relaxed);
     if (mode < 0) {
         static ::strix::lever_cache<int> env_cache{[] {
-            const char* v = std::getenv("STRIX_DS41_ENGRAM_TP");
+            const char* v = ::strix::levers::raw("STRIX_DS41_ENGRAM_TP");
             if (v == nullptr || *v == '\0') return -1;
             if (std::strcmp(v, "0") == 0) return 0;
             if (std::strcmp(v, "1") == 0) return 1;

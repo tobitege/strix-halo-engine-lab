@@ -126,7 +126,7 @@ is required (the descriptor needs it). The serve's previous launch description (
 
 ## Speculative decoding across the cut (DSpark on the TAIL)
 
-`include/strix/ds41_pipeline_dspark.hpp` extends strix/ds41-pipeline-v1 so that the drafter runs where its inputs
+`include/strix/deepseek41/dspark/ds41_pipeline_dspark.hpp` extends strix/ds41-pipeline-v1 so that the drafter runs where its inputs
 are (the inputs of the target's last three layers live on the TAIL) and the FRONT only runs each verify window's first
 layers. One request / response per window, no extra blocking acknowledgement:
 

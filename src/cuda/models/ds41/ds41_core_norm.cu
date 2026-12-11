@@ -316,7 +316,7 @@ void launch_hc_partial(const float* stream_in, const std::uint16_t* fn, std::uin
 }
 
 // ---- hc expand -----------------------------------------------------------------------------------------------------
-__global__ void hc_expand_kernel(const float* __restrict__ sub, std::uint32_t sub_stride, const float* residual,
+__global__ void hc_residual_expand_kernel(const float* __restrict__ sub, std::uint32_t sub_stride, const float* residual,
                                  const float* __restrict__ mixes, std::uint32_t rows, std::uint32_t hidden, float* out, float* pre_carry) {
     const std::size_t idx = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
     if (idx >= std::size_t{rows} * hidden) return;
@@ -398,7 +398,7 @@ void set_hc_partial_warps(unsigned warps) { g_hc_dot_warps = warps == 5U ? 5U : 
 void enqueue_hc_expand(const HcExpandView& v, cudaStream_t stream) {
     require(v.rows > 0 && v.hidden > 0, "hc expand geometry");
     const std::size_t n = std::size_t{v.rows} * v.hidden;
-    hc_expand_kernel<<<static_cast<unsigned>((n + 255U) / 256U), 256, 0, stream>>>(v.sub, v.sub_stride ? v.sub_stride : v.hidden,
+    hc_residual_expand_kernel<<<static_cast<unsigned>((n + 255U) / 256U), 256, 0, stream>>>(v.sub, v.sub_stride ? v.sub_stride : v.hidden,
                                                                                    v.residual, v.mixes, v.rows, v.hidden, v.out, v.pre_carry);
     STRIX_CUDA_CHECK(cudaGetLastError());
 }

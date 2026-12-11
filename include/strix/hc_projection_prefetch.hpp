@@ -2,6 +2,7 @@
 
 #include "strix/compiled_execution.hpp"
 #include "strix/execution_tensor_access.hpp"
+#include "strix/hc_tile_geometry.hpp"
 #include "strix/model_runtime_binding.hpp"
 
 #include <algorithm>
@@ -17,10 +18,11 @@
 
 namespace strix::hc_projection_prefetch {
 inline constexpr std::string_view marker = ".prefetch-next-tile-v1";
-inline constexpr std::uint64_t normalized_bytes = 10240U * 4U;
-inline constexpr std::uint64_t low_bytes = 320U * 4U;
-inline constexpr std::uint64_t down_bytes = 320U * 320U * 34U;
-inline constexpr std::uint64_t inject_bytes = 10240U * 4U * 4U;
+// Extents of the tile shape the next-tile kernel is built for (hc_tile::kernel, from the model description).
+inline constexpr std::uint64_t normalized_bytes = hc_tile::kernel.normalized_bytes();
+inline constexpr std::uint64_t low_bytes = hc_tile::kernel.low_bytes();
+inline constexpr std::uint64_t down_bytes = hc_tile::kernel.down_bytes();
+inline constexpr std::uint64_t inject_bytes = hc_tile::kernel.inject_bytes();
 
 struct View {
     std::uintptr_t address;
@@ -78,8 +80,10 @@ inline bool mixer_op(SerialOp op) {
     return op == SerialOp::attn_hyper_mix || op == SerialOp::mlp_hyper_mix || op == SerialOp::final_hyper_mix;
 }
 
-inline std::uint64_t linear_extent(std::uint32_t type, std::uint64_t width, std::uint64_t rows) {
-    if (!width || !rows || width > 10240U || rows > 10240U)
+// `limit`: the largest width or row count of a mixer tensor (the flattened stream width).
+inline std::uint64_t linear_extent(std::uint32_t type, std::uint64_t width, std::uint64_t rows,
+                                   std::uint64_t limit = hc_tile::kernel.width()) {
+    if (!width || !rows || width > limit || rows > limit)
         throw std::invalid_argument("HC next-tile linear geometry exceeds canonical bounds");
     switch (type) {
     case 0U: return width * rows * 4U;
@@ -100,8 +104,8 @@ inline Plan build_plan(const ModelContract& model, const ModelManifest& manifest
                        const CompiledSerialExecution& compiled,
                        const ExecutionTensorAccessPlan& access, bool enabled) {
     if (!enabled) return {};
-    if (!model.validate().empty() || model.hidden_size != 2560U || model.hc_count != 4U ||
-        model.hc_lowrank != 320U || model.hidden_layers != 48U || model.bytes_bf16 != 2U ||
+    const auto g = hc_tile::of(model);
+    if (!model.validate().empty() || !hc_tile::kernel_admits(g) || model.bytes_bf16 != 2U ||
         model.bytes_fp32 != 4U || !compiled.execution_identity || compiled.logical_rows != 1U ||
         compiled.request_concurrency != 1U || compiled.device_graph_inputs ||
         !manifest.layout_identity || access.manifest_layout_identity != manifest.layout_identity ||
@@ -110,7 +114,7 @@ inline Plan build_plan(const ModelContract& model, const ModelManifest& manifest
         compiled.bindings.bindings.size() != compiled.execution.steps.size())
         throw std::invalid_argument("HC next-tile requires canonical eager C1 model bindings");
     Plan plan{true, compiled.execution_identity, manifest.layout_identity, access.plan_identity, {}};
-    std::array<unsigned, 97> seen{};
+    std::vector<unsigned> seen(g.mixers(), 0U);
     for (std::size_t i = 0; i < compiled.execution.steps.size(); ++i) {
         const auto& step = compiled.execution.steps[i];
         const auto& binding = compiled.bindings.bindings[i];
@@ -120,9 +124,10 @@ inline Plan build_plan(const ModelContract& model, const ModelManifest& manifest
             continue;
         }
         const bool final = step.op == SerialOp::final_hyper_mix;
-        if ((final && step.layer) || (!final && (!step.layer || *step.layer >= 48U)))
+        if ((final && step.layer) || (!final && (!step.layer || *step.layer >= g.layers)))
             throw std::invalid_argument("HC next-tile mixer layer invalid");
-        const auto key = final ? 96U : 2U * *step.layer + (step.op == SerialOp::mlp_hyper_mix ? 1U : 0U);
+        const auto key = final ? g.final_key()
+                               : 2U * std::uint64_t{*step.layer} + (step.op == SerialOp::mlp_hyper_mix ? 1U : 0U);
         if (++seen[key] != 1U || step.id != i || binding.step_id != step.id || binding.op != step.op ||
             binding.host_or_runtime_step || !binding.kernel_id ||
             binding.kernel_id->find(marker) == std::string::npos ||
@@ -152,17 +157,17 @@ inline Plan build_plan(const ModelContract& model, const ModelManifest& manifest
                 throw std::invalid_argument("HC next-tile tensor family differs from selected mixer");
             std::uint64_t required = 0;
             if (slot == 0U) {
-                if (tensor.dimensions != std::vector<std::uint64_t>{10240U} ||
+                if (tensor.dimensions != std::vector<std::uint64_t>{g.width()} ||
                     (tensor.ggml_type != 0U && tensor.ggml_type != 1U && tensor.ggml_type != 30U))
                     throw std::invalid_argument("HC next-tile normalization tensor invalid");
-                required = 10240U * (tensor.ggml_type == 0U ? 4U : 2U);
+                required = g.width() * (tensor.ggml_type == 0U ? 4U : 2U);
             } else {
-                const auto width = slot == 2U ? 320U : 10240U;
-                const auto rows = slot == 1U ? 320U : slot == 2U ? 10240U : 4U;
+                const auto width = slot == 2U ? g.rank : g.width();
+                const auto rows = slot == 1U ? g.rank : slot == 2U ? g.width() : g.streams;
                 if (tensor.dimensions != std::vector<std::uint64_t>{width, rows} ||
                     (slot == 1U && tensor.ggml_type != 8U) || (slot == 3U && tensor.ggml_type != 0U))
                     throw std::invalid_argument("HC next-tile projection tensor invalid");
-                required = linear_extent(tensor.ggml_type, width, rows);
+                required = linear_extent(tensor.ggml_type, width, rows, g.width());
                 if ((slot == 1U || slot == 3U) && tensor.byte_size != required)
                     throw std::invalid_argument("HC next-tile producer tensor byte size invalid");
             }
@@ -209,8 +214,9 @@ inline void validate_runtime(const Plan& plan, const ModelContract& model, const
             validate_view(weights[slot], required.bytes);
         }
         const auto& io = compiled.io.steps[mixer.step_id];
-        validate_view(resolve(io.reads.front()), 10240U * 2U, 2U);
-        validate_view(resolve(io.writes.front()), 2560U * 2U, 2U);
+        const auto g = hc_tile::of(model);
+        validate_view(resolve(io.reads.front()), g.width() * model.bytes_bf16, 2U);
+        validate_view(resolve(io.writes.front()), g.hidden * model.bytes_bf16, 2U);
         const auto temporary = resolve(io.temporaries.front());
         validate_view(temporary, normalized_bytes + low_bytes);
         const View normalized{temporary.address, normalized_bytes};

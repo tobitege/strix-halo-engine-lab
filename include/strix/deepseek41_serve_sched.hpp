@@ -177,14 +177,25 @@ template <class Env>
 // The largest candidate (at most the context) whose scratch fits in min(device free, MemAvailable) less the prefill's
 // own weights, the drafter's peak and the margin; else min(2048, the context) (at least 32 rows, a multiple of 8) when that
 // fits too; else 0: no piece size fits (the serve refuses before READY instead of overcommitting into the margin).
-[[nodiscard]] inline std::uint32_t auto_prefill_rows(std::uint32_t context, const AutoPrefillRoom& r) noexcept {
+// whole_rows (pair_defaults::whole_prompt_capacity; 0: none): the tier's whole-prompt band asks the device prefill to
+// HOLD prompts up to that many rows in one piece (the CLI's execution; receipt measured with D1 + R256 at 32,768: 1,981 vs
+// 1,290 tok/s in two exact pieces; the tier rows now run D1 alone above 8,192); it comes first when it is wider than the default pieces and fits under the same rule (wide_pieces).
+// The capacity it returns is not the default piece size: auto_piece_rows keeps the measured pieces for other requests.
+[[nodiscard]] inline std::uint32_t auto_prefill_rows(std::uint32_t context, const AutoPrefillRoom& r, std::uint32_t whole_rows = 0U) noexcept {
     std::uint64_t room = r.mem_available != 0U ? std::min(r.device_free, r.mem_available) : r.device_free;
     const std::uint64_t reserve = r.own_weights + r.drafter + r.margin;
     room = room > reserve ? room - reserve : 0U;
+    if (const std::uint32_t whole = whole_rows / 8U * 8U; whole > kAutoPrefillRows[0] && whole <= context && r.wide_pieces &&
+                                                           prefill_piece_bytes(whole, context) <= room)
+        return whole;
     for (const auto rows : kAutoPrefillRows)
         if (rows <= context && (rows <= 16384U || r.wide_pieces) && prefill_piece_bytes(rows, context) <= room) return rows;
     const std::uint32_t fallback = std::max<std::uint32_t>(32U, std::min(kAutoPrefillFallback, context / 8U * 8U));
     return prefill_piece_bytes(fallback, context) <= room ? fallback : 0U;
+}
+// --prefill-rows auto: the default plan's piece size under an auto capacity (the measured pieces, at most 16,384 rows).
+[[nodiscard]] constexpr std::uint32_t auto_piece_rows(std::uint32_t capacity_rows) noexcept {
+    return capacity_rows < kAutoPrefillRows[0] ? capacity_rows : kAutoPrefillRows[0];
 }
 // The drafter's peak on a drafting rank, from its file: the device copy (weights + scratch + contexts + staging) while
 // the host copy of the loaded file is still alive (UMA: the same memory). Measured: a 7.42 GiB draft file took 15.1 GiB.
@@ -264,20 +275,11 @@ enum class Admit : std::uint32_t { defer = 0, idle = 1, starved = 2, cost = 3, d
     return static_cast<double>(most) * step_seconds;
 }
 
-// interleave: the end of the next unit of a prefill at row `at` (rows so far), given the default piece ends of the
-// prompt (plan_prefill_pieces: they stay piece ends, so the prefix cache inserts at the same boundaries) and a row
-// budget (0: up to the next default end). A unit ends on a multiple of 8 (extend() continues from there) and leaves
-// at least min_rows rows to the next default end; its own rows are at least min_rows too.
-[[nodiscard]] inline std::uint32_t next_unit_end(std::uint32_t at, std::span<const std::uint32_t> default_ends, std::uint32_t budget_rows,
-                                                 std::uint32_t min_rows) {
-    const auto it = std::upper_bound(default_ends.begin(), default_ends.end(), at);
-    if (it == default_ends.end()) throw std::invalid_argument("next_unit_end: the prefill is complete");
-    const std::uint32_t d = *it;
-    if (budget_rows == 0U || d - at <= budget_rows) return d;
-    std::uint32_t end = at + budget_rows / 8U * 8U;
-    if (d - end < min_rows) end = d >= min_rows ? (d - min_rows) / 8U * 8U : at;
-    if (end <= at || end - at < min_rows) return d;
-    return end;
+// The pair resumes on eight-row boundaries. Preserve the configured default
+// piece ends for prefix-cache capture, even when service subdivides a piece.
+[[nodiscard]] inline std::uint32_t next_unit_end(std::uint32_t at, std::span<const std::uint32_t> default_ends,
+                                                 std::uint32_t budget_rows, std::uint32_t min_rows) {
+    return session::aligned_prefill_unit_end<8U>(at, default_ends, budget_rows, min_rows);
 }
 
 struct UnitCompletion {

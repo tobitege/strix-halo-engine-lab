@@ -73,7 +73,7 @@ void hand_off_serial_session(SerialSessionContext& session, SessionExecutor from
         !a.distributed_stage && !b.distributed_stage &&
         a.model_manifest == b.model_manifest && a.model_weights == b.model_weights && a.tensor_access == b.tensor_access &&
         a.session_state_layout == b.session_state_layout && a.session_state_memory == b.session_state_memory &&
-        a.ple_lookup == b.ple_lookup && a.ple_hash_contract == b.ple_hash_contract && a.ple_prefetch == b.ple_prefetch,
+        a.ple_embedding_lookup == b.ple_embedding_lookup && a.ple_history_hash_contract == b.ple_history_hash_contract && a.ple_prefetch == b.ple_prefetch,
         "serial session handoff requires one model, tensor access, state and PLE binding");
     validate_sibling_serial_executions(*from.compiled, *to.compiled);
     require(session.health == SerialSessionHealth::ready && !session.arithmetic_lineage.tainted &&

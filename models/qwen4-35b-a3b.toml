@@ -1,0 +1,300 @@
+# Descriptive checkpoint template. Same operator graph as models/qwen3.8-flash-next.toml (GDN x3 + QSA, hyper-connections,
+# PLE n-gram layer, indexer, routed + shared experts, one MTP layer); only the dimensions below differ. The Qwen adapter
+# owns formulas, tensor-name mapping and state transitions; this file supplies shapes only. Admission of this contract is
+# opt-in (STRIX_QWEN_DESCRIBED_MODELS=qwen4-35b-a3b) until the reference goldens pass; no qualified lever applies to it.
+schema = "strix-model/v1"
+name = "qwen4-35b-a3b"
+
+[source]
+format = "gguf"
+# GGUF general.architecture of the shipped pack (read from the MTP Q8_0 header, 12-04): the converter reuses the Flash
+# Next name, so the width and depth keys (embedding_length 2048) select this contract.
+architecture = "qwen4exp"
+pack = "Q8_0"
+
+[dims]
+vocab = 248320
+hidden = 2048
+max_context = 1048576
+layers = 40
+n_heads = 16
+n_kv_heads = 2
+head_dim = 256
+
+[attention]
+full_interval = 4
+qsa_layers = 10
+gdn_layers = 30
+pattern = ["gdn", "gdn", "gdn", "qsa"]
+
+[gdn]
+key_heads = 16
+key_head_dim = 128
+value_heads = 32
+value_head_dim = 128
+conv_kernel = 4
+output_gate_sigmoid = true
+qk_l2norm = true
+qk_l2_epsilon = 1e-6
+conv_silu = true
+
+[indexer]
+n_heads = 4
+kv_heads = 1
+head_dim = 128
+budget = 2048
+compress_ratio = 4
+
+[rope]
+partial = 0.25
+theta = 10000000.0
+dimension = 64
+sections = [11, 11, 10]
+# Native table covers the whole context; no YaRN base for this checkpoint.
+original_max = 1048576
+interleaved = true
+
+[moe]
+intermediate = 512
+shared_intermediate = 512
+experts = 256
+top_k = 8
+norm_topk_probability = true
+
+# W4A4 expert activation recipe (strix/lowprec/a4_policy.hpp, contract moe-a4-policy-v1): [gate_up, down] pairs.
+# A FAST candidate until its gate v2 receipt (wave4 TICKET); EXACT never reads it. a8_layers keep the A8 class.
+[moe.a4_policy]
+rotation = [128, 128]
+group = [32, 32]
+weight = "mse_clip"
+smooth_gate_up = "off"
+smooth_down = "off"
+smooth_alpha = 0.5
+a8_layers = ["0:all", "39:all"]
+evidence = "tools/a4_quality/README.md"
+
+[ple]
+layer_1based = 2
+embed_dim = 2048
+conv_kernel_size = 4
+ngram_size = 3
+heads_per_ngram = 8
+ngram_vocab_size_base = 10000000
+ngram_vocab_divisor = 512
+ngram_hash_seed = 1234
+eos_token_id = 248044
+
+[hc]
+count = 4
+lowrank = 256
+
+[mtp]
+full_attention_layers = 1
+use_dedicated_embeddings = false
+hidden_state_source_layer_explicit = false
+
+[storage]
+bytes_bf16 = 2
+bytes_fp32 = 4
+attention_kv = "bf16"
+
+[norm]
+rms_epsilon = 1e-6
+
+# Format census of the shipped Q8_0 pack (to be confirmed from the GGUF header census; the adapter dispatches by tensor).
+[formats]
+expert_gate_up = ["q8_0"]
+expert_down = ["q8_0"]
+dense_projection = "q8_0"
+normalization = "f32"
+index_projection = "bf16"
+
+[weights.role]
+dense = "q8_0"
+experts = ["q8_0"]
+
+[drafter]
+kind = "model"
+arms = ["mtp", "lookup"]
+weights = "q8_0"
+
+# Greedy gfx115x proposal policy for FAST and TURBO.
+[drafter.decode.solo]
+device = "gfx115?"
+confidence_cut = 0.75
+proposal_vocabulary_rows = 32768
+proposal_quant = "q4_0"
+group_by_depth = true
+require_width_identity = true
+
+[drafter.decode.shared]
+device = "gfx115?"
+confidence_cut = 0.80
+proposal_vocabulary_rows = 32768
+proposal_quant = "q4_0"
+group_by_depth = true
+require_width_identity = true
+
+# Served cohort policy (FAST/TURBO, HIP HTTP cohort route). served_speculation_floor binds the shared speculation
+# floor (strix/serve/speculation_grant.hpp): a round that may draft drafts at least depth 1 instead of a wall-clock
+# "plain" choice; the floor guard is its live exit. Each lane's verify owner pays two rows even for a plain row, so
+# the depth-1 draft adds no verify row. Served C4 TURBO: the round-arm selector held plain for all 63 rounds of one
+# run (4 tokens per 39 ms) where the same binary drafted at about 7.5 tokens per 41 ms in another; the ids were
+# identical (scheduling only). EXACT never floors. STRIX_SERVE_SPEC_FLOOR=0 is the off switch.
+[drafter.policy]
+served_speculation_floor = true
+
+# Fixed served depth band (serve::FixedServeDepth, CohortConfig::fixed_depth_rows), HIP FAST/TURBO: a batched round
+# whose fixed shape fits these rows offers every live lane its structural depth, with no price or floor (the engine
+# band keeps the acceptance trim). The HIP incumbent verify window computes every offered draft and pads a plain lane
+# to its R2 owner, so a priced-away draft is computed and discarded. Served a61 FAST prose 64 tok (cluster2, ids equal
+# at every C): C16 = 32 physical rows per round, 19.9 useful, 3.9 of 16 lanes keep a draft, 123.8 tok/s; C32 = 64
+# rows, 36.8 useful, 4.8 of 32, 116.4 tok/s (C8 161.8). Gain of the band: not yet measured (a62 leave-one-out).
+# STRIX_SERVE_FIXED_DEPTH=0 is the off switch (1 = every width). EXACT never.
+[drafter.policy.fixed_depth_rows]
+hip = 512
+
+# FAST gate v2 receipt for the explicit STRIX_QWEN_LEVER_CAPABILITY=fast column. Column: A8 routed gate/up +
+# grouped Q5_1 down and split-K HC decode (Mode::fast), FP16 eight-head prefill
+# attention, capability prompt FP16 program. Gate (tools/strix-gate/README.md "FAST gate v2", class rule): HIP gfx1151,
+# qwen4-35b-a3b-q4_k.gguf, heldout/v1 documents, L2048 + 120 forced held-out rows, route replay + free run (3 free null
+# seeds), 32 cases / 3,840 rows (chat, code, prose-en 840 each; prose-es 1,320 after its declared extension to all 11
+# parents): replay KL 0.00020, top-1 0.9924, dNLL +0.00014; free KL 0.0123, dNLL +0.0005, route flips 1.14 x null.
+# IU4 decode (STRIX_QWEN_DECODE_IU4) is NOT in the column: it fails the same gate (replay KL 0.044, dNLL +0.033).
+[gates]
+fast_v2 = "k-gatev2-q4k-l2048-r120-v1"
+# FAST prompt column WITHOUT the A8 routed set (capability FP16 prompt program, FP16 eight-head prefill attention,
+# split-K HC decode, HC inject+norm on that route; qwen_lever::fast_prompt_column) for a file the column above does not
+# admit whole (UD-Q4_K_XL: K-quant down, no Q5_1). Gate v2 FAST PASS on qwen4-35b-a3b-ud-q4kxl.gguf, HIP gfx1151, same
+# frozen kit and cases as fast_v2 (heldout/v1, L2048 + 120 forced rows, 32 cases / 3,840 rows, 3 free null seeds):
+# replay KL 0.00013, top-1 0.9948, dNLL +0.00011; free KL 0.0116, top-1 0.960, dNLL +0.0004; route flips 1.14 x null.
+fast_v2_prompt = "gatev2-ud-q4kxl-l2048-r120-v1"
+# A8 envelope union prompt (the K-quant FP16 WMMA envelope owns each full-T prompt MoE step under the A8 column; declined
+# steps run the serial A8 launcher; qwen_lever::prompt_a8_envelope_gated): FAST and TURBO default with this receipt;
+# STRIX_QWEN_PROMPT_MOE_WMMA=0 restores the per-row A8 prompt route. Gate v2 FAST PASS (and TURBO PASS) on
+# qwen4-35b-a3b-q4_k.gguf, HIP gfx1151, same frozen kit and cases as fast_v2 (heldout/v1, L2048 + 120 forced rows,
+# 32 cases / 3,840 rows, every class final), one free null seed: replay KL 0.00018, top-1 0.9951, dNLL -0.00030;
+# free KL 0.0113, top-1 0.960, dNLL +0.0017; route flips 1.11 x null.
+fast_v2_a8_envelope = "gatev2-q4k-a8env-l2048-r120-v1"
+# TURBO decode_iu4 (rotated IU4 decode copies, iu4r-h256-v1: H256 rotation + LDLQ on 7,678 calibration rows per site,
+# strix-lowbit-calib-pack). Gate v2 TURBO PASS on qwen4-35b-a3b-q4_k.gguf, HIP gfx1151, frozen k-gatev2 kit (heldout/v1,
+# L2048 + 120 forced rows, 32 cases / 3,840 rows, FAST column base): replay KL 0.0137, top-1 0.956, dNLL +0.0048; free
+# KL 0.0373, top-1 0.932; route flips 1.21 x null. FAST fails (free KL > 0.02 in every class). The TURBO column runs
+# decode_iu4 only with the pack beside the model file (MODEL.gguf.decode-iu4.lowbit-pack) whose content identity is
+# listed: the Q4_K pack, and the same coded entries bound to the TURBO preset file G5 (its 250 IU4 site tensors are
+# bitwise the Q4_K ones). Without a listed pack the column declines (load-time RTN copies fail the TURBO gate).
+turbo_decode_iu4 = "gatev2-iu4r-h256-ldlq-q4k-l2048-r120-v1"
+turbo_decode_iu4_packs = ["3672d19de0680ceefed2a73a78960e4732c31ca57f6de948f6bae2bf53faa8ad", "a224c459e13b831a3113cda3fb1efa6cd12645103e91de12c63a19a7b1b7c4d3"]
+
+# Presets: the native column remains the default. The explicit capability switch selects the gated column.
+[presets]
+default = "exact"
+native_kv = "bf16"
+
+[presets.native_resolution]
+hip = ["implicit", "exact"]
+
+[presets.exact]
+levers = "exact"
+
+[presets.fast]
+levers = "fast"
+
+# TURBO pack (USER 12-06): G5 (qwen4fix4-g5.gguf, qwen_packs::qwen4_g5_pack, 41.47 GB): UD+5 with every routed
+# gate/up at Q5_K. Gate v2 TURBO passes 52/52 (code8-a-o3 free KL 0.0906); FAST fails like UD+5. On the HIP backend the
+# turbo preset loads it beside the given model file (the launcher projects --turbo-profile-model; an explicit weight
+# request or an absent file keeps the given model); the engine refuses the file unless its admission returns
+# model_pack. UD+5 (qwen4-35b-a3b-udplus-q5ple.gguf, qwen4-udplus-q5ple-v1) stays an explicit TURBO-class file.
+# docs/optimizations.json has both entries.
+[presets.turbo]
+levers = "turbo"
+
+[presets.turbo.hip]
+model_file = "qwen4fix4-g5.gguf"
+model_pack = "qwen4-udplus-g5-q5ple-v1"
+
+[multi_device]
+version = 1
+default = "single"
+fallback = "single"
+
+[multi_device.forms.replica]
+ranks = 2
+objective = "throughput"
+
+# Opt-in CLI pair prefill via STRIX_QWEN_MODEL_DESCRIPTION. The existing calibrated
+# link, tier and window-size checks still apply. Explicit maps/cuts take precedence.
+# Copy the incumbent per-layer row term. A measured cost bucket takes precedence.
+[multi_device.prefill_stage_map]
+virtual_stages = 3
+min_layers = 4
+max_windows = 4
+layer_ms_per_row = [
+    0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087,
+    0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087,
+    0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087,
+    0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087,
+]
+
+# Explicit experimental placement exposed for inspection pending the native adapter.
+[multi_device.forms.hybrid_ep_tp]
+ranks = 2
+components = ["moe"]
+expert_partition = "expert_ids"
+expert_schedule = "route-balanced"
+wire = "reference"
+
+[multi_device.regimes.concurrent]
+phase = "request"
+min_ready_requests = 2
+prefer = ["replica"]
+
+# Engine-read switches of the shared Qwen layer pipeline (two-node prefill + state handoff, strix-hip-decode-token
+# STRIX_QWEN_PF_PIPE=1 --rank 0|1); the pipeline takes the layer count and seam row of this contract.
+[multi_device.legacy_env]
+STRIX_QWEN_PF_PIPE = "forms.layers"
+STRIX_QWEN_PF_PIPE_CUT = "forms.layers.cut"
+STRIX_QWEN_PAIR_HALF_CUT = "forms.layers.cut"
+STRIX_PAIR_STAGE_MAP = "forms.layers.cut"
+STRIX_QWEN_PF_PIPE_CHUNK = "forms.layers.window_rows"
+STRIX_QWEN_PAIR_CHUNK_POLICY = "forms.layers.window_rows"
+
+# Image tower (config.json vision_config of Qwen/Qwen4-35B-A3B @ c06f0c19). The tower runs on the shared vision core
+# (src/qwen/vision/qwen_vision.hpp: shared encoder, packed-cell merge projector, shared M-RoPE positions); the
+# projector file is a separate GGUF (clip.projector_type = qwen3vl_merger) whose geometry must equal these values.
+# Image rows take M-RoPE positions (t, h, w) with the [rope] sections; text-only prompts keep 1D positions.
+[vision]
+depth = 27
+hidden_size = 1152
+num_heads = 16
+intermediate_size = 4304
+hidden_act = "gelu_pytorch_tanh"
+patch_size = 16
+temporal_patch_size = 2
+spatial_merge_size = 2
+num_position_embeddings = 2304
+out_hidden_size = 2048
+projector_type = "qwen3vl_merger"
+image_token_id = 248056
+video_token_id = 248057
+vision_start_token_id = 248053
+vision_end_token_id = 248054
+
+[catalogue]
+engines = ["qwen", "qwen-rtx-moe"]
+
+[multi_device.partition]
+# Weight byte counts are derived from the selected tensor table.
+layers = 40
+width = 2048
+mixer_units = 16
+dense_units = 1
+experts = 256
+top_k = 8
+vocab_units = 248320
+join_bytes_per_row = 8192
+seam_bytes_per_row = 20496
+join = "gather"
+expert_join = "slots"
+reduce_reference_world = 0
+drafter = true

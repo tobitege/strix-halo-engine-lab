@@ -4,6 +4,10 @@
 // and grouped-query attention of 16 query heads per KV head over the selected blocks only.
 // Host references whose arithmetic is the declared order of the planned device kernels (docs/minimax-msa.md), so a
 // device implementation can be checked bit for bit; the scalar helpers below are shared by host and device code.
+#include "strix/attn/cache_rows.hpp"
+#include "strix/model/bind.hpp"
+#include "strix/model_data/minimax_m3_1_flash.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -18,7 +22,11 @@
 
 namespace strix::minimax::msa {
 
-inline constexpr unsigned kHeadDim = 128, kRotaryDim = 64, kRotaryHalf = 32;
+inline constexpr unsigned kHeadDim = 128;
+inline constexpr unsigned kRotaryDim = model::narrow<unsigned>(model_data::minimax_m3_1_flash::attention::rotary_dim);
+static_assert(kRotaryDim > 0 && kRotaryDim % 2 == 0 && kRotaryDim <= kHeadDim);
+inline constexpr unsigned kRotaryHalf = kRotaryDim / 2;
+inline constexpr double kRopeTheta = model_data::minimax_m3_1_flash::attention::rope_theta;
 inline constexpr unsigned kQHeads = 64, kKvHeads = 4, kGroup = kQHeads / kKvHeads;
 inline constexpr unsigned kIdxHeads = 4, kIdxDim = 128;  // index head g selects for KV head g
 inline constexpr unsigned kBlock = 128, kTopK = 16, kInitBlocks = 0, kLocalBlocks = 1;
@@ -29,11 +37,8 @@ inline constexpr float kScale = 0.08838834764831845F;  // 128^-0.5, main and ind
 
 MMSA_HD std::uint32_t f2u(float x) { return __builtin_bit_cast(std::uint32_t, x); }
 MMSA_HD float u2f(std::uint32_t x) { return __builtin_bit_cast(float, x); }
-MMSA_HD float bf16_to_float(std::uint16_t b) { return u2f(static_cast<std::uint32_t>(b) << 16U); }
-MMSA_HD std::uint16_t float_to_bf16(float x) {  // round to nearest even (finite inputs)
-    const std::uint32_t b = f2u(x);
-    return static_cast<std::uint16_t>((b + 0x7FFFU + ((b >> 16U) & 1U)) >> 16U);
-}
+MMSA_HD float bf16_to_float(std::uint16_t b) { return attn::cache_rows::decode(b); }
+MMSA_HD std::uint16_t float_to_bf16(float x) { return attn::cache_rows::encode(x); }
 MMSA_HD float pow2f(int e) { return u2f(static_cast<std::uint32_t>(e + 127) << 23U); }
 // exp: the deepseek41 declared exp (Cody-Waite + degree-8 polynomial, all fmaf); 0 below -87.
 MMSA_HD float exp_f(float x) {
@@ -83,7 +88,7 @@ RopeRow rope_row(std::uint64_t position, double theta);
 // In place on one 128 head: Gemma RMS norm with the stored weight w (scale = 1 + w), then neox RoPE.
 //   r = 1 / sqrt(butterfly(lane chain of x*x) / 128 + eps); y_i = (x_i * r) * (1 + w_i);
 //   i < 32: y_i' = fmaf(-y_{i+32}, sin_i, y_i * cos_i), y_{i+32}' = fmaf(y_i, sin_i, y_{i+32} * cos_i).
-void head_norm_rope(float* x, const float* gemma_w, const RopeRow& rope);
+void normalize_and_rotate_heads(float* x, const float* gemma_w, const RopeRow& rope);
 
 // Index block scores of one row at position p (count = p + 1 visible positions): for block b,
 // score_b = max over its visible positions t of dot128(q, k_t) * kScale. keys: [count][128].

@@ -7,6 +7,7 @@
 #include <iomanip>
 #include <limits>
 #include <string_view>
+#include "strix/levers.hpp"
 
 using namespace strix::gemma4;
 using namespace strix::gemma4::gpu;
@@ -275,11 +276,11 @@ void linear_bench(bool fused = true, bool small = false) {
             }
             std::sort(timings.begin(), timings.end());
             const auto traffic = packed.size() * (shape.gate ? 2ULL : 1ULL);
-            const auto* tile = std::getenv("STRIX_G4_OUTPUT_TILE");
-            const auto* prefetch = std::getenv("STRIX_G4_CHUNK_PREFETCH");
-            const auto* header = std::getenv("STRIX_G4_PACKED_HEADER");
-            const auto* streaming = std::getenv("STRIX_G4_STREAMING_WEIGHTS");
-            const auto* input_cache = std::getenv("STRIX_G4_INPUT_CACHE");
+            const auto* tile = ::strix::levers::raw("STRIX_G4_OUTPUT_TILE");
+            const auto* prefetch = ::strix::levers::raw("STRIX_G4_CHUNK_PREFETCH");
+            const auto* header = ::strix::levers::raw("STRIX_G4_PACKED_HEADER");
+            const auto* streaming = ::strix::levers::raw("STRIX_G4_STREAMING_WEIGHTS");
+            const auto* input_cache = ::strix::levers::raw("STRIX_G4_INPUT_CACHE");
             std::cout << std::setprecision(8) << "{\"synthetic_linear\":\"" << shape.name << "\",\"rows\":" << rows
                       << ",\"median_ms\":" << timings[2] << ",\"packed_bytes\":" << traffic
                       << ",\"fused_gate_up\":" << (shape.gate && fused ? "true" : "false")
@@ -388,7 +389,7 @@ void norm_rope_tests() {
                 Buffer failure(sizeof(unsigned));
                 failure.zero();
                 dx.upload(x.data(), dx.size());
-                head_norm_rope(dx.as<float>(), weighted ? weight : LinearView{}, 8, 8, dim, dp.as<std::uint64_t>(),
+                normalize_and_rotate_heads(dx.as<float>(), weighted ? weight : LinearView{}, 8, 8, dim, dp.as<std::uint64_t>(),
                                g ? global.as<float>() : sliding.as<float>(), g, nullptr, failure.as<unsigned>());
                 synchronize();
                 bytes(read(dx, x.size()), expected);
@@ -398,7 +399,7 @@ void norm_rope_tests() {
                 auto poisoned = x;
                 poisoned.back() = bit_cast<float>(0x7fc01234U);
                 dx.upload(poisoned.data(), dx.size());
-                head_norm_rope(dx.as<float>(), weighted ? weight : LinearView{}, 8, 8, dim, dp.as<std::uint64_t>(),
+                normalize_and_rotate_heads(dx.as<float>(), weighted ? weight : LinearView{}, 8, 8, dim, dp.as<std::uint64_t>(),
                                g ? global.as<float>() : sliding.as<float>(), g, nullptr, failure.as<unsigned>());
                 synchronize();
                 failure.download(&flag, sizeof(flag));

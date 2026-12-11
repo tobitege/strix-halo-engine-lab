@@ -11,6 +11,10 @@ Background: [engine/session-layer.md](engine/session-layer.md) (contracts),
 [engine/backends.md](engine/backends.md) (Backend seam),
 [models/model-families.md](models/model-families.md) (family layout rules).
 
+Start with the model's TOML specification and bind the stages to the shared exec
+catalogue. The example below covers the session and HTTP adapter around that execution.
+[Model specifications](model-specification.md)
+
 ## The example
 
 `examples/skeleton_engine/skeleton_engine.hpp` is a family in one file. Its "model"
@@ -188,7 +192,7 @@ Provided by the session and serve layers once the pieces above exist:
 Shared libraries that a family calls instead of copying (see "Shared code first" in
 `AGENTS.md`):
 
-- **Two-node pipelines and transports**: `include/strix/pair` (link, lockstep, pipe,
+- **Partition planning and transports**: `include/strix/pair` (link, lockstep, pipe,
   balance) and `include/strix/dist` (transport selection, GPU-direct and host copy).
 - **Kernels**: `src/core` (linear, integer and packed plans), `src/moe_core` (MoE
   routing and grouped GEMM), `src/attn_core` (flash attention tiles, masks, online
@@ -211,29 +215,22 @@ A family that follows this pattern needs no accelerator header in its adapter.
 `backend_hip.hpp` itself exposes no HIP type; the HIP runtime is included only by
 `src/session/backend_hip.cpp`.
 
-### What still leaks
+### Execution bindings
 
-The seam covers buffers, queues, events, copies, the memory budget and operation
-dispatch. Today it is the storage and scheduling boundary, not yet the kernel
-boundary:
-
-- The production kernels of every family are HIP translation units (`.hip`) that
-  take HIP streams and device pointers directly. Their operations are not yet
-  registered in the Backend operation registry, so a family cannot run its real
-  forward pass on another backend by changing the constructed backend.
-- The shared kernel cores (`src/core`, `src/moe_core`, `src/attn_core`) and the
-  GPU-direct transports include the HIP runtime directly.
-- The session adapters of the migrated families use `session::Backend` for session
-  state, while their engines keep HIP types for model execution.
-- The CUDA path is a separate set of sources (`src/cuda`, `cmake/QwenCuda.cmake`)
-  that does not implement `session::Backend` yet; `engine/backends.md` maps it.
-- Families that are not migrated own their request loop and caches and do not use
-  the seam at all.
-
-The CPU backend is a correctness reference for the contracts and for host tests. It
-is not a production inference path.
+`session::Backend` is the buffer, event and dispatch interface used by session adapters.
+The exec catalogue is the stage execution contract for HIP and CUDA. Bound routes use
+shared operation forms and native launchers under `src/exec` and the shared kernel
+directories. Existing compiled family routes can retain typed device bindings. A new
+backend needs a catalogue entry, launcher and admission for every required operation.
+The CPU backend supplies host contract coverage for the reference bindings.
+[Execution and weight owners](engine/shared-cores.md#execution-and-weight-admission)
 
 ## Levers and switches
+
+The generated inventory in `docs/levers/` records the switch metadata. Read
+resolved values through `strix::levers` or governed `envcfg` accessors. Use the same
+profile resolution for CLI and serving and inspect `--print-effective-config`.
+[Lever registry](toggles.md#lever-registry)
 
 A lever is an implementation choice with an off switch. Declare it as one row of a
 `strix::lever::Decl` table (`include/strix/lever.hpp`): its `STRIX_*` switch, its
@@ -277,7 +274,7 @@ on refusal. CMake continues to call `--check`, never `--grandfather`.
 | `STRIX_BATCH_NEST_RATIO` | `apps/hip_mtp_decode_bridge.hpp` | Qwen HTTP scheduling | to be governed |
 | `STRIX_GLM_PF_DENSE_FORM` | `src/glm/prefill/glm_prefill.hip` | GLM prefill | to be governed |
 | `STRIX_HOST_WAIT` | `src/device/hip_gate.cpp`, `src/device/hip_gate_none.cpp` | Shared device host-wait policy | to be governed |
-| `STRIX_MSA_TEST_FLASH` | `src/minimax/attn/msa_fused_tests.hip` | MiniMax attention qualification | to be governed |
+| `STRIX_MSA_TEST_FLASH` | `tools/bench/minimax/msa_fused_tests.hip` | MiniMax attention qualification | to be governed |
 | `STRIX_PREFILL_FINAL_CONE` | `src/known_prefix_prefill_runtime.cpp` | Shared known-prefix prefill | to be governed |
 | `STRIX_PREFILL_FINAL_CONE_ROWS` | `src/known_prefix_prefill_runtime.cpp` | Shared known-prefix prefill | to be governed |
 | `STRIX_PROMPT_BATCH_LOG` | `apps/hip_mtp_decode_bridge.hpp` | Qwen HTTP scheduling | to be governed |

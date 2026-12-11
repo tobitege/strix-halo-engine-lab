@@ -1,5 +1,6 @@
 // GLM-5.3-Flash TP2 rank-slice plan (see glm_rank_plan.hpp).
 #include "glm/load/glm_rank_plan.hpp"
+#include "strix/weight/shard_name.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -122,22 +123,15 @@ Json parse_json(const std::string& s) {
     return jp.parse();
 }
 std::string read_text(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) throw std::runtime_error("cannot open " + path);
-    std::stringstream ss;
-    ss << f.rdbuf();
-    return ss.str();
-}
-std::uint64_t dtype_bytes(const std::string& t) {
-    if (t == "F32" || t == "I32" || t == "U32") return 4;
-    if (t == "F16" || t == "BF16" || t == "I16" || t == "U16") return 2;
-    if (t == "U8" || t == "I8" || t == "F8_E4M3" || t == "BOOL") return 1;
-    if (t == "F64" || t == "I64") return 8;
-    throw std::runtime_error("unknown dtype " + t);
-}
-std::uint64_t u64(double d) {
-    if (d < 0 || d != static_cast<double>(static_cast<std::uint64_t>(d))) throw std::runtime_error("json: not a byte count");
-    return static_cast<std::uint64_t>(d);
+    const std::streamoff end = f.tellg();
+    if (end < 0 || static_cast<std::uint64_t>(end) > weight::kSafetensorsManifestMaxBytes)
+        throw std::runtime_error("not a readable JSON file of at most 64 MiB: " + path);
+    std::string text(static_cast<std::size_t>(end), '\0');
+    f.seekg(0);
+    if (!f.read(text.data(), static_cast<std::streamsize>(text.size()))) throw std::runtime_error("cannot read " + path);
+    return text;
 }
 
 }  // namespace

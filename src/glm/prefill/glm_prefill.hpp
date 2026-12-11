@@ -21,7 +21,8 @@ void kda_prefill(const dev::KdaDev& k, const float* qkv, const float* f, const f
 // Profiling hook (bench only): when set, kda_prefill records 5 events (before prep, conv commit, scan, out, after).
 void set_kda_profile(hipEvent_t* ev5);
 // Explicit KDA scan version for bitwise gates and paired timing (same bits): 1 = v1 (shuffle tree), 3 = v3 (quad-DPP
-// tree), 5 = v5 (v3 with the batch fill off the serial path); 0 = the default (v5; STRIX_GLM_PF_KDA_SCAN=3 / 1).
+// tree), 5 = v5 (v3 with the batch fill off the serial path), 6 = v6 (v5 with the prep kernel fused into the batch fill;
+// scratch and beta are not written); 0 = the default (v5; STRIX_GLM_PF_KDA_SCAN=6 / 3 / 1).
 void set_kda_scan_version(unsigned v);
 
 // ---- DSA indexer + MLA. The slot holds positions [0, t0) on entry.
@@ -68,7 +69,9 @@ void mla_attention_rows(const dev::DsaSlot& slot, const std::uint32_t* tokens, c
                         hipStream_t s);
 void mla_attention_rows(const dev::DsaSlot& slot, const std::uint32_t* tokens, const std::uint32_t* n, const float* q,
                         const std::uint16_t* kv_b, unsigned heads, float* qt, float* e, float* ob, float* o, unsigned C,
-                        hipStream_t s, unsigned query_window);
+                        hipStream_t s, unsigned query_window, unsigned max_keys = ~0U);
+// max_keys: host upper bound of every row's list length (attn_core causal_list_bound of the chunk end; ~0U = unknown,
+// the list capacity kMaxTokens). Selects the FAST flash core's Pf loads only (bitwise either way).
 
 // Scores v7 (heads 32; heads 64 runs v5) and o-bar v10 are the defaults (STRIX_GLM_PF_SCORES=6 / STRIX_GLM_PF_OBAR=7
 // restore the previous ones); STRIX_GLM_PF_OBAR=6 opts into o-bar v6 (exact, slower: not a default).
@@ -110,12 +113,22 @@ void dense_rows_group(const float* x, dev::WType wt, unsigned in, const DensePro
 void dense_rows_group_versioned(const float* x, dev::WType wt, unsigned in, const DenseProj* p, unsigned count, unsigned rows,
                                 hipStream_t s, unsigned version, unsigned rt = 0, unsigned c = 0);
 
+// Projection source of one mHC site. wmma selects the FAST/TURBO FP16 projection (glm-pf-hc-proj-f16-v1); fn16, when
+// set with wmma, is the site's resident FP16 coefficient image (strix/hc/hc_coeff_bank.hpp, STRIX_GLM_PF_HC_BANK=1):
+// same FP16 operands and output bits, half the coefficient bytes and no per-CTA conversion. fn16 alone is ignored.
+struct HcProjection {
+    bool wmma = false;
+    const std::uint16_t* fn16 = nullptr;
+    HcProjection() = default;
+    explicit HcProjection(bool w, const std::uint16_t* f16 = nullptr) : wmma(w), fn16(f16) {}
+};
+
 // ---- mHC pre for many rows: = dev::hc_pre bit for bit (same outputs F, mix, x_collapsed), with the 24 R1 chains over
 // the 16384 normalized values as a VALU GEMM. z: workspace [rows][24]. F remains materialized on both paths.
-// STRIX_GLM_PF_HC is read once: 2 opts into v2; 1 / unset / other values select v1 pending native qualification.
+// STRIX_GLM_PF_HC defaults to v2; 1 selects v1. The orthogonal WMMA flag selects the FAST/TURBO projection.
 // v2 chain shape (same bits): STRIX_GLM_PF_HC_TILE = 64 | 32 | 16 rows per CTA, STRIX_GLM_PF_HC_COLS = 24 | 8 outputs per CTA.
 void hc_pre_rows(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                 unsigned rows, hipStream_t s);
+                 unsigned rows, hipStream_t s, HcProjection proj = {});
 
 // STRIX_GLM_PF_HC_FUSE (default 1, v2 sites only; =0 restores the unfused sites): hc_expand also computes the next site's norm factor rr
 // per row (the hc_norm_rows expressions and order); that site runs hc_pre_rows_normed (chains on X * rr, + mix) and F
@@ -126,20 +139,16 @@ bool hc_expand_norm_split();
 void hc_norm_factor_rows(const float* X, float* rr, unsigned rows, hipStream_t s);
 void hc_expand_norm_rows(const float* X, const float* mix, const float* y, float* Xo, float* rr, unsigned* flag, unsigned rows,
                          hipStream_t s);
-// Two-row expand CTA: strict cached STRIX_GLM_PF_HC_EXPAND_ROWS=1 (kernel default) / 2 (rank default).
-// Default keeps the existing kernel. Explicit gate API bypasses the selector: each row
-// uses 256 threads and its own ordered tree. y1 != nullptr forms rank-ordered y + y1
-// before multiplication; hoist 0/1/2 are the existing load-placement controls.
-// Hoist 2 requires disjoint X/Xo. No resource, payload or performance qualification implied.
-unsigned hc_expand_cta_rows();
-void hc_expand_norm_rows_cta(unsigned cta_rows, unsigned hoist, const float* X, const float* mix,
-                             const float* y, const float* y1, float* Xo, float* rr, unsigned* flag,
-                             unsigned rows, hipStream_t s);
-// Gate/bench only: prints all variants' attributes and occupancy; false on spills or
-// an unlaunchable block. Does device work, unlike reading hc_expand_cta_rows().
-bool hc_expand_cta_resources();
+// STRIX_GLM_PF_HC_EXPAND_BW (default 1; =0 restores the one-row hc_expand_norm_rows_h kernel): hc_expand_norm_rows / hc_sum_expand_norm_rows run
+// the shared bandwidth-organised row expansion (src/core/hc_expand_rows.hpp, GLM policy glm_hc_expand_bw.inc): the mix row
+// in registers once, X / y loaded once per row through restrict pointers, streaming X loads / Xo stores; every expression
+// and its order unchanged (same bits). hc_expand_bw_rows returns false (nothing launched) when the ranges break its
+// restrict contract (Xo / rr overlapping an input, or misaligned rows); y1 null = single-rank y.
+bool hc_expand_bw_enabled();
+bool hc_expand_bw_rows(const float* X, const float* mix, const float* y, const float* y1, float* Xo, float* rr, unsigned* flag,
+                       unsigned rows, hipStream_t s);
 void hc_pre_rows_normed(const float* X, const float* fn, const float* base, const float* scale, const float* rr, float* z, float* mix,
-                        float* xc, unsigned rows, hipStream_t s);
+                        float* xc, unsigned rows, hipStream_t s, HcProjection proj = {});
 // STRIX_GLM_PF_SUMEXP (default 1; =0 restores the exchange's sum2 then hc_expand_norm_rows): the pipelined TP2 seam hands
 // both partials to the fused expand, which forms y = y0 + y1 (rank order, the sum2 expression) on load. Same bits.
 // Enabled only with the fused (non-split) STRIX_GLM_PF_HC_FUSE form.
@@ -156,17 +165,17 @@ void hc_sum_expand_norm_rows_h(unsigned hoist, const float* X, const float* mix,
 
 // Explicit versions for bitwise gates and paired timing, independent of the cached environment selector.
 void hc_pre_rows_v1(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                    unsigned rows, hipStream_t s);
+                    unsigned rows, hipStream_t s, HcProjection proj = {});
 void hc_pre_rows_v2(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                    unsigned rows, hipStream_t s);
+                    unsigned rows, hipStream_t s, HcProjection proj = {});
 
 // STRIX_GLM_PF_MIXNORM (cached, default 1; only 0/1 accepted): fuse the v2 collapse + BF16 RMS tail.
 // The overloads write mix and xn, never xc; the original entry points remain explicit unfused controls.
 bool hc_mix_norm_enabled();
 void hc_pre_rows_v2(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix,
-                    const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s);
+                    const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s, HcProjection proj = {});
 void hc_pre_rows_normed(const float* X, const float* fn, const float* base, const float* scale, const float* rr, float* z, float* mix,
-                        const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s);
+                        const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s, HcProjection proj = {});
 // Explicit tail hooks for bitwise gates with independently supplied z (no chain or environment dispatch).
 void hc_mix_rows_v2(const float* X, const float* z, const float* base, const float* scale, float* mix, float* xc,
                     unsigned rows, hipStream_t s);

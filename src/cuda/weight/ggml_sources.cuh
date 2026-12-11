@@ -49,24 +49,24 @@ QQ_HD Geometry geometry(std::uint32_t t) {
 namespace detail {
 
 static constexpr std::uint64_t iq2s_grid_h[1024] = {
-#include "strix/qwen_iq2_s_grid.inc"
+#include "strix/ggml_iq2_s_grid.inc"
 };
 static constexpr std::uint32_t iq3xxs_grid_h[256] = {
-#include "strix/qwen_iq3_xxs_grid.inc"
+#include "strix/ggml_iq3_xxs_grid.inc"
 };
 static constexpr std::uint32_t iq3s_grid_h[512] = {
-#include "strix/qwen_iq3_s_grid.inc"
+#include "strix/ggml_iq3_s_grid.inc"
 };
 static constexpr std::int8_t kvalues_iq4nl_h[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 #ifdef __CUDACC__
 static __device__ const std::uint64_t iq2s_grid_d[1024] = {
-#include "strix/qwen_iq2_s_grid.inc"
+#include "strix/ggml_iq2_s_grid.inc"
 };
 static __device__ const std::uint32_t iq3xxs_grid_d[256] = {
-#include "strix/qwen_iq3_xxs_grid.inc"
+#include "strix/ggml_iq3_xxs_grid.inc"
 };
 static __device__ const std::uint32_t iq3s_grid_d[512] = {
-#include "strix/qwen_iq3_s_grid.inc"
+#include "strix/ggml_iq3_s_grid.inc"
 };
 static __device__ const std::int8_t kvalues_iq4nl_d[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 #endif
@@ -106,23 +106,35 @@ QQ_HD std::uint32_t u32(const std::uint8_t* p) {
     return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) | (static_cast<std::uint32_t>(p[2]) << 16) |
            (static_cast<std::uint32_t>(p[3]) << 24);
 }
-// Exact FP16 -> FP32 (normals, subnormals, inf/NaN), the GGML_FP16_TO_FP32 value.
+// Exact FP16 -> FP32 (normals, subnormals, inf/NaN), the GGML_FP16_TO_FP32 value, with the oracle's quieted NaN payload.
+// Branch-free (selects only), so a decoder that calls it stays one basic block and its loads can be scheduled together:
+// exponents 1..30 rebias by an integer add; zero and subnormals are man x 2^-24, exact in FP32 (man < 2^10 converts
+// exactly and the power-of-two scaling lands in the FP32 normal range, so FTZ never applies); exp 31 builds inf or the
+// quieted NaN. Bit-identical to the former branching form for all 65,536 inputs (tests/cuda/gsq_decode_host_test.cpp).
 QQ_HD float fp16(std::uint16_t h) {
-    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000U) << 16U;
-    std::uint32_t exp = (h >> 10U) & 0x1fU, man = h & 0x3ffU, bits;
-    if (exp == 0U) {
-        if (man == 0U) bits = sign;
-        else {  // subnormal: normalize
-            exp = 127U - 15U + 1U;
-            while ((man & 0x400U) == 0U) { man <<= 1U; --exp; }
-            bits = sign | (exp << 23U) | ((man & 0x3ffU) << 13U);
-        }
-    } else if (exp == 31U) bits = sign | 0x7f800000U | (man << 13U) | (man ? 0x00400000U : 0U);  // NaN quieted, as the oracle
-    else bits = sign | ((exp + 112U) << 23U) | (man << 13U);
+    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000U) << 16U, mag = h & 0x7fffU, man = h & 0x3ffU;
+    const float tiny = static_cast<float>(static_cast<int>(mag)) * 5.9604644775390625e-8F;  // x 2^-24, used for mag < 0x400
+    std::uint32_t tiny_bits;
+    std::memcpy(&tiny_bits, &tiny, 4);
+    const std::uint32_t special = 0x7f800000U | (man << 13U) | (man != 0U ? 0x00400000U : 0U);
+    const std::uint32_t normal = (mag << 13U) + (112U << 23U);
+    const std::uint32_t bits = sign | (mag < 0x400U ? tiny_bits : (mag >= 0x7c00U ? special : normal));
     float f;
     std::memcpy(&f, &bits, 4);
     return f;
 }
+
+#ifdef __CUDACC__
+// One element of an affine Q5_1 block for row gathers. The two half
+// operands are widened exactly, with a separate multiply and add.
+__device__ __forceinline__ float q5_1_element(const std::uint8_t* block, unsigned element) {
+    const unsigned packed = block[8U + element % 16U];
+    const unsigned low = (packed >> (element < 16U ? 0U : 4U)) & 15U;
+    const unsigned high = (block[4U + element / 8U] >> (element % 8U)) & 1U;
+    return __fadd_rn(__fmul_rn(fp16(u16(block)), static_cast<float>(low | (high << 4U))), fp16(u16(block + 2)));
+}
+#endif
+
 QQ_HD float bf16(std::uint16_t h) {
     const std::uint32_t bits = static_cast<std::uint32_t>(h) << 16U;
     float f;
@@ -159,7 +171,7 @@ QQ_HD void decode_group(std::uint32_t t, const std::uint8_t* x, unsigned sub, fl
     }
     case t_q4_0: {
         const float d = fp16(u16(x)); const std::uint8_t* qs = x + 2;
-        for (int j = 0; j < 16; ++j) { const int x0 = (qs[j] & 0x0F) - 8, x1 = (qs[j] >> 4) - 8; y[j] = x0 * d; y[j + 16] = x1 * d; }
+        for (int j = 0; j < 16; ++j) { const int x0 = (qs[j] & 0x0F) - 8, x1 = (qs[j] >> 4) - 8; y[j] = static_cast<float>(x0) * d; y[j + 16] = static_cast<float>(x1) * d; }
         return;
     }
     case t_q5_0: {
@@ -167,7 +179,7 @@ QQ_HD void decode_group(std::uint32_t t, const std::uint8_t* x, unsigned sub, fl
         for (int j = 0; j < 16; ++j) {
             const std::uint8_t xh_0 = ((qh >> (j + 0)) << 4) & 0x10, xh_1 = ((qh >> (j + 12))) & 0x10;
             const std::int32_t x0 = ((qs[j] & 0x0F) | xh_0) - 16, x1 = ((qs[j] >> 4) | xh_1) - 16;
-            y[j] = x0 * d; y[j + 16] = x1 * d;
+            y[j] = static_cast<float>(x0) * d; y[j + 16] = static_cast<float>(x1) * d;
         }
         return;
     }
@@ -176,14 +188,14 @@ QQ_HD void decode_group(std::uint32_t t, const std::uint8_t* x, unsigned sub, fl
         for (int j = 0; j < 16; ++j) {
             const std::uint8_t xh_0 = ((qh >> (j + 0)) << 4) & 0x10, xh_1 = ((qh >> (j + 12))) & 0x10;
             const int x0 = (qs[j] & 0x0F) | xh_0, x1 = (qs[j] >> 4) | xh_1;
-            const float p0 = x0 * d, p1 = x1 * d;   // no contraction: x * d, then + m
+            const float p0 = static_cast<float>(x0) * d, p1 = static_cast<float>(x1) * d;   // no contraction: x * d, then + m
             y[j] = p0 + m; y[j + 16] = p1 + m;
         }
         return;
     }
     case t_iq4_nl: {
         const float d = fp16(u16(x)); const std::uint8_t* qs = x + 2;
-        for (int j = 0; j < 16; ++j) { y[j] = d * kvalue(qs[j] & 0xf); y[j + 16] = d * kvalue(qs[j] >> 4); }
+        for (int j = 0; j < 16; ++j) { y[j] = d * static_cast<float>(kvalue(qs[j] & 0xf)); y[j + 16] = d * static_cast<float>(kvalue(qs[j] >> 4)); }
         return;
     }
     case t_q2_0: {  // fp16 d, 16 bytes of 2-bit codes, value (q - 1) * d; 64 values = 2 sub-groups
@@ -213,7 +225,7 @@ QQ_HD void decode_group(std::uint32_t t, const std::uint8_t* x, unsigned sub, fl
         const std::uint8_t u = static_cast<std::uint8_t>(1U << sub);
         for (int l = 0; l < 32; ++l) {
             const int v = ((sub & 1) ? (ql[l] >> 4) : (ql[l] & 0xF)) + (qh[l] & u ? 16 : 0);
-            const float p = d1 * v;
+            const float p = d1 * static_cast<float>(v);
             y[l] = p - m1;
         }
         return;
@@ -236,8 +248,8 @@ QQ_HD void decode_group(std::uint32_t t, const std::uint8_t* x, unsigned sub, fl
         const float d = fp16(u16(x)); const std::uint16_t scales_h = u16(x + 2); const std::uint8_t* scales_l = x + 4;
         const std::uint8_t* qs = x + 8 + 16 * sub;
         const int ls = ((scales_l[sub / 2] >> 4 * (sub % 2)) & 0xf) | (((scales_h >> 2 * sub) & 3) << 4);
-        const float dl = d * (ls - 32);
-        for (int j = 0; j < 16; ++j) { y[j] = dl * kvalue(qs[j] & 0xf); y[j + 16] = dl * kvalue(qs[j] >> 4); }
+        const float dl = d * static_cast<float>(ls - 32);
+        for (int j = 0; j < 16; ++j) { y[j] = dl * static_cast<float>(kvalue(qs[j] & 0xf)); y[j + 16] = dl * static_cast<float>(kvalue(qs[j] >> 4)); }
         return;
     }
     case t_iq2_s: {
@@ -258,7 +270,7 @@ QQ_HD void decode_group(std::uint32_t t, const std::uint8_t* x, unsigned sub, fl
         const float d = fp16(u16(x));
         const std::uint8_t* qs = x + 2 + 8 * sub;
         const std::uint32_t aux32 = u32(x + 2 + 64 + 4 * sub);
-        const float db = d * (0.5f + (aux32 >> 28)) * 0.5f;
+        const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
         for (int l = 0; l < 4; ++l) {
             const std::uint8_t signs = ksigns((aux32 >> 7 * l) & 127);
             const std::uint32_t g1 = iq3xxs_grid(qs[2 * l + 0]), g2 = iq3xxs_grid(qs[2 * l + 1]);
@@ -274,7 +286,7 @@ QQ_HD void decode_group(std::uint32_t t, const std::uint8_t* x, unsigned sub, fl
         const float d = fp16(u16(x));
         const std::uint8_t* qs = x + 2 + 8 * sub; const std::uint8_t qh = x[66 + sub];
         const std::uint8_t* signs = x + 74 + 4 * sub; const std::uint8_t sb = x[106 + sub / 2];
-        const float db = d * (1 + 2 * ((sub & 1) ? (sb >> 4) : (sb & 0xf)));
+        const float db = d * static_cast<float>(1 + 2 * ((sub & 1) ? (sb >> 4) : (sb & 0xf)));
         for (int l = 0; l < 4; ++l) {
             const std::uint32_t g1 = iq3s_grid(qs[2 * l + 0] | ((qh << (8 - 2 * l)) & 256));
             const std::uint32_t g2 = iq3s_grid(qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256));

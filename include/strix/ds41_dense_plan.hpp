@@ -16,10 +16,16 @@ namespace strix::ds41 {
 
 enum DenseSiteKind : std::uint32_t { kDenseQa = 0, kDenseKv, kDenseQb, kDenseOa, kDenseOb, kDenseSites };
 
-inline constexpr std::uint32_t kGroupContractVersion = 3;  // 3: canonical dense-plan fingerprint in the rank handshake
+// 3: canonical dense-plan fingerprint in the rank handshake; 4: the explicit prompt tile is a planned dense route
+inline constexpr std::uint32_t kGroupContractVersion = 4;
 // The group FAST identity fixture (each member of a FAST group == its solo FAST run, logits and state, both ranks) passed
 // on both nodes: FAST serving groups by default (serve::qualify_fast). false: FAST groups only with STRIX_SERVE_PREFILL_GROUP=auto.
 inline constexpr bool kGroupFastQualified = true;  // 11-15: identity fixture PASS (6 arms, both ranks), C8 +2.8 %
+// The explicit prompt tile (STRIX_DS41_PROMPT_Q8_F16, route prompt_tile) groups through the same route plan, but its
+// group identity fixture (member i of a group == its solo run, logits and state, both ranks) has not run on a device:
+// until it passes, a capacity with the tile groups only under an explicit STRIX_SERVE_PREFILL_GROUP request
+// (PrefillGroupCapacity::group_requires_request).
+inline constexpr bool kGroupPromptTileQualified = false;
 
 struct DenseConeRows {
     std::uint32_t k0 = 0, o0 = 0;  // first global row of the layer's window K/V and of its outputs (multiples of W)

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <list>
 #include <limits>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -18,8 +19,8 @@
 
 namespace strix::serve {
 
-enum class KeepKind : std::uint8_t { prompt_end = 0, reply_end = 1 };
-inline constexpr std::size_t kKeepKinds = 2;
+enum class KeepKind : std::uint8_t { prompt_end = 0, reply_end = 1, intermediate = 2 };
+inline constexpr std::size_t kKeepKinds = 3;
 
 struct KeepIdentity {
     std::uint64_t model = 0;    // model + engine configuration id
@@ -50,9 +51,9 @@ enum class KeepEvict : std::uint8_t { lru, replaced, pressure };
 struct KeepStats {
     std::uint64_t hits = 0, misses = 0, stores = 0, refused = 0, evictions = 0, pressure_evictions = 0;
     std::uint64_t bytes = 0, entries = 0, budget = 0;
-    std::uint64_t hit_tokens[kKeepKinds] = {0, 0};
-    std::uint64_t hits_by_kind[kKeepKinds] = {0, 0};
-    std::uint64_t stores_by_kind[kKeepKinds] = {0, 0};
+    std::uint64_t hit_tokens[kKeepKinds] = {};
+    std::uint64_t hits_by_kind[kKeepKinds] = {};
+    std::uint64_t stores_by_kind[kKeepKinds] = {};
 };
 
 class ConversationKeep {
@@ -62,10 +63,7 @@ public:
     explicit ConversationKeep(std::uint64_t budget = 0, PrefixBlockHash hash = nullptr);
 
     static std::uint64_t charged_bytes(std::uint64_t payload_bytes, std::size_t key_tokens) noexcept {
-        constexpr auto max = std::numeric_limits<std::uint64_t>::max();
-        if (payload_bytes > max - kEntryOverhead ||
-            key_tokens > (max - kEntryOverhead - payload_bytes) / sizeof(std::uint32_t)) return max;
-        return payload_bytes + key_tokens * sizeof(std::uint32_t) + kEntryOverhead;
+        return checked_charge(payload_bytes, key_tokens).value_or(std::numeric_limits<std::uint64_t>::max());
     }
 
     // Longest kept key that is a strict prefix of `prompt` with frontier < prompt size (hash candidate, then a
@@ -76,7 +74,8 @@ public:
 
     // Two-phase store. prepare() stages one candidate (refuses and counts it when the budget is 0, the payload is
     // empty, the id is 0 / kept, or it alone exceeds the budget). victims() is the ordered eviction list that
-    // makes room: the equal-key entry first, then LRU; false when leases make that impossible. The caller erases
+    // makes room: the equal-key entry first, then intermediates, then endpoints, LRU within each class.
+    // Intermediates never displace endpoints. Returns false if eligible victims cannot make room. The caller erases
     // the victims (on every rank), then commit(true) admits the candidate; commit(false) drops it.
     bool prepare(KeepCandidate candidate);
     bool has_pending() const { return !pending_.empty(); }
@@ -99,19 +98,33 @@ public:
     bool acquire(std::uint64_t id);
     void release(std::uint64_t id);
 
-    // Pressure: ordered LRU victims (never leased) freeing at least `target_bytes` (fewer when nothing more can
+    // Pressure: intermediates, then endpoints (LRU within each class, never leased), freeing at least `target_bytes` (fewer when nothing more can
     // go). shrink_plan() brings bytes under a lowered budget. set_budget() only moves the ceiling.
     std::vector<std::uint64_t> reclaim_plan(std::uint64_t target_bytes) const;
     std::vector<std::uint64_t> shrink_plan() const;
+    // When staging needs room, prefer the equal-key entry, then the LRU entries. An empty plan means the payload
+    // already fits or there is no complete plan (including when replacement would remove a leased entry).
+    // The caller erases the plan before allocating, on every rank when paired.
+    std::vector<std::uint64_t> room_plan(std::uint64_t payload_bound, const KeepIdentity& identity,
+                                         std::span<const std::uint32_t> ids) const;
     void set_budget(std::uint64_t budget) { budget_ = budget; }
 
     std::uint64_t budget() const { return budget_; }
     std::uint64_t bytes() const { return bytes_; }
     std::size_t size() const { return entries_.size(); }
-    std::uint64_t oldest() const;  // LRU entry that is not leased (0: none)
+    std::uint64_t oldest() const;  // first unleased entry in pressure order (0: none)
     KeepStats stats() const;
 
 private:
+    static std::optional<std::uint64_t> checked_charge(std::uint64_t payload_bytes, std::size_t key_tokens) noexcept {
+        constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+        if (payload_bytes > max - kEntryOverhead ||
+            key_tokens > (max - kEntryOverhead - payload_bytes) / sizeof(std::uint32_t)) return std::nullopt;
+        return payload_bytes + key_tokens * sizeof(std::uint32_t) + kEntryOverhead;
+    }
+    std::optional<std::uint64_t> staging_ceiling(std::uint64_t payload_bound, std::size_t tokens) const;
+    const KeepEntry* find_equal(const KeepIdentity& identity, std::span<const std::uint32_t> ids, std::uint64_t hash) const;
+    bool append_lru_victims(std::uint64_t target_bytes, std::uint64_t skip, std::vector<std::uint64_t>& out) const;
     std::uint64_t key_hash(const KeepIdentity& identity, std::span<const std::uint32_t> ids) const;
     std::uint64_t budget_ = 0, bytes_ = 0;
     PrefixBlockHash hash_;

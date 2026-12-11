@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 
 namespace P = strix::glm::pf;
 namespace D = strix::glm::dev;
@@ -256,7 +257,7 @@ void run_shape(const Shape& sh, unsigned rounds) {
 
 int main() {
     try {
-        const char* e = std::getenv("STRIX_FMA_ROWS_BENCH");
+        const char* e = ::strix::levers::raw("STRIX_FMA_ROWS_BENCH");
         const unsigned rounds = e ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 0U;
         const Shape gate[] = {
             {"gate group ragged", 256, 77, 3, {128, 96, 40}, D::WType::F16, 0},
@@ -290,7 +291,7 @@ int main() {
             {"gate resident 17 blocks", 128, 4096, 1, {1088, 0, 0}, D::WType::F16, 0, F::Form::Xres16},
         };
         for (const auto& s : gate) run_shape(s, 0);
-        if (rounds && !std::getenv("STRIX_FMA_ROWS_SET2")) {
+        if (rounds && !::strix::levers::raw("STRIX_FMA_ROWS_SET2")) {
             const Shape bench[] = {
                 {"glm kda f_a+g_a+b", 4096, 4096, 3, {128, 128, 64}, D::WType::F16, 0},
                 {"glm kda f_a+g_a+b 8192", 4096, 8192, 3, {128, 128, 64}, D::WType::F16, 0},
@@ -302,7 +303,7 @@ int main() {
             };
             for (const auto& s : bench) run_shape(s, rounds);
         }
-        if (rounds && std::getenv("STRIX_FMA_ROWS_SET2")) {
+        if (rounds && ::strix::levers::raw("STRIX_FMA_ROWS_SET2")) {
             const Shape bench2[] = {
                 {"kda group 256", 4096, 256, 3, {128, 128, 64}, D::WType::F16, 0},
                 {"kda group 2048", 4096, 2048, 3, {128, 128, 64}, D::WType::F16, 0},

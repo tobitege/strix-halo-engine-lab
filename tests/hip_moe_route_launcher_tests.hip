@@ -1511,7 +1511,8 @@ void run_case(
         const auto staged_functions = captured_functions(staged_graph);
         expect(staged_functions.size()==2U && wave_functions.size()==2U &&
             staged_functions[1]==wave_functions[1],"staged capture retains exactly two kernels and the original wave selection");
-        const bool eligible = strix::staged_router_logits_eligible(width,experts,ggml_type,runtime.tensors.front().address);
+        const bool eligible = strix::staged_router_logits_eligible(width,experts,ggml_type,runtime.tensors.front().address,
+            strix::staged_router_opt_in().pair_logits);
         expect((staged_functions[0]!=wave_functions[0])==eligible,
             "actual captured logits function changes exactly when runtime staging admission passes");
         check(hipGraphInstantiate(&staged_exec,staged_graph,nullptr,nullptr,0),"instantiate staged wave graph");
@@ -1807,6 +1808,10 @@ int main() try {
         for (const bool normalize : {false,true}) {
             run_case(0,activation,512,2560,2,normalize,false,true,false,false,false,true,0.0F,10,false,0,true);
             run_case(0,activation,512,2560,2,normalize,false,false,false,true,false,false,0.0F,10,false,0,true);
+            // Qwen4-35B-A3B (H2048 E256 K8): the staged pair-logits form only under STRIX_ROUTER_STAGED_PAIR_OPTIN=1
+            // (default: the parallel form is kept); either way all logits bits equal the wave/parallel route.
+            run_case(0,activation,256,2048,2,normalize,false,true,false,false,false,true,0.0F,8,false,0,true);
+            run_case(0,activation,256,2048,2,normalize,false,false,false,true,false,false,0.0F,8,false,0,true);
         }
     // The explicit request must keep the original kernel for noncanonical shapes/types.
     run_case(0,strix::HipActivationStorage::fp32,511,67,2,true,false,true,false,false,false,true,0.0F,10,false,0,true);

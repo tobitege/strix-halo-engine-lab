@@ -9,10 +9,15 @@
 #include <limits>
 #include <stdexcept>
 
+#include "strix/qsa_shape.hpp"
+
 namespace strix::qsa_gqa_reuse_diagnostic {
 enum class Mode { reference, heads2, heads4 };
-inline constexpr std::uint32_t compression = 4U;
-inline constexpr std::uint32_t block_topk = 512U;
+// Compression ratio, block top-k and head width of the compiled grouped bodies (strix/qsa_shape.hpp).
+inline constexpr std::uint32_t compression = qsa_shape::kCompressRatio;
+// Query heads one grouped score / value launch admits (backend bound, not a model dimension).
+inline constexpr std::uint32_t max_query_heads = 64U;
+inline constexpr std::uint32_t block_topk = qsa_shape::kBudget / qsa_shape::kCompressRatio;
 inline constexpr std::uint32_t invalid_position = 2U;
 inline constexpr std::uint32_t nonfinite_source = 4U;
 inline constexpr std::uint32_t invalid_arithmetic = 8U;
@@ -38,8 +43,8 @@ inline std::uint32_t maximum_selected_tokens(Shape shape) {
     return std::min(shape.context_tokens, block_topk * compression + compression - 1U);
 }
 inline Launch validate(Shape shape, const Bindings& bindings, Mode mode) {
-    if (!shape.query_heads || shape.query_heads > 64U || !shape.kv_heads ||
-        shape.kv_heads > shape.query_heads || shape.query_heads % shape.kv_heads || shape.head_dim != 256U)
+    if (!shape.query_heads || shape.query_heads > max_query_heads || !shape.kv_heads ||
+        shape.kv_heads > shape.query_heads || shape.query_heads % shape.kv_heads || shape.head_dim != qsa_shape::kHeadDim)
         throw std::invalid_argument("QSA GQA diagnostic admits C1 GQA with head dimension 256 only");
     std::uint32_t heads = 0;
     switch (mode) {
@@ -54,14 +59,14 @@ inline Launch validate(Shape shape, const Bindings& bindings, Mode mode) {
             view.bytes > std::numeric_limits<std::uintptr_t>::max() - view.address)
             throw std::invalid_argument("QSA GQA diagnostic view extent/alignment differs");
     };
-    check(bindings.q_gate, static_cast<std::uint64_t>(shape.query_heads) * 256U * 2U * sizeof(float), alignof(float));
-    check(bindings.kv_state, static_cast<std::uint64_t>(shape.context_tokens) * shape.kv_heads * 256U * 2U * sizeof(std::uint16_t),
+    check(bindings.q_gate, static_cast<std::uint64_t>(shape.query_heads) * qsa_shape::kHeadDim * 2U * sizeof(float), alignof(float));
+    check(bindings.kv_state, static_cast<std::uint64_t>(shape.context_tokens) * shape.kv_heads * qsa_shape::kHeadDim * 2U * sizeof(std::uint16_t),
           alignof(std::uint16_t));
     check(bindings.selected, static_cast<std::uint64_t>(maximum) * sizeof(std::uint32_t), alignof(std::uint32_t));
     check(bindings.position, sizeof(std::uint64_t), alignof(std::uint64_t));
     check(bindings.status, sizeof(std::uint32_t), alignof(std::uint32_t));
     check(bindings.scores, static_cast<std::uint64_t>(shape.query_heads) * maximum * sizeof(float), alignof(float));
-    check(bindings.output, static_cast<std::uint64_t>(shape.query_heads) * 256U * sizeof(float), alignof(float));
+    check(bindings.output, static_cast<std::uint64_t>(shape.query_heads) * qsa_shape::kHeadDim * sizeof(float), alignof(float));
     const std::array views{bindings.q_gate, bindings.kv_state, bindings.selected, bindings.position,
                            bindings.status, bindings.scores, bindings.output};
     for (std::size_t a = 0; a < views.size(); ++a)

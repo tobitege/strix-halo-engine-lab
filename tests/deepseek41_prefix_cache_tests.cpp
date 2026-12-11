@@ -1,9 +1,19 @@
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
+#include "strix/deepseek41_prefix_lockstep.hpp"
 #include "strix/ds41_attention.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -209,6 +219,10 @@ void test_pieces() {
         expect(cache.lookup(t, 9U).resume == 0U, "min_rows 9: that snapshot is passed over");
         std::vector<std::uint32_t> exact(t.begin(), t.begin() + 1024);
         expect(cache.lookup(exact, 9U).resume == 1024U, "min_rows 9: a full hit is still a hit");
+        (void)cache.insert(synthetic(t, 768U), 0U);
+        const auto sampling = cache.lookup(exact, 9U, true);
+        expect(sampling.resume == 768U && sampling.shared == 1024U, "sampling leaves a tail that can produce logits");
+        expect(cache.lookup(exact, 0U, true).resume == 768U, "sampling never reuses the full prompt's greedy token");
     }
     expect(ds::plan_prefill_pieces(0, 0, 8192, 256, 4096, 9, true) == V{4096, 7936, 8192}, "before_tail: one block before an aligned end");
     expect(ds::plan_prefill_pieces(0, 0, 8000, 256, 4096, 9, true) == V{4096, 7680, 7936, 8000}, "before_tail: one block before the last full block");
@@ -532,6 +546,142 @@ void test_disk() {
 
 }  // namespace
 
+// The whole-prompt route pin (AttentionState::prompt_route, the explicit prompt tile): every block and snapshot is
+// filed under the chain of its prompt's pin. A lookup with the same pin reuses the state (a cache hit; load hands the
+// pin back for the continuation), a lookup with another pin misses it (never a mixed-route state), both pins of the same
+// tokens coexist without sharing a block, and pin 0 keeps the historical keys (EXACT unchanged). RAM and disk.
+// forget() heals a divergence in either tier: after it the prefix is a miss in RAM and on disk, so two ranks that
+// both forget a key agree again whichever tier held it (a RAM-only entry used to survive and differ on every lookup).
+void test_forget_both_tiers() {
+    std::mt19937 rng(41);
+    const auto a = random_tokens(1024, rng);
+    auto b = a;  // shares a's first block, then differs
+    for (std::size_t i = 256; i < b.size(); ++i) b[i] = static_cast<std::uint32_t>(rng() % 129280U);
+    const auto c = random_tokens(512, rng);  // unrelated
+    {
+        ds::PrefixCache cache(ram_options(0U));  // RAM tier only
+        expect(cache.insert(synthetic(a, 512U), 0U) && cache.insert(synthetic(a, 768U), 0U), "forget: a stored at two boundaries");
+        expect(cache.insert(synthetic(b, 512U), 0U) && cache.insert(synthetic(c, 512U), 0U), "forget: b and c stored");
+        const auto before = cache.stats();
+        expect(cache.lookup(a).resume == 768U && cache.lookup(b).resume == 512U, "forget: RAM hits before");
+        cache.forget(a, 768U);
+        const auto la = cache.lookup(a);
+        expect(la.resume == 0U && la.shared == 0U && la.key == 0U, "forget: the RAM entry is gone (miss, no shared blocks)");
+        const auto lb = cache.lookup(b);
+        expect(lb.resume == 0U && lb.shared == 0U, "forget: what hangs below a forgotten block goes with it");
+        expect(cache.lookup(c).resume == 512U, "forget: an unrelated prefix stays");
+        const auto after = cache.stats();
+        expect(after.ram_dropped == 3U && after.snapshots == 1U && after.blocks == 2U, "forget: three RAM snapshots dropped, c's remain");
+        ds::PrefixCache only(ram_options(0U));
+        expect(only.insert(synthetic(c, 512U), 0U), "forget: reference cache holds c alone");
+        expect(after.bytes < before.bytes && after.bytes == only.stats().bytes, "forget: the RAM charge is released exactly");
+        expect(after.evicted_snapshots == before.evicted_snapshots, "forget: not counted as an eviction");
+        cache.forget(a, 768U);  // idempotent: the retry loop of a difference ends
+        expect(cache.stats().ram_dropped == 3U && cache.lookup(a).resume == 0U, "forget: a second forget changes nothing");
+        expect(cache.insert(synthetic(a, 768U), 0U) && cache.lookup(a).resume == 768U, "forget: the prefix can be stored again");
+        const auto s = cache.state(a, 768U, cache.lookup(a).key);
+        expect(s.position == 768U && s.layers.size() == synthetic(a, 768U).layers.size(), "forget: the new entry loads");
+        // a position below one block names no block: nothing is forgotten
+        cache.forget(a, 255U);
+        expect(cache.lookup(a).resume == 768U, "forget: a position inside the first block forgets nothing");
+        // another route pin is another chain
+        cache.forget(a, 768U, 1U);
+        expect(cache.lookup(a).resume == 768U, "forget: a different route pin leaves this one");
+    }
+    {
+        // two "ranks": rank 0 holds a RAM entry rank 1 lacks; both forget; both miss (the difference does not repeat)
+        ds::PrefixCache r0(ram_options(0U)), r1(ram_options(0U));
+        expect(r0.insert(synthetic(a, 512U), 0U), "forget: rank 0 stored");
+        expect(r0.lookup(a).resume != r1.lookup(a).resume, "forget: the ranks differ");
+        r0.forget(a, 512U);
+        r1.forget(a, 512U);
+        const auto x = r0.lookup(a), y = r1.lookup(a);
+        expect(x.resume == y.resume && x.shared == y.shared && x.key == y.key && x.resume == 0U, "forget: both ranks take the miss");
+    }
+    {
+        // a state leased by a reader outlives the forget
+        ds::PrefixCache cache(ram_options(0U));
+        expect(cache.insert(synthetic(a, 512U), 0U), "forget: stored for the lease");
+        const auto key = cache.lookup(a).key;
+        const auto held = cache.load(a, 512U, key);
+        cache.forget(a, 512U);
+        const auto want = synthetic(a, 512U);
+        bool same = held.position == want.position && held.layers.size() == want.layers.size();
+        for (std::size_t l = 0; same && l < want.layers.size(); ++l)
+            same = held.layers[l].ring == want.layers[l].ring && held.layers[l].kv == want.layers[l].kv;
+        expect(same, "forget: a loaded state keeps its bytes");
+    }
+    {
+        // both tiers: the entry is in RAM and on disk; forget clears both, and a restart finds nothing
+        const auto dir = fs::temp_directory_path() / ("strix-ds41-forget-" + std::to_string(std::random_device{}()));
+        fs::remove_all(dir);
+        auto o = ram_options(0U);
+        o.dir = dir;
+        {
+            ds::PrefixCache cache(o);
+            expect(cache.insert(synthetic(a, 512U), 0U) && cache.insert(synthetic(c, 512U), 0U), "forget: stored in both tiers");
+            cache.flush();
+            expect(cache.stats().snapshots == 2U && cache.stats().disk_snapshots == 2U, "forget: two snapshots per tier");
+            cache.forget(a, 512U);
+            const auto st = cache.stats();
+            expect(st.snapshots == 1U && st.disk_snapshots == 1U && st.ram_dropped == 1U && st.disk_dropped == 2U,
+                   "forget: one snapshot left in each tier");
+            expect(cache.lookup(a).resume == 0U && cache.lookup(a).shared == 0U, "forget: a miss in both tiers");
+            expect(cache.lookup(c).resume == 512U, "forget: the other prefix stays in both tiers");
+            cache.flush();
+        }
+        {
+            ds::PrefixCache cache(o);
+            expect(cache.lookup(a).resume == 0U && cache.lookup(c).resume == 512U, "forget: the files went too");
+        }
+        fs::remove_all(dir);
+    }
+}
+
+void test_route_pin() {
+    std::mt19937 rng(43);
+    const auto dir = fresh_dir("route-pin");
+    const auto a = random_tokens(1100, rng);
+    auto tile512 = synthetic(a, 512U);
+    tile512.prompt_route = 1U;
+    // the same tokens computed under the other pin: other bits (a stand-in for the non-tile arithmetic)
+    auto off512 = synthetic(a, 512U);
+    for (auto& L : off512.layers)
+        for (auto& b : L.ring) b = static_cast<std::uint8_t>(b ^ 0x5AU);
+    std::uint64_t key0 = 0;
+    {
+        ds::PrefixCache cache(disk_options(dir));
+        expect(cache.insert(tile512, 7U), "pin: insert the tile state");
+        expect(cache.lookup(a).resume == 0U, "pin: a pin-0 prompt misses the tile state");
+        const auto hit = cache.lookup(a, 1U, false, 1U);
+        expect(hit.resume == 512U && hit.logits_fnv == 7U, "pin: a tile prompt hits the tile state");
+        const auto s = cache.state(a, hit.resume, hit.key, 1U);
+        expect(s.prompt_route == 1U && s.digest(true) == tile512.digest(true), "pin: the state and its pin come back");
+        expect(cache.insert(off512, 8U), "pin: insert the pin-0 state of the same tokens");
+        const auto h0 = cache.lookup(a);
+        key0 = h0.key;
+        expect(h0.resume == 512U && h0.logits_fnv == 8U && h0.key != hit.key, "pin: pin 0 hits its own state under another key");
+        expect(cache.state(a, h0.resume, h0.key).digest(true) == off512.digest(true), "pin: no block shared across pins");
+        expect(cache.stats().blocks == 4U && cache.stats().snapshots == 2U, "pin: two chains of 2 blocks");
+        cache.flush();
+    }
+    {   // restart: both chains validate from the disk files, the pins still separate them
+        ds::PrefixCache cache(disk_options(dir));
+        expect(cache.stats().ignored_files == 0U && cache.stats().disk_snapshots == 2U && cache.stats().disk_dropped == 0U,
+               "pin restart: both chains kept");
+        const auto h1 = cache.lookup(a, 1U, false, 1U);
+        expect(h1.resume == 512U && h1.disk && h1.logits_fnv == 7U, "pin restart: the tile chain from disk");
+        const auto s1 = cache.state(a, h1.resume, h1.key, 1U);
+        expect(s1.prompt_route == 1U && s1.digest(true) == tile512.digest(true), "pin restart: tile state == direct");
+        const auto h0 = cache.lookup(a);
+        expect(h0.resume == 512U && h0.key == key0 && h0.logits_fnv == 8U, "pin restart: pin 0 keeps its historical key");
+        cache.forget(a, 512U, 1U);
+        cache.clear_ram();
+        expect(cache.lookup(a, 1U, false, 1U).resume == 0U && cache.lookup(a).resume == 512U, "pin: forget drops only its pin's chain");
+    }
+    fs::remove_all(dir);
+}
+
 // The namespace covers the bit-relevant configuration: overlay file content, CB4, trellis pack/sites, decode identity;
 // a disk tier written under one namespace is not reused under another (nor by code without a namespace).
 // DAYAUDIT 1 (P0): a stored state is only reusable when the continuation from it computes what a cold run computes.
@@ -563,6 +713,15 @@ void test_continuation_decline() {
     setenv("STRIX_DS41_FAST_DENSE", "0", 1);
     expect(ds::prefix_continuation_decline().empty(), "decline: profile with f16wmma and dense off resumes");
     for (const char* v : {"STRIX_DS41_FAST_PREFILL", "STRIX_DS41_FAST_ATTN", "STRIX_DS41_FAST_DENSE"}) unsetenv(v);
+    // the explicit prompt tile resumes from the prefix tier (pinned by the whole prompt); session states hold decoded
+    // rows the uncached whole prompt would run on the tile: only the session tiers decline it; =0 restores everything
+    expect(ds::session_continuation_decline().empty(), "decline: the exact default resumes sessions");
+    setenv("STRIX_DS41_PROMPT_Q8_F16", "1", 1);
+    expect(ds::prefix_continuation_decline().empty(), "decline: the prompt tile resumes from the prefix tier");
+    expect(ds::session_continuation_decline().find("q8-prompt-f16-v1") != std::string::npos, "decline: prompt tile sessions declined");
+    setenv("STRIX_DS41_PROMPT_Q8_F16", "0", 1);
+    expect(ds::prefix_continuation_decline().empty() && ds::session_continuation_decline().empty(), "decline: tile =0 restores");
+    unsetenv("STRIX_DS41_PROMPT_Q8_F16");
 }
 
 void test_namespace() {
@@ -671,6 +830,262 @@ void test_namespace() {
     fs::remove_all(dir);
 }
 
+// ---- two ranks, one cache each: insert and lookup in lockstep (strix/deepseek41_prefix_lockstep.hpp) ----
+
+// One word each way per round, as BatchForward::exchange_host gives the serving ranks. A rank that waits for a peer
+// that never comes is a failure here (a timeout), not a hung test.
+class PairLink {
+public:
+    std::uint64_t exchange(unsigned rank, std::uint64_t word) {
+        using namespace std::chrono_literals;
+        std::unique_lock lock(mutex_);
+        const auto wait = [&](auto ready, const char* what) {
+            if (!ready_.wait_for(lock, 30s, [&] { return poisoned_ || ready(); }) || poisoned_)
+                throw std::runtime_error(std::string("pair link: ") + (poisoned_ ? "the peer failed" : what));
+        };
+        wait([&] { return !word_[rank].has_value(); }, "the peer never took the previous word (hang)");
+        word_[rank] = word;
+        ready_.notify_all();
+        wait([&] { return word_[1U - rank].has_value(); }, "the peer never answered (hang)");
+        const auto got = *word_[1U - rank];
+        word_[1U - rank].reset();
+        ++rounds_;
+        ready_.notify_all();
+        return got;
+    }
+    void poison() {
+        const std::lock_guard lock(mutex_);
+        poisoned_ = true;
+        ready_.notify_all();
+    }
+    [[nodiscard]] std::uint64_t rounds() {
+        const std::lock_guard lock(mutex_);
+        return rounds_ / 2U;
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::optional<std::uint64_t> word_[2];
+    std::uint64_t rounds_ = 0;
+    bool poisoned_ = false;
+};
+
+struct RankOutcome {
+    std::uint32_t resume = 0;        // where this rank's prefill resumed
+    bool disk = false;               // the hit needed the disk tier
+    ds::PrefixInsertResult stored;   // what both ranks keep of the prompt's snapshot
+    std::string error;               // a throw on this rank (the defect: rank 1 threw, rank 0 waited)
+    friend bool operator==(const RankOutcome&, const RankOutcome&) = default;
+};
+
+// One prefill of `prompt` on one rank, in the order the serving ranks run it: lookup, rank 0's announcement, the vote,
+// the settled hit, then the prompt's snapshot at its last full block inserted in lockstep.
+RankOutcome rank_prefill(unsigned rank, ds::PrefixCache& cache, PairLink& link, const std::vector<std::uint32_t>& prompt) {
+    RankOutcome out;
+    auto hit = cache.lookup(prompt);
+    const std::uint64_t announced[3] = {link.exchange(rank, hit.resume), link.exchange(rank, hit.shared), link.exchange(rank, hit.key)};
+    const bool same = rank == 0U || ds::prefix_lookup_same(hit, static_cast<std::uint32_t>(announced[0]), static_cast<std::uint32_t>(announced[1]), announced[2]);
+    bool read_ok = true;
+    if (same && hit.resume != 0U) {
+        try {
+            const auto state = cache.load(prompt, hit.resume, hit.key);
+            if (state.digest(true) != synthetic(prompt, hit.resume).digest(true)) throw std::runtime_error("a hit restored another state");
+        } catch (const ds::PrefixCacheReadError&) {
+            read_ok = false;
+        }
+    }
+    const auto mine = ds::prefix_lookup_vote(read_ok, same);
+    const auto peer = static_cast<std::uint32_t>(link.exchange(rank, mine));
+    hit = ds::settle_prefix_lookup(cache, prompt, 0U, hit, mine, peer);
+    out.resume = hit.resume;
+    out.disk = hit.disk;
+    const auto end = static_cast<std::uint32_t>(prompt.size() / 256U * 256U);
+    if (end > hit.resume) {
+        const auto state = synthetic(prompt, end);
+        out.stored = ds::lockstep_insert(cache, state, cache.insert_tiers(state, 7U), [&](std::uint64_t word) { return link.exchange(rank, word); });
+    }
+    return out;
+}
+
+// Both ranks prefill `prompt`; a throw on either is captured (and frees the peer), never left to hang the pair.
+std::array<RankOutcome, 2> pair_prefill(std::array<ds::PrefixCache*, 2> caches, const std::vector<std::uint32_t>& prompt) {
+    PairLink link;
+    std::array<RankOutcome, 2> out;
+    std::array<std::thread, 2> ranks;
+    for (unsigned r = 0; r < 2U; ++r)
+        ranks[r] = std::thread([&, r] {
+            try {
+                out[r] = rank_prefill(r, *caches[r], link, prompt);
+            } catch (const std::exception& e) {
+                out[r].error = e.what();
+                link.poison();
+            }
+        });
+    for (auto& t : ranks) t.join();
+    return out;
+}
+
+// The RAM tier's owner with an allocator the test can make fail: a host allocation one rank does not get.
+std::shared_ptr<strix::PrefixStateCache> faulty_owner(const std::atomic<bool>& fail) {
+    strix::PrefixStateCachePolicy policy;
+    policy.host_byte_budget = UINT64_MAX;
+    policy.retention = strix::PrefixCacheRetention::lru;
+    return std::make_shared<strix::PrefixStateCache>(policy, [&fail](std::uint64_t n) {
+        if (fail.load()) return strix::PrefixCacheBuffer{};
+        return strix::PrefixCacheBuffer{std::shared_ptr<std::byte>(new std::byte[static_cast<std::size_t>(n)], std::default_delete<std::byte[]>()), n};
+    });
+}
+
+void test_two_rank_lockstep() {
+    std::mt19937 rng(41);
+    const auto in_step = [](const std::array<RankOutcome, 2>& o, const std::string& what) {
+        expect(o[0].error.empty() && o[1].error.empty(), what + ": no rank throws (" + o[0].error + o[1].error + ")");
+        expect(o[0] == o[1], what + ": both ranks took the same hit and kept the same insert");
+    };
+    const auto same_ram = [](ds::PrefixCache& a, ds::PrefixCache& b, const std::string& what) {
+        const auto x = a.stats(), y = b.stats();
+        expect(x.snapshots == y.snapshots && x.blocks == y.blocks && x.bytes == y.bytes, what + ": the RAM tiers hold the same entries");
+    };
+    {
+        // The words: an insert word is tagged, and another frame in its place is an error, not an agreement.
+        expect(ds::prefix_insert_result(ds::prefix_insert_word({true, false})) == ds::PrefixInsertResult{true, false} &&
+               ds::prefix_insert_result(ds::prefix_insert_word({false, true})) == ds::PrefixInsertResult{false, true}, "insert word round trip");
+        for (const std::uint64_t bad : {std::uint64_t{0}, std::uint64_t{1}, ds::kPrefixInsertTag | 4U, ~std::uint64_t{0}}) {
+            bool threw = false;
+            try { (void)ds::prefix_insert_result(bad); } catch (const std::runtime_error&) { threw = true; }
+            expect(threw, "a word that is not an insert word is a protocol error");
+        }
+        expect(ds::prefix_insert_agreed({true, true}, {false, true}) == ds::PrefixInsertResult{false, true}, "a tier is kept only when both stored it");
+        using V = ds::PrefixLookupVerdict;
+        expect(ds::prefix_lookup_verdict(0U, 0U) == V::keep && ds::prefix_lookup_verdict(ds::kPrefixVoteReadFailed, 0U) == V::forget &&
+               ds::prefix_lookup_verdict(0U, ds::kPrefixVoteReadFailed) == V::forget && ds::prefix_lookup_verdict(0U, ds::kPrefixVoteDiffers) == V::drop &&
+               ds::prefix_lookup_verdict(ds::kPrefixVoteReadFailed, ds::kPrefixVoteDiffers) == V::drop, "lookup verdicts");
+        expect(ds::prefix_lookup_vote(true, true) == 0U && ds::prefix_lookup_vote(false, true) == ds::kPrefixVoteReadFailed &&
+               ds::prefix_lookup_vote(true, false) == ds::kPrefixVoteDiffers, "lookup votes");
+    }
+    {
+        // RAM tier. Rank 1's allocator fails on demand.
+        std::atomic<bool> fail{false};
+        ds::PrefixCache rank0(ram_options(0U)), rank1(ram_options(0U), faulty_owner(fail));
+        const std::array<ds::PrefixCache*, 2> pair{&rank0, &rank1};
+        const auto a = random_tokens(600, rng), b = random_tokens(700, rng);
+
+        auto o = pair_prefill(pair, a);
+        in_step(o, "first prompt");
+        expect(o[0].resume == 0U && o[0].stored == ds::PrefixInsertResult{true, false}, "first prompt: a miss, stored on both ranks");
+        o = pair_prefill(pair, a);
+        in_step(o, "first prompt again");
+        expect(o[0].resume == 512U, "first prompt again: both ranks resume from the snapshot");
+
+        // M1: the insert fails on rank 1 only. Before the lockstep rank 0 kept the snapshot, and the next lookup of
+        // this prompt made rank 1 throw while rank 0 waited. Now neither keeps it and the prompt is a miss for both.
+        fail.store(true);
+        o = pair_prefill(pair, b);
+        in_step(o, "one-sided insert failure");
+        expect(o[0].resume == 0U && o[0].stored == ds::PrefixInsertResult{}, "one-sided insert failure: neither rank keeps the snapshot");
+        expect(rank0.lookup(b).resume == 0U && rank1.lookup(b).resume == 0U, "one-sided insert failure: rank 0 withdrew its copy");
+        expect(rank1.stats().refused >= 1U, "one-sided insert failure: counted as a refusal on the rank that failed");
+        same_ram(rank0, rank1, "one-sided insert failure");
+        o = pair_prefill(pair, b);
+        in_step(o, "the prompt after the failure");
+        expect(o[0].resume == 0U && o[0].stored == ds::PrefixInsertResult{}, "the prompt after the failure: a synchronized miss, service continues");
+        o = pair_prefill(pair, a);
+        in_step(o, "an earlier prompt while rank 1 cannot allocate");
+        expect(o[0].resume == 512U, "an earlier prompt while rank 1 cannot allocate: its hit is untouched");
+        fail.store(false);
+        o = pair_prefill(pair, b);
+        in_step(o, "after the failure cleared");
+        expect(o[0].resume == 0U && o[0].stored == ds::PrefixInsertResult{true, false}, "after the failure cleared: stored on both ranks");
+        o = pair_prefill(pair, b);
+        in_step(o, "after the failure cleared, again");
+        expect(o[0].resume == 512U, "after the failure cleared, again: both ranks hit");
+        same_ram(rank0, rank1, "after the failure cleared");
+
+        // A longer prompt of the same conversation: the failure hits the deeper snapshot, the shallower one stays.
+        auto longer = b;
+        const auto more = random_tokens(700, rng);
+        longer.insert(longer.end(), more.begin(), more.end());
+        fail.store(true);
+        o = pair_prefill(pair, longer);
+        in_step(o, "deeper snapshot fails on rank 1");
+        expect(o[0].resume == 512U && o[0].stored == ds::PrefixInsertResult{}, "deeper snapshot fails on rank 1: resumed at 512, 1280 kept by neither");
+        expect(rank0.lookup(longer).resume == 512U && rank0.lookup(longer).shared == 512U, "deeper snapshot fails on rank 1: rank 0 pruned the blocks only it needed");
+        same_ram(rank0, rank1, "deeper snapshot fails on rank 1");
+        fail.store(false);
+
+        // Entries that already differ (a cache from before the lockstep, or any cause not foreseen): rank 0 holds a
+        // snapshot rank 1 lacks, then the reverse, then both hold one but rank 0 a deeper one. Never a throw: both drop
+        // the prompt's snapshots, take the miss, and the prompt's own insert puts them back in step.
+        const auto c = random_tokens(600, rng), d = random_tokens(600, rng), e = random_tokens(1300, rng);
+        expect(rank0.insert(synthetic(c, 512U), 1U) && rank1.insert(synthetic(d, 512U), 1U), "unilateral inserts");
+        expect(rank0.insert(synthetic(e, 512U), 1U) && rank1.insert(synthetic(e, 512U), 1U) && rank0.insert(synthetic(e, 1024U), 1U), "a deeper unilateral insert");
+        for (const auto* prompt : {&c, &d, &e}) {
+            o = pair_prefill(pair, *prompt);
+            in_step(o, "entries differ");
+            expect(o[0].resume == 0U && o[0].stored.ram, "entries differ: a miss for both, then stored on both");
+            expect(rank0.lookup(*prompt).resume == rank1.lookup(*prompt).resume && rank0.lookup(*prompt).shared == rank1.lookup(*prompt).shared &&
+                   rank0.lookup(*prompt).key == rank1.lookup(*prompt).key, "entries differ: the prompt's entries are the same again");
+            o = pair_prefill(pair, *prompt);
+            in_step(o, "entries differ, next request");
+            expect(o[0].resume == prompt->size() / 256U * 256U, "entries differ, next request: both ranks hit");
+        }
+        same_ram(rank0, rank1, "entries differ, every prompt served once");  // nothing one-sided is left behind
+    }
+    {
+        // Both tiers. Rank 1 cannot allocate: the snapshot stays on disk on both ranks and in RAM on neither, so both
+        // answer the next lookup with the same disk hit (rank 0 answering from RAM while rank 1 read its files was the
+        // other way the ranks left the protocol).
+        const auto d0 = fresh_dir("lockstep0"), d1 = fresh_dir("lockstep1");
+        std::atomic<bool> fail{true};
+        {
+            ds::PrefixCache rank0(disk_options(d0)), rank1(disk_options(d1), faulty_owner(fail));
+            const std::array<ds::PrefixCache*, 2> pair{&rank0, &rank1};
+            const auto a = random_tokens(600, rng);
+            auto o = pair_prefill(pair, a);
+            in_step(o, "disk + RAM failure");
+            expect(o[0].stored == ds::PrefixInsertResult{false, true}, "disk + RAM failure: kept on disk by both, in RAM by neither");
+            rank0.flush();
+            rank1.flush();
+            expect(rank0.lookup(a).disk && rank1.lookup(a).disk && rank0.stats().snapshots == 0U, "disk + RAM failure: rank 0 withdrew its RAM copy");
+            o = pair_prefill(pair, a);
+            in_step(o, "disk + RAM failure, next request");
+            expect(o[0].resume == 512U && o[0].disk, "disk + RAM failure, next request: both ranks read the disk tier");
+            // A file rank 1 cannot read: both forget the path and take the miss (the existing rule, through the same vote).
+            fs::remove(d1 / file_name("s", ds::prefix_key(a, 256U, 2U), "snp"));
+            fail.store(false);
+            o = pair_prefill(pair, a);
+            in_step(o, "unreadable file on rank 1");
+            expect(o[0].resume == 0U && o[0].stored == ds::PrefixInsertResult{true, true}, "unreadable file on rank 1: a miss for both, stored again in both tiers");
+            o = pair_prefill(pair, a);
+            in_step(o, "after the unreadable file");
+            expect(o[0].resume == 512U && !o[0].disk, "after the unreadable file: both ranks hit in RAM");
+            // withdraw() leaves a tier that does not hold the snapshot alone, and takes only the named tier.
+            const auto s = synthetic(a, 512U);
+            rank0.withdraw(s, false, true);
+            rank0.flush();
+            expect(rank0.lookup(a).resume == 512U && !rank0.lookup(a).disk && rank0.stats().disk_snapshots == 0U, "withdraw: the disk tier only");
+            rank0.withdraw(s, true, true);
+            expect(rank0.lookup(a).resume == 0U && rank0.stats().snapshots == 0U && rank0.stats().blocks == 0U, "withdraw: the RAM tier, with its blocks");
+            rank0.withdraw(s, true, true);  // nothing held: nothing to do
+        }
+        fs::remove_all(d0);
+        fs::remove_all(d1);
+    }
+    {
+        // A rank that does throw (a real fault inside its prefill) frees its peer at once instead of leaving it waiting.
+        ds::PrefixCache rank0(ram_options(0U)), rank1(ram_options(0U));
+        PairLink link;
+        std::string error;
+        std::thread waiting([&] {
+            try { (void)link.exchange(0U, 1U); } catch (const std::exception& e) { error = e.what(); }
+        });
+        link.poison();
+        waiting.join();
+        expect(error.find("the peer failed") != std::string::npos, "a failed peer ends the exchange");
+    }
+}
+
 int main() {
     test_roundtrip();
     test_budget();
@@ -678,8 +1093,11 @@ int main() {
     test_pieces();
     test_runs();
     test_disk();
+    test_forget_both_tiers();
+    test_route_pin();
     test_continuation_decline();
     test_namespace();
+    test_two_rank_lockstep();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

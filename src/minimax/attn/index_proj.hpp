@@ -7,6 +7,8 @@
 //     layout through a register ring (loads issued kRing chunks ahead), the activations are wave-uniform operands;
 //   prefill (any rows): blocks of 32 outputs x 64 tokens, the weight stage widened to F32 once in LDS for 8 waves,
 //     each lane 8 token chains of one output, the wave's activations scalar operands.
+#include "core/fma_rows_chunked_view.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -24,13 +26,8 @@ inline constexpr unsigned kProjOut = kProjQ + kProjK;
 // file's F16 values (exact). Host helper from the two row-major [out][6144] float slices.
 std::vector<_Float16> pack_index_proj(const float* wq_rows, const float* wk_rows);
 
-struct IndexProjView {
-    const float* x;           // rows x 6144 (the attention input norm output)
-    const _Float16* w;        // pack_index_proj layout, device
-    float* iq;                // rows x 256
-    float* ik;                // rows x 128
-    std::uint32_t rows;
-};
+// first_out = kProjQ selects the key-only decode path. Other forms emit both column slices.
+using IndexProjView = core::fma_rows_chunked::View<_Float16, kProjIn, kProjQ, kProjK>;
 // Picks the decode kernel for rows <= 8 (ring 32 for one row, ring 16 + row pairs per wave above: measured) and the
 // slab kernel above (all exact). STRIX_MMATTN_PROJ_RING / STRIX_MMATTN_PROJ_SPLIT=0 override for benches.
 void enqueue_index_proj(const IndexProjView& v, hipStream_t stream);

@@ -1,6 +1,6 @@
 """Compile production plan blocks without a HIP runtime; never duplicate their logic.
 
-The harness stubs GPU/controller boundaries, but executes admission, park/resume,
+The harness stubs GPU/controller boundaries, but executes per-request source selection, park/resume,
 and observation collection/dispatch copied verbatim from the selected source.
 --source also permits a pre-fix source for regression-sensitivity checks.
 """
@@ -21,8 +21,8 @@ def generate(source, template, output):
         "PARK": region("std::shared_ptr<BatchSpeculator::ParkedPlan> BatchSpeculator::park()", "\n}", True),
         "RESUME": region("void BatchSpeculator::resume(", "\n}", True),
         "ADMISSION": region("    std::vector<bool> drafting(nd, false);", "    std::vector<ds::Draft> drafts(nd);"),
-        "COLLECT": region("            if (i < arbiter_used_.size()", "\n"),
-        "OBSERVE": region("    for (const auto& a : arbitrated)", "    stats_.finish_seconds += fs;"),
+        "COLLECT": region("            if (i < choices_.size()", "\n"),
+        "OBSERVE": region("    for (const auto& lane : observed)", "    stats_.finish_seconds += fs;"),
     }
     result = template.read_text(encoding="utf-8")
     for name, body in blocks.items():

@@ -9,6 +9,7 @@
 // converted; STRIX_GLM_FAST_I4_PACK_WRITE=1 writes them (tmp + rename, manifest last), at most
 // STRIX_GLM_FAST_I4_PACK_LAYERS=N new layers, and never with less than the layer + 8 GiB free on the file system.
 #include <sys/statvfs.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -95,7 +96,7 @@ struct Pack {
     static Pack open(const std::string& model_dir, unsigned rank, unsigned world, unsigned slice_i, unsigned matrices, const std::string& smooth,
                      const std::string& scale = std::string()) {  // scale: empty = the legacy rule (headers unchanged)
         Pack p;
-        const char* d = std::getenv("STRIX_GLM_FAST_I4_PACK");
+        const char* d = ::strix::levers::raw("STRIX_GLM_FAST_I4_PACK");
         auto flag = [](const char* name, bool dflt) {
             const char* v = std::getenv(name);
             if (!v || !*v) return dflt;
@@ -105,7 +106,7 @@ struct Pack {
         };
         p.write = flag("STRIX_GLM_FAST_I4_PACK_WRITE", false);
         p.verify = flag("STRIX_GLM_FAST_I4_PACK_VERIFY", true);
-        if (const char* n = std::getenv("STRIX_GLM_FAST_I4_PACK_LAYERS"); n && *n) p.write_left = static_cast<unsigned>(std::stoul(n));
+        if (const char* n = ::strix::levers::raw("STRIX_GLM_FAST_I4_PACK_LAYERS"); n && *n) p.write_left = static_cast<unsigned>(std::stoul(n));
         if (!d || !*d) {
             if (p.write) throw std::invalid_argument("STRIX_GLM_FAST_I4_PACK_WRITE=1 needs STRIX_GLM_FAST_I4_PACK=<dir>");
             return p;

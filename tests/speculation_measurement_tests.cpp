@@ -1,4 +1,4 @@
-#include "strix/speculation_measurement.hpp"
+#include "strix/spec/verify/speculation_measurement.hpp"
 
 #include <iostream>
 #include <stdexcept>

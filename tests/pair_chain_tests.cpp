@@ -2,6 +2,7 @@
 // Synthetic inventory: a discrete card (4,320 rows/s whole model) and two nodes whose pipeline totals 3,200 rows/s,
 // as in the receipts the design cites; links are the declared classes (1 GbE measured, 2.5 GbE line rate, USB4).
 #include "strix/qwen_prefill_chain.hpp"
+#include "strix/model_contract.hpp"
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -73,12 +74,53 @@ void planning_work_limits() {
     catch (const std::invalid_argument& error) { exhausted = std::string(error.what()) == "chain search work limit exceeded"; }
     require(exhausted, "search exhaustion refuses a partial winner");
 }
+
+void priced_layer_owned_decode() {
+    const std::vector<chain::Device> devices{{"a", {1, 1, 1, 1}, 0, 0, 0, {}, 1},
+        {"b", {1, 1, 1, 1}, 0, 0, 0, {}, 10}};
+    const std::vector<chain::Link> wire{{64, 32, 2}};
+    const chain::ModelShape model{4U, 32, {20, 20, 20, 20}, {4, 4, 4, 4}, {}, 0, 10, {10, 10, 10, 10}, 32};
+    const auto eval = [&](std::uint32_t cut, bool price) {
+        return chain::evaluate(devices, wire, model, 16, 0, 1, {0, cut, 4}, 4, 16, true, price);
+    };
+    const auto legacy = eval(2, false);
+    const auto balanced = eval(2, true);
+    require(legacy.valid && legacy.fixed_state_ms > 0 && legacy.decode_ms_per_token == 5,
+        "unpriced layer-owned requests preserve existing costs");
+    require(balanced.valid && balanced.fixed_state_ms == 0 && balanced.wall_ms == balanced.makespan_ms &&
+        balanced.wall_ms < legacy.wall_ms && balanced.decode_ms_per_token == 29,
+        "layer state stays local, decode charges 20+3 ms for reads and 6 ms for the bidirectional hop");
+    require(!chain::evaluate(devices, wire, model, 16, 0, 0, {0, 2, 4}, 4, 16, true, true).valid,
+        "the token comes from the head stage");
+    const auto one_way = chain::evaluate(devices, {{64, 0, 2}}, model, 16, 0, 1, {0, 2, 4}, 4, 16, true, true);
+    require(!one_way.valid && one_way.reason == "layer-owned decode needs both link directions", "missing return link refuses");
+    auto undeclared = devices;
+    undeclared[0].read_bytes_per_ms = 0;
+    const auto unpriced = chain::evaluate(undeclared, wire, model, 16, 0, 1, {0, 2, 4}, 4, 16, true, true);
+    require(!unpriced.valid && unpriced.reason == "no decode read rate for a", "unknown decode rate is never free");
+
+    chain::Request request;
+    request.split = chain::Split::layer_cut;
+    request.cuts = {0};
+    request.rows = 16;
+    request.blocks = {4};
+    request.decoders = {0, 1};
+    request.layer_owned_state = true;
+    request.price_layer_owned_decode = true;
+    const auto prefill = chain::choose(devices, wire, model, request).best;
+    require(prefill.valid && prefill.cuts[1] == 2, "without decode demand best cut balances prefill");
+    request.decode_tokens = 10;
+    const auto combined = chain::choose(devices, wire, model, request).best;
+    require(combined.valid && combined.cuts[1] == 1 && combined.decoder == 1 && combined.decode_ms_per_token == 20,
+        "decode demand shifts work to the faster decoder");
+}
 } // namespace
 
 int main() try {
     malformed_plan_inputs();
     reverse_block_schedule();
     planning_work_limits();
+    priced_layer_owned_decode();
     const auto shape = strix::qwen_pp::chain_shape();
     {   // Qwen state layout: 29,952 B/row and ~116.4 MB fixed, as the CUDA export sends
         double row = 0.0, fixed = 0.0;
@@ -86,6 +128,26 @@ int main() try {
         require(row == 29952.0, "Qwen state bytes per row");
         require(std::fabs(fixed - 116.4e6) < 0.2e6, "Qwen fixed state bytes");
         require(shape.seam_bytes_per_row == 25616.0, "Qwen seam row");
+    }
+    {   // The shape from the contract: Flash Next defaults reproduce the constants; Qwen4-35B-A3B (40 layers, hidden
+        // 2048, 32 GDN value heads) carries its own seam and GDN state (32 x 128 x 128 x 4 + 8,192 x 4 x 2 = 2,162,688 B).
+        const strix::ModelContract flash_contract{};
+        const auto flash = strix::qwen_pp::chain_shape(strix::qwen_pp::ChainModel::of(flash_contract));
+        require(flash.layers == shape.layers && flash.seam_bytes_per_row == shape.seam_bytes_per_row &&
+                flash.state_bytes_per_row == shape.state_bytes_per_row && flash.state_fixed_bytes == shape.state_fixed_bytes,
+                "Flash Next contract shape equals the constant shape");
+        auto q4_contract = flash_contract;
+        q4_contract.hidden_size = 2048U; q4_contract.hidden_layers = 40U; q4_contract.gdn_value_heads = 32U;
+        const auto q4_model = strix::qwen_pp::ChainModel::of(q4_contract);
+        require(q4_model.gdn_fixed_bytes == 2162688.0 && q4_model.qsa_bytes_per_row == 2304.0, "Qwen4 GDN / QSA state");
+        const auto q4 = strix::qwen_pp::chain_shape(q4_model);
+        require(q4.layers == 40U && q4.seam_bytes_per_row == 20496.0, "Qwen4 seam row");
+        double row = 0.0;
+        for (std::uint32_t l = 0; l < q4.layers; ++l) row += q4.state_bytes_per_row[l];
+        require(row == 11.0 * 2304.0, "Qwen4 state bytes per row (10 QSA + MTP)");
+        require(q4.state_fixed_bytes[1] == 2162688.0 + 16384.0 * 9.0, "Qwen4 PLE history");
+        require(q4.state_fixed_bytes[39] == 16384.0 && q4.state_bytes_per_row[39] == 2.0 * 2304.0, "Qwen4 head owner");
+        require(strix::qwen_pp::chain_seed_device("node", 1000.0, {}, 0.0, 40U).layer_ms_per_row.size() == 40U, "Qwen4 seed");
     }
     chain::Request request;
     request.rows = 32768U;

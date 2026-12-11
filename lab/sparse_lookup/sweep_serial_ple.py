@@ -98,7 +98,7 @@ def summarize_policy(
     return {
         "max_rows_per_io": rows_per_io,
         "max_inflight_ios": inflight_ios,
-        "planned_lookup_identity": report["planned"]["ple_lookup_identity"],
+        "planned_lookup_identity": report["planned"]["ple_embedding_lookup_identity"],
         "planned_decode_ms_per_token_median": report["planned"][
             "decode_ms_per_token_median"
         ],

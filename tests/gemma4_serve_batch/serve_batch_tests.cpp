@@ -3,9 +3,14 @@
 // mid-stream, prompts long enough for many-row prefill chunks) must return the same generated ids as each request
 // served alone with STRIX_G4_SERVE_BATCH=0.
 #include "gemma4/engine/api.hpp"
+#ifdef STRIX_G4_TEST_COHORT
+#include "gemma4/engine/cohort_service.hpp"
+#endif
 #include "gemma4/serve/tokenizer.hpp"
 
+#include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -69,9 +74,11 @@ struct Backend final : e::Backend {
     std::uint32_t stop = 1;
     // A prefill whose rows differ from decode rows (as an FP32 prefill beside an int8-activation decode): prompt rows
     // it writes carry a salt into every later hash, so any change of which rows it writes changes the outputs.
-    bool same = true;
+    bool same = true, grouped_prefill = false, packed = false;
     std::uint32_t salt = 0;
-    std::atomic<std::uint64_t> passes{0}, max_rows{0};
+    std::atomic<std::uint64_t> passes{0}, max_rows{0}, max_streams{0};
+    std::uint64_t packed_prompt_bodies = 0, grouped_prompt_tiles = 0;
+    std::size_t chunk_rows = 16;
     std::atomic<int> fail_in{-1}; // > 0: the fail_in-th next pass fails and poisons its streams
     std::uint32_t pick(std::uint64_t h) const { return h % 37 == 0 ? stop : words[h % words.size()]; }
     std::uint64_t row_hash(Txn& tx, std::uint64_t position, std::uint32_t token) const {
@@ -90,6 +97,12 @@ struct Backend final : e::Backend {
         }
         std::this_thread::sleep_for(std::chrono::microseconds(500)); // lets concurrent requests overlap
         if (plans.size() > max_rows) max_rows = plans.size();
+        unsigned streams = 0U;
+        for (const auto& row : plans) streams |= 1U << row.stream;
+        const auto live = static_cast<std::uint64_t>(std::popcount(streams));
+        if (live > max_streams) max_streams = live;
+        if (live > 1U && std::ranges::all_of(plans, [](const auto& row) { return !row.export_logits; }))
+            ++packed_prompt_bodies;
         g::ForwardResult f;
         f.rows = plans.size(); f.vocab = c.vocab; f.tap_width = 5 * c.hidden;
         f.logits.assign(f.rows * c.vocab, 0.0F); f.taps.assign(f.rows * f.tap_width, 0.5F);
@@ -100,21 +113,56 @@ struct Backend final : e::Backend {
         }
         return f;
     }
-    std::size_t prefill_chunk_rows() const override { return 16; }
+    std::size_t prefill_chunk_rows() const override { return chunk_rows; }
+    bool prefill_batch_supported() const override { return grouped_prefill; }
     bool prefill_matches_decode() const override { return same; }
-    e::PrefillRows prefill_rows(g::KvTxn& transaction, std::span<const std::uint32_t> tokens, bool hidden,
+    e::PrefillRows prefill_rows(g::KvTxn& transaction, std::span<const std::uint32_t> tokens, g::HiddenDemand hidden,
                                 bool taps) override {
         auto& tx = static_cast<Txn&>(transaction);
         for (std::size_t i = 0; i < tokens.size(); ++i) (void)row_hash(tx, tx.start + tx.tokens.size(), tokens[i] ^ salt);
         e::PrefillRows rows;
         rows.tap_width = 5 * c.hidden;
         if (taps) rows.taps.assign(tokens.size() * rows.tap_width, 0.5F);
-        if (hidden) rows.hidden.assign(tokens.size() * c.hidden, 0.0F);
+        if (hidden != g::HiddenDemand::none) rows.hidden.assign(tokens.size() * c.hidden, 0.0F);
         return rows;
     }
+    std::vector<e::PrefillRows> prefill_rows_batch(std::span<const e::PrefillItem> items, g::HiddenDemand hidden,
+                                                  bool taps) override {
+        if (items.size() > 1U) ++grouped_prompt_tiles;
+        std::vector<e::PrefillRows> results;
+        for (const auto& item : items) results.push_back(prefill_rows(*item.transaction, item.tokens, hidden, taps));
+        return results;
+    }
+    bool uses_packed_serve() const override { return packed; }
     const g::ModelConfig& config() const override { return c; }
     Json identity() const override { return Json::object(); }
 };
+void grouped_prompt_identity(Backend& backend) {
+    backend.chunk_rows = 64;
+    backend.same = false;
+    backend.salt = 0x40000000U;
+    backend.grouped_prefill = true;
+    e::Request first, second;
+    first.prompt.assign(31, backend.words[0]);
+    second.prompt.assign(34, backend.words[1]);
+    first.max_tokens = second.max_tokens = 8;
+    first.dflash = second.dflash = e::DraftMode::off;
+    e::Coordinator batch(backend), solo_a(backend), solo_b(backend);
+    batch.set_prefill_limit(1);
+    const auto a = batch.submit(first), b = batch.submit(second);
+    const auto ia = solo_a.submit(first), ib = solo_b.submit(second);
+    batch.run();
+    solo_a.run();
+    solo_b.run();
+    CHECK(batch.result(a).prefill_batched_calls == 1 && batch.result(b).prefill_batched_calls == 1);
+    CHECK(batch.result(a).ids == solo_a.result(ia).ids && batch.result(b).ids == solo_b.result(ib).ids);
+    CHECK(batch.snapshot(a)->state->digest() == solo_a.snapshot(ia)->state->digest());
+    CHECK(batch.snapshot(b)->state->digest() == solo_b.snapshot(ib)->state->digest());
+    backend.chunk_rows = 16;
+    backend.same = true;
+    backend.salt = 0;
+    backend.grouped_prefill = false;
+}
 class Writer final : public strix::serve::HttpResponseWriter {
 public:
     int status = 0;
@@ -133,6 +181,135 @@ public:
     void end_stream() override {}
     bool client_gone() const override { return writes >= gone_after; }
 };
+
+#ifdef STRIX_G4_TEST_COHORT
+class PackedDraft final : public e::DraftSession {
+public:
+    bool multi_stream_candidate() const override { return true; }
+    std::array<std::uint32_t, 7> propose(std::uint32_t anchor, std::uint64_t) override {
+        std::array<std::uint32_t, 7> ids{};
+        ids.fill(anchor);
+        return ids;
+    }
+    void append(std::span<const float>, std::span<const std::uint64_t>) override {}
+};
+
+void packed_draft_cohort(Backend& backend, const std::shared_ptr<const g::serve::Tokenizer>& tokenizer) {
+    namespace sv = strix::serve;
+    backend.packed = true;
+    backend.chunk_rows = 0U;
+    const e::DraftFactory drafts = [] { return std::make_unique<PackedDraft>(); };
+    e::Request defaults;
+    defaults.draft_k = 2U;
+    e::Api plain(backend, tokenizer, {}, e::DraftMode::off, "nemotron-bolt-e4b", defaults);
+    e::Api drafted(backend, tokenizer, drafts, e::DraftMode::automatic, "nemotron-bolt-e4b", defaults);
+    sv::HttpRequest req;
+    req.method = "GET";
+    req.path = "/v1/capabilities";
+    Writer capability;
+    drafted.handle(req, capability);
+    CHECK(capability.status == 200);
+    const auto capabilities = sv::parse_json(capability.body);
+    const auto* scheduler = capabilities.find("serve_scheduler");
+    CHECK(scheduler && scheduler->as_string() == "fixed-kv-mtp");
+
+    req.method = "POST";
+    req.path = "/v1/completions";
+    for (const auto temperature : {0.0, 0.75}) {
+        auto prompt = Json::array();
+        for (const auto id : std::span(backend.words).first(6U)) prompt.push(std::uint64_t{id});
+        req.body = Json(Json::Object{{"prompt", std::move(prompt)}, {"max_tokens", std::uint64_t{12U}},
+            {"temperature", temperature}, {"seed", std::uint64_t{41U}}, {"return_token_ids", true}}).dump();
+        Writer control, candidate;
+        plain.handle(req, control);
+        drafted.handle(req, candidate);
+        CHECK(control.status == 200 && candidate.status == 200);
+        const auto a = sv::parse_json(control.body), b = sv::parse_json(candidate.body);
+        const auto* left = a.find("strix");
+        const auto* right = b.find("strix");
+        CHECK(left && right && left->find("token_ids") && right->find("token_ids"));
+        CHECK(left->find("token_ids")->dump() == right->find("token_ids")->dump());
+    }
+    backend.chunk_rows = 16U;
+    backend.packed = false;
+}
+
+void shared_cohort(Backend& backend, const std::shared_ptr<const g::serve::Tokenizer>& tokenizer,
+                   std::string_view tier, bool tiled) {
+    namespace sv = strix::serve;
+    constexpr unsigned requests = 16U;
+    e::ServePreparation settings;
+    settings.options.request.dflash = e::DraftMode::off;
+    settings.options.profile.name = strix::gemma4::profile::parse(tier);
+    settings.deployment_slots = 8U;
+    backend.same = false;
+    backend.salt = 0x40000000U;
+    backend.max_streams = 0;
+    backend.grouped_prefill = tiled;
+    backend.chunk_rows = 64;
+    backend.packed_prompt_bodies = backend.grouped_prompt_tiles = 0U;
+    std::array<Json, requests> bodies;
+    std::array<std::vector<std::uint32_t>, requests> reference;
+    std::array<Writer, requests> writers;
+    for (unsigned i = 0; i < requests; ++i) {
+        e::Request job;
+        job.prompt.assign(tiled ? 10U + i % 4U : 2U + i % 3U, backend.words[i % backend.words.size()]);
+        job.max_tokens = 12U;
+        job.stop_ids = {tokenizer->find("<eos>"), tokenizer->find("<turn|>")};
+        job.dflash = e::DraftMode::off;
+        auto ids = Json::array();
+        for (auto id : job.prompt) ids.push(std::uint64_t{id});
+        bodies[i] = Json(Json::Object{{"prompt", std::move(ids)}, {"max_tokens", std::uint64_t{job.max_tokens}},
+                                     {"return_token_ids", true}});
+        e::Coordinator solo(backend);
+        const auto lane = solo.submit(std::move(job));
+        solo.run();
+        reference[i] = solo.result(lane).ids;
+    }
+    auto service = e::make_cohort_service(settings, {std::make_shared<int>(), &backend, tokenizer, {}}, {});
+    Writer caps;
+    sv::HttpRequest inspect;
+    inspect.method = "GET";
+    inspect.path = "/v1/capabilities";
+    service->handle(inspect, caps);
+    CHECK(caps.status == 200);
+    const auto capability = sv::parse_json(caps.body);
+    CHECK(capability.find("scheduler") && capability.find("scheduler")->as_string() == "cohort");
+    const auto* group = capability.find("prefill_group");
+    CHECK(group && group->find("effective") && group->find("effective")->as_bool());
+    std::thread owner([&] { service->runtime().run(); });
+    std::vector<std::thread> clients;
+    for (unsigned i = 0; i < requests; ++i)
+        clients.emplace_back([&, i] {
+            sv::HttpRequest req;
+            req.method = "POST";
+            req.path = "/v1/completions";
+            req.body = bodies[i].dump();
+            service->handle(req, writers[i]);
+        });
+    for (auto& client : clients) client.join();
+    service->runtime().shutdown();
+    owner.join();
+    for (unsigned i = 0; i < requests; ++i) {
+        if (writers[i].status != 200) throw std::runtime_error(writers[i].body);
+        const auto response = sv::parse_json(writers[i].body);
+        const auto* extension = response.find("strix");
+        CHECK(extension && extension->find("token_ids"));
+        const auto& ids = extension->find("token_ids")->as_array();
+        CHECK(ids.size() == reference[i].size());
+        for (std::size_t j = 0; j < ids.size(); ++j)
+            CHECK(ids[j].as_int() == reference[i][j]);
+    }
+    CHECK(backend.max_streams > 1U && backend.max_streams <= settings.deployment_slots);
+    CHECK(tiled ? backend.grouped_prompt_tiles > 0U : backend.packed_prompt_bodies > 0U);
+    std::cout << "PASS Gemma4 " << tier << (tiled ? " tiled" : " row") << " shared cohort: " << requests
+              << " full ID lists match solo, maximum " << backend.max_streams << " streams in one forward\n";
+    backend.same = true;
+    backend.grouped_prefill = false;
+    backend.chunk_rows = 16;
+    backend.salt = 0;
+}
+#endif
 struct Case {
     std::string name, body;
     bool streaming = false;
@@ -215,7 +392,8 @@ std::map<std::string, std::string> serve(Backend& backend, std::shared_ptr<const
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 3 || std::string(argv[1]) != "--tokenizer") {
+        const bool cohort_only = argc == 4 && std::string_view(argv[3]) == "--cohort-only";
+        if ((!cohort_only && argc != 3) || std::string(argv[1]) != "--tokenizer") {
             std::cout << "SKIP: --tokenizer TOKENIZER_JSON required\n";
             return 0;
         }
@@ -224,6 +402,16 @@ int main(int argc, char** argv) {
         backend.c.hidden = 8; backend.c.vocab = std::uint32_t(tokenizer->vocab_size()); backend.c.max_positions = 4096;
         backend.words = tokenizer->encode(" the quick brown fox jumps over a lazy dog while seven small birds sing");
         CHECK(backend.words.size() > 8);
+#ifdef STRIX_G4_TEST_COHORT
+        packed_draft_cohort(backend, tokenizer);
+        for (const auto* tier : {"exact", "fast", "turbo"}) {
+            shared_cohort(backend, tokenizer, tier, false);
+            shared_cohort(backend, tokenizer, tier, true);
+        }
+#endif
+        if (cohort_only) return 0;
+        grouped_prompt_identity(backend);
+        backend.max_rows = 0;
         std::string long_text;
         for (int i = 0; i < 12; ++i) long_text += "Paragraph " + std::to_string(i) + " repeats a plain sentence about rivers and hills. ";
         const std::vector<Case> cases = {

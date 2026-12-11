@@ -4,7 +4,7 @@
 // translation unit per gate program.
 #include "strix/hip_minimax_msa.hpp"
 
-#include <strix_trellis.h>
+#include "strix/core/trellis_sdk.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -310,7 +310,7 @@ public:
         p.suh = {suh.data, suh.bytes};
         p.svh = {svh.data, svh.bytes};
         Lin l;
-        lib_ok(strix_weights_prepare_parts(ctx_, &p, &st_, &l.w), "prepare " + prefix);
+        lib_ok(strix_stage_resident_weights_parts(ctx_, &p, &st_, &l.w), "prepare " + prefix);
         l.rows = p.rows;
         l.cols = p.columns;
         return l;
@@ -350,7 +350,7 @@ public:
         p.suh = {suh, suh_bytes};
         p.svh = {svh, svh_bytes};
         Lin l;
-        lib_ok(strix_weights_prepare_parts(ctx_, &p, &st_, &l.w), "prepare slice " + what);
+        lib_ok(strix_stage_resident_weights_parts(ctx_, &p, &st_, &l.w), "prepare slice " + what);
         l.rows = rows;
         l.cols = cols;
         return l;

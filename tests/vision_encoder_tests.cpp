@@ -1,9 +1,12 @@
 // Host tests of the shared vision encoder: FP32 reference tower on synthetic towers (hand-computed rows and graph
 // invariants), default positions, the device plan, the embed cache and the row splice. No GPU, no checkpoint.
 #include "strix/vision/embed_cache.hpp"
+#include "strix/vision/host_math.hpp"
+#include "strix/levers.hpp"
 
 #include "../src/attn_core/two_term_model.hpp"
 #include "../src/vision/encoder_layout.hpp"
+#include "../src/vision/encoder_plan.hpp"
 #include "vision_encoder_toy.hpp"
 
 #include <algorithm>
@@ -141,6 +144,39 @@ std::vector<float> hand_single_row(const Tower& t, const PatchGrid& g, const Pos
     return out;
 }
 
+// The shared host row norm and clamped SwiGLU (vision/host_math.hpp), against the formulas written out in double.
+void test_host_math() {
+    const std::vector<float> x{1.0F, 2.0F, 3.0F, 4.0F, -2.0F, 0.5F, 8.0F, 1.0F};
+    const std::vector<float> w{1.0F, 0.5F, -2.0F, 3.0F}, b{0.25F, 0.0F, -1.0F, 2.0F};
+    const float eps = 1e-5F;
+    for (const bool center : {true, false}) {
+        for (const bool bias : {true, false}) {
+            std::vector<float> y(x.size()), inplace = x;
+            strix::vision::norm_rows(x.data(), 2, 4, w.data(), bias ? b.data() : nullptr, eps, center, y.data());
+            strix::vision::norm_rows(inplace.data(), 2, 4, w.data(), bias ? b.data() : nullptr, eps, center, inplace.data());
+            CHECK(y == inplace);
+            for (std::size_t r = 0; r < 2; ++r) {
+                double mean = 0.0, sq = 0.0;
+                if (center) {
+                    for (std::size_t i = 0; i < 4; ++i) mean += static_cast<double>(x[r * 4 + i]);
+                    mean /= 4.0;
+                }
+                for (std::size_t i = 0; i < 4; ++i) sq += (static_cast<double>(x[r * 4 + i]) - mean) * (static_cast<double>(x[r * 4 + i]) - mean);
+                const double inv = 1.0 / std::sqrt(sq / 4.0 + static_cast<double>(eps));
+                for (std::size_t i = 0; i < 4; ++i)
+                    CHECK(y[r * 4 + i] == static_cast<float>((static_cast<double>(x[r * 4 + i]) - mean) * inv * static_cast<double>(w[i]) +
+                                                             (bias ? static_cast<double>(b[i]) : 0.0)));
+            }
+        }
+    }
+    // Clamped gate: the gate is capped above only, the up value on both sides; limit 0 is unclamped.
+    const auto silu_mul = [](double g, double u) { return static_cast<float>(g / (1.0 + std::exp(-g)) * u); };
+    CHECK(strix::vision::clamped_swiglu(10.0F, -9.0F, 7.0) == silu_mul(7.0, -7.0));
+    CHECK(strix::vision::clamped_swiglu(-10.0F, 9.0F, 7.0) == silu_mul(-10.0, 7.0));
+    CHECK(strix::vision::clamped_swiglu(10.0F, -9.0F, 0.0) == silu_mul(10.0, -9.0));
+    CHECK(strix::vision::clamped_swiglu(0.5F, 0.25F, 7.0) == silu_mul(0.5, 0.25));
+}
+
 void test_bf16() {
     CHECK(from_bf16(to_bf16(1.0F)) == 1.0F);
     CHECK(from_bf16(to_bf16(-0.375F)) == -0.375F);
@@ -223,6 +259,150 @@ void test_positions() {
     CHECK(std::fabs(p.angles[row * 4U + 1U] - 2.0F / 100.0F) < 1e-6F);
     CHECK(std::fabs(p.angles[row * 4U + 2U] - 3.0F) < 1e-6F);
     CHECK(std::fabs(p.angles[row * 4U + 3U] - 3.0F / 100.0F) < 1e-6F);
+}
+
+// embed_norm: the embedded rows (patch embedding + position addend) are normed before block 0. Same blocks fed the
+// hand-normed rows through an identity patch embedding and a zero addend give the same output.
+void test_embed_norm() {
+    for (const auto norm : {EncoderConfig::Norm::layernorm, EncoderConfig::Norm::rmsnorm}) {
+        EncoderConfig c = base_config();
+        c.width = 12;  // == patch_dim (3 channels, patch 2): the identity patch embedding below
+        c.heads = 2;
+        c.norm = norm;
+        c.embed_norm = true;
+        Tower a = make_tower(c, 71);
+        const PatchGrid g = make_grid(a.cfg, 3, 2, 72);
+        const PositionInputs p = default_positions(a.cfg, a.w, g);
+        const EncoderOutput got = reference_encode(a.cfg, a.w, g, p);
+
+        const std::size_t W = c.width, N = g.rows;
+        const bool ln = norm == EncoderConfig::Norm::layernorm;
+        PatchGrid g2 = g;
+        for (std::size_t r = 0; r < N; ++r) {
+            std::vector<double> e(W);
+            for (std::size_t o = 0; o < W; ++o) {
+                double acc = a.w.patch_b ? static_cast<double>(a.w.patch_b.at(o)) : 0.0;
+                for (std::size_t i = 0; i < W; ++i)
+                    acc += static_cast<double>(a.w.patch_w.at(o * W + i)) * static_cast<double>(g.data[r * W + i]);
+                e[o] = acc + static_cast<double>(p.addend[r * W + o]);
+            }
+            double mean = 0.0, sq = 0.0;
+            if (ln) {
+                for (const double v : e) mean += v;
+                mean /= static_cast<double>(W);
+            }
+            for (const double v : e) sq += (v - mean) * (v - mean);
+            const double inv = 1.0 / std::sqrt(sq / static_cast<double>(W) + static_cast<double>(c.eps));
+            for (std::size_t o = 0; o < W; ++o)
+                g2.data[r * W + o] = static_cast<float>((e[o] - mean) * inv * static_cast<double>(a.w.embed_norm_w.at(o)) +
+                                                        (ln ? static_cast<double>(a.w.embed_norm_b.at(o)) : 0.0));
+        }
+        EncoderConfig c2 = c;
+        c2.embed_norm = false;
+        c2.patch_bias = false;
+        EncoderWeights w2;
+        w2.blocks = a.w.blocks;
+        w2.pos_embed = a.w.pos_embed;
+        auto& eye = w2.owned.emplace_back(W * W, 0.0F);
+        for (std::size_t i = 0; i < W; ++i) eye[i * W + i] = 1.0F;
+        w2.patch_w = Tensor{eye.data(), Tensor::Type::f32, W, W};
+        PositionInputs p2 = p;
+        std::fill(p2.addend.begin(), p2.addend.end(), 0.0F);
+        const EncoderOutput want = reference_encode(c2, w2, g2, p2);
+        CHECK(got.rows == want.rows);
+        CHECK(max_diff(got.hidden, want.hidden) < 2e-5);
+
+        EncoderWeights missing = a.w;
+        missing.embed_norm_w = Tensor{};
+        bool threw = false;
+        try {
+            validate(a.cfg, missing);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+}
+
+// qk_norm: one block without rotary positions against a direct FP64 computation (each head's q and k normed over
+// head_dim before the scores), for both norm kinds. The device plans refuse the option.
+void test_qk_norm() {
+    for (const auto norm : {EncoderConfig::Norm::layernorm, EncoderConfig::Norm::rmsnorm}) {
+        EncoderConfig c = base_config();
+        c.layers = 1;
+        c.norm = norm;
+        c.qk_norm = true;
+        Tower t = make_tower(c, 91);
+        const PatchGrid g = make_grid(t.cfg, 2, 3, 92);
+        const PositionInputs p = default_positions(t.cfg, t.w, g);
+        const EncoderOutput got = reference_encode(t.cfg, t.w, g, p);
+
+        const std::size_t N = g.rows, W = c.width, H = c.heads, D = c.head_dim(), M = c.mlp_width;
+        const auto& b = t.w.blocks[0];
+        std::vector<std::vector<double>> x(N), q(N), k(N), v(N);
+        for (std::size_t r = 0; r < N; ++r) {
+            const std::vector<double> patch(g.data.begin() + static_cast<std::ptrdiff_t>(r * g.patch_dim),
+                                            g.data.begin() + static_cast<std::ptrdiff_t>((r + 1U) * g.patch_dim));
+            x[r] = matvec(t.w.patch_w, t.w.patch_b, patch, 0, W);
+            for (std::size_t i = 0; i < W; ++i) x[r][i] += static_cast<double>(p.addend[r * W + i]);
+            const auto n = norm1(c, b.norm1_w, b.norm1_b, x[r]);
+            q[r] = matvec(b.qkv_w, b.qkv_b, n, 0, W);
+            k[r] = matvec(b.qkv_w, b.qkv_b, n, W, W);
+            v[r] = matvec(b.qkv_w, b.qkv_b, n, 2U * W, W);
+            for (std::size_t h = 0; h < H; ++h) {
+                const auto first = static_cast<std::ptrdiff_t>(h * D), last = static_cast<std::ptrdiff_t>((h + 1U) * D);
+                const auto qn = norm1(c, b.q_norm_w, b.q_norm_b, std::vector<double>(q[r].begin() + first, q[r].begin() + last));
+                const auto kn = norm1(c, b.k_norm_w, b.k_norm_b, std::vector<double>(k[r].begin() + first, k[r].begin() + last));
+                std::copy(qn.begin(), qn.end(), q[r].begin() + first);
+                std::copy(kn.begin(), kn.end(), k[r].begin() + first);
+            }
+        }
+        std::vector<float> want(N * W);
+        for (std::size_t r = 0; r < N; ++r) {
+            std::vector<double> att(W, 0.0);
+            for (std::size_t h = 0; h < H; ++h) {
+                std::vector<double> e(N);
+                double sum = 0.0;
+                for (std::size_t j = 0; j < N; ++j) {
+                    double dot = 0.0;
+                    for (std::size_t d = 0; d < D; ++d) dot += q[r][h * D + d] * k[j][h * D + d];
+                    e[j] = std::exp(dot / std::sqrt(static_cast<double>(D)));
+                    sum += e[j];
+                }
+                for (std::size_t j = 0; j < N; ++j)
+                    for (std::size_t d = 0; d < D; ++d) att[h * D + d] += e[j] / sum * v[j][h * D + d];
+            }
+            std::vector<double> y = x[r];
+            const auto o = matvec(b.out_w, b.out_b, att, 0, W);
+            for (std::size_t i = 0; i < W; ++i) y[i] += o[i];
+            const auto m = matvec(b.mlp1_w, b.mlp1_b, norm1(c, b.norm2_w, b.norm2_b, y), 0, M);
+            std::vector<double> a(M);
+            for (std::size_t j = 0; j < M; ++j) a[j] = 0.5 * m[j] * (1.0 + std::erf(m[j] / std::sqrt(2.0)));
+            const auto o2 = matvec(b.mlp2_w, b.mlp2_b, a, 0, W);
+            for (std::size_t i = 0; i < W; ++i) want[r * W + i] = static_cast<float>(y[i] + o2[i]);
+        }
+        CHECK(max_diff(got.hidden, want) < 2e-5);
+
+        // The norm takes part: the same tower without it gives other rows.
+        EncoderConfig plain = c;
+        plain.qk_norm = false;
+        CHECK(max_diff(got.hidden, reference_encode(plain, t.w, g, p).hidden) > 1e-3);
+
+        EncoderWeights missing = t.w;
+        missing.blocks[0].k_norm_w = Tensor{};
+        CHECK(throws([&] { validate(t.cfg, missing); }));
+        EncoderWeights narrow = t.w;
+        narrow.blocks[0].q_norm_w.rows = D - 1U;
+        CHECK(throws([&] { validate(t.cfg, narrow); }));
+    }
+    EncoderConfig c = rms_config();
+    c.width = 128;
+    c.heads = 2;  // head dimension 64: a shape the device plan takes
+    std::string why;
+    CHECK(hip_supported(c, &why));
+    c.qk_norm = true;
+    CHECK(!hip_supported(c, &why) && why.find("q/k norm") != std::string::npos);
+    CHECK(throws([&] { (void)plan(c, 16, 1); }));
 }
 
 void test_single_row() {
@@ -672,7 +852,7 @@ void test_cache() {
     CHECK(cache.stats().entries == 0 && cache.stats().bytes == 0);
     EmbedCache off(0);
     CHECK(off.insert("m", a, rows_of(1, 8, 1)) && !off.find("m", a));
-    CHECK(EmbedCache::budget_from_env() == EmbedCache::kDefaultBudget || std::getenv("STRIX_VISION_CACHE_MIB"));
+    CHECK(EmbedCache::budget_from_env() == EmbedCache::kDefaultBudget || ::strix::levers::raw("STRIX_VISION_CACHE_MIB"));
 }
 
 void test_encode_cached() {
@@ -919,6 +1099,68 @@ void test_prepare_backend() {
 
 }  // namespace
 
+// Projector panel cache identity (shared by the CUDA and HIP towers) and the step order every backend is driven by.
+void test_panel_cache_and_drive() {
+    using strix::vision::Tensor;
+    const float w0[4] = {0, 0, 0, 0}, b1[2] = {1, 1}, b2[2] = {2, 2}, w1[4] = {0, 0, 0, 0};
+    const Tensor w{w0, Tensor::Type::f32, 2, 2}, bias1{b1, Tensor::Type::f32, 1, 2}, bias2{b2, Tensor::Type::f32, 1, 2};
+    strix::vision::tower::PanelCache<int> cache;
+    int built = 0;
+    const auto make = [&] { return ++built; };
+    CHECK(cache.get(w, bias1, make) == 1);
+    CHECK(cache.get(w, bias1, make) == 1);  // hit
+    CHECK(cache.get(w, bias2, make) == 2);  // same weight, other bias: its own panel
+    CHECK(cache.get(w, Tensor{}, make) == 3);  // no bias is a third identity
+    CHECK(cache.get(w, bias1, make) == 1);
+    const Tensor reshaped{w0, Tensor::Type::f32, 1, 4}, retyped{w0, Tensor::Type::bf16, 2, 2};
+    CHECK(cache.get(reshaped, bias1, make) == 4);  // same address, other shape
+    CHECK(cache.get(retyped, bias1, make) == 5);    // same address, other type
+    CHECK(cache.size() == 5U);
+    CHECK(cache.release(w, bias2) && !cache.release(w, bias2));  // invalidation of one entry
+    CHECK(cache.get(w, bias2, make) == 6);                       // rebuilt after release
+    CHECK(cache.get(Tensor{w1, Tensor::Type::f32, 2, 2}, bias1, make) == 7);  // other storage
+    bool threw = false;
+    try {
+        cache.get(Tensor{b1, Tensor::Type::f32, 1, 2}, bias1, [&]() -> int { throw std::runtime_error("upload"); });
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw && cache.size() == 6U);  // a failed build caches nothing
+    cache.clear();
+    CHECK(cache.size() == 0U);
+
+    struct Rec {
+        std::string log;
+        void embed() { log += "E"; }
+        void add_positions() { log += "P"; }
+        void norm_embed() { log += "N"; }
+        void layer_begin(unsigned l) { log += "[" + std::to_string(l); }
+        void attn_norm(unsigned) { log += "a"; }
+        void qkv(unsigned) { log += "q"; }
+        void rope(unsigned) { log += "r"; }
+        void attend(unsigned, unsigned r0, unsigned n) { log += "t" + std::to_string(r0) + "+" + std::to_string(n); }
+        void out_proj(unsigned) { log += "o"; }
+        void mlp_norm(unsigned) { log += "m"; }
+        void mlp(unsigned, unsigned r0, unsigned nr) { log += "f" + std::to_string(r0) + "+" + std::to_string(nr); }
+        void tap(unsigned, std::vector<std::vector<float>>& t) { log += "T"; t.emplace_back(); }
+        void layer_end(unsigned l) { log += std::to_string(l) + "]"; }
+        void final_norm() { log += "F"; }
+    };
+    EncoderConfig c;
+    c.layers = 2;
+    c.embed_norm = true;
+    c.final_norm = true;
+    c.deepstack_taps = {0};
+    Rec rec;
+    EncoderOutput out;
+    strix::vision::tower::drive(c, {3, 5}, 5, 4, true, rec, out);
+    const bool rope = c.has_rope();
+    const std::string want = std::string("EPN") + "[0aq" + (rope ? "r" : "") + "t0+3t3+2om" + "f0+4f4+1" + "T0]" + "[1aq" + (rope ? "r" : "") + "t0+3t3+2om" +
+                             "f0+4f4+1" + "1]F";
+    CHECK(rec.log == want);
+    CHECK(out.taps.size() == 1U);
+}
+
 int main(int argc, char** argv) {
 #ifdef _MSC_VER
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
@@ -933,16 +1175,20 @@ int main(int argc, char** argv) {
             CHECK(std::strcmp(Encoder::effective_arithmetic(2U), device ? "vision-f16-attn2-v1-project-device-f64-v1" : "vision-f16-attn2-v1") == 0);
             return failures ? 1 : 0;
         }
+        test_host_math();
         test_bf16();
         test_validate();
         test_positions();
         test_single_row();
+        test_embed_norm();
+        test_qk_norm();
         test_mean_attention();
         test_permutation();
         test_rope_translation();
         test_tiles();
         test_taps_and_types();
         test_plan();
+        test_panel_cache_and_drive();
         test_two_term_model();
         test_two_term_large_head();
         test_f16_rounding_modes();

@@ -9,7 +9,16 @@
 #include <string>
 #include <stdexcept>
 #include <vector>
+#include "strix/levers.hpp"
 namespace strix::decode_cli {
+inline ModelContentIdentity prefix_request_execution_identity(const ModelContentIdentity& base,
+                                                               const RequestPrefillPolicy& policy) {
+    const auto frame = model_content_identity_hex(base) + ";prefill-regime-v1;" +
+        std::to_string(policy.option_mask) + ";" + std::to_string(policy.qsa_budget) +
+        ";" + std::to_string(policy.moe_route_bf16) + (policy.moe_kquant_wmma ? "" : ";moe-wmma-withdrawn");
+    return sha256_bytes(std::as_bytes(std::span(frame.data(), frame.size())));
+}
+
 // Everything that changes the state the tiled prefill produces for a token prefix. Fields that
 // cannot change it under one profile (the decode identities when T divides the prefix) are kept
 // anyway: a key must never be shared by two configurations whose outputs could differ.
@@ -30,12 +39,12 @@ inline ModelContentIdentity prefix_effective_execution_signature(std::string_vie
         long_context+=std::string(";")+name+"="+(qpf2k::long_context_item_enabled(name,gsq)?"1":"0");
     // This arithmetic candidate is opt-in; an absent variable must resolve to OFF.
     const bool route_bf16 = !baseline && !qpf2k::baseline && !gsq && moe_route_bf16_environment_requested(
-        std::getenv("STRIX_QPF2K_MOE_ROUTE_BF16"), std::getenv("STRIX_BASELINE"), std::getenv("STRIX_QPF2K_DEFAULTS"));
+        ::strix::levers::raw("STRIX_QPF2K_MOE_ROUTE_BF16"), ::strix::levers::raw("STRIX_BASELINE"), ::strix::levers::raw("STRIX_QPF2K_DEFAULTS"));
     long_context += std::string(";STRIX_QPF2K_MOE_ROUTE_BF16=") + (route_bf16 ? "1" : "0");
     // TURBO namespace (qwen-turbo-v1 + effective levers + weight identity); absent outside turbo.
     if (const auto turbo = ::strix::profile::turbo::exported_namespace(); !turbo.empty()) long_context += ";" + turbo;
     std::vector<std::string> executed;
-    if (const char* v = std::getenv("STRIX_QPF2K_SCHED")) {
+    if (const char* v = ::strix::qpf2k::raw("STRIX_QPF2K_SCHED")) {
         const auto raw = static_cast<std::uint64_t>(std::strtoull(v, nullptr, 0));
         if (const auto run = qpf2k::effective_sched(raw, sched_defers); run != raw)
             executed.push_back("STRIX_QPF2K_SCHED=" + std::to_string(run));
@@ -59,6 +68,10 @@ struct PrefixStateCacheIdentityInputs {
     std::uint32_t block_rows = 0;
     std::vector<std::uint32_t> tail_rows;
     std::uint64_t context_tokens = 0;
+    // Content digests the loaders returned for every loaded owner that changes capturable state beyond the GGUF
+    // (converted overlay, decode Q4 pack), in a fixed role order; an absent role is the zero digest. Never a path or
+    // a base name: replacing the bytes at one path must change the key. Empty: no such owner (legacy key unchanged).
+    std::vector<ModelContentIdentity> owner_content;
 };
 
 inline ModelContentIdentity prefix_state_cache_identity(const PrefixStateCacheIdentityInputs& in) {
@@ -83,6 +96,11 @@ inline ModelContentIdentity prefix_state_cache_identity(const PrefixStateCacheId
              static_cast<std::uint64_t>(in.tail_rows.size()), in.context_tokens})
         u64(value);
     for (const auto rows : in.tail_rows) u64(rows);
+    if (!in.owner_content.empty()) {
+        u64(0x4f574e4552434e54ULL);  // "OWNERCNT": loaded-owner content digests follow
+        u64(in.owner_content.size());
+        for (const auto& owner : in.owner_content) digest(owner);
+    }
     return sha256_bytes(frame);
 }
 

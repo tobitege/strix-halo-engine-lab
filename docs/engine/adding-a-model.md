@@ -7,6 +7,11 @@ registry row. These files do not add inference support for a new size or checkpo
 requires family adapter/engine work and qualification, and a new architecture also needs its own family module; the
 common parts it plugs into are listed at the end.
 
+For an executable binding, declare the stage graph under `models/spec/` and reference it
+with `[exec].spec`. Use the shared HIP or CUDA catalogue forms and qualify each backend
+binding. The two-file metadata registration below also applies to existing compiled routes.
+[Model specifications](../model-specification.md)
+
 ## Supported contract: two files
 
 ### 1. The description, `models/<name>.toml`
@@ -26,6 +31,24 @@ attention, MoE, formats) are read by the family adapter, which is the only code 
 descriptive: it selects no kernel, schedule or switch and prints no identity. What is checked, and against what, differs
 per family; see the scope list below.
 
+The optional `[multi_device]` policy names the allowed placement forms and ordered
+regimes. It can describe `replica`, `layers`, `tensor`, `hybrid_ep_tp` and
+`speculation` alongside `single`. The shared resolver considers phase, prompt rows,
+context, ready requests, tier and any required receipt. `--print-effective-config`
+shows the chosen form and `executed_by`. Start individual replica workers with
+`--device-count 1` and pass their addresses to `strix-router`. Native rank routes can
+execute the forms they bind. Undeclared or unbound forms are refused for execution.
+The `reference` wire preserves the native join contract. EXACT excludes bit-changing
+wires. The report lists any existing family switches under `multi_device.legacy_env`.
+[Topology and partition forms](topology.md)
+
+Without an active placement policy, the generic launcher resolves `single`. A
+regime can override `wire` only for a declared form that accepts a wire, and
+effective configuration retains the form's `declared_wire` alongside the decision.
+The model's `legacy_env` keys map existing family switches to planned policy keys,
+such as `forms.layers.cut`. The output lists only those set for the selected model.
+A section with only `legacy_env` supplies inventory without a placement policy.
+
 The reader (`src/model_description.cpp`) accepts a TOML subset: bare and dotted keys, tables, inline tables, arrays,
 single-line strings, decimal integers and floats, booleans. Anything else is an error with line and column.
 
@@ -44,8 +67,9 @@ Add one table `[models.<id>]` (`schema = "strix-registry/v1"` is set once at the
 | `apps` | entry points (array, not empty) |
 | `adapter` | header of the family adapter validating the description (array) |
 
-The registry is data. No engine reads it, and it adds no inference support. `src/model_family_registry.cpp` is a different,
-run-time registry (the GGUF architectures a family admits); `models/registry.toml` only lists what exists.
+The CLI and the shared serve shell read `models/registry.toml` for model selection and
+preset lookup. Checkpoint admission is a separate contract. The runtime GGUF registry
+(`src/model_family_registry.cpp`) records architectures admitted by family readers.
 
 ### Scope of the description check per family
 
@@ -64,6 +88,28 @@ The description is checked against what each engine actually reads; nothing here
 
 The adapters compare against compiled names, dimensions and templates. Changing the name or a dimension in a TOML and
 adding a registry row therefore does not make a different size run.
+
+### External safetensors shards
+
+GLM and MiniMax packs can reference external shards in `model.safetensors.index.json`.
+For every `weight_map` path outside the pack, including paths resolved through
+symlinks, add a `shard_integrity` entry keyed by the exact path used in `weight_map`.
+Replace the example size and lowercase SHA-256 with values from the approved artifact.
+
+```json
+{
+  "weight_map": { "tensor.name": "../weights/shard.safetensors" },
+  "shard_integrity": {
+    "../weights/shard.safetensors": {
+      "bytes": 123456,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  }
+}
+```
+
+Internal shards may also declare integrity. Verification reads the selected
+shard before indexing and rejects a size or digest mismatch at admission.
 
 ### Commands
 
@@ -123,8 +169,12 @@ Host checks do not prove a numerical result. On the device:
 
 ## New architecture
 
-It needs its family module (kernels, layer walk, tensor mapping, adapter, defaults table) plus the same two files. What
-it plugs into is common: profile and defaults rows (`include/strix/engine_profile.hpp`, `strix::profile::DefaultItem`),
-the execution receipt, host hashing (`include/strix/fnv.hpp`) and the generated switch table
-([optimization-table.md](optimization-table.md)). Not part of this branch: a shared exchange op between nodes, a shared
-op library and a shared speculation layer; a new family still carries its own copies of those.
+Follow the [engine binding guide](../adding-an-engine.md) for the family adapter and registration. Keep tensor names,
+layouts and stage bindings in the family. Extend the shared mechanism through a trait when the family needs a new
+operation variant. The shared implementations include operators and kernels (`src/ops`, `src/core`, `src/cuda/core`),
+pair exchange (`src/xport`, `include/strix/pair`) and speculative drafting (`src/spec`, `include/strix/spec`).
+
+When a binding consumes generated constants, use `strix-model-gen` after changing its TOML and run
+`strix-model-constants-tests` to verify that the checked-in header matches the source. Shared graph and executor
+bindings live in `src/graph` and `src/exec`. The environment switch census in `tools/env_switch_census.py` checks
+raw switch reads and conflicting defaults.

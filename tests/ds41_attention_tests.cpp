@@ -4,6 +4,7 @@
 #include "strix/ds41_attention.hpp"
 #include "strix/deepseek41_model.hpp"
 #include "strix/ds41_formats.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -106,8 +107,8 @@ void codecs() {
     }
     for (unsigned k = 0; k < 16; ++k) {
         const auto b = static_cast<std::uint8_t>(k);
-        const float want = (k & 8U) != 0U ? -0.5F * static_cast<float>(f::e2m1_doubled[k & 7U]) : 0.5F * static_cast<float>(f::e2m1_doubled[k]);
-        bad += same_bits(c::e2m1(b), want) && same_bits(f::e2m1_to_float(b), want) && c::e2m1_doubled(b) == f::e2m1_doubled[k] ? 0U : 1U;
+        const float want = (k & 8U) != 0U ? -0.5F * static_cast<float>(f::fp4_e2m1_times_two[k & 7U]) : 0.5F * static_cast<float>(f::fp4_e2m1_times_two[k]);
+        bad += same_bits(c::e2m1(b), want) && same_bits(f::e2m1_to_float(b), want) && c::fp4_e2m1_times_two(b) == f::fp4_e2m1_times_two[k] ? 0U : 1U;
     }
     expect(bad == 0U, "codec decodes equal the independent definitions (" + std::to_string(bad) + " differ)");
     std::vector<float> probes;
@@ -288,7 +289,7 @@ int main() {
         codecs();
         select_against_sort();
         caches_and_attention();
-        if (const char* dir = std::getenv("STRIX_DS41_ATTN_CASE")) official_case(dir);
+        if (const char* dir = ::strix::levers::raw("STRIX_DS41_ATTN_CASE")) official_case(dir);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;

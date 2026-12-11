@@ -142,8 +142,8 @@ private:
     }
     std::vector<double> heads(std::vector<double> x, std::uint32_t count, const std::vector<float>& w, std::uint64_t p, bool rotate) const {
         for (std::uint32_t h = 0; h < count; ++h) {
-            std::vector<double> part(x.begin() + h * 256, x.begin() + (h + 1) * 256);
-            part = norm(part, w);
+            const std::vector<double> raw(x.begin() + h * 256, x.begin() + (h + 1) * 256);
+            std::vector<double> part = norm(raw, w);  // no move-assignment: GCC 15 -Wfree-nonheap-object false positive
             if (rotate) rope(part, p);
             std::copy(part.begin(), part.end(), x.begin() + h * 256);
         }
@@ -451,7 +451,7 @@ void session_adapter() {
     const auto rows = make_rows(s, 0, next);
     EAGLE_CHECK(throws([&] { session->stage(rows.taps, rows.positions); }), "legacy stage refuses without next tokens");
     EAGLE_CHECK(session->propose(9, 0) == (std::array<std::uint32_t, 7>{}), "no committed rows: empty proposal");
-    EAGLE_CHECK(eagle_session->wants_hidden(), "tap set C wants the final hidden row");
+    EAGLE_CHECK(eagle_session->hidden_demand() == strix::gemma4::HiddenDemand::all_rows, "tap set C wants every final hidden row");
     EAGLE_CHECK(eagle_session->wants_taps(), "EAGLE sessions consume target taps (prompt prefill must keep them)");
     eagle_session->stage_rows(rows.taps, rows.hidden, rows.next, rows.positions);
     session->publish();

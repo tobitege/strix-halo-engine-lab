@@ -26,6 +26,9 @@ inline MoeDirectBPolicy moe_direct_b_policy(const Options& o,const Environment& 
     const auto baseline=env.find("STRIX_BASELINE");
     if(o.baseline||(baseline!=env.end()&&baseline->second=="1"))return decline("baseline");
     if(!hip_fp16)return decline("HIP-FP16-required");
+    // The integer W4A4 expert images take the place of the prepared planes (STRIX_MOE_EXPERT_GEMM=w4a4): the layers
+    // they cover never read a direct-B plane, so the planes are not built beside them.
+    if(const auto w4a4=env.find("STRIX_MOE_EXPERT_GEMM");w4a4!=env.end()&&w4a4->second=="w4a4")return decline("moe-w4a4-images");
     const auto bf16=env.find("STRIX_QPF2K_MOE_ROUTE_BF16");
     if(bf16!=env.end()&&!bf16->second.empty()&&bf16->second.front()!='0')return decline("route-BF16");
     const auto pair=numerical_profile_pair(o);

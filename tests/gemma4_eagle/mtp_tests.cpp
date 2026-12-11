@@ -97,13 +97,30 @@ void session(const Table& table) {
     s.stage_rows(taps, hidden, next, positions);
     s.publish();
     EAGLE_CHECK(s.propose_window(12, 500, 3) == (std::array<std::uint32_t, 7>{}), "no KV source: empty proposal");
-    s.set_source([&](std::uint32_t layer, mt::KvLayer& out) {
+    const auto source = [&](std::uint32_t layer, mt::KvLayer& out) {
         out = layer == 22 ? kv.full_sliding() : layer == 23 ? kv.full() : mt::KvLayer{};
         return layer == 22 || layer == 23;
-    });
+    };
+    s.set_source(source);
     EAGLE_CHECK(s.propose_window(13, 500, 3) == (std::array<std::uint32_t, 7>{}), "anchor mismatch: empty proposal");
     const auto p = s.propose_window(12, 500, 3);
     EAGLE_CHECK(p[0] == s.last_draft().tokens[0] && s.last_draft().depth == 3 && p[3] == 0, "proposal window 3");
+    unsigned acquired = 0, released = 0;
+    {
+        mt::Session lazy(w.config, {22, 23}, [&] {
+            ++acquired;
+            return std::make_unique<mt::HostDrafter>(w, rope.view(), table.view());
+        }, [&](std::unique_ptr<mt::Drafter>) { ++released; });
+        lazy.stage_rows(taps, hidden, next, positions);
+        lazy.publish();
+        lazy.set_source(source);
+        EAGLE_CHECK(lazy.propose_window(13, 500, 3) == (std::array<std::uint32_t, 7>{}) &&
+                    lazy.propose_window(12, 500, 0) == (std::array<std::uint32_t, 7>{}) && acquired == 0,
+                    "prompt and unusable proposals do not acquire a drafter");
+        EAGLE_CHECK(lazy.propose_window(12, 500, 3) == p && acquired == 1, "first usable proposal acquires");
+        EAGLE_CHECK(lazy.propose_window(12, 500, 3) == p && acquired == 1, "subsequent proposal reuses");
+    }
+    EAGLE_CHECK(released == 1, "release acquired drafter once");
     EAGLE_CHECK(throws([&] { s.stage(taps, positions); }), "legacy stage refuses");
     ModelConfig t;
     t.layer.resize(42);

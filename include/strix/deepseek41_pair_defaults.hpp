@@ -4,11 +4,13 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "strix/engine_profile.hpp"
+#include "strix/session/kv_precision.hpp"
 
 // Two-node (TP2 pair) defaults of the deepseek41 apps: the plain invocation resolves to the measured production
 // command of the 2026-10-26 qualification run, so nobody has to
@@ -41,12 +43,16 @@
 // One-shot rank commands remain explicit.
 // --print-effective-config prints the resolved environment and arguments and exits before any device work.
 //
-// Product profile (every app): '--profile default|fast|quality' (strix/engine_profile.hpp, rows in
-// strix/deepseek41_pair_profile_table.hpp) resolves first; default sets nothing, so the resolution above is
-// unchanged. A fast/quality row that is not qualified is pending: listed in the receipt ("profile {...}") and in
-// one stderr line, never applied, never a refusal. '--allow-pending' (STRIX_DS41_PROFILE_ALLOW_PENDING=1) runs a
-// pending row whose code is in this build, stamped "unqualified". Both ranks must run the same profile.
+// Product profile (every app): '--profile exact|fast|turbo' (strix/engine_profile.hpp). Both ranks must agree
+// on the tier and its explicit switches. Prefill admission waits for an eligible request and rank agreement.
+namespace strix::deepseek41 { struct PrefillOptions; }
+namespace strix::serve { struct PrefillGroupPolicy; }
+
 namespace strix::deepseek41::pair_defaults {
+// KV precision (--kv, strix/session/kv_precision.hpp): the model defines its KV numerics (FP8 sliding-window ring, FP4
+// compressed cache; strix/ds41_attention.hpp). fp8 is native in every tier; no other precision has a path.
+inline constexpr ::strix::session::kv_precision::Caps kKvCaps{"deepseek41-pair", ::strix::session::kv_precision::Precision::fp8, 0U,
+    "ds41-fp8-ring+fp4-compressed (model-defined)", {}, "the KV format is defined by the model"};
 
 enum class App { rank, batch, prefill, serve };
 
@@ -74,6 +80,8 @@ inline Build this_build() {
 struct Probe {
     std::function<bool(const std::string&)> file, dir;
     std::function<std::uint64_t()> available_memory;
+    // MemAvailable less the shared host floor (strix/host_memory.hpp floor_bytes); unset = no floor (fakes, Windows).
+    std::function<std::uint64_t()> usable_memory;
     // Creates/probes a private cache directory; zero means unavailable.
     std::function<std::uint64_t(const std::string&)> writable_space;
     std::function<std::vector<std::string>(const std::string&)> list;  // file names in a directory
@@ -93,13 +101,20 @@ struct Resolved {
     std::vector<std::string> notices;                          // one line each
     bool print_only = false;                                   // --print-effective-config (removed from args)
     std::optional<strix::profile::Resolution> profile;         // --profile (removed from args); always resolved
+    strix::session::kv_precision::Resolution kv;
     // STRIX_DS41_DECODE_XPORT as BatchForward resolves it (strix/ds41_decode_xport.hpp): "communicator" / "channel",
     // then the origin ("default" / "explicit"). One rule for CLI, serve and engine; both ranks also agree at load.
     std::string decode_xport;
+    std::string serve_prefill_group;
     std::shared_ptr<const strix::weight::FamilyPlans> weight_plans{};
 };
 
 using Getenv = std::function<const char*(const char*)>;
+
+// Explicit session requests use the native server until the cohort supports
+// the same persisted state contract.
+[[nodiscard]] bool serve_sessions_requested(std::span<const std::string> args, const char* setting);
+[[nodiscard]] strix::serve::PrefillGroupPolicy serve_prefill_group_policy(bool cohort, const Getenv& env);
 
 const char* app_name(App app);
 // The product-profile table of the pair apps (deepseek41_pair_profile_table.hpp).
@@ -109,6 +124,82 @@ const std::string& profile_json();
 // This process's resolved profile (Effective ran first): two-rank apps check it against the peer
 // (strix::profile::check_peer) on their control channel right after the communicator exists.
 const strix::profile::Resolution& profile_resolution();
+// The ordinary execution (ladder_execution) and the promotion key (PrefillOptions::promotion known: pack / route /
+// ranks first in its settings; else empty) of one pair prefill request, over the same device product.
+struct PrefillExecutions {
+    std::string execution, promotion;
+};
+[[nodiscard]] PrefillExecutions prefill_executions(const PrefillOptions& options, std::uint64_t prompt_tokens, std::uint32_t lanes,
+                                                   std::string_view device_product);
+// Fresh whole-prompt device prefill only. The adapter supplies its measured reference route, the live lane count of
+// the pass (sequences in one prefill forward) and runtime device facts; the band rows bound the lanes.
+// A drafter seed (options.draft_rows, the serve's DSpark: 128 rows) is admitted up to the replay bound when the band
+// also resolves a decoder_replay bound R >= draft_rows: plan_bounded_replay runs every decoder row from the cut, which
+// holds any seed <= R, so the seed adds no row and the logits and state stay the CLI's bits.
+// Without a replay row the seed widens the exact cone by its rows (the captured last layers) and D1 still applies; a
+// replay bound below the seed declines.
+std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::profile::Resolution& startup,
+    const PrefillOptions& options, std::uint64_t prompt_tokens, std::uint32_t lanes, std::string_view device_product,
+    bool measured_reference);
+// The first term of the measured composition a request misses (empty: resolve_prefill_profile resolves the band rows).
+// Every decline is named: the device prefill's route line, the served receipt and the serve's startup band line.
+[[nodiscard]] std::string prefill_profile_decline(const strix::profile::Resolution& startup, const PrefillOptions& options,
+    std::uint64_t prompt_tokens, std::string_view device_product, bool measured_reference);
+// The decoder_replay bound R a value / a resolution sets: 0 when off ("0") or absent; otherwise the bound the run
+// executes (a multiple of 128, at least ds41::bounded_replay_min_rows). Any other value throws std::invalid_argument.
+// The drafter seed bound is this R (seed <= R), never a separate literal.
+[[nodiscard]] std::uint32_t replay_rows_from_value(std::string_view value);
+[[nodiscard]] std::uint32_t resolved_replay_rows(const strix::profile::Resolution& resolution);
+// The served device prefill enters the one admission (DevicePrefill::run_full_prompt, the pair prefill CLI's entry)
+// for a fresh whole text prompt run as one piece, whatever the slot count: the band rows then decide as for the CLI.
+// A server with a disk tier (prefix cache directory, session directory) keeps the previous route: the cache namespace
+// does not record the per-request arithmetic, so another process of another tier could restore that state.
+[[nodiscard]] constexpr bool served_full_prompt(std::uint32_t at, std::uint32_t end, std::uint32_t prompt_tokens,
+    bool image_rows, bool disk_state) noexcept {
+    return at == 0U && end == prompt_tokens && !image_rows && !disk_state;
+}
+// The prompt lengths the startup tier's whole-prompt band rows cover (d1_prefill, ladder_rows): FAST and TURBO (which
+// nests FAST) without an explicit or switched-off profile entry, else {0, 0}. Startup facts only: the device, the
+// live lanes and both ranks still decide each request in DevicePrefill::run_full_prompt.
+struct PromptBand {
+    std::uint32_t min = 0, max = 0;
+    [[nodiscard]] constexpr bool covers(std::uint32_t tokens) const noexcept { return max != 0U && tokens >= min && tokens <= max; }
+};
+PromptBand whole_prompt_band(const strix::profile::Resolution& startup);
+// Whether a run spells the promotion key (Regime::promotion_execution): this table holds a sealed promotion row, or
+// `request` (STRIX_PROMOTION_KEY) is "1". Only then the binary reads its pack content identity (PrefillOptions::promotion).
+[[nodiscard]] bool promotion_key_wanted(const char* request);
+// The largest whole prompt the band asks the served device prefill to hold in one piece (0: none).
+[[nodiscard]] constexpr std::uint32_t whole_prompt_capacity(PromptBand band, std::uint32_t context) noexcept {
+    return band.max != 0U && band.min <= context ? (band.max < context ? band.max : context) : 0U;
+}
+// The served default piece plan's piece size for a request. A fresh text prompt inside the band that the device
+// prefill can hold (capacity_rows) and that no in-run cache capture cuts runs as ONE piece, the CLI's execution, so
+// served_full_prompt admits it; every other request keeps the default pieces (piece_rows). Without this a 32,768-token
+// prompt split into two 16,384-row pieces and took the exact plan (1,290 tok/s served vs 1,981 on the CLI).
+[[nodiscard]] constexpr std::uint32_t served_piece_rows(std::uint32_t piece_rows, std::uint32_t capacity_rows,
+    std::uint32_t prompt_tokens, PromptBand band, std::uint32_t resume, bool image_rows, bool disk_state,
+    bool capture) noexcept {
+    // the plan's piece rows are a multiple of 8 (plan_prefill_pieces); the one piece still ends at the prompt's end
+    const std::uint32_t rows = prompt_tokens > 0xFFFFFFF7U ? 0U : (prompt_tokens + 7U) / 8U * 8U;
+    const bool whole = resume == 0U && !image_rows && !disk_state && !capture && band.covers(prompt_tokens) &&
+                       rows != 0U && rows <= capacity_rows;
+    return whole && rows > piece_rows ? rows : piece_rows;
+}
+// Why a served request inside the band does not reach the whole-prompt admission (run_full_prompt): nullptr when
+// it does or when the band does not cover the prompt (nothing declined). `task` is a phase-B unit task.
+[[nodiscard]] constexpr const char* served_route_decline(std::uint32_t at, std::uint32_t end, std::uint32_t prompt_tokens,
+    PromptBand band, bool image_rows, bool disk_state, bool task) noexcept {
+    if (!band.covers(prompt_tokens)) return nullptr;
+    if (at != 0U) return "served route: resumed from the prefix cache";
+    if (image_rows) return "served route: image rows";
+    if (disk_state) return "served route: disk tier";
+    if (task) return "served route: phase-B unit task";
+    if (end != prompt_tokens) return "served route: prompt cut into pieces (capacity or cache capture)";
+    return nullptr;
+}
+// The wire decision is made before enabling D1. Zero is a decline, including a rank unable to allocate mirrors.
+inline bool paired_d1(std::uint64_t local, std::uint64_t peer) noexcept { return local != 0 && local == peer; }
 // The code defaults adopted on 2026-10-25/26 that STRIX_DS41_BASELINE=1 switches off (variable, value).
 const std::vector<std::pair<std::string, std::string>>& baseline_off_items();
 // Empty ON means leave the app/kernel builtin untouched; OFF is baseline export.
@@ -118,7 +209,8 @@ std::span<const strix::profile::DefaultItem> default_items();
 // ds41-expert-tp2-i1152-v1), assets and lineage; unresolved fields stay empty.
 strix::profile::ExecutionReceipt host_receipt(App app, const Resolved& resolved,
                                              strix::profile::NumericalIdentity identity = {});
-Resolved resolve(App app, const std::vector<std::string>& args, const Getenv& env, const Probe& probe, const Build& build);
+Resolved resolve(App app, const std::vector<std::string>& args, const Getenv& env, const Probe& probe, const Build& build,
+                 const strix::session::kv_precision::Request& kv_request = {});
 // The printed form of --print-effective-config: "app", then every set/unset variable and argument, one per line.
 std::string describe(App app, const Resolved& r);
 

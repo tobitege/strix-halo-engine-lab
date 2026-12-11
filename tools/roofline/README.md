@@ -99,9 +99,26 @@ provenance and computed values. Missing classifications use JSON null, rendered 
 `-` in the table. CLI exits 0 on success or 2 on invalid input/I/O. No device or
 network access occurs.
 
+## Causal prompt attention work
+
+`prefill_attention.py` counts useful QK and PV FLOPs for full and sliding
+attention visits. Pass the number of new rows and any existing prefix. The
+window includes the query token, and the visit counts include repeated layers.
+Use the query head count for grouped-query attention.
+
+```sh
+python tools/roofline/prefill_attention.py --rows 64 --prefix 32 --window 16 \
+  --query-heads 8 --head-width 64 --full-visits 2 --sliding-visits 6
+```
+
+The JSON gives each attention class's total FLOPs for those rows, with two
+FLOPs per fused multiply-add. For a ceiling normalized per token, divide each
+class total by `rows`. The count covers causal pairs and excludes projections,
+relative bias, softmax, padding and tile recomputation.
+
 ## CPU tests
 
-The unittest command above runs **20 tests** covering aggregation, sample/iteration
+The unittest command above runs **23 tests** covering causal pair counts, aggregation, sample/iteration
 normalization, time units, decimal/binary bandwidth and compute units, timestamp
 intervals, total/mean call semantics, unknown/ambiguous classifications, percentage,
 signed gap, CSV structure/numbers/calls, malformed mappings/ceilings/JSON, CLI output

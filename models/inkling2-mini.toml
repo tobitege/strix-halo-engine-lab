@@ -1,0 +1,310 @@
+schema = "strix-model/v1"
+name = "inkling2-mini"
+
+[assets]
+checkpoint_repo = "thinkingmachines/Inkling-2-Mini"
+checkpoint_shard = "model-00001-of-00001.safetensors"
+
+# Checkpoint generation_config.json at revision ed40e7d.
+[sampling]
+temperature = 1.0
+
+[dims]
+context = 1048576
+window = 1024
+layers = 24
+hidden = 2304
+vocab = 201024
+vocab_out = 200058
+eos_token = 200006
+head_dim = 128
+heads = 24
+kv_heads = 8
+query_width = 3072
+kv_width = 1024
+relative_width = 16
+relative_extent = 1024
+conv_taps = 4
+experts = 128
+top_k = 8
+ffn = 1152
+rank = 64
+
+[head]
+softcap = 30.0
+
+[moe]
+expert_batch_decode_min_slots = 16
+# Physical row heights to evaluate in host route-trace replay.
+expert_tile_capacities = [16, 32, 48]
+mxfp8_first = 20
+route_scale = 8.0
+gate_softcap = 4.0
+up_softcap = 25.0
+
+# Explicit TURBO decode/verify candidate, pending its own gate v2 and timing.
+# Zero-based logical visits in the last pass through the repeated core.
+
+# W4A4 expert activation recipe (strix/lowprec/a4_policy.hpp, contract moe-a4-policy-v1): [gate_up, down] pairs.
+# A FAST candidate until its gate v2 receipt (wave4 TICKET); EXACT never reads it. a8_layers keep the A8 class.
+# Layers 20-23 are the checkpoint's own MXFP8 expert layers (mxfp8_first).
+[moe.a4_policy]
+rotation = [128, 128]
+group = [32, 32]
+weight = "mse_clip"
+smooth_gate_up = "off"
+smooth_down = "off"
+smooth_alpha = 0.5
+a8_layers = ["0:all", "20-23:all"]
+evidence = "tools/a4_quality/README.md"
+
+[moe.route_prune]
+first_visit = 30
+end_visit = 42
+keep = 6
+renorm = true
+
+[weights.role]
+attention = "bf16"
+head = "bf16"
+dense = "bf16"
+# SP3 is a local routed-expert repack for HIP qualification.
+experts = ["nvfp4", "mxfp8", "strix.sp3"]
+
+# Independent candidates, selected by the profile's evidence row per operation.
+[weights.tensor_formats.cuda]
+head = "int8-row"
+qkvr = "e4m3-row"
+wo = "e4m3-row"
+drafter = "int8-row"
+
+[weights.tensor_formats.hip]
+head = "int8-row"
+qkvr = "e4m3-row"
+wo = "e4m3-row"
+drafter = "int8-row"
+
+[kv]
+# The CUDA FP8 arm is explicit in TURBO until gate v2 and a complete workload timing qualify its default.
+cuda_fp8_turbo_default = false
+
+[weights.sp4_decode]
+file = "inkling2-mini-sp4t-attn.lowbit-pack"
+identity = "ede1ecc1ceb47a15013bb3b2364060a38311766a32c7a89f1f2b920ee44be5ef"
+cuda_arithmetic = "sp4t-bf16-mma1-v1"
+
+[weights.sp4_gate_decode]
+file = "inkling2-mini-sp4t-attn-gate.lowbit-pack"
+identity = "dbcf04aac796533562976d3551e775c8e920654b49ef0e49c7374c3e31ae7786"
+
+[fusion]
+groups = ["qkv", "conv4.clip.kv_append"]
+
+[schedule]
+residual_block_layers = 6
+
+# Native recurrent depth (strix/core/loop_plan.hpp): layers 6..17 run three passes, with distinct KV and recurrent
+# state per visit. The checkpoint is trained at this depth only, so --loop selects nothing else.
+[loop]
+first = 6
+last = 17
+passes_native = 3
+passes_max = 3
+passes_default = 3
+kv = "per_pass"
+gdn_state = "per_pass"
+exit_rule = "fixed"
+
+# Speculation: the MTP block drafter's sidecar beside the checkpoint (strix/spec/draft/drafter_source.hpp), and the draft
+# rows per lane by live lanes of the served cohort (serve::CohortConfig::LaneSpeculation).
+[drafter]
+kind = "model"
+
+[drafter.policy]
+drafter = "mtp.safetensors"
+# The block-diffusion drafter (DFlash 2, src/spec/dflash/dflash_resident.hpp): a directory beside the checkpoint (config.json +
+# model.safetensors). The HIP CLI resident route binds it when present and valid, beside the MTP sidecar, both under the
+# shared per-regime selector, in the tiers of [drafter.policy.block_by_default]; CUDA binds it so where
+# [drafter.policy.block_lead] has its row, else only when named (--dflash DIR).
+# Never fetched by the engine.
+block_drafter = "dflash2"
+block_drafter_repo = "incoai/Inkling-2-Mini-DFlash2"
+max_draft_by_live = [7, 2]
+# Opt-in named depth table (spec::resolve_depth_by_live, STRIX_DEPTH_BY_LIVE=taper; FAST/TURBO only, EXACT keeps the table
+# above): the reference serving depth, 7 drafts at one live lane and 4 at 2..8 (one 40-row verify round at 8 lanes).
+max_draft_by_live_taper = [7, 4]
+lookup = true
+# A probe episode of the shared per-regime selector measures the probed drafter drafting (spec::ArmSelectorConfig
+# probe_drafts): its own arbiter does not answer serial during the episode. gfx1151 CLI FAST, 256 tokens, round logs
+# (STRIX_SPEC_ROUND_LOG): the block arm alone drafts 2.6 tokens a pass from pass 41 of a chat reply (44.0 tok/s), but under
+# the selector its cold arbiter answered serial inside both probes (plain passes, counted dry), the second probe exited and
+# the arm was retired for the request (37.9 tok/s, the sidecar then serial for 60+ passes).
+probe_drafts = true
+
+# FAST/TURBO adaptive draft policy. The block contains the anchor and up to seven proposals.
+# Its per-live cap is max_draft_by_live above (STRIX_SPEC_ADAPTIVE_TABLE=declared, the default). The opt-in value
+# verify caps it with the table the serving verify path admits (the full-round {7,7} where the server widens it);
+# opt-in until the per-round C1/C8 device A/B is on record. Startup prints strix-adaptive-table/v1.
+[drafter.policy.adaptive]
+block_rows = 8
+sidecar_from = 49152
+
+# Starting means for conditional prefix acceptance in HIP FAST serving. The
+# shared selector updates them from verified tokens at each draft position.
+[drafter.policy.served_hip_acceptance]
+dflash2 = [0.82, 0.78, 0.75, 0.70, 0.65, 0.60, 0.55]
+dspark = [0.80, 0.72, 0.65, 0.55, 0.49, 0.42, 0.36]
+
+# Cold verify shape for the resident MoE. Experts and top_k come from [dims].
+# There are 24 layers and 24 additional visits to the recurrent core. Each of
+# 44 NVFP4 and 4 MXFP8 visits reads three expert matrices, including scales.
+# The fixed bytes approximate BF16 attention/controller and the screened head.
+# The per-row bytes approximate a 1024-position BF16 KV walk over 48 visits.
+# Warm target walls anchor the shape to the actual backend, pack and context.
+[drafter.policy.verify_bytes]
+fixed_gb = 2.35
+per_row_gb = 0.201326592
+expert_gb = 0.004790016
+moe_layers = 48
+
+# Charged re-probe episodes of the shared arbiter (include/strix/spec/selector/probe_policy.hpp), per backend with a receipt.
+# cuda: RTX CLI EXACT, 256 tokens, ids equal: code 130.2 / 131.4 tok/s vs 116.0 with the fixed interval (90.8 with
+# speculation off); prose 91.3 / 91.2 vs 94.8 with speculation off (0.963). hip / cpu: no row, the fixed interval.
+[drafter.policy.probe_loss]
+cuda = 0.015
+
+# Fixed served depth band (serve::FixedServeDepth, CohortConfig::fixed_depth_rows), CUDA FAST/TURBO: a batched round
+# whose fixed shape (live lanes x 8 rows) fits these rows drafts the fixed depth 7 on every lane; wider rounds keep the
+# measured price. RTX PRO 6000, served cohort, 256 tokens, ids equal ON/OFF at C8 and C32: fixed vs priced C8 338.0 vs
+# 304.4 tok/s, C32 493.7 vs 464.9, C64 473.2 vs 546.2 (the price wins at 512 rows). STRIX_SERVE_FIXED_DEPTH=1/0 overrides.
+[drafter.policy.fixed_depth_rows]
+cuda = 256
+
+# The block drafter's arm under the shared per-regime selector (include/strix/spec/selector/arm_selector.hpp), per tier, HIP.
+# by_default: the selector over both drafters is the run's default when the directory is beside the checkpoint.
+# wins_ties: the block arm takes an inconclusive probe episode; declared from the tier's own device receipts (gfx1151
+# CLI, one request, 255 tokens, ids equal between arms). EXACT, selector vs the MTP sidecar alone: code 53.1 -> 61.0
+# tok/s, prose 29.3 -> 30.8 / 32.1. FAST (SP4 attention + head image; TURBO decodes the same image), 7 prompts (5 code, 2
+# prose) x 2 repetitions: selector vs the sidecar alone geomean 1.089x with ties to the block arm (min 0.978x), 1.081x
+# with ties kept by the sidecar (min 0.956x); the two declarations differ by 0.7 %, the block arm's no worse anywhere.
+[drafter.policy.block_by_default]
+exact = true
+fast = true
+turbo = true
+
+# FAST and TURBO singleton greedy route on either entry point.
+[drafter.policy.resident_block]
+cuda = true
+hip = false
+
+[drafter.policy.block_wins_ties]
+exact = true
+fast = true
+turbo = true
+
+# The block arm leads the selector (arm 0: the incumbent and the fallback) on a backend with a row, and the selector over
+# both drafters is that backend's default in the tiers of [drafter.policy.block_by_default]. The value is the most tokens
+# per pass of the active block arm at which the MTP sidecar is probed (spec::ArmSelector probe_max_tokens). Without a
+# row: HIP keeps the sidecar first (rows above); CUDA binds the block drafter only when named.
+# cuda: RTX CLI, one request, 256 tokens, ids equal, sidecar alone vs block alone on the same binary: tokens per pass
+# code 4.81 / 5.10, reasoning 2.58 / 4.64, prose 1.05 / 1.08; tok/s EXACT code 172.3 / 173.4, reasoning 144.2 / 150.6,
+# prose 99.9 / 99.8, FAST code 170.8 / 176.7, prose 99.6 / 99.2. The sidecar-first selector ran 3.5 % (reasoning) and
+# 2.4 % (FAST code) under the sidecar alone: its block probe met a cold arbiter and lost.
+# Device receipt of this row (RTX CLI, same binary, ids equal, selector block-first vs sidecar alone): EXACT code 0.999x,
+# prose 0.999x, reasoning 153.8 / 144.7 (1.063x); FAST code 180.8 / 177.3 (1.020x), prose 1.003x; TURBO code 1.021x.
+[drafter.policy.block_lead]
+cuda = 2.0
+
+# SCL, selective contrastive lookahead (include/strix/quality/scl.hpp): an optional quality lever, OFF unless --scl /
+# STRIX_SCL turns it on, one row for the command line and the server. Margins are softcapped logit units; tap is the
+# logical visit whose residual row the contrast early-exits (a visit of the draft tap plane: 5, 23 or 41).
+[quality.adaptive]
+tau = 1.0
+tau_branch = 0.25
+alpha = 0.5
+plausible = 0.1
+tap = 5
+branches = 2
+depth = 4
+
+# Chat: the reasoning effort of a request that names none, one default for the command line (--messages) and the
+# server (serve::inkling2_reasoning_effort); a request's own reasoning_effort overrides it. "none" = the served effort.
+[chat]
+reasoning_effort = "none"
+
+# Launchers project these columns into the engine's native, gated registry.
+[presets]
+default = "fast"
+
+[presets.exact]
+levers = "exact"
+
+[presets.fast]
+levers = "fast"
+
+# Both backends resolve the native TURBO column. Its automatic rows still require a
+# quality and timing receipt for the selected device and regime.
+[presets.turbo]
+levers = "turbo"
+
+# Multi-device placement, resolved by the shared profile resolver (strix-serve --model inkling2-mini --device-count N, strix-router
+# --description). Two whole-model nodes serve independent requests as replicas behind strix-router: each request
+# runs on one node with the single-node identity. One device resolves single, exactly as before. Staged prefill
+# and tensor forms are not bound for this model: a regime that uses one arrives with the declared form and its
+# qualification. Only strix-router executes the replica form; each worker is a one-device launch.
+[multi_device]
+version = 1
+default = "single"
+fallback = "single"
+
+[multi_device.forms.replica]
+ranks = 2
+objective = "throughput"
+
+# Two or more requests ready at once (strix-serve --concurrency N, strix-router with N endpoints): each request runs on
+# one node with the single-node identity, so both nodes work instead of one. A single request keeps the default.
+# Explicit experimental placement exposed for inspection pending the native adapter.
+[multi_device.forms.hybrid_ep_tp]
+ranks = 2
+components = ["moe"]
+expert_partition = "expert_ids"
+expert_schedule = "route-balanced"
+wire = "reference"
+
+[multi_device.regimes.concurrent]
+phase = "request"
+min_ready_requests = 2
+prefer = ["replica"]
+
+# Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
+[catalogue]
+engines = ["inkling2-mini"]
+
+# Executable decode spec (strix-model/v2 stage graph) that src/exec/lowering.cpp lowers onto the backend catalogue.
+[exec]
+spec = "spec/inkling2-mini.toml"
+
+[multi_device.partition]
+# PP prices logical visit cuts from the native loop and counts checkpoint weights once for residency.
+# At the widest cut the seam has seven FP32 images (mini_seam_layout).
+tensor_prefix = "model.llm."
+head_prefix = "unembed."
+native_visits = true
+prefill_chunk_rows = 8192
+layers = 24
+width = 2304
+mixer_units = 8 # TP slices the eight GQA groups, each with three query heads.
+dense_units = 1
+experts = 128
+top_k = 8
+vocab_units = 200058
+state_bytes_per_context_row = 4096 # BF16 K and V per visit. Uses full context as an upper bound for sliding visits.
+state_fixed_bytes = 79872 # Three FP32 history rows across 2 x 1024 and 2 x 2304 channels, per visit.
+state_bytes_per_row = 196608 # BF16 K and V across all 48 visits, before sliding-window clipping.
+join_bytes_per_row = 9216
+seam_bytes_per_row = 64512
+join = "reduce" # The TP output projection folds partial sums. There is no qualified multi-rank EXACT fold.
+expert_join = "slots" # EP returns routed rows in slot order for the reference combine.
+resident_experts = true
+reduce_reference_world = 0
+drafter = true

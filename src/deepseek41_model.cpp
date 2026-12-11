@@ -30,14 +30,20 @@ struct Json {
     std::int64_t integer = 0;
     std::string text;
     std::vector<Json> items;
-    std::vector<std::pair<std::string, Json>> members;
+    struct Member;
+    std::vector<Member> members;
 
-    const Json* find(std::string_view key) const {
-        for (const auto& [name, value] : members)
-            if (name == key) return &value;
-        return nullptr;
-    }
+    const Json* find(std::string_view key) const;
 };
+struct Json::Member {
+    std::string first;
+    Json second;
+};
+const Json* Json::find(std::string_view key) const {
+    for (const auto& [name, value] : members)
+        if (name == key) return &value;
+    return nullptr;
+}
 
 class JsonParser {
 public:
@@ -82,7 +88,7 @@ private:
                 std::string key = parse_string();
                 require(seen.insert(key).second, "config JSON duplicate key " + key);
                 expect(':');
-                value.members.emplace_back(std::move(key), parse_value(depth + 1));
+                value.members.push_back({std::move(key), parse_value(depth + 1)});
                 if (peek() == ',') { ++pos_; continue; }
                 expect('}');
                 return value;

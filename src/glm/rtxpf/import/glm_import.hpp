@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "strix/handoff_transaction.hpp"
 #include "strix/model_content_hash.hpp"
 #include "glm_state_layout.hpp"
 namespace strix::glm::import {
@@ -253,7 +254,8 @@ class Staging {
     }
     void commit(Reader& r) {
         require(!committed && component_ == components_.size(), "missing import frames");
-        require(r.number() == frames.size() && r.number() == raw_bytes, "import manifest counts mismatch");
+        require(handoff::ManifestCounts{r.number(), r.number()} == handoff::ManifestCounts{frames.size(), raw_bytes},
+                "import manifest counts mismatch");
         for (const auto& f : frames) require(r.digest() == f.sha, "import manifest digest mismatch");
         r.end();
         require(std::fflush(file_.get()) == 0, "import staging flush failed");

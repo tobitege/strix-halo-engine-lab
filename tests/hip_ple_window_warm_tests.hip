@@ -18,7 +18,7 @@
 #include "strix/model_contract.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/model_runtime_binding.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/ple_rolling.hpp"
 #include "strix/session_state_layout.hpp"
 #include "strix/session_state_memory.hpp"
@@ -112,7 +112,7 @@ struct Record {
 
 struct Fixture {
     strix::ModelContract model = strix::ModelContract::qwen38_flash_next();
-    strix::PleHashContract contract = strix::build_ple_hash_contract(model);
+    strix::PleHistoryHashContract contract = strix::build_ple_history_hash_contract(model);
     strix::SerialExecutionPlan plan = strix::build_serial_decode_execution_plan(model);
     strix::SerialExecutionIoPlan io = strix::build_serial_execution_io_plan(plan);
     const strix::ExecutionStep& step = ple_step(plan);
@@ -130,7 +130,7 @@ struct Fixture {
     std::array<std::uint32_t, 2> history{};
     strix::SerialSessionStateLayout state_layout;
     strix::SessionStateMemoryBinding state_memory;
-    strix::FileMappedPleLookupBackend backend;
+    strix::FileMappedPleEmbeddingLookupBackend backend;
     std::array<strix::ExecutionRuntimeResources, 8> resources{};
     // Rolling-residency decode turn over the same table (plain mapped reads; no owned O_DIRECT cache).
     std::shared_ptr<strix::ple_reclaim::ResidencyManager> manager;
@@ -178,6 +178,7 @@ struct Fixture {
         for (std::size_t i = 0; i < conv_weights.size(); ++i)
             conv_weights[i] = static_cast<float>(static_cast<int>(i * 11U % 17U) - 8) / 16.0F;
         add("per_layer_token_embd.weight", strix::TensorRole::ngram_table, 20, {model.ple_head_dim(), rows}, table_bytes, false);
+        manifest.tensors.back().residency = strix::ResidencyPolicy::file_backed_candidate;
         add("blk.1.ple_key.weight", strix::TensorRole::ple_parameter, 8, {model.ple_embed_dim, expanded}, key.size() * sizeof(Q8Block), true);
         add("blk.1.ple_value.weight", strix::TensorRole::ple_parameter, 8, {model.ple_embed_dim, model.hidden_size},
             value.size() * sizeof(Q8Block), true);
@@ -222,7 +223,7 @@ struct Fixture {
             res.scratch = &memories[r];
             res.model_manifest = &manifest; res.model_weights = &runtime; res.tensor_access = &access;
             res.session_state_layout = &state_layout; res.session_state_memory = &state_memory;
-            res.ple_lookup = &backend;
+            res.ple_embedding_lookup = &backend;
         }
         strix::ple_reclaim::RollingPages::Io pages;
         pages.prefetch = [](auto) -> std::uint64_t { return 0; };

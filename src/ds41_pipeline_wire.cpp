@@ -1,5 +1,7 @@
 #include "strix/ds41_pipeline_wire.hpp"
 
+#include "strix/dist/frame_checksum.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -9,17 +11,8 @@
 
 #include <cctype>
 
-// The messages and the cut are portable; the TCP classes below are POSIX sockets (a Windows FRONT brings its own socket
-// code and uses the messages only).
-#ifndef _WIN32
-#include <arpa/inet.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
+// The messages and the cut are portable; the TCP classes below are thin framing over the shared stream socket
+// (strix/dist/stream_socket.hpp), built on POSIX only as before (a Windows FRONT uses the messages only).
 
 namespace strix::ds41::pipe {
 namespace {
@@ -102,15 +95,6 @@ private:
     const char* what_;
 };
 
-std::uint32_t header_check(std::span<const std::uint8_t> first28) {
-    std::uint32_t h = 2166136261U;
-    for (const auto b : first28) h = (h ^ b) * 16777619U;
-    return h;
-}
-
-#ifndef _WIN32
-[[noreturn]] void sys_fail(const std::string& what) { throw WireError(what + ": " + std::strerror(errno)); }
-#endif
 
 }  // namespace
 
@@ -161,7 +145,7 @@ std::array<std::uint8_t, kHeaderBytes> encode_header(const Header& h) {
     w.put(h.bytes);
     w.put(h.flags);
     auto v = w.take();
-    const auto check = header_check(v);
+    const auto check = dist::frame_checksum(v);
     for (int i = 0; i < 4; ++i) v.push_back(static_cast<std::uint8_t>((check >> (8U * static_cast<unsigned>(i))) & 0xffU));
     std::array<std::uint8_t, kHeaderBytes> out{};
     std::copy(v.begin(), v.end(), out.begin());
@@ -182,7 +166,7 @@ Header decode_header(std::span<const std::uint8_t> bytes, std::uint64_t max_byte
     h.request = r.get<std::uint64_t>();
     h.bytes = r.get<std::uint64_t>();
     h.flags = r.get<std::uint32_t>();
-    if (r.get<std::uint32_t>() != header_check(bytes.first(28))) throw WireError("header: check mismatch");
+    if (r.get<std::uint32_t>() != dist::frame_checksum(bytes.first(28))) throw WireError("header: check mismatch");
     if (h.bytes > max_bytes) throw WireError("header: payload of " + std::to_string(h.bytes) + " bytes above the bound");
     return h;
 }
@@ -531,44 +515,28 @@ std::uint64_t fnv_floats(std::span<const float> v) noexcept {
 #ifndef _WIN32
 // ---- TCP ----
 
-std::pair<std::string, std::uint16_t> split_host_port(const std::string& s) {
-    const auto colon = s.rfind(':');
-    if (colon == std::string::npos || colon == 0U || colon + 1U == s.size()) throw std::invalid_argument("expected HOST:PORT, got '" + s + "'");
-    const auto port = std::stoul(s.substr(colon + 1U));
-    if (port > 65535U) throw std::invalid_argument("port out of range in '" + s + "'");
-    return {s.substr(0, colon), static_cast<std::uint16_t>(port)};
-}
-
 namespace {
-void set_timeouts(int fd, std::chrono::milliseconds timeout) {
-    const int one = 1;
-    if (::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) sys_fail("TCP_NODELAY");
-    if (timeout.count() > 0) {
-        timeval tv{};
-        tv.tv_sec = static_cast<time_t>(timeout.count() / 1000);
-        tv.tv_usec = static_cast<suseconds_t>((timeout.count() % 1000) * 1000);
-        if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 || ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0)
-            sys_fail("socket timeouts");
+dist::StreamTuning pipeline_tuning() {
+    dist::StreamTuning t;
+    t.label = "pipeline";
+    t.busy = dist::StreamBusy::recv_spin;
+    return t;
+}
+// the shared socket's errors are this wire's errors (callers catch pipe::WireError)
+template<class F> decltype(auto) wire(F&& f) {
+    try {
+        return f();
+    } catch (const dist::StreamError& e) {
+        throw WireError(e.what());
     }
 }
-std::string peer_name(int fd) {
-    sockaddr_storage a{};
-    socklen_t n = sizeof(a);
-    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&a), &n) != 0) return "?";
-    char host[NI_MAXHOST] = {}, port[NI_MAXSERV] = {};
-    if (::getnameinfo(reinterpret_cast<sockaddr*>(&a), n, host, sizeof(host), port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV) != 0) return "?";
-    return std::string(host) + ":" + port;
-}
+std::span<const std::uint8_t> bytes_of(const std::array<std::uint8_t, kHeaderBytes>& head) { return {head.data(), head.size()}; }
 }  // namespace
 
-Connection::Connection(int fd, std::chrono::milliseconds timeout) : fd_(fd), timeout_(timeout) {
-    set_timeouts(fd_, timeout);
-    peer_ = peer_name(fd_);
-}
+Connection::Connection(int fd, std::chrono::milliseconds timeout)
+    : sock_(wire([&] { return dist::StreamSocket(fd, timeout, pipeline_tuning()); })) {}
 
-Connection::~Connection() {
-    if (fd_ >= 0) ::close(fd_);
-}
+Connection::~Connection() = default;
 
 void Connection::send_truncated(MsgType type, std::uint64_t request, std::span<const std::uint8_t> payload, std::size_t keep, std::uint32_t flags) {
     Header h;
@@ -577,17 +545,9 @@ void Connection::send_truncated(MsgType type, std::uint64_t request, std::span<c
     h.bytes = payload.size();
     h.flags = flags;
     const auto head = encode_header(h);
-    std::vector<std::uint8_t> out(head.begin(), head.end());
-    out.insert(out.end(), payload.begin(), payload.begin() + static_cast<std::ptrdiff_t>(std::min(keep, payload.size())));
-    for (std::size_t done = 0; done < out.size();) {
-        const auto n = ::send(fd_, out.data() + done, out.size() - done, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            sys_fail("pipeline send");
-        }
-        done += static_cast<std::size_t>(n);
-    }
-    sent_ += out.size();
+    const std::span<const std::uint8_t> parts[2] = {bytes_of(head), payload.first(std::min(keep, payload.size()))};
+    wire([&] { sock_.write_gather(parts); });
+    sent_ += head.size() + parts[1].size();
 }
 
 void Connection::send(MsgType type, std::uint64_t request, std::span<const std::uint8_t> payload, std::uint32_t flags) {
@@ -597,63 +557,15 @@ void Connection::send(MsgType type, std::uint64_t request, std::span<const std::
     h.bytes = payload.size();
     h.flags = flags;
     const auto head = encode_header(h);
-    iovec v[2] = {{const_cast<std::uint8_t*>(head.data()), head.size()}, {const_cast<std::uint8_t*>(payload.data()), payload.size()}};
-    std::size_t total = head.size() + payload.size(), done = 0;
-    int first = 0;
-    while (done < total) {
-        msghdr msg{};
-        msg.msg_iov = v + first;
-        msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(2 - first);
-        const auto n = ::sendmsg(fd_, &msg, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            sys_fail("pipeline send");
-        }
-        done += static_cast<std::size_t>(n);
-        auto left = static_cast<std::size_t>(n);
-        while (left > 0U && first < 2) {
-            const auto take = std::min(left, v[first].iov_len);
-            v[first].iov_base = static_cast<std::uint8_t*>(v[first].iov_base) + take;
-            v[first].iov_len -= take;
-            left -= take;
-            if (v[first].iov_len == 0U) ++first;
-        }
-        if (first < 2 && v[first].iov_len == 0U) ++first;
-    }
-    sent_ += total;
+    const std::span<const std::uint8_t> parts[2] = {bytes_of(head), payload};
+    wire([&] { sock_.write_gather(parts); });
+    sent_ += head.size() + payload.size();
 }
 
-void Connection::set_busy_poll(bool on) {
-    busy_ = on;
-#ifdef SO_BUSY_POLL
-    if (on) {
-        const int us = 50;  // best effort (may need CAP_NET_ADMIN above net.core.busy_read); the spin below works without it
-        (void)::setsockopt(fd_, SOL_SOCKET, SO_BUSY_POLL, &us, sizeof(us));
-    }
-#endif
-}
+void Connection::set_busy_poll(bool on) { wire([&] { sock_.set_busy_poll(on); }); }
 
 void Connection::read_all(std::uint8_t* p, std::size_t n, std::chrono::steady_clock::time_point* first_byte) {
-    std::size_t got = 0;
-    auto deadline = std::chrono::steady_clock::time_point::max();
-    if (busy_ && timeout_.count() > 0) deadline = std::chrono::steady_clock::now() + timeout_;
-    std::uint32_t spins = 0;
-    while (got < n) {
-        const auto r = ::recv(fd_, p + got, n - got, busy_ ? MSG_DONTWAIT : 0);
-        if (r == 0) throw WireError("pipeline peer closed the connection");
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                if (!busy_) throw WireError("pipeline receive timed out");
-                if ((++spins & 0x3ffU) == 0U && std::chrono::steady_clock::now() > deadline) throw WireError("pipeline receive timed out");
-                continue;  // spin: the wake-up of a blocking read is what busy polling saves
-            }
-            sys_fail("pipeline receive");
-        }
-        if (got == 0U && first_byte != nullptr) *first_byte = std::chrono::steady_clock::now();
-        got += static_cast<std::size_t>(r);
-        if (busy_ && timeout_.count() > 0) deadline = std::chrono::steady_clock::now() + timeout_;
-    }
+    wire([&] { sock_.read_all(p, n, first_byte); });
 }
 
 Header Connection::receive_header(std::uint64_t max_bytes, std::chrono::steady_clock::time_point* first_byte) {
@@ -677,83 +589,20 @@ Message Connection::receive(std::uint64_t max_bytes) {
     return m;
 }
 
-Listener::Listener(const std::string& host, std::uint16_t port) {
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_PASSIVE | AI_NUMERICSERV;
-    addrinfo* res = nullptr;
-    const auto service = std::to_string(port);
-    if (const int e = ::getaddrinfo(host.empty() ? nullptr : host.c_str(), service.c_str(), &hints, &res); e != 0)
-        throw WireError("pipeline listen " + host + ": " + ::gai_strerror(e));
-    std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)> guard(res, &::freeaddrinfo);
-    fd_ = ::socket(res->ai_family, res->ai_socktype | SOCK_CLOEXEC, res->ai_protocol);
-    if (fd_ < 0) sys_fail("socket");
-    const int one = 1;
-    (void)::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    if (::bind(fd_, res->ai_addr, res->ai_addrlen) != 0) sys_fail("pipeline bind " + host + ":" + service);
-    if (::listen(fd_, 4) != 0) sys_fail("listen");
-    sockaddr_storage a{};
-    socklen_t n = sizeof(a);
-    if (::getsockname(fd_, reinterpret_cast<sockaddr*>(&a), &n) != 0) sys_fail("getsockname");
-    port_ = ntohs(a.ss_family == AF_INET6 ? reinterpret_cast<sockaddr_in6*>(&a)->sin6_port : reinterpret_cast<sockaddr_in*>(&a)->sin_port);
-}
+Listener::Listener(const std::string& host, std::uint16_t port)
+    : listener_(wire([&] { return dist::StreamListener(host, port, "pipeline"); })) {}
 
-Listener::~Listener() {
-    if (fd_ >= 0) ::close(fd_);
-}
+Listener::~Listener() = default;
 
 std::unique_ptr<Connection> Listener::accept(std::chrono::milliseconds wait, std::chrono::milliseconds io_timeout) {
-    pollfd p{fd_, POLLIN, 0};
-    for (;;) {
-        const int r = ::poll(&p, 1, wait.count() > 0 ? static_cast<int>(wait.count()) : -1);
-        if (r < 0 && errno == EINTR) continue;
-        if (r < 0) sys_fail("poll");
-        if (r == 0) return nullptr;
-        break;
-    }
-    const int fd = ::accept4(fd_, nullptr, nullptr, SOCK_CLOEXEC);
-    if (fd < 0) sys_fail("accept");
-    return std::make_unique<Connection>(fd, io_timeout);
+    const auto fd = wire([&] { return listener_.accept(wait); });
+    if (fd == -1) return nullptr;
+    return std::make_unique<Connection>(static_cast<int>(fd), io_timeout);
 }
 
 std::unique_ptr<Connection> connect(const std::string& host_port, std::chrono::milliseconds wait, std::chrono::milliseconds io_timeout) {
-    const auto [host, port] = split_host_port(host_port);
-    const auto deadline = std::chrono::steady_clock::now() + wait;
-    std::string last;
-    for (;;) {
-        addrinfo hints{};
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_flags = AI_NUMERICSERV;
-        addrinfo* res = nullptr;
-        if (const int e = ::getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res); e != 0) {
-            last = ::gai_strerror(e);
-        } else {
-            std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)> guard(res, &::freeaddrinfo);
-            for (auto* a = res; a != nullptr; a = a->ai_next) {
-                const int fd = ::socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
-                if (fd < 0) continue;
-                if (::connect(fd, a->ai_addr, a->ai_addrlen) == 0) {
-                    // a loopback connect to a port of the ephemeral range with no listener can connect the socket to
-                    // itself (TCP simultaneous open): treat it as refused and retry
-                    sockaddr_storage local{}, remote{};
-                    socklen_t ln = sizeof(local), rn = sizeof(remote);
-                    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &ln) == 0 && ::getpeername(fd, reinterpret_cast<sockaddr*>(&remote), &rn) == 0 &&
-                        ln == rn && std::memcmp(&local, &remote, ln) == 0) {
-                        last = "connected to itself (no listener yet)";
-                        ::close(fd);
-                        continue;
-                    }
-                    return std::make_unique<Connection>(fd, io_timeout);
-                }
-                last = std::strerror(errno);
-                ::close(fd);
-            }
-        }
-        if (std::chrono::steady_clock::now() >= deadline) throw WireError("pipeline connect " + host_port + ": " + last);
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    }
+    const auto fd = wire([&] { return dist::stream_connect(host_port, wait, "pipeline"); });
+    return std::make_unique<Connection>(static_cast<int>(fd), io_timeout);
 }
 
 #endif  // _WIN32

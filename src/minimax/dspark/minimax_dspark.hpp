@@ -1,5 +1,7 @@
 #pragma once
+#include "strix/model_data/minimax_m3_1_flash.hpp"
 #include "strix/file_snapshot.hpp"
+#include "strix/msvc_math_builtins.hpp"
 
 // MiniMax M3.1 Flash DSpark drafter: host reference of the draft model in the declared arithmetic of the device
 // kernels (hip_minimax_dspark.hpp), so host and device drafts are bitwise comparable, plus the greedy verify protocol.
@@ -63,7 +65,8 @@ inline constexpr std::uint32_t q_width = heads * head_dim;         // 8192
 inline constexpr std::uint32_t kv_width = kv_heads * head_dim;     // 512
 inline constexpr std::uint32_t rope_dim = 64;
 inline constexpr std::uint32_t inter = 12288;
-inline constexpr std::uint32_t block = 7;                          // dspark_block_size: rows and drafts per pass
+inline constexpr std::uint32_t kPackedBlocks = 4U;
+inline constexpr auto block = static_cast<std::uint32_t>(model_data::minimax_m3_1_flash::drafter::block);                          // dspark_block_size: rows and drafts per pass
 inline constexpr std::uint32_t window = 4096;                      // sliding window; context = the last 4095 positions
 inline constexpr std::uint32_t context_keys = window - 1;
 inline constexpr std::uint32_t taps = 5;
@@ -199,7 +202,7 @@ void rms_norm(const float* x, const std::uint16_t* weight, std::size_t rows, flo
 // cos/sin of position p for i = 0..31 (FP32 rounded once from double).
 void rope_table(std::uint64_t position, float* cos_out, float* sin_out);
 // Per-head Gemma norm then NeoX RoPE on the first 64 lanes, in place, for `count` heads of one row.
-void head_norm_rope(float* x, std::uint32_t count, const std::uint16_t* weight, const float* cos_v, const float* sin_v);
+void normalize_and_rotate_heads(float* x, std::uint32_t count, const std::uint16_t* weight, const float* cos_v, const float* sin_v);
 
 // Context ring of one sequence: K and V of every layer at positions p mod 4096, with the position each slot holds.
 struct Ring {
@@ -220,7 +223,7 @@ struct Candidate {
     float value = 0.0F;
     std::uint32_t id = 0;
 };
-Candidate markov_step(const Weights& w, std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1);
+Candidate apply_transition_bias(const Weights& w, std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1);
 [[nodiscard]] inline Candidate combine(Candidate a, Candidate b) { return better(b.value, b.id, a.value, a.id) ? b : a; }
 // Confidence of block row k given its previous token.
 float confidence(const Weights& w, const float* y_row, std::uint32_t prev);

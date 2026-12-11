@@ -1,8 +1,9 @@
-#include "strix/mtp_sidecar_binding.hpp"
+#include "strix/spec/mtp/mtp_sidecar_binding.hpp"
 #include "rotary_mock.hpp"
-#include "strix/mtp_output_contract.hpp"
-#include "strix/compiled_mtp_draft_plan.hpp"
+#include "strix/spec/mtp/mtp_output_contract.hpp"
+#include "strix/spec/mtp/compiled_mtp_draft_plan.hpp"
 #include <iostream>
+#include <sstream>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -122,6 +123,76 @@ struct Fixture {
     }
 };
 }
+// Synthetic 32-tensor census for the Qwen4-35B-A3B shared-target layout.
+// The same binding admits it under the Qwen4 contract and refuses it under the Flash Next contract.
+void qwen4_sidecar(const Fixture& flash_next) {
+    const auto model=strix::ModelContract::qwen4_35b_a3b();
+    expect(model.validate().empty(),"Qwen4 contract is valid");
+    strix::gguf::FileInfo info;info.version=3;info.file_size=926117504ULL;info.data_offset=10949248;info.alignment=32;
+    strix::gguf::MetadataEntry architecture;architecture.key="general.architecture";
+    architecture.type=strix::gguf::ValueType::string;architecture.string_value="qwen4exp";info.metadata.push_back(architecture);
+    strix::gguf::MetadataEntry shared;shared.key="qwen4exp.nextn_shared_target_tensors";
+    shared.type=strix::gguf::ValueType::boolean;shared.boolean_value=true;info.metadata.push_back(shared);
+    const auto number=[&](const char* key,std::uint64_t value){strix::gguf::MetadataEntry item;item.key=key;
+        item.type=strix::gguf::ValueType::uint32;item.unsigned_value=value;info.metadata.push_back(item);};
+    number("qwen4exp.block_count",41);number("qwen4exp.nextn_predict_layers",1);number("qwen4exp.embedding_length",2048);
+    number("qwen4exp.context_length",1048576);number("qwen4exp.attention.head_count",16);
+    number("qwen4exp.attention.head_count_kv",2);number("qwen4exp.attention.key_length",256);
+    number("qwen4exp.attention.value_length",256);number("qwen4exp.expert_count",256);number("qwen4exp.expert_used_count",8);
+    number("qwen4exp.hyper_connection.count",4);number("qwen4exp.hyper_connection.low_rank",256);
+    number("qwen4exp.attention.indexer.head_count",4);number("qwen4exp.attention.indexer.key_length",128);
+    number("qwen4exp.attention.indexer.top_k",2048);
+    const auto add=[&](const char* name,std::uint32_t type,std::vector<std::uint64_t> dims,std::uint64_t offset){
+        strix::gguf::TensorInfo item;item.name=name;item.dimensions=std::move(dims);item.ggml_type=type;
+        item.relative_offset=offset;item.absolute_offset=info.data_offset+offset;
+        const auto geometry=*strix::gguf::tensor_type_geometry(type);
+        item.byte_size=item.dimensions[0]/geometry.block_elements*geometry.block_bytes;
+        for(std::size_t i=1;i<item.dimensions.size();++i)item.byte_size*=item.dimensions[i];
+        item.absolute_end=item.absolute_offset+item.byte_size;info.tensors.push_back(std::move(item));};
+        add("blk.40.attn_k.weight",8, {2048,512},26873856ULL);
+        add("blk.40.attn_k_norm.weight",0, {256},38016000ULL);
+        add("blk.40.attn_output.weight",8, {4096,2048},29102080ULL);
+        add("blk.40.attn_q.weight",8, {2048,8192},9048064ULL);
+        add("blk.40.attn_q_norm.weight",0, {256},38014976ULL);
+        add("blk.40.attn_v.weight",8, {2048,512},27987968ULL);
+        add("blk.40.ffn_down_exps.weight",8, {512,2048,256},613161984ULL);
+        add("blk.40.ffn_down_shexp.weight",8, {512,2048},900602880ULL);
+        add("blk.40.ffn_gate_exps.weight",8, {2048,512,256},42736640ULL);
+        add("blk.40.ffn_gate_inp.weight",0, {2048,256},40639488ULL);
+        add("blk.40.ffn_gate_inp_shexp.weight",0, {2048},901716992ULL);
+        add("blk.40.ffn_gate_shexp.weight",8, {2048,512},898374656ULL);
+        add("blk.40.ffn_up_exps.weight",8, {2048,512,256},327949312ULL);
+        add("blk.40.ffn_up_shexp.weight",8, {2048,512},899488768ULL);
+        add("blk.40.hc_attn_down.weight",8, {8192,256},32768ULL);
+        add("blk.40.hc_attn_inject.weight",8, {8192,4},4489216ULL);
+        add("blk.40.hc_attn_norm.weight",0, {8192},0ULL);
+        add("blk.40.hc_attn_up.weight",8, {256,8192},2260992ULL);
+        add("blk.40.hc_ffn_down.weight",8, {8192,256},4556800ULL);
+        add("blk.40.hc_ffn_inject.weight",8, {8192,4},9013248ULL);
+        add("blk.40.hc_ffn_norm.weight",0, {8192},4524032ULL);
+        add("blk.40.hc_ffn_up.weight",8, {256,8192},6785024ULL);
+        add("blk.40.indexer.k_norm.weight",0, {128},40638976ULL);
+        add("blk.40.indexer.k_proj.weight",30, {2048,128},40114176ULL);
+        add("blk.40.indexer.q_norm.weight",0, {128},40638464ULL);
+        add("blk.40.indexer.q_proj.weight",30, {2048,512},38017024ULL);
+        add("blk.40.nextn.eh_proj.weight",8, {4096,2048},901766144ULL);
+        add("blk.40.nextn.enorm.weight",0, {2048},901725184ULL);
+        add("blk.40.nextn.hc_head_down.weight",8, {8192,256},910711808ULL);
+        add("blk.40.nextn.hc_head_norm.weight",0, {8192},910679040ULL);
+        add("blk.40.nextn.hc_head_up.weight",8, {256,8192},912940032ULL);
+        add("blk.40.nextn.hnorm.weight",0, {8192},901733376ULL);
+    auto evidence=flash_next.evidence;evidence.declared_file_bytes=info.file_size;evidence.verified_file_sha256.reset();
+    const auto sidecar=strix::build_mtp_sidecar_manifest(model,info,evidence);
+    std::uint64_t total=0;for(const auto& t:sidecar.tensors) total+=t.byte_size;
+    expect(sidecar.tensors.size()==32 && total==915168256ULL && info.data_offset+total<=info.file_size,
+        "the Qwen4 sidecar census binds under its own contract (32 tensors, 915168256 tensor bytes)");
+    rejects([&]{(void)strix::build_mtp_sidecar_manifest(flash_next.model,info,evidence);},
+        "a Qwen4 sidecar is refused under the Flash Next contract");
+    rejects([&]{(void)strix::build_mtp_sidecar_manifest(model,flash_next.info,flash_next.evidence);},
+        "a Flash Next sidecar is refused under the Qwen4 contract");
+    auto lost=info;lost.metadata.erase(lost.metadata.begin()+1);
+    rejects([&]{(void)strix::build_mtp_sidecar_manifest(model,lost,evidence);},"the shared target flag stays required");
+}
 int main() {
     Fixture fixture;
     expect(fixture.sidecar.tensors.size()==32 && fixture.source.shared_target_tensors &&
@@ -129,6 +200,31 @@ int main() {
         "bounded metadata describes the actual sidecar source profile without inventing full-file verification");
     rejects([&]{(void)fixture.bind();},"declared LFS/header identity cannot authorize live target borrowing");
     fixture.mark_full_verified();auto shared=fixture.bind();
+    {
+        // A K-quant target (UD packs: IQ4_NL embedding, Q6_K head) binds the same two tensors; its identity adds the
+        // GGUF types, so it never aliases the Q8_0 binding. Unsupported formats stay refused.
+        expect(strix::mtp_shared_target_type_supported(8) && strix::mtp_shared_target_type_supported(14) &&
+            strix::mtp_shared_target_type_supported(20) && !strix::mtp_shared_target_type_supported(2) &&
+            !strix::mtp_shared_target_type_supported(0),"shared target formats are Q8_0, Q4_K, Q5_K, Q6_K and IQ4_NL");
+        const auto retarget=[&](std::uint32_t embedding,std::uint32_t output) {
+            Fixture k=fixture;
+            k.target.tensors[0].ggml_type=embedding;k.target.tensors[1].ggml_type=output;
+            k.target.layout_identity=strix::model_manifest_layout_identity(k.target);
+            k.target_runtime=Fixture::runtime(k.target,id(4));
+            return k;
+        };
+        const auto kquant=retarget(20,14);
+        const auto bound=kquant.bind();
+        strix::validate_mtp_shared_target_binding(kquant.model,kquant.sidecar,kquant.sidecar_runtime,
+            kquant.target,kquant.target_runtime,id(4),bound);
+        expect(bound.target_embedding_tensor_index==0 && bound.target_output_tensor_index==1 &&
+            bound.compatibility_identity!=shared.compatibility_identity,
+            "a K-quant target binds its embedding and head with a distinct identity");
+        const auto q8=retarget(8,8);
+        expect(q8.bind().compatibility_identity==shared.compatibility_identity,"a Q8_0 pair keeps the incumbent identity");
+        const auto q40=retarget(20,2);
+        rejects([&]{(void)q40.bind();},"a Q4_0 target head is not a shared target format");
+    }
     strix::validate_mtp_shared_target_binding(fixture.model,fixture.sidecar,fixture.sidecar_runtime,
         fixture.target,fixture.target_runtime,id(4),shared);
     const auto draft=strix::build_mtp_draft_runtime_binding(fixture.sidecar,fixture.sidecar_runtime);
@@ -192,5 +288,24 @@ int main() {
         info.metadata.back().signed_array[2]--;
         rejects([&]{(void)strix::build_mtp_sidecar_manifest(model,info,fixture.evidence);},"YaRN sidecar signed section mismatch");
     }
+    {
+        // Every MTP sidecar header read (runtime loader and serving pre-load check) uses the shared limits, which retain
+        // the INT32 rope sections the YaRN contract compares; the default limits keep array summaries only.
+        std::string bytes="GGUF";
+        const auto le=[&](std::uint64_t value,unsigned width){for(unsigned i=0;i<width;++i)bytes.push_back(static_cast<char>((value>>(i*8U))&0xffU));};
+        const std::string key="qwen4exp.rope.dimension_sections";
+        le(3,4);le(0,8);le(1,8);le(key.size(),8);bytes+=key;le(9,4);le(5,4);le(4,8);
+        for(const std::uint64_t v:{11U,11U,10U,0U})le(v,4);
+        while(bytes.size()%32U!=0U)bytes.push_back(static_cast<char>(0));
+        const auto parse=[&](const strix::gguf::Limits& limits){std::istringstream input(bytes);
+            return strix::gguf::read(input,bytes.size(),limits);};
+        const auto shared_read=parse(strix::mtp_sidecar_header_limits(1U<<20U));
+        const auto* entry=shared_read.find_metadata(key);
+        expect(entry && entry->signed_array==std::vector<std::int64_t>{11,11,10,0},"shared sidecar header limits retain rope sections");
+        const auto summary=parse(strix::gguf::Limits{});
+        const auto* bare=summary.find_metadata(key);
+        expect(bare && bare->signed_array.empty() && bare->unsigned_array.empty(),"default limits keep summaries only");
+    }
+    qwen4_sidecar(fixture);
     return failures?1:0;
 }

@@ -2,8 +2,13 @@
 // chains and trees of the decode kernels in glm_tier_a.hip / glm_dsa.hip; only the work placement differs. Gate:
 // tests/hip_glm_prefill_tests.hip (prefill == decode row by row, bitwise). Build with -ffp-contract=off -fno-fast-math
 // -fno-gpu-flush-denormals-to-zero.
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "attn_core/recurrent_gated_rms.hpp"
+#include "strix/hip/legacy_launch.hpp"
+#include "glm/common/glm_hc.hpp"
 #include "glm/prefill/glm_prefill.hpp"
 #include "attn_core/select.hpp"
+#include "strix/attn/group_pool.hpp"
 #include "glm/prefill/glm_pf_variants.hpp"
 #include "glm/prefill/glm_pf_workspace.hpp"
 #include "glm/prefill/glm_pf_aux.hpp"
@@ -13,8 +18,12 @@
 #include "attn_core/sparse_flash_wmma.hpp"
 #include "attn_core/index_score_band.hpp"
 #include "attn_core/index_score_wmma.hpp"
+#include "attn_core/selected_exact_mla.hpp"
 #include "core/fma_rows.hpp"
+#include "core/hc_expand_rows.hpp"
+#include "core/hc_prompt_wmma.hpp"
 #include "strix/route_receipt.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdlib>
 #include <cstdio>
@@ -326,15 +335,190 @@ __global__ __launch_bounds__(kScanLanes * kScanV) void kda_scan_v5_kernel(unsign
     if (bad && flag) atomicOr(flag, 1U);
 }
 
-// 4c: = kda_out_kernel (row-parallel already).
-__global__ __launch_bounds__(128) void kda_out_rows_kernel(KdaDev k, const float* o, const float* gate, float* y) {
-    __shared__ float s[128];
-    const unsigned h = blockIdx.x, r = blockIdx.y, i = threadIdx.x, H = k.heads;
-    const std::size_t at = (static_cast<std::size_t>(r) * H + h) * kKdaDim + i;
-    const float v = o[at];
-    const float ms = lds_tree<128>(s, __builtin_fmaf(v, v, 0.0F)) / static_cast<float>(kKdaDim);
-    const float rr = inv_sqrt(ms + kEps);
-    y[at] = ((v * rr) * bf16_to_float(k.o_norm[i])) * sigmoid(gate[at]);
+// Scan v6: v5 with kda_prep_rows_kernel folded into the batch fill, so the prep launch and its scratch / beta round trip
+// through memory are gone (the scan reads qkv / f / b / the conv state directly, each raw row once per WG). Raw inputs go
+// through LDS, in place, never through registers held across the token loop (gfx11 has no global -> LDS load, so a value
+// staged into LDS costs a VGPR for as long as it is in flight): during token j of a batch, raw row b1 + j of the next
+// batch (b1 = b0 + 8) is loaded at the top of the token and stored at its end into the other buffer half (threads 0-127 raw
+// q, 128-255 raw k -> sq / sk; waves 0-3 f -> sd; waves 4-5 the own v columns -> sv; wave 6 lane 0 b -> sb): 2 VGPRs inside
+// one token (v5 carries 12 across the loop). hist holds the raw rows b1 - 3 .. b1 - 1 of the conv window (q 128, k 128,
+// own v 64): the conv state at the start, then rows 5 .. 7 of each batch, written by waves 5-7. finish(): barrier A (the
+// stage is complete), wave w reads the window of token b1 + w (rows w - 3 .. w of the stage, or hist) and its f / b,
+// barrier B, then writes the prepared values in place. Lane l owns channels l + 32 m (m = 0..3) of q, k and g and the own
+// value columns l and l + 32. The conv taps, dt_bias and A are re-read per batch (L2-resident; the barriers keep them from
+// being hoisted out of the loop) instead of being held in registers. Expressions = kda_prep_rows_kernel (conv, silu,
+// norms, gate, beta); the two L2 norms take lds_tree<128>'s pairing as an in-wave butterfly: levels 64 and 32 inside the
+// lane, levels 16 .. 1 by xor shuffles; IEEE addition is commutative, so both lanes of each pair hold the same bits and
+// every lane ends with the tree's sum. The per-token work is v5's except the non-finite test, taken once on the final
+// state: non-finite is absorbing for every state element (NaN stays NaN, inf * 0 = NaN, inf times a finite non-zero or
+// plus a finite value stays inf, an fma with a non-finite product or addend stays non-finite), so "some token left a
+// non-finite element" == "the final state has one". LDS 32,576 B (2 WGs per CU, as v5).
+// The conv state is read as the oldest inputs: kda_conv_commit_kernel must run after this kernel.
+static_assert(kScan5TB * 32U == kScanLanes * kScanV, "scan v6 prepares one batch token per wave");
+__device__ __forceinline__ float norm_tree128(const float* e) {  // e[m] = element l + 32 m of lane l
+    float t = (e[0] + e[2]) + (e[1] + e[3]);                         // level 64: (l, l + 64), (l + 32, l + 96); level 32
+#pragma unroll
+    for (int hh = 16; hh > 0; hh >>= 1) t = t + __shfl_xor(t, hh, 32);
+    return t;
+}
+constexpr unsigned kScan6Ch = 10;                       // per lane: q 4, k 4, own v 2
+constexpr unsigned kScan6Raw = 2U * kKdaDim + kScanV;  // hist columns: raw q 128, raw k 128, own v 64
+static_assert(kScanLanes * kScanV == 2U * kKdaDim && kScanV == 2U * 32U, "scan v6 stage element map");
+__global__ __launch_bounds__(kScanLanes * kScanV) void kda_scan_v6_kernel(KdaDev k, const float* qkv, const float* f,
+                                                                          const float* b, const float* conv_state, float* S,
+                                                                          float* o, unsigned* flag, unsigned C) {
+    __shared__ float sq[2][kScan5TB][kKdaDim], sk[2][kScan5TB][kKdaDim], sd[2][kScan5TB][kKdaDim];
+    __shared__ float sv[2][kScan5TB][kScanV], sb[2][kScan5TB], hist[3][kScan6Raw];
+    const unsigned H = k.heads, CH = H * kKdaDim;
+    const unsigned h = blockIdx.x, tid = threadIdx.x, q = tid % kScanLanes, vl = tid / kScanLanes, v = blockIdx.y * kScanV + vl;
+    const unsigned w = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(tid / 32U))), l = tid % 32U;
+    const unsigned vch = 2U * CH + h * kKdaDim + blockIdx.y * kScanV;  // qkv channel of own value column 0
+    auto channel = [&](unsigned c, unsigned ln) -> unsigned {          // qkv channel of register slot c of lane ln
+        return c < 8 ? (c / 4) * CH + h * kKdaDim + ln + 32U * (c % 4) : vch + ln + 32U * (c - 8);
+    };
+    auto hcol = [&](unsigned c, unsigned ln) -> unsigned {  // hist column of register slot c of lane ln
+        return c < 8 ? (c / 4) * kKdaDim + ln + 32U * (c % 4) : 2U * kKdaDim + ln + 32U * (c - 8);
+    };
+    float* Sh = S + static_cast<std::size_t>(h) * kKdaDim * kKdaDim;
+    float st[kOwn];
+#pragma unroll
+    for (unsigned i = 0; i < kOwn; ++i) st[i] = Sh[scan_key(q, i) * kKdaDim + v];
+    // Raw row r -> slot j of buffer buf. Element A: q (waves 0-3) / k (waves 4-7) channel tid % 128; element B: f (waves 0-3),
+    // own v column tid - 128 (waves 4-5), b (wave 6 lane 0). 449 values per row.
+    auto stage_load = [&](unsigned r, float& ea, float& eb) {
+        const std::size_t row = static_cast<std::size_t>(r) * 3 * CH;
+        ea = qkv[row + (tid / kKdaDim) * CH + h * kKdaDim + tid % kKdaDim];
+        if (w < 4) eb = f[static_cast<std::size_t>(r) * CH + h * kKdaDim + tid];
+        else if (w < 6) eb = qkv[row + vch + (tid - kKdaDim)];
+        else if (w == 6 && l == 0) eb = b[static_cast<std::size_t>(r) * H + h];
+    };
+    auto stage_store = [&](unsigned buf, unsigned j, float ea, float eb) {
+        if (w < 4) {
+            sq[buf][j][tid] = ea;
+            sd[buf][j][tid] = eb;
+        } else {
+            sk[buf][j][tid - kKdaDim] = ea;
+            if (w < 6) sv[buf][j][tid - kKdaDim] = eb;
+            else if (w == 6 && l == 0) sb[buf][j] = eb;
+        }
+    };
+    auto raw = [&](unsigned buf, int row, unsigned c, unsigned ln) -> float {  // raw input of slot c at batch row `row` (< 0: hist)
+        if (row < 0) return hist[3 + row][hcol(c, ln)];
+        if (c < 4) return sq[buf][row][ln + 32U * c];
+        if (c < 8) return sk[buf][row][ln + 32U * (c - 4)];
+        return sv[buf][row][ln + 32U * (c - 8)];
+    };
+    // = kda_prep_rows_kernel for token b1 + w into buffer buf, in place; entries past C stay stale and are never read.
+    // Before barrier B every wave only reads the stage / hist and computes; after it, wave w writes row w only, so waves
+    // 5-7 can still copy their own raw row (= conv history of the next batch) out of the stage before overwriting it.
+    auto finish = [&](unsigned buf, unsigned b1) {
+        const bool act = b1 + w < C;  // wave-uniform; every wave reaches both barriers
+        // The lane index is made opaque per call, so the per-lane address math below is redone per batch (a few VALU)
+        // instead of being hoisted out of the batch loop and held in VGPRs across the token loop.
+        unsigned ln = l;
+        asm volatile("" : "+v"(ln));
+        // Per-lane constants, issued before barrier A so their latency overlaps it: conv taps as BF16 pairs (tap 2j in the
+        // low half, 2j + 1 in the high half; unpacked to exactly bf16_to_float's value), dt_bias, A.
+        std::uint32_t cwp[kScan6Ch][2];
+#pragma unroll
+        for (unsigned c = 0; c < kScan6Ch; ++c) {
+            const std::uint16_t* cw = k.conv_w + static_cast<std::size_t>(channel(c, ln)) * kConvK;
+            cwp[c][0] = static_cast<std::uint32_t>(cw[0]) | (static_cast<std::uint32_t>(cw[1]) << 16U);
+            cwp[c][1] = static_cast<std::uint32_t>(cw[2]) | (static_cast<std::uint32_t>(cw[3]) << 16U);
+        }
+        float dtb[4];
+#pragma unroll
+        for (unsigned m = 0; m < 4; ++m) dtb[m] = k.dt_bias[h * kKdaDim + ln + 32U * m];
+        const float alog = k.A_log[h];
+        __syncthreads();  // A: the stage of buffer buf (and, for the first batch, hist) is complete
+        float pq[4] = {}, pk[4] = {}, pg[4] = {}, pv[2] = {}, pb = 0.0F;  // prepared values of token b1 + w
+        if (act) {
+            float out[kScan6Ch];
+#pragma unroll
+            for (unsigned c = 0; c < kScan6Ch; ++c) {  // inputs of positions t - 3 .. t: stage rows w - 3 .. w or hist
+                float acc = __builtin_fmaf(__builtin_bit_cast(float, cwp[c][0] << 16U), raw(buf, static_cast<int>(w) - 3, c, ln), 0.0F);
+                acc = __builtin_fmaf(__builtin_bit_cast(float, cwp[c][0] & 0xffff0000U), raw(buf, static_cast<int>(w) - 2, c, ln), acc);
+                acc = __builtin_fmaf(__builtin_bit_cast(float, cwp[c][1] << 16U), raw(buf, static_cast<int>(w) - 1, c, ln), acc);
+                acc = __builtin_fmaf(__builtin_bit_cast(float, cwp[c][1] & 0xffff0000U), raw(buf, static_cast<int>(w), c, ln), acc);
+                out[c] = silu(acc);
+            }
+            float eq[4], ek[4];
+#pragma unroll
+            for (unsigned m = 0; m < 4; ++m) {
+                eq[m] = __builtin_fmaf(out[m], out[m], 0.0F);
+                ek[m] = __builtin_fmaf(out[4 + m], out[4 + m], 0.0F);
+            }
+            const float nq = declared_sqrt(norm_tree128(eq) + kL2Eps), nk = declared_sqrt(norm_tree128(ek) + kL2Eps);
+            const float expA = declared_exp(alog);
+#pragma unroll
+            for (unsigned m = 0; m < 4; ++m) {
+                pq[m] = (out[m] / nq) * kInvSqrt128;
+                pk[m] = out[4 + m] / nk;
+                pg[m] = declared_exp(kGateLow * sigmoid(expA * (sd[buf][w][ln + 32U * m] + dtb[m])));
+            }
+            pv[0] = out[8];
+            pv[1] = out[9];
+            pb = sigmoid(sb[buf][w]);
+        }
+        __syncthreads();  // B: every window is read; row w of the stage now belongs to wave w alone
+        if (!act) return;
+        if (w >= kScan5TB - 3) {  // raw row b1 + w (w = 5..7) -> conv history of the next batch
+#pragma unroll
+            for (unsigned c = 0; c < kScan6Ch; ++c) hist[w - (kScan5TB - 3)][hcol(c, ln)] = raw(buf, static_cast<int>(w), c, ln);
+        }
+#pragma unroll
+        for (unsigned m = 0; m < 4; ++m) {
+            const unsigned i = ln + 32U * m;
+            sq[buf][w][i] = pq[m];
+            sk[buf][w][i] = pk[m];
+            sd[buf][w][i] = pg[m];
+        }
+        sv[buf][w][ln] = pv[0];
+        sv[buf][w][ln + 32U] = pv[1];
+        if (l == 0) sb[buf][w] = pb;
+    };
+    // First batch: hist = the conv state (inputs of positions -3 .. -1), rows 0 .. 7 staged directly (once per kernel).
+    for (unsigned e = tid; e < 3 * kScan6Raw; e += kScanLanes * kScanV) {
+        const unsigned i = e / kScan6Raw, c = e % kScan6Raw;
+        const unsigned ch = c < 2 * kKdaDim ? (c / kKdaDim) * CH + h * kKdaDim + c % kKdaDim : vch + (c - 2 * kKdaDim);
+        hist[i][c] = conv_state[static_cast<std::size_t>(ch) * 3 + i];
+    }
+#pragma unroll
+    for (unsigned j = 0; j < kScan5TB; ++j) {
+        if (j >= C) break;
+        float ea = 0.0F, eb = 0.0F;
+        stage_load(j, ea, eb);
+        stage_store(0, j, ea, eb);
+    }
+    unsigned cur = 0;
+    for (unsigned b0 = 0; b0 < C; b0 += kScan5TB, cur ^= 1U) {
+        finish(cur, b0);  // batch b0 was staged into buffer cur by the previous batch's tokens (or above)
+        __syncthreads();
+        const unsigned nb = C - b0 < kScan5TB ? C - b0 : kScan5TB, b1 = b0 + kScan5TB;
+        const bool next = b1 < C;  // then nb = 8: tokens 0 .. 7 stage rows b1 .. b1 + 7 (those < C) into the other half
+        for (unsigned j = 0; j < nb; ++j) {
+            const bool stage = next && b1 + j < C;
+            float ea = 0.0F, eb = 0.0F;
+            if (stage) stage_load(b1 + j, ea, eb);
+            const float vv = sv[cur][j][vl];
+            const float bt = sb[cur][j];
+#pragma unroll
+            for (unsigned i = 0; i < kOwn; ++i) st[i] = st[i] * sd[cur][j][scan_key(q, i)];
+            const float dlt = (vv - scan_tree_dpp(st, sk[cur][j], q)) * bt;
+#pragma unroll
+            for (unsigned i = 0; i < kOwn; ++i) st[i] = __builtin_fmaf(sk[cur][j][scan_key(q, i)], dlt, st[i]);
+            const float ov = scan_tree_dpp(st, sq[cur][j], q);
+            if (q == 0) o[(static_cast<std::size_t>(b0 + j) * H + h) * kKdaDim + v] = ov;
+            if (stage) stage_store(cur ^ 1U, j, ea, eb);
+        }
+    }
+    bool bad = false;
+#pragma unroll
+    for (unsigned i = 0; i < kOwn; ++i) {
+        Sh[scan_key(q, i) * kKdaDim + v] = st[i];
+        bad = bad || !is_finite(st[i]);
+    }
+    if (bad && flag) atomicOr(flag, 1U);
 }
 
 // ---------------------------------------------------------------- DSA append
@@ -378,17 +562,12 @@ __global__ __launch_bounds__(128) void dsa_pool_kernel(DsaSlot sl, unsigned p0, 
     const unsigned global = p0 + blockIdx.x;
     if (kv_shard && global % 2 != rank) return;
     const unsigned p = kv_shard ? global / 2 : global, i = threadIdx.x, t0 = p * kKpool;
-    float l4[kKpool], kv[kKpool], e[kKpool], pr[kKpool];
+    float l4[kKpool], kv[kKpool];
     for (unsigned j = 0; j < kKpool; ++j) {
         l4[j] = bf16_to_float(sl.igate[static_cast<std::size_t>(t0 + j) * kIdxDim + i]) + w.ape[j * kIdxDim + i];
         kv[j] = bf16_to_float(sl.ikey[static_cast<std::size_t>(t0 + j) * kIdxDim + i]);
     }
-    float m = l4[0];
-    for (unsigned j = 1; j < kKpool; ++j) m = l4[j] > m ? l4[j] : m;
-    for (unsigned j = 0; j < kKpool; ++j) e[j] = declared_exp(l4[j] - m);
-    const float sum = ((e[0] + e[1]) + e[2]) + e[3];
-    for (unsigned j = 0; j < kKpool; ++j) pr[j] = e[j] / sum;
-    const float K = ((pr[0] * kv[0] + pr[1] * kv[1]) + pr[2] * kv[2]) + pr[3] * kv[3];
+    const float K = strix::attn::group_indexer::gated_pool_channel<kKpool>(l4, kv, strix::attn::group_pool::Fn<declared_exp>{});
     if (!is_finite(K)) atomicOr(flag, 1U);
     sl.pooled[static_cast<std::size_t>(p) * kIdxDim + i] = K;
 }
@@ -440,8 +619,8 @@ __global__ __launch_bounds__(128) void idx_score_rows_kernel(const float* pooled
 constexpr unsigned kIs2Pools = 64, kIs2Rows = 4, kIs2K = 32, kIs2RH = kIs2Rows * kIdxHeads;  // 128 (row, head) pairs
 __global__ __launch_bounds__(256) void idx_score_rows_v2_kernel(const float* pooled, unsigned t0, unsigned C, const float* qI,
                                                                 const float* wh, std::uint32_t* keys, unsigned cap, unsigned pool_begin, unsigned pool_base = 0) {
-    __shared__ alignas(16) float ks[kIs2K][kIs2Pools];  // 8 KB
-    __shared__ alignas(16) float qs[kIs2K][kIs2RH];     // 16 KB
+    alignas(16) __shared__ float ks[kIs2K][kIs2Pools];  // 8 KB
+    alignas(16) __shared__ float qs[kIs2K][kIs2RH];     // 16 KB
     __shared__ float dots[kIs2RH][kIs2Pools + 1];        // 33 KB (+1 column against bank conflicts)
     __shared__ float ws[kIs2RH];
     const unsigned p0 = pool_begin + blockIdx.x * kIs2Pools, r0 = blockIdx.y * kIs2Rows;
@@ -515,7 +694,7 @@ __global__ __launch_bounds__(256) void idx_score_rows_v2_kernel(const float* poo
 constexpr unsigned kIs3Rows = 8, kIs3Pools = 64, kIs3Pad = kIdxDim + 4, kIs3L = 16;
 __global__ __launch_bounds__(32 * kIs3Rows) void idx_score_rows_v3_kernel(const float* pooled, unsigned t0, unsigned C, const float* qI,
                                                                          const float* wh, std::uint32_t* keys, unsigned cap, unsigned pool_begin, unsigned pool_base = 0) {
-    __shared__ alignas(16) float ks[kIs3Pools][kIs3Pad];  // 33 KB
+    alignas(16) __shared__ float ks[kIs3Pools][kIs3Pad];  // 33 KB
     const unsigned p0 = pool_begin + blockIdx.x * kIs3Pools, r0 = blockIdx.y * kIs3Rows, tid = threadIdx.x, lane = tid % 32;
     const unsigned rlast = (r0 + kIs3Rows < C ? r0 + kIs3Rows : C) - 1;
     const unsigned Pmax = (t0 + rlast + 1) / kKpool;  // pools of the tile's last row
@@ -1003,45 +1182,23 @@ __global__ __launch_bounds__(256) void mla_scores_rows_kernel(DsaSlot sl, const 
         for (unsigned h = 0; h < H; ++h) e[h * kEStride + j] = acc[h] * kMlaScale;
     }
 }
-// (c) softmax per (head, row): mla_attn_kernel's max / exp / lane-strided sum / tree / divide, in place.
-// kLane (o-bar v5): the normalized p are written lane-major instead, slot 9 * bitrev8(t % 256) + t / 256 (lane l's
-// rounds m = 0..8 contiguous, lanes in k = bitrev8(l) order; slots of t >= n are +0, so all 2304 slots are written,
-// each by its lane's thread). Same values and arithmetic; every thread reads only its own t, and the permuted stores
-// start after a barrier that follows the last read.
+// (c) softmax per (head, row), and the default EXACT scores / o-bar forms: the shared materialised rows-selected
+// latent attention (attn_core/selected_exact_mla.hpp) bound with this model's data. Scores: scores_kernel<H> (v5),
+// scores_paired_kernel<G> (v6 G = 0, v7 G = kS7Group); softmax_kernel<kLane> (kLane: p lane-major, slot
+// 9 * bitrev8(t % 256) + t / 256, for the lanes o-bar and o-bar v5); o-bar obar_lanes_kernel<Steps> (v7 Steps = kOb7Steps,
+// v10 Steps = 2), obar_tree_kernel (v2). The remaining versions below are the same chains and trees.
+struct MlaExactSpec {
+    static constexpr unsigned kLat = kKvLora, kListCap = kMaxTokens;
+    static constexpr float kScale = kMlaScale;
+    using Cache = DsaSlot;
+    __device__ static const std::uint16_t* latent(const DsaSlot& sl) { return sl.latent; }
+    __device__ static float exp(float x) { return declared_exp(x); }
+};
+namespace sx = strix::attn_core::selected_exact;
+static_assert(sx::kRounds<MlaExactSpec> == kObRounds && sx::kEStride<MlaExactSpec> == kEStride);
+constexpr unsigned kS7Group = 256;  // scores v7: rows per group of the 1-D grid
+constexpr unsigned kOb7Steps = 4;   // o-bar v7: k per staging batch (v10: 2)
 __device__ __forceinline__ unsigned bitrev8(unsigned x) { return __brev(x) >> 24; }
-template <bool kLane>
-__global__ __launch_bounds__(256) void mla_softmax_rows_kernel(const std::uint32_t* n_all, unsigned heads, float* e_all) {
-    __shared__ float s[256];
-    const unsigned h = blockIdx.x, r = blockIdx.y, l = threadIdx.x, n = n_all[r];
-    float* e = e_all + (static_cast<std::size_t>(r) * heads + h) * kEStride;
-    float mx = -__builtin_huge_valf();
-    for (unsigned t = l; t < n; t += 256) mx = e[t] > mx ? e[t] : mx;
-    s[l] = mx;
-    __syncthreads();
-    for (unsigned hh = 128; hh > 0; hh >>= 1U) {
-        if (l < hh) s[l] = s[l + hh] > s[l] ? s[l + hh] : s[l];
-        __syncthreads();
-    }
-    const float m = s[0];
-    __syncthreads();
-    float a = 0.0F;
-    for (unsigned t = l; t < n; t += 256) {
-        e[t] = declared_exp(e[t] - m);
-        a = a + e[t];
-    }
-    const float sum = lds_tree<256>(s, a);
-    if constexpr (!kLane) {
-        for (unsigned t = l; t < n; t += 256) e[t] = e[t] / sum;
-    } else {
-        float q[kObRounds];
-#pragma unroll
-        for (unsigned i = 0; i < kObRounds; ++i) q[i] = l + 256 * i < n ? e[l + 256 * i] / sum : 0.0F;
-        __syncthreads();  // every thread's reads of e are done
-        float* lane = e + kObRounds * bitrev8(l);
-#pragma unroll
-        for (unsigned i = 0; i < kObRounds; ++i) lane[i] = q[i];
-    }
-}
 // (d) o-bar: grid (latent block of kObLat dims, row); lane j accumulates p_t * c_t[l] over t = j, j + 256, ... (fmaf,
 // ascending t) for two heads x kObLat dims at a time, then 2 * kObLat lds_tree<256> pairings evaluated together.
 constexpr unsigned kObLat = 16, kObTrees = 2 * kObLat;
@@ -1161,8 +1318,8 @@ constexpr unsigned kG2R = 128, kG2C = 64, kG2K = 32, kG2PadR = kG2R + 4, kG2PadC
 template <bool kOut>
 __global__ __launch_bounds__(256) void mla_gemm_rows_v2_kernel(const float* A, const std::uint16_t* kv_b, unsigned heads, unsigned C, float* Y) {
     constexpr unsigned K = kOut ? kKvLora : kMlaDim, NC = kOut ? kMlaDim : kKvLora;
-    __shared__ alignas(16) float as[kG2K][kG2PadR];  // 16.5 KB
-    __shared__ alignas(16) float ws[kG2K][kG2PadC];  // 8.5 KB
+    alignas(16) __shared__ float as[kG2K][kG2PadR];  // 16.5 KB
+    alignas(16) __shared__ float ws[kG2K][kG2PadC];  // 8.5 KB
     const unsigned r0 = blockIdx.x * kG2R, c0 = blockIdx.y * kG2C, h = blockIdx.z, tid = threadIdx.x, tr = tid / 16, tc = tid % 16;
     float4 ar[4];
     uint4 wr;
@@ -1269,8 +1426,8 @@ __global__ __launch_bounds__(256) void mla_gemm_rows_v3_kernel(const float* A, c
                                                                bool heads_mid) {
     static_assert(!(kOut && kQ16), "the out GEMM keeps its FP32 output");
     constexpr unsigned K = kOut ? kKvLora : kMlaDim, NC = kOut ? kMlaDim : kKvLora;
-    __shared__ alignas(16) float as[kG3K][kG3Pad];
-    __shared__ alignas(16) float ws[kG3K][kG3Pad];
+    alignas(16) __shared__ float as[kG3K][kG3Pad];
+    alignas(16) __shared__ float ws[kG3K][kG3Pad];
     const unsigned r0 = (heads_mid ? blockIdx.z : blockIdx.y) * kG3R, c0 = blockIdx.x * kG3C, h = heads_mid ? blockIdx.y : blockIdx.z;
     const unsigned tid = threadIdx.x, tr = tid / 16, tc = tid % 16;
     float4 ar[2];
@@ -1409,7 +1566,7 @@ __global__ __launch_bounds__(256) void mla_scores_v3_kernel(DsaSlot sl, const st
                                                             const float* qt, float* e_all) {
     constexpr unsigned HPT = H / 8;  // heads per thread: 4 (TP2) or 8
     __shared__ float lt[kS3K][kS3Tok];
-    __shared__ alignas(16) float qs[kS3K][H];
+    alignas(16) __shared__ float qs[kS3K][H];
     const unsigned r = blockIdx.y, t0 = blockIdx.x * kS3Tok, n = n_all[r];
     if (t0 >= n) return;  // uniform per block
     const unsigned tid = threadIdx.x, tp = tid % 32, hg = tid / 32;
@@ -1475,7 +1632,7 @@ __global__ __launch_bounds__(256) void mla_scores_v4_kernel(DsaSlot sl, const st
                                                             const float* qt, float* e_all) {
     constexpr unsigned HPT = H / 8;  // heads per thread: 4 (TP2) or 8
     __shared__ float lt[2][kS4K][kS3Tok];
-    __shared__ alignas(16) float qs[2][kS4K][H];
+    alignas(16) __shared__ float qs[2][kS4K][H];
     const unsigned r = blockIdx.y, t0 = blockIdx.x * kS3Tok, n = n_all[r];
     if (t0 >= n) return;  // uniform per block
     const unsigned tid = threadIdx.x, tp = tid % 32, hg = tid / 32;
@@ -1548,146 +1705,6 @@ __global__ __launch_bounds__(256) void mla_scores_v4_kernel(DsaSlot sl, const st
     }
 }
 
-// Scores v5: lane = list entries j and j + 32 of a 64-entry wave tile (one entry for H = 64), every head's accumulator
-// in registers. q-tilde is the same for the whole CTA (one row), so it is read through scalar loads (16 consecutive dims
-// of one head per load) and each inner-loop FMA takes its q operand from an SGPR; the entries' latent comes straight from
-// global memory, 16 bf16 per entry per step, prefetched one step ahead. No LDS, no barriers. Per (head, entry) the chain
-// over l ascending from +0 is v4's fmaf(q, c, acc), times the scale: same bits.
-constexpr unsigned kS5L = 16, kS5Waves = 8;
-template <unsigned H>
-__global__ __launch_bounds__(32 * kS5Waves) void mla_scores_v5_kernel(DsaSlot sl, const std::uint32_t* tokens_all, const std::uint32_t* n_all,
-                                                                      const float* qt, float* e_all) {
-    constexpr unsigned E = 64 / H;  // entries per lane: 2 (TP2) or 1
-    const unsigned r = blockIdx.y, n = n_all[r];
-    const unsigned wave = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x / 32))), lane = threadIdx.x % 32;
-    const unsigned j0 = (blockIdx.x * kS5Waves + wave) * 32 * E;
-    if (j0 >= n) return;  // uniform per wave
-    const std::uint32_t* tok = tokens_all + static_cast<std::size_t>(r) * kMaxTokens;
-    const uint4* lat[E];
-#pragma unroll
-    for (unsigned x = 0; x < E; ++x) {
-        const unsigned j = j0 + lane + 32 * x;  // entries past n read position 0's latent (always cached) and store nothing
-        lat[x] = reinterpret_cast<const uint4*>(sl.latent + static_cast<std::size_t>(j < n ? tok[j] : 0U) * kKvLora);
-    }
-    const auto* qr = (ConstF*)(qt + static_cast<std::size_t>(r) * H * kKvLora);  // NOLINT: address-space cast
-    float acc[E][H];
-#pragma unroll
-    for (unsigned x = 0; x < E; ++x)
-#pragma unroll
-        for (unsigned h = 0; h < H; ++h) acc[x][h] = 0.0F;
-    uint4 raw[E][2];
-#pragma unroll
-    for (unsigned x = 0; x < E; ++x) {
-        raw[x][0] = lat[x][0];
-        raw[x][1] = lat[x][1];
-    }
-    for (unsigned l0 = 0; l0 < kKvLora; l0 += kS5L) {
-        float c[E][kS5L];
-#pragma unroll
-        for (unsigned x = 0; x < E; ++x) {
-            const std::uint32_t wv[8] = {raw[x][0].x, raw[x][0].y, raw[x][0].z, raw[x][0].w, raw[x][1].x, raw[x][1].y, raw[x][1].z, raw[x][1].w};
-#pragma unroll
-            for (unsigned i = 0; i < kS5L; ++i) c[x][i] = bf16_to_float(static_cast<std::uint16_t>(wv[i / 2] >> (16 * (i % 2))));
-        }
-        if (l0 + kS5L < kKvLora)
-#pragma unroll
-            for (unsigned x = 0; x < E; ++x) {
-                raw[x][0] = lat[x][(l0 + kS5L) / 8];
-                raw[x][1] = lat[x][(l0 + kS5L) / 8 + 1];
-            }
-#pragma unroll
-        for (unsigned h = 0; h < H; ++h) {
-            const SVec16 q = *reinterpret_cast<ConstV16*>(qr + static_cast<std::size_t>(h) * kKvLora + l0);
-#pragma unroll
-            for (unsigned i = 0; i < kS5L; ++i)
-#pragma unroll
-                for (unsigned x = 0; x < E; ++x) acc[x][h] = __builtin_fmaf(q[i], c[x][i], acc[x][h]);
-        }
-    }
-    float* e = e_all + static_cast<std::size_t>(r) * H * kEStride;
-#pragma unroll
-    for (unsigned x = 0; x < E; ++x) {
-        const unsigned j = j0 + lane + 32 * x;
-        if (j < n)
-#pragma unroll
-            for (unsigned h = 0; h < H; ++h) e[static_cast<std::size_t>(h) * kEStride + j] = acc[x][h] * kMlaScale;
-    }
-}
-
-// Scores v6 (heads 32): v5's placement, loads and chains with the inner step hand-paired as VOPD (the two entries of a
-// lane share each q SGPR; four heads interleaved per block; tools/gen_glm_scores_vopd.py has the compact register
-// layout, 125 VGPRs). a[2 h + x] = v5's acc[x][h]. Measured 4.57 -> 3.40, 9.27 -> 8.27, 11.39 -> 10.38 us/row per DSA
-// layer at t0 0 / 4096 / 28672 (a first layout pinned up to v133, 158 VGPRs and two heads per block, was slower).
-#include "glm/prefill/glm_pf_scores_vopd.inc"
-template <unsigned P = 0>
-__device__ __forceinline__ void scores_vopd_step(float (&a)[64], const float (&c)[32], const ConstF* qr, unsigned l0) {
-    const SVec16 qa = *reinterpret_cast<ConstV16*>(qr + static_cast<std::size_t>(4 * P) * kKvLora + l0);
-    const SVec16 qb = *reinterpret_cast<ConstV16*>(qr + static_cast<std::size_t>(4 * P + 1) * kKvLora + l0);
-    const SVec16 qc = *reinterpret_cast<ConstV16*>(qr + static_cast<std::size_t>(4 * P + 2) * kKvLora + l0);
-    const SVec16 qd = *reinterpret_cast<ConstV16*>(qr + static_cast<std::size_t>(4 * P + 3) * kKvLora + l0);
-    scores_vopd_heads<P>(a, c, qa, qb, qc, qd);
-    if constexpr (P + 1 < 8) scores_vopd_step<P + 1>(a, c, qr, l0);
-}
-// Scores v7 = v6 with G = kS7Group: a 1-D grid in groups of G rows x the 5 list tiles, rows fastest inside a group, so the
-// CTAs in flight are up to G adjacent rows' same list tile (their sorted selections overlap and share latent lines in
-// L2) while a row's absorbed q is still reused within its group. Same work per CTA. Measured per DSA layer at t0 0 /
-// 4096 / 12288 / 28672 (C 4096): 4.96 / 8.42 / 9.41 / 10.46 -> 4.90 / 6.08 / 7.87 / 9.89 us/row (groups of 16 or 64
-// rows gained less, all rows at once lost 38 % at t0 0). G = 0: v6's (tile, row) grid.
-constexpr unsigned kS6Tiles = (kMaxTokens + 32 * kS5Waves * 2 - 1) / (32 * kS5Waves * 2), kS7Group = 256;
-template <unsigned G>
-__global__ __launch_bounds__(32 * kS5Waves) void mla_scores_v6_kernel(DsaSlot sl, const std::uint32_t* tokens_all, const std::uint32_t* n_all,
-                                                                      const float* qt, float* e_all, unsigned C) {
-    constexpr unsigned H = 32;
-    const unsigned idx = blockIdx.x % (G ? G * kS6Tiles : 1U);
-    const unsigned r = G ? blockIdx.x / (G * kS6Tiles) * G + idx % G : blockIdx.y, tile = G ? idx / G : blockIdx.x;
-    if (r >= C) return;  // uniform per CTA (partial last group)
-    const unsigned n = n_all[r];
-    const unsigned wave = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x / 32))), lane = threadIdx.x % 32;
-    const unsigned j0 = (tile * kS5Waves + wave) * 64;
-    if (j0 >= n) return;  // uniform per wave
-    const std::uint32_t* tok = tokens_all + static_cast<std::size_t>(r) * kMaxTokens;
-    const uint4* lat[2];
-#pragma unroll
-    for (unsigned x = 0; x < 2; ++x) {
-        const unsigned j = j0 + lane + 32 * x;  // entries past n read position 0's latent (always cached) and store nothing
-        lat[x] = reinterpret_cast<const uint4*>(sl.latent + static_cast<std::size_t>(j < n ? tok[j] : 0U) * kKvLora);
-    }
-    const auto* qr = (ConstF*)(qt + static_cast<std::size_t>(r) * H * kKvLora);  // NOLINT: address-space cast
-    float a[64];
-#pragma unroll
-    for (unsigned i = 0; i < 64; ++i) a[i] = 0.0F;
-    uint4 raw[2][2];
-#pragma unroll
-    for (unsigned x = 0; x < 2; ++x) {
-        raw[x][0] = lat[x][0];
-        raw[x][1] = lat[x][1];
-    }
-    for (unsigned l0 = 0; l0 < kKvLora; l0 += kS5L) {
-        float c[32];  // c[2 i + x] = v5's c[x][i]
-#pragma unroll
-        for (unsigned x = 0; x < 2; ++x) {
-            const std::uint32_t wv[8] = {raw[x][0].x, raw[x][0].y, raw[x][0].z, raw[x][0].w, raw[x][1].x, raw[x][1].y, raw[x][1].z, raw[x][1].w};
-#pragma unroll
-            for (unsigned i = 0; i < kS5L; ++i) c[2 * i + x] = bf16_to_float(static_cast<std::uint16_t>(wv[i / 2] >> (16 * (i % 2))));
-        }
-        if (l0 + kS5L < kKvLora)
-#pragma unroll
-            for (unsigned x = 0; x < 2; ++x) {
-                raw[x][0] = lat[x][(l0 + kS5L) / 8];
-                raw[x][1] = lat[x][(l0 + kS5L) / 8 + 1];
-            }
-        scores_vopd_step(a, c, qr, l0);
-    }
-    float* e = e_all + static_cast<std::size_t>(r) * H * kEStride;
-#pragma unroll
-    for (unsigned x = 0; x < 2; ++x) {
-        const unsigned j = j0 + lane + 32 * x;
-        if (j < n)
-#pragma unroll
-            for (unsigned h = 0; h < H; ++h) e[static_cast<std::size_t>(h) * kEStride + j] = a[2 * h + x] * kMlaScale;
-    }
-}
-
 // o-bar v4: no cross-thread reduction tree. tree_fma<256>'s fold s[l] += s[l + h] (h = 128 .. 1) is the adjacent-pair
 // balanced tree over k = bitrev8(l) (operand order included; design notes section 2, checked symbolically), so one
 // thread evaluates it exactly by walking lanes in k order and merging their chains in a binary counter (left = the
@@ -1701,7 +1718,7 @@ constexpr unsigned kOb4Heads = 8, kOb4Dims = 64, kOb4Steps = 8, kOb4M = 9, kOb4S
 static_assert((kMaxTokens + 255) / 256 <= kOb4M, "o-bar v4: 9 rounds of 256 cover the list");
 __global__ __launch_bounds__(256) void mla_obar_v4_kernel(DsaSlot sl, const std::uint32_t* tokens_all, const std::uint32_t* n_all, unsigned heads,
                                                           const float* e_all, float* ob) {
-    __shared__ alignas(16) std::uint16_t lt[kOb4Slots][kOb4Dims];  // 36 KB
+    alignas(16) __shared__ std::uint16_t lt[kOb4Slots][kOb4Dims];  // 36 KB
     __shared__ float ps[kOb4Heads][kOb4Slots];                      // 9 KB
     __shared__ float roots[4][kOb4Heads][kOb4Dims];                 // 8 KB: subtree roots of sub-groups 0..3
     const unsigned hb = blockIdx.x * kOb4Heads, d0 = blockIdx.y * kOb4Dims, r = blockIdx.z, n = n_all[r];
@@ -1784,15 +1801,15 @@ __global__ __launch_bounds__(256) void mla_obar_v4_kernel(DsaSlot sl, const std:
 // x 4 dims over the full 256-lane tree. Lanes in k order (l = bitrev8(k)): lane l's chain fmaf(p_t, c_t, a) over
 // t = l + 256 m ascending from +0, only for t < n (no padding FMAs), then the binary-counter merge (older / lower-k
 // subtree + newer one) of design notes section 2: the 256-lane adjacent-pair tree = tree_fma<256>'s fold.
-// p comes lane-major from mla_softmax_rows_kernel<true> (a batch of 8 k is 72 contiguous slots per head). Staging is
+// p comes lane-major from sx::softmax_kernel<MlaExactSpec, true> (a batch of 8 k is 72 contiguous slots per head). Staging is
 // double-buffered: batch b + 1's p / latent are loaded into registers before batch b is computed and stored to the
 // other buffer after it; one barrier per batch.
 constexpr unsigned kOb5Dims = 64, kOb5Steps = 8, kOb5Slots = kOb5Steps * kObRounds;  // 72
 constexpr unsigned kOb5PVec = 32 * kOb5Slots / 4, kOb5LVec = kOb5Slots * kOb5Dims / 8;  // 576 float4, 576 uint4
 __global__ __launch_bounds__(256) void mla_obar_v5_kernel(DsaSlot sl, const std::uint32_t* tokens_all, const std::uint32_t* n_all,
                                                           const float* e_all, float* ob) {
-    __shared__ alignas(16) std::uint16_t lt[2][kOb5Slots][kOb5Dims];  // 18 KB
-    __shared__ alignas(16) float ps[2][kOb5Slots][32];                 // 18 KB
+    alignas(16) __shared__ std::uint16_t lt[2][kOb5Slots][kOb5Dims];  // 18 KB
+    alignas(16) __shared__ float ps[2][kOb5Slots][32];                 // 18 KB
     const unsigned d0 = blockIdx.x * kOb5Dims, r = blockIdx.y, n = n_all[r];
     const unsigned tid = threadIdx.x, dq = tid % 16, hp = tid / 16;  // dims d0 + 4 dq .. + 3, heads 2 hp, 2 hp + 1
     const std::uint32_t* tok = tokens_all + static_cast<std::size_t>(r) * kMaxTokens;
@@ -1902,7 +1919,7 @@ constexpr unsigned kOb6Heads = 16, kOb6Dims = 16, kOb6Steps = 4, kOb6M = kObRoun
 constexpr unsigned kOb6Slots = 4 * kOb6Steps * kOb6M;  // 144
 __global__ __launch_bounds__(256) void mla_obar_v6_kernel(DsaSlot sl, const std::uint32_t* tokens_all, const std::uint32_t* n_all, unsigned heads,
                                                           const float* e_all, float* ob) {
-    __shared__ alignas(16) std::uint16_t lt[2][kOb6Slots][kOb6Dims];
+    alignas(16) __shared__ std::uint16_t lt[2][kOb6Slots][kOb6Dims];
     __shared__ float ps[2][kOb6Heads][kOb6Slots];
     __shared__ float roots[4][kOb6Heads][kOb6Dims];
     const unsigned hb = blockIdx.x * kOb6Heads, d0 = blockIdx.y * kOb6Dims, r = blockIdx.z, n = n_all[r];
@@ -2007,177 +2024,6 @@ __global__ __launch_bounds__(256) void mla_obar_v6_kernel(DsaSlot sl, const std:
     }
 }
 
-// o-bar v7 (heads 32): v5's lane chains and 256-lane binary-counter merge with another placement. CTA = all 32 heads x
-// 128 latent dims of one row; wave w owns heads 4 w .. 4 w + 3, lane the dims d0 + 4 lane .. + 3 (16 outputs per
-// thread). The probabilities are wave-uniform, so they come through scalar loads from the lane-major layout (9
-// contiguous slots per head and k); the latent of a batch of 4 k (36 slots, 128 dims) is staged in LDS as f32 (the exact
-// bf16 widening, done once per CTA instead of per thread), double buffered, one barrier per batch. Inner step: one LDS
-// read + 16 FMAs with an SGPR operand.
-constexpr unsigned kOb7Dims = 128, kOb7Steps = 4;  // batch of 4 k = 36 slots, 576 uint4 (8 bf16), 3 per thread
-constexpr unsigned kOb7Tiles = kKvLora / kOb7Dims;
-// o-bar v10 = v7 with S = 2 (batches of 2 k): LDS 18 KB instead of 36 KB, so 4 CTAs fit per WGP instead of 3. Same k
-// order, chains and merge as v7 (same bits); only the staging batch size and barrier count change. Default (=7 restores
-// v7). S = 1 (9 KB LDS, one barrier per k) measured 3-10 % slower than S = 2; a grid with rows fastest inside groups of
-// 32 / 256 rows was 2-120 % slower (each tile CTA re-reads the row's 295 KB probability row from DRAM instead of L2).
-template <unsigned S>
-__global__ __launch_bounds__(256) void mla_obar_v7_kernel(DsaSlot sl, const std::uint32_t* tokens_all, const std::uint32_t* n_all,
-                                                          const float* e_all, float* ob) {
-    constexpr unsigned Sl = S * kObRounds, LV = Sl * kOb7Dims / 8, LD = (LV + 255) / 256;
-    __shared__ alignas(16) float lt[2][Sl][kOb7Dims];  // 36 KB (S = 4), 18 KB (S = 2, v10)
-    const unsigned r = blockIdx.y, d0 = blockIdx.x * kOb7Dims, n = n_all[r];
-    const unsigned tid = threadIdx.x, lane = tid % 32, w = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(tid / 32)));
-    const std::uint32_t* tok = tokens_all + static_cast<std::size_t>(r) * kMaxTokens;
-    const auto* pw = (ConstF*)(e_all + (static_cast<std::size_t>(r) * 32 + 4 * w) * kEStride);  // NOLINT: address-space cast (heads 4 w ..)
-    uint4 lr[LD];
-    auto load = [&](unsigned b) {  // batch b (k = 4 b .. 4 b + 3) into registers
-#pragma unroll
-        for (unsigned i = 0; i < LD; ++i) {
-            const unsigned x = tid + 256 * i;
-            if (x < LV) {
-                const unsigned slot = x / (kOb7Dims / 8), c8 = x % (kOb7Dims / 8);
-                const unsigned t = bitrev8(S * b + slot / kObRounds) + 256 * (slot % kObRounds);
-                lr[i] = t < n ? *reinterpret_cast<const uint4*>(sl.latent + static_cast<std::size_t>(tok[t]) * kKvLora + d0 + 8 * c8)
-                              : uint4{0, 0, 0, 0};
-            }
-        }
-    };
-    auto store = [&](unsigned buf) {
-#pragma unroll
-        for (unsigned i = 0; i < LD; ++i) {
-            const unsigned x = tid + 256 * i;
-            if (x < LV) {
-                const unsigned slot = x / (kOb7Dims / 8), c8 = x % (kOb7Dims / 8);
-                const std::uint32_t wv[4] = {lr[i].x, lr[i].y, lr[i].z, lr[i].w};
-                float f[8];
-#pragma unroll
-                for (unsigned ii = 0; ii < 8; ++ii) f[ii] = bf16_to_float(static_cast<std::uint16_t>(wv[ii / 2] >> (16 * (ii % 2))));
-                float4* dst = reinterpret_cast<float4*>(&lt[buf][slot][8 * c8]);
-                dst[0] = float4{f[0], f[1], f[2], f[3]};
-                dst[1] = float4{f[4], f[5], f[6], f[7]};
-            }
-        }
-    };
-    float stk[4][4][8];  // binary-counter levels 0..7; the root (level 8) is formed by the last merge (k = 255) and stored
-    load(0);
-    store(0);
-    __syncthreads();
-    for (unsigned b = 0; b < 256 / S; ++b) {
-        const unsigned cur = b & 1U;
-        if (b + 1 < 256 / S) load(b + 1);
-        for (unsigned j = 0; j < S; ++j) {
-            const unsigned k = S * b + j, l = bitrev8(k);
-            float p[4][kObRounds];
-#pragma unroll
-            for (unsigned a = 0; a < 4; ++a)
-#pragma unroll
-                for (unsigned m = 0; m < kObRounds; ++m) p[a][m] = pw[a * kEStride + kObRounds * k + m];  // padding slots are +0
-            float c[4][4];
-#pragma unroll
-            for (unsigned a = 0; a < 4; ++a)
-#pragma unroll
-                for (unsigned q = 0; q < 4; ++q) c[a][q] = 0.0F;
-#pragma unroll
-            for (unsigned m = 0; m < kObRounds; ++m) {
-                if (l + 256 * m < n) {  // uniform; true for a prefix of m
-                    const float4 cv4 = *reinterpret_cast<const float4*>(&lt[cur][kObRounds * j + m][4 * lane]);
-                    const float cv[4] = {cv4.x, cv4.y, cv4.z, cv4.w};
-#pragma unroll
-                    for (unsigned a = 0; a < 4; ++a)
-#pragma unroll
-                        for (unsigned q = 0; q < 4; ++q) c[a][q] = __builtin_fmaf(p[a][m], cv[q], c[a][q]);
-                }
-            }
-            // merge as v5: carry through the set low bits of k (left operand = the stored, lower-k subtree), place at
-            // the first clear bit; k = 255 carries through all 8 levels and its result is the root.
-            bool placed = false;
-#pragma unroll
-            for (unsigned L = 0; L < 8; ++L) {
-                if (placed) continue;
-                if ((k >> L) & 1U) {
-#pragma unroll
-                    for (unsigned a = 0; a < 4; ++a)
-#pragma unroll
-                        for (unsigned q = 0; q < 4; ++q) c[a][q] = stk[a][q][L] + c[a][q];
-                } else {
-#pragma unroll
-                    for (unsigned a = 0; a < 4; ++a)
-#pragma unroll
-                        for (unsigned q = 0; q < 4; ++q) stk[a][q][L] = c[a][q];
-                    placed = true;
-                }
-            }
-            if (!placed)
-#pragma unroll
-                for (unsigned a = 0; a < 4; ++a)
-                    *reinterpret_cast<float4*>(ob + (static_cast<std::size_t>(r) * 32 + 4 * w + a) * kKvLora + d0 + 4 * lane) =
-                        float4{c[a][0], c[a][1], c[a][2], c[a][3]};
-        }
-        if (b + 1 < 256 / S) store(cur ^ 1U);
-        __syncthreads();
-    }
-}
-
-// o-bar v2: grid (latent block of 8 dims, row). The row's latent tile [n][8] bf16 is staged in LDS once; per pass of 4
-// heads, lane j accumulates 4 x 8 fmaf chains over t = j, j + 256, ... (ascending t), then lds_tree<256>'s pairing:
-// levels 128 / 64 / 32 through LDS, levels 16 .. 1 by __shfl_down inside wave 0 (lane l < h receives lane l + h).
-constexpr unsigned kOb2Lat = 8, kOb2Heads = 4, kOb2Vals = kOb2Lat * kOb2Heads;
-__global__ __launch_bounds__(256) void mla_obar_v2_kernel(DsaSlot sl, const std::uint32_t* tokens_all, const std::uint32_t* n_all, unsigned heads,
-                                                          const float* e_all, float* ob) {
-    __shared__ uint4 lt[kMaxTokens];             // latent dims [lb, lb + 8) of each listed token (16 B)
-    __shared__ float buf[kOb2Vals][128];
-    const unsigned lb = blockIdx.x * kOb2Lat, r = blockIdx.y, j = threadIdx.x, n = n_all[r];
-    const std::uint32_t* tok = tokens_all + static_cast<std::size_t>(r) * kMaxTokens;
-    for (unsigned t = j; t < n; t += 256) lt[t] = *reinterpret_cast<const uint4*>(sl.latent + static_cast<std::size_t>(tok[t]) * kKvLora + lb);
-    for (unsigned h0 = 0; h0 < heads; h0 += kOb2Heads) {
-        float acc[kOb2Heads][kOb2Lat];
-#pragma unroll
-        for (unsigned a = 0; a < kOb2Heads; ++a)
-#pragma unroll
-            for (unsigned c = 0; c < kOb2Lat; ++c) acc[a][c] = 0.0F;
-        __syncthreads();  // lt staged (first pass) / buf free (later passes)
-        for (unsigned t = j; t < n; t += 256) {
-            const uint4 v = lt[t];
-            const std::uint32_t wv[4] = {v.x, v.y, v.z, v.w};
-            float p[kOb2Heads];
-#pragma unroll
-            for (unsigned a = 0; a < kOb2Heads; ++a) p[a] = e_all[(static_cast<std::size_t>(r) * heads + h0 + a) * kEStride + t];
-#pragma unroll
-            for (unsigned c = 0; c < kOb2Lat; ++c) {
-                const float cv = bf16_to_float(static_cast<std::uint16_t>(wv[c / 2] >> (16 * (c % 2))));
-#pragma unroll
-                for (unsigned a = 0; a < kOb2Heads; ++a) acc[a][c] = __builtin_fmaf(p[a], cv, acc[a][c]);
-            }
-        }
-        for (unsigned hh = 128; hh >= 32; hh >>= 1U) {  // cross-wave levels: lanes [hh, 2hh) hand their values to l - hh
-            if (j >= hh && j < 2 * hh)
-#pragma unroll
-                for (unsigned a = 0; a < kOb2Heads; ++a)
-#pragma unroll
-                    for (unsigned c = 0; c < kOb2Lat; ++c) buf[a * kOb2Lat + c][j - hh] = acc[a][c];
-            __syncthreads();
-            if (j < hh)
-#pragma unroll
-                for (unsigned a = 0; a < kOb2Heads; ++a)
-#pragma unroll
-                    for (unsigned c = 0; c < kOb2Lat; ++c) acc[a][c] = acc[a][c] + buf[a * kOb2Lat + c][j];
-            __syncthreads();
-        }
-        if (j < 32) {
-#pragma unroll
-            for (unsigned hh = 16; hh > 0; hh >>= 1U)
-#pragma unroll
-                for (unsigned a = 0; a < kOb2Heads; ++a)
-#pragma unroll
-                    for (unsigned c = 0; c < kOb2Lat; ++c) acc[a][c] = acc[a][c] + __shfl_down(acc[a][c], hh, 32);
-            if (j == 0)
-#pragma unroll
-                for (unsigned a = 0; a < kOb2Heads; ++a)
-#pragma unroll
-                    for (unsigned c = 0; c < kOb2Lat; ++c) ob[(static_cast<std::size_t>(r) * heads + h0 + a) * kKvLora + lb + c] = acc[a][c];
-        }
-    }
-}
-
 // R1 chains over rows: tiled VALU GEMM, 64 rows x 64 outputs per CTA, K step 32, thread = 4 x 4 outputs; per output
 // the chain of dense_kernel (fmaf(x[i], w[o][i], acc), i ascending, from +0).
 __device__ __forceinline__ float wload_pf(const void* w, dev::WType t, std::size_t k) {
@@ -2237,8 +2083,8 @@ template <unsigned C, dev::WType WT>
 __global__ __launch_bounds__(C * 4) void dense_rows_v2_kernel(const float* x, const void* w, unsigned in, unsigned o0,
                                                            unsigned n, float* y, unsigned rows) {
     constexpr unsigned R = 128, K = 32, NT = C * 4;
-    __shared__ alignas(16) float as[K][R + 4];
-    __shared__ alignas(16) float ws[K][C + 4];
+    alignas(16) __shared__ float as[K][R + 4];
+    alignas(16) __shared__ float ws[K][C + 4];
     const unsigned tid = threadIdx.x, tr = tid / (C / 4), tc = tid % (C / 4);
     const unsigned r0 = blockIdx.x * R, c0 = blockIdx.y * C;
     float acc[8][4];
@@ -2321,11 +2167,11 @@ void dense_rows_v2_launch(const float* x, const void* w, dev::WType wt, unsigned
                           unsigned rows, hipStream_t s) {
     const dim3 grid((rows + 127) / 128, (n + C - 1) / C);
     if (wt == dev::WType::F16)
-        dense_rows_v2_kernel<C, dev::WType::F16><<<grid, C * 4, 0, s>>>(x, w, in, o0, n, y, rows);
+        STRIX_HIP_LAUNCH(Rdna3Layout, dense_rows_v2_kernel<C, dev::WType::F16><<<grid, C * 4, 0, s>>>(x, w, in, o0, n, y, rows));
     else if (wt == dev::WType::BF16)
-        dense_rows_v2_kernel<C, dev::WType::BF16><<<grid, C * 4, 0, s>>>(x, w, in, o0, n, y, rows);
+        STRIX_HIP_LAUNCH(Rdna3Layout, dense_rows_v2_kernel<C, dev::WType::BF16><<<grid, C * 4, 0, s>>>(x, w, in, o0, n, y, rows));
     else
-        dense_rows_v2_kernel<C, dev::WType::F32><<<grid, C * 4, 0, s>>>(x, w, in, o0, n, y, rows);
+        STRIX_HIP_LAUNCH(Rdna3Layout, dense_rows_v2_kernel<C, dev::WType::F32><<<grid, C * 4, 0, s>>>(x, w, in, o0, n, y, rows));
 }
 
 // Dense v3: v2's per-thread chains (ascending k from +0, one fmaf per step, same expressions) with a row tile RT of
@@ -2341,8 +2187,8 @@ template <unsigned RT, unsigned C, dev::WType WT, unsigned NP = 1>
 __global__ __launch_bounds__(C * 4) void dense_rows_v3_kernel(const float* x, unsigned in, unsigned rows, DenseGroupArgs g) {
     constexpr unsigned K = 32, NT = C * 4, RI = RT / 16;
     static_assert(RI == 2 || RI == 4 || RI == 8, "dense v3 row tile");
-    __shared__ alignas(16) float as[K][RT + 4];
-    __shared__ alignas(16) float ws[K][C + 4];
+    alignas(16) __shared__ float as[K][RT + 4];
+    alignas(16) __shared__ float ws[K][C + 4];
     unsigned first_p = 0;
     if constexpr (NP == 1)
         while (first_p + 1 < g.count && blockIdx.y >= g.first[first_p + 1]) ++first_p;
@@ -2452,11 +2298,11 @@ void dense_rows_v3_launch(const float* x, dev::WType wt, unsigned in, unsigned r
     for (unsigned p = 0; p < g.count; ++p) g.first[p + 1] = g.first[p] + (g.n[p] + C - 1) / C;
     const dim3 grid((rows + RT - 1) / RT, g.first[g.count]);
     if (wt == dev::WType::F16)
-        dense_rows_v3_kernel<RT, C, dev::WType::F16><<<grid, C * 4, 0, s>>>(x, in, rows, g);
+        STRIX_HIP_LAUNCH(Rdna3Layout, dense_rows_v3_kernel<RT, C, dev::WType::F16><<<grid, C * 4, 0, s>>>(x, in, rows, g));
     else if (wt == dev::WType::BF16)
-        dense_rows_v3_kernel<RT, C, dev::WType::BF16><<<grid, C * 4, 0, s>>>(x, in, rows, g);
+        STRIX_HIP_LAUNCH(Rdna3Layout, dense_rows_v3_kernel<RT, C, dev::WType::BF16><<<grid, C * 4, 0, s>>>(x, in, rows, g));
     else
-        dense_rows_v3_kernel<RT, C, dev::WType::F32><<<grid, C * 4, 0, s>>>(x, in, rows, g);
+        STRIX_HIP_LAUNCH(Rdna3Layout, dense_rows_v3_kernel<RT, C, dev::WType::F32><<<grid, C * 4, 0, s>>>(x, in, rows, g));
 }
 
 void dense_rows_v3_dispatch(const float* x, dev::WType wt, unsigned in, unsigned rows, const DenseGroupArgs& g, unsigned rt,
@@ -2512,7 +2358,7 @@ __global__ __launch_bounds__(256) void hc_norm_factor_rows_kernel(const float* X
     const float ss = lds_tree256_lane0(s, a);
     if (l == 0) rr_out[r] = inv_sqrt(ss / static_cast<float>(n) + kEps);
 }
-// hc_expand (dev::hc_expand_kernel expressions) fused with the next site's hc_norm_rows_kernel: lane l keeps the 64
+// hc_expand (dev::hc_residual_expand_kernel expressions) fused with the next site's hc_norm_rows_kernel: lane l keeps the 64
 // outputs it owns in the norm (element l + 256 j, j = stream * 16 + block) and runs the same fmaf chain in ascending j
 // and the same lds_tree; it stores rr per row and F is never materialised: the chain kernel forms F = X * rr on load
 // (one product, as hc_norm_rows writes it). The file is built with -ffp-contract=off, as is the expand kernel.
@@ -2568,37 +2414,8 @@ __global__ __launch_bounds__(256) void hc_expand_norm_rows_kernel(const float* X
     const float ss = lds_tree256_lane0(s, a);
     if (l == 0) rr_out[r] = inv_sqrt(ss / static_cast<float>(n) + kEps);
 }
-#include "glm_hc_expand_cta.inc"
+#include "glm_hc_expand_bw.inc"
 
-// Serial R6, shared by both work placements. Preserve every expression and loop order.
-__device__ __forceinline__ void hc_mix_r6(const float* z, const float* base, const float* scale, float* m) {
-    for (unsigned j = 0; j < kHc; ++j) m[j] = sigmoid(z[j] * scale[0] + base[j]) + kHcEps;
-    for (unsigned j = 0; j < kHc; ++j) m[kHc + j] = 2.0F * sigmoid(z[kHc + j] * scale[1] + base[kHc + j]);
-    float* c = m + 2 * kHc;
-    for (unsigned k = 0; k < kHc * kHc; ++k) c[k] = z[2 * kHc + k] * scale[2] + base[2 * kHc + k];
-    for (unsigned j = 0; j < kHc; ++j) {
-        float mx = c[j * kHc];
-        for (unsigned k = 1; k < kHc; ++k) mx = c[j * kHc + k] > mx ? c[j * kHc + k] : mx;
-        float e[kHc];
-        for (unsigned k = 0; k < kHc; ++k) e[k] = declared_exp(c[j * kHc + k] - mx);
-        const float sum = ((e[0] + e[1]) + e[2]) + e[3];
-        for (unsigned k = 0; k < kHc; ++k) c[j * kHc + k] = e[k] / sum + kHcEps;
-    }
-    for (unsigned it = 0; it < kHcIters; ++it) {
-        if (it > 0) {
-            float sr[kHc];
-            for (unsigned j = 0; j < kHc; ++j)
-                sr[j] = (((c[j * kHc + 0] + c[j * kHc + 1]) + c[j * kHc + 2]) + c[j * kHc + 3]) + kHcEps;
-            for (unsigned j = 0; j < kHc; ++j)
-                for (unsigned k = 0; k < kHc; ++k) c[j * kHc + k] = c[j * kHc + k] / sr[j];
-        }
-        float sc[kHc];
-        for (unsigned k = 0; k < kHc; ++k)
-            sc[k] = (((c[0 * kHc + k] + c[1 * kHc + k]) + c[2 * kHc + k]) + c[3 * kHc + k]) + kHcEps;
-        for (unsigned j = 0; j < kHc; ++j)
-            for (unsigned k = 0; k < kHc; ++k) c[j * kHc + k] = c[j * kHc + k] / sc[k];
-    }
-}
 __global__ __launch_bounds__(256) void hc_mix_rows_kernel(const float* X, const float* zg, const float* base, const float* scale, float* mix,
                                                           float* xc) {
     __shared__ float m[kHcMix];
@@ -2606,13 +2423,13 @@ __global__ __launch_bounds__(256) void hc_mix_rows_kernel(const float* X, const 
     const float* Xr = X + static_cast<std::size_t>(r) * kHc * kHidden;
     if (l == 0) {  // R6 on lane 0 (host hc_mix order) = hc_pre_kernel
         const float* z = zg + static_cast<std::size_t>(r) * kHcMix;
-        hc_mix_r6(z, base, scale, m);
+        core::hc::mix_final_packed<HcR6>(z, scale, base, kHcEps, m);
         for (unsigned k = 0; k < kHcMix; ++k) mix[static_cast<std::size_t>(r) * kHcMix + k] = m[k];
     }
     __syncthreads();
     float* xr = xc + static_cast<std::size_t>(r) * kHidden;
     for (unsigned d = l; d < kHidden; d += 256)
-        xr[d] = ((m[0] * Xr[d] + m[1] * Xr[kHidden + d]) + m[2] * Xr[2 * kHidden + d]) + m[3] * Xr[3 * kHidden + d];
+        xr[d] = core::hc::packed_dot(m, Xr, d, kHidden);
 }
 
 // V2 R1: 64 rows x 24 outputs, K=32, 128 threads, 4 x 3 live chains per thread.
@@ -2715,7 +2532,7 @@ __global__ __launch_bounds__(2 * Rows) void hc_chain_rows_v2_kernel(const float*
 }
 bool hc_cols8() {  // STRIX_GLM_PF_HC_COLS = 8 (opt-in, same bits): three output groups per row tile; default 24
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_HC_COLS");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_HC_COLS");
         if (e == nullptr || *e == '\0' || std::string(e) == "24") return false;
         if (std::string(e) != "8") throw std::invalid_argument("STRIX_GLM_PF_HC_COLS must be 24 or 8");
         return true;
@@ -2725,12 +2542,12 @@ bool hc_cols8() {  // STRIX_GLM_PF_HC_COLS = 8 (opt-in, same bits): three output
 // One launch of the v2 chain for a tile size and column split (the launch shape follows the template arguments).
 template <unsigned Rows, bool FromX>
 void hc_chain_launch(const float* F, const float* fn, float* z, unsigned rows, const float* rr, bool cols8, hipStream_t s) {
-    if (cols8) hc_chain_rows_v2_kernel<Rows, FromX, 8><<<dim3((rows + Rows - 1) / Rows, kHcMix / 8), 2 * Rows, 0, s>>>(F, fn, z, rows, rr);
-    else hc_chain_rows_v2_kernel<Rows, FromX><<<(rows + Rows - 1) / Rows, 2 * Rows, 0, s>>>(F, fn, z, rows, rr);
+    if (cols8) STRIX_HIP_LAUNCH(Rdna3Layout, hc_chain_rows_v2_kernel<Rows, FromX, 8><<<dim3((rows + Rows - 1) / Rows, kHcMix / 8), 2 * Rows, 0, s>>>(F, fn, z, rows, rr));
+    else STRIX_HIP_LAUNCH(Rdna3Layout, hc_chain_rows_v2_kernel<Rows, FromX><<<(rows + Rows - 1) / Rows, 2 * Rows, 0, s>>>(F, fn, z, rows, rr));
 }
 unsigned hc_rows_tile() {  // STRIX_GLM_PF_HC_TILE = 64 | 32 | 16 (same bits), default 32
     static const unsigned t = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_HC_TILE");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_HC_TILE");
         if (e && std::string(e) == "64") return 64U;
         if (e && std::string(e) == "16") return 16U;
         return 32U;
@@ -2745,7 +2562,7 @@ __global__ __launch_bounds__(256) void hc_mix_rows_v2_kernel(const float* X, con
     const unsigned r0 = blockIdx.x * kHcMixRows, tid = threadIdx.x;
     if (tid < kHcMixRows && r0 + tid < rows) {
         const unsigned r = r0 + tid;
-        hc_mix_r6(zg + static_cast<std::size_t>(r) * kHcMix, base, scale, m[tid]);
+        core::hc::mix_final_packed<HcR6>(zg + static_cast<std::size_t>(r) * kHcMix, scale, base, kHcEps, m[tid]);
     }
     __syncthreads();
     for (unsigned v = tid; v < kHcMixRows * kHcMix; v += 256) {
@@ -2757,7 +2574,7 @@ __global__ __launch_bounds__(256) void hc_mix_rows_v2_kernel(const float* X, con
         if (r < rows) {
             const float* Xr = X + static_cast<std::size_t>(r) * kHc * kHidden;
             xc[static_cast<std::size_t>(r) * kHidden + d] =
-                ((m[rr][0] * Xr[d] + m[rr][1] * Xr[kHidden + d]) + m[rr][2] * Xr[2 * kHidden + d]) + m[rr][3] * Xr[3 * kHidden + d];
+                core::hc::packed_dot(m[rr], Xr, d, kHidden);
         }
     }
 }
@@ -2771,7 +2588,7 @@ __global__ __launch_bounds__(256) void hc_mix_norm_rows_kernel(const float* X, c
     __shared__ float m[kHcMix], s[256];
     const unsigned r = blockIdx.x, l = threadIdx.x;
     if (r >= rows) return;  // uniform: no partial CTA participates in a tree
-    if (l == 0) hc_mix_r6(zg + static_cast<std::size_t>(r) * kHcMix, base, scale, m);
+    if (l == 0) core::hc::mix_final_packed<HcR6>(zg + static_cast<std::size_t>(r) * kHcMix, scale, base, kHcEps, m);
     __syncthreads();
     if (l < kHcMix) mix[static_cast<std::size_t>(r) * kHcMix + l] = m[l];
     const float* Xr = X + static_cast<std::size_t>(r) * kHc * kHidden;
@@ -2780,7 +2597,7 @@ __global__ __launch_bounds__(256) void hc_mix_norm_rows_kernel(const float* X, c
 #pragma unroll
     for (unsigned j = 0; j < kHidden / 256; ++j) {
         const unsigned d = l + j * 256;
-        x[j] = ((m[0] * Xr[d] + m[1] * Xr[kHidden + d]) + m[2] * Xr[2 * kHidden + d]) + m[3] * Xr[3 * kHidden + d];
+        x[j] = core::hc::packed_dot(m, Xr, d, kHidden);
         a = __builtin_fmaf(x[j], x[j], a);
     }
     const float ss = lds_tree<256>(s, a);
@@ -2851,7 +2668,9 @@ void kda_mark(unsigned i, hipStream_t s) {
 void set_kda_profile(hipEvent_t* ev5) { g_kda_prof = ev5; }
 namespace {
 unsigned g_kda_scan_v = 0;  // explicit selector (gates / bench); 0 = kda_scan_version()
-unsigned kda_scan_version() {  // default v5 (v3 + fill off the serial path, same bits, -3.7 % vs v3); STRIX_GLM_PF_KDA_SCAN=3 / 1: v3 / v1
+// default v6: v5 with the prep fused into the scan and the non-finite test on the final state (same bits; prep + conv +
+// scan 2.02 -> 1.82 us/row at C=4096); STRIX_GLM_PF_KDA_SCAN=5 / 3 / 1: v5 (v3 + fill off the serial path) / v3 / v1;
+unsigned kda_scan_version() {
     static const unsigned v = [] {
         return pf_variant_from_env(*pf_variant_find("STRIX_GLM_PF_KDA_SCAN"));
     }();
@@ -2865,20 +2684,33 @@ void kda_prefill(const KdaDev& k, const float* qkv, const float* f, const float*
                  hipStream_t s) {
     if (C == 0) return;
     const unsigned channels = 3 * k.heads * kKdaDim;
+    const unsigned sv = g_kda_scan_v ? g_kda_scan_v : kda_scan_version();
     kda_mark(0, s);
-    kda_prep_rows_kernel<<<dim3(k.heads, C), 128, 0, s>>>(k, qkv, f, b, conv_state, scratch, beta);
+    if (sv == 6) {  // prep fused into the scan (scratch / beta unused); the conv state is committed after the scan read it
+        kda_mark(1, s);
+        kda_mark(2, s);
+        STRIX_HIP_LAUNCH(Rdna3Layout, kda_scan_v6_kernel<<<dim3(k.heads, kKdaDim / kScanV), kScanLanes * kScanV, 0, s>>>(k, qkv, f, b, conv_state, S, o, flag, C));
+        ok(hipGetLastError(), "glm pf kda_scan v6");
+        STRIX_HIP_LAUNCH(Rdna3Layout, kda_conv_commit_kernel<<<(channels + 255) / 256, 256, 0, s>>>(qkv, conv_state, channels, C));
+        ok(hipGetLastError(), "glm pf kda_conv_commit");
+        kda_mark(3, s);
+        STRIX_HIP_LAUNCH(Rdna3Layout, attn_core::recurrent_gated_rms_kernel<dev::KdaReadout><<<dim3(k.heads, C), kKdaDim, 0, s>>>(k.heads, k.o_norm, o, gate, y));
+        ok(hipGetLastError(), "glm pf kda_out_rows");
+        kda_mark(4, s);
+        return;
+    }
+    STRIX_HIP_LAUNCH(Rdna3Layout, kda_prep_rows_kernel<<<dim3(k.heads, C), 128, 0, s>>>(k, qkv, f, b, conv_state, scratch, beta));
     ok(hipGetLastError(), "glm pf kda_prep_rows");
     kda_mark(1, s);
-    kda_conv_commit_kernel<<<(channels + 255) / 256, 256, 0, s>>>(qkv, conv_state, channels, C);
+    STRIX_HIP_LAUNCH(Rdna3Layout, kda_conv_commit_kernel<<<(channels + 255) / 256, 256, 0, s>>>(qkv, conv_state, channels, C));
     ok(hipGetLastError(), "glm pf kda_conv_commit");
     kda_mark(2, s);
-    const unsigned sv = g_kda_scan_v ? g_kda_scan_v : kda_scan_version();
-    if (sv == 1) kda_scan_kernel<<<dim3(k.heads, kKdaDim / kScanV), kScanLanes * kScanV, 0, s>>>(k.heads, S, scratch, beta, o, flag, C);
-    else if (sv == 3) kda_scan_v3_kernel<<<dim3(k.heads, kKdaDim / kScanV), kScanLanes * kScanV, 0, s>>>(k.heads, S, scratch, beta, o, flag, C);
-    else kda_scan_v5_kernel<<<dim3(k.heads, kKdaDim / kScanV), kScanLanes * kScanV, 0, s>>>(k.heads, S, scratch, beta, o, flag, C);
+    if (sv == 1) STRIX_HIP_LAUNCH(Rdna3Layout, kda_scan_kernel<<<dim3(k.heads, kKdaDim / kScanV), kScanLanes * kScanV, 0, s>>>(k.heads, S, scratch, beta, o, flag, C));
+    else if (sv == 3) STRIX_HIP_LAUNCH(Rdna3Layout, kda_scan_v3_kernel<<<dim3(k.heads, kKdaDim / kScanV), kScanLanes * kScanV, 0, s>>>(k.heads, S, scratch, beta, o, flag, C));
+    else STRIX_HIP_LAUNCH(Rdna3Layout, kda_scan_v5_kernel<<<dim3(k.heads, kKdaDim / kScanV), kScanLanes * kScanV, 0, s>>>(k.heads, S, scratch, beta, o, flag, C));
     ok(hipGetLastError(), "glm pf kda_scan");
     kda_mark(3, s);
-    kda_out_rows_kernel<<<dim3(k.heads, C), 128, 0, s>>>(k, o, gate, y);
+    STRIX_HIP_LAUNCH(Rdna3Layout, attn_core::recurrent_gated_rms_kernel<dev::KdaReadout><<<dim3(k.heads, C), kKdaDim, 0, s>>>(k.heads, k.o_norm, o, gate, y));
     ok(hipGetLastError(), "glm pf kda_out_rows");
     kda_mark(4, s);
 }
@@ -2888,13 +2720,13 @@ void dsa_append_rows(const DsaSlot& slot, unsigned t0, const float* latent, cons
                      const std::uint16_t* latent_norm) {
     if (C == 0) return;
     if (latent_norm)
-        dsa_store_rows_kernel<true><<<C, 128, 0, s>>>(slot, t0, latent, w, key, gate, flag, kv_shard, rank, latent_norm);
+        STRIX_HIP_LAUNCH(Rdna3Layout, dsa_store_rows_kernel<true><<<C, 128, 0, s>>>(slot, t0, latent, w, key, gate, flag, kv_shard, rank, latent_norm));
     else
-        dsa_store_rows_kernel<false><<<C, 128, 0, s>>>(slot, t0, latent, w, key, gate, flag, kv_shard, rank);
+        STRIX_HIP_LAUNCH(Rdna3Layout, dsa_store_rows_kernel<false><<<C, 128, 0, s>>>(slot, t0, latent, w, key, gate, flag, kv_shard, rank));
     ok(hipGetLastError(), "glm pf dsa_store_rows");
     const unsigned p_lo = t0 / kKpool, p_hi = (t0 + C) / kKpool;
     if (p_hi > p_lo) {
-        dsa_pool_kernel<<<p_hi - p_lo, 128, 0, s>>>(slot, p_lo, w, flag, kv_shard, rank);
+        STRIX_HIP_LAUNCH(Rdna3Layout, dsa_pool_kernel<<<p_hi - p_lo, 128, 0, s>>>(slot, p_lo, w, flag, kv_shard, rank));
         ok(hipGetLastError(), "glm pf dsa_pool");
     }
 }
@@ -2951,9 +2783,9 @@ void idx_score_wmma(unsigned mode, const float* pooled, unsigned t0, unsigned C,
     if (rescore) {
         std::uint32_t* b = idx_bound_scratch(s);
         ok(hipMemsetAsync(b, 0, 4 * sizeof(std::uint32_t), s), "glm idx bound clear");
-        idx_key_bound_kernel<<<(pools + 255) / 256, 256, 0, s>>>(pooled + static_cast<std::size_t>(pool_begin - pool_base) * kIdxDim, pools, b);
-        idx_refine_rows_kernel<<<C, kIrThreads, 0, s>>>(pooled, t0, qI, wh, keys, cap, old, ids, pool_begin, pool_end, pool_base, b,
-                                                        audit_on ? b + 2 : nullptr);
+        STRIX_HIP_LAUNCH(Rdna3Layout, idx_key_bound_kernel<<<(pools + 255) / 256, 256, 0, s>>>(pooled + static_cast<std::size_t>(pool_begin - pool_base) * kIdxDim, pools, b));
+        STRIX_HIP_LAUNCH(Rdna3Layout, idx_refine_rows_kernel<<<C, kIrThreads, 0, s>>>(pooled, t0, qI, wh, keys, cap, old, ids, pool_begin, pool_end, pool_base, b,
+                                                        audit_on ? b + 2 : nullptr));
         ok(hipGetLastError(), "glm pf idx refine");
     }
     if (!audit_on) return;
@@ -2974,8 +2806,8 @@ void idx_score_wmma(unsigned mode, const float* pooled, unsigned t0, unsigned C,
     const std::size_t n = std::size_t{C - 1} * cap + pools;  // the keys of the last row end at its pool count
     std::uint32_t* exact = nullptr;
     ok(hipMalloc(&exact, n * sizeof(std::uint32_t)), "glm idx audit alloc");
-    idx_score_rows_v3_kernel<<<dim3((pools + kIs3Pools - 1) / kIs3Pools, (C + kIs3Rows - 1) / kIs3Rows), 32 * kIs3Rows, 0, s>>>(
-        pooled, t0, C, qI, wh, exact, cap, pool_begin, pool_base);
+    STRIX_HIP_LAUNCH(Rdna3Layout, idx_score_rows_v3_kernel<<<dim3((pools + kIs3Pools - 1) / kIs3Pools, (C + kIs3Rows - 1) / kIs3Rows), 32 * kIs3Rows, 0, s>>>(
+        pooled, t0, C, qI, wh, exact, cap, pool_begin, pool_base));
     ok(hipGetLastError(), "glm idx audit exact");
     std::vector<std::uint32_t> ea(n), fb(n);
     ok(hipStreamSynchronize(s), "glm idx audit sync");
@@ -3011,7 +2843,7 @@ void indexer_select_rows_bounded(const DsaSlot& slot, unsigned t0, const float* 
     }
     idx_mark(0, s);
     if (Pmax > kIdxPools) {
-        scale_kernel<<<(C * kIdxHeads + 255) / 256, 256, 0, s>>>(wh, C * kIdxHeads, kInvSqrt32);
+        STRIX_HIP_LAUNCH(Rdna3Layout, scale_kernel<<<(C * kIdxHeads + 255) / 256, 256, 0, s>>>(wh, C * kIdxHeads, kInvSqrt32));
         ok(hipGetLastError(), "glm pf bounded scale");
     }
     // Run once even when no scores are needed, to emit all tokens and the tail.
@@ -3027,17 +2859,17 @@ void indexer_select_rows_bounded(const DsaSlot& slot, unsigned t0, const float* 
                 idx_score_wmma(wm, pooled, t0, C, qI, wh, out, kIndexerKeyStride, std::min(begin, kIdxPools), pool_window ? nullptr : tokens, begin, begin + pools,
                                base, s);
             else if (score_v == 1)
-                idx_score_rows_kernel<<<dim3((pools + 127) / 128, (C + kScoreRows - 1) / kScoreRows), 128, 0, s>>>(
-                    pooled, t0, C, qI, wh, out, kIndexerKeyStride, begin, base);
+                STRIX_HIP_LAUNCH(Rdna3Layout, idx_score_rows_kernel<<<dim3((pools + 127) / 128, (C + kScoreRows - 1) / kScoreRows), 128, 0, s>>>(
+                    pooled, t0, C, qI, wh, out, kIndexerKeyStride, begin, base));
             else if (score_v == 3)
-                idx_score_rows_v3_kernel<<<dim3((pools + kIs3Pools - 1) / kIs3Pools, (C + kIs3Rows - 1) / kIs3Rows), 32 * kIs3Rows, 0, s>>>(
-                    pooled, t0, C, qI, wh, out, kIndexerKeyStride, begin, base);
+                STRIX_HIP_LAUNCH(Rdna3Layout, idx_score_rows_v3_kernel<<<dim3((pools + kIs3Pools - 1) / kIs3Pools, (C + kIs3Rows - 1) / kIs3Rows), 32 * kIs3Rows, 0, s>>>(
+                    pooled, t0, C, qI, wh, out, kIndexerKeyStride, begin, base));
             else
-                idx_score_rows_v2_kernel<<<dim3((pools + kIs2Pools - 1) / kIs2Pools, (C + kIs2Rows - 1) / kIs2Rows), 256, 0, s>>>(
-                    pooled, t0, C, qI, wh, out, kIndexerKeyStride, begin, base);
+                STRIX_HIP_LAUNCH(Rdna3Layout, idx_score_rows_v2_kernel<<<dim3((pools + kIs2Pools - 1) / kIs2Pools, (C + kIs2Rows - 1) / kIs2Rows), 256, 0, s>>>(
+                    pooled, t0, C, qI, wh, out, kIndexerKeyStride, begin, base));
             ok(hipGetLastError(), "glm pf bounded scores");
         }
-        idx_merge_window_kernel<<<C, 1024, 0, s>>>(keys, kIndexerKeyStride, t0, begin, w + 1 == windows, tokens, n);
+        STRIX_HIP_LAUNCH(Rdna3Layout, idx_merge_window_kernel<<<C, 1024, 0, s>>>(keys, kIndexerKeyStride, t0, begin, w + 1 == windows, tokens, n));
         ok(hipGetLastError(), "glm pf bounded merge");
     }
     idx_mark(1, s);
@@ -3054,24 +2886,24 @@ void indexer_select_rows_versions(const DsaSlot& slot, unsigned t0, const float*
     const unsigned Pmax = (t0 + C) / kKpool;
     if (Pmax > kpool_cap) throw std::runtime_error("glm pf indexer_select_rows: key workspace too small");
     if (Pmax > kIdxPools) {
-        scale_kernel<<<(C * kIdxHeads + 255) / 256, 256, 0, s>>>(wh, C * kIdxHeads, kInvSqrt32);
+        STRIX_HIP_LAUNCH(Rdna3Layout, scale_kernel<<<(C * kIdxHeads + 255) / 256, 256, 0, s>>>(wh, C * kIdxHeads, kInvSqrt32));
         ok(hipGetLastError(), "glm pf scale");
         if (const unsigned wm = idx_wmma_mode(); wm != 0)
             idx_score_wmma(wm, slot.pooled, t0, C, qI, wh, keys, kpool_cap, 0, tokens, 0, Pmax, 0, s);
         else if (score_v == 1)
-            idx_score_rows_kernel<<<dim3((Pmax + 127) / 128, (C + kScoreRows - 1) / kScoreRows), 128, 0, s>>>(
-                slot.pooled, t0, C, qI, wh, keys, kpool_cap, 0);
+            STRIX_HIP_LAUNCH(Rdna3Layout, idx_score_rows_kernel<<<dim3((Pmax + 127) / 128, (C + kScoreRows - 1) / kScoreRows), 128, 0, s>>>(
+                slot.pooled, t0, C, qI, wh, keys, kpool_cap, 0));
         else if (score_v == 3)
-            idx_score_rows_v3_kernel<<<dim3((Pmax + kIs3Pools - 1) / kIs3Pools, (C + kIs3Rows - 1) / kIs3Rows), 32 * kIs3Rows, 0, s>>>(
-                slot.pooled, t0, C, qI, wh, keys, kpool_cap, 0);
+            STRIX_HIP_LAUNCH(Rdna3Layout, idx_score_rows_v3_kernel<<<dim3((Pmax + kIs3Pools - 1) / kIs3Pools, (C + kIs3Rows - 1) / kIs3Rows), 32 * kIs3Rows, 0, s>>>(
+                slot.pooled, t0, C, qI, wh, keys, kpool_cap, 0));
         else
-            idx_score_rows_v2_kernel<<<dim3((Pmax + kIs2Pools - 1) / kIs2Pools, (C + kIs2Rows - 1) / kIs2Rows), 256, 0, s>>>(
-                slot.pooled, t0, C, qI, wh, keys, kpool_cap, 0);
+            STRIX_HIP_LAUNCH(Rdna3Layout, idx_score_rows_v2_kernel<<<dim3((Pmax + kIs2Pools - 1) / kIs2Pools, (C + kIs2Rows - 1) / kIs2Rows), 256, 0, s>>>(
+                slot.pooled, t0, C, qI, wh, keys, kpool_cap, 0));
         ok(hipGetLastError(), "glm pf idx_score_rows");
     }
     idx_mark(1, s);
-    if (select_v == 2) idx_select_rows_v2_kernel<<<C, kSel2Threads, 0, s>>>(keys, kpool_cap, t0, tokens, n);
-    else idx_select_rows_kernel<<<C, 1024, 0, s>>>(keys, kpool_cap, t0, tokens, n);
+    if (select_v == 2) STRIX_HIP_LAUNCH(Rdna3Layout, idx_select_rows_v2_kernel<<<C, kSel2Threads, 0, s>>>(keys, kpool_cap, t0, tokens, n));
+    else STRIX_HIP_LAUNCH(Rdna3Layout, idx_select_rows_kernel<<<C, 1024, 0, s>>>(keys, kpool_cap, t0, tokens, n));
     ok(hipGetLastError(), "glm pf idx_select_rows");
     idx_mark(2, s);
 }
@@ -3117,7 +2949,7 @@ void dense_rows_versioned(const float* x, const void* w, dev::WType wt, unsigned
     if (version == 3) version = 2;
     // v2 for in <= 4096 (KDA / indexer / router shapes); the 16384-long F32 chains of the legacy mHC path keep the v1 tile.
     if (version == 1 || in > 4096)
-        dense_rows_kernel<<<dim3((rows + kGT - 1) / kGT, (n + kGT - 1) / kGT), 256, 0, s>>>(x, w, wt, in, o0, n, y, rows);
+        STRIX_HIP_LAUNCH(Rdna3Layout, dense_rows_kernel<<<dim3((rows + kGT - 1) / kGT, (n + kGT - 1) / kGT), 256, 0, s>>>(x, w, wt, in, o0, n, y, rows));
     else if (n >= 128)
         dense_rows_v2_launch<64>(x, w, wt, in, o0, n, y, rows, s);
     else
@@ -3144,11 +2976,11 @@ void dense_rows_group(const float* x, dev::WType wt, unsigned in, const DensePro
     // All projections reuse the same A tile. Ragged columns never read W or write Y.
     const dim3 grid((rows + 63U) / 64U, (aux::dense_columns(widths, g.count) + 127U) / 128U);
     if (wt == dev::WType::F16)
-        dense_rows_v3_kernel<64, 128, dev::WType::F16, 3><<<grid, 512, 0, s>>>(x, in, rows, g);
+        STRIX_HIP_LAUNCH(Rdna3Layout, dense_rows_v3_kernel<64, 128, dev::WType::F16, 3><<<grid, 512, 0, s>>>(x, in, rows, g));
     else if (wt == dev::WType::BF16)
-        dense_rows_v3_kernel<64, 128, dev::WType::BF16, 3><<<grid, 512, 0, s>>>(x, in, rows, g);
+        STRIX_HIP_LAUNCH(Rdna3Layout, dense_rows_v3_kernel<64, 128, dev::WType::BF16, 3><<<grid, 512, 0, s>>>(x, in, rows, g));
     else
-        dense_rows_v3_kernel<64, 128, dev::WType::F32, 3><<<grid, 512, 0, s>>>(x, in, rows, g);
+        STRIX_HIP_LAUNCH(Rdna3Layout, dense_rows_v3_kernel<64, 128, dev::WType::F32, 3><<<grid, 512, 0, s>>>(x, in, rows, g));
     ok(hipGetLastError(), "glm pf dense shared input");
 }
 
@@ -3197,39 +3029,64 @@ void dense_rows_group_versioned(const float* x, dev::WType wt, unsigned in, cons
     ok(hipGetLastError(), "glm pf dense_rows v3");
 }
 
+namespace {
+template <bool Normalize>
+void hc_project_prompt(const float* x, const float* fn, const float* rr, float* z, unsigned rows,
+                       hipStream_t s, HcProjection proj) {
+    if (proj.wmma) {
+        if (proj.fn16 != nullptr) {
+            core::hc::prompt_wmma::launch_resident<kHc * kHidden, kHcMix, Normalize>(x, proj.fn16, rr, z, rows, s);
+            ok(hipGetLastError(), "glm pf hc projection wmma (resident fp16)");
+            hc_wmma::bank_calls.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            core::hc::prompt_wmma::launch<kHc * kHidden, kHcMix, Normalize>(x, fn, rr, z, rows, s);
+            ok(hipGetLastError(), "glm pf hc projection wmma");
+        }
+        hc_wmma::calls.fetch_add(1, std::memory_order_relaxed);
+        ::strix::route::launched(::strix::route::Product::dense, ::strix::route::Family::f16_wmma, rows);
+        return;
+    }
+    const unsigned t = hc_rows_tile();
+    if (t == 64) hc_chain_launch<64, Normalize>(x, fn, z, rows, rr, hc_cols8(), s);
+    else if (t == 16) hc_chain_launch<16, Normalize>(x, fn, z, rows, rr, hc_cols8(), s);
+    else hc_chain_launch<32, Normalize>(x, fn, z, rows, rr, hc_cols8(), s);
+}
+}  // namespace
+
 void hc_pre_rows_v1(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                 unsigned rows, hipStream_t s) {
+                 unsigned rows, hipStream_t s, HcProjection proj) {
     if (rows == 0) return;
-    hc_norm_rows_kernel<<<rows, 256, 0, s>>>(X, F);
+    STRIX_HIP_LAUNCH(Rdna3Layout, hc_norm_rows_kernel<<<rows, 256, 0, s>>>(X, F));
     ok(hipGetLastError(), "glm pf hc_norm_rows");
-    dense_rows(F, fn, dev::WType::F32, kHc * kHidden, 0, kHcMix, z, rows, s);
-    hc_mix_rows_kernel<<<rows, 256, 0, s>>>(X, z, base, scale, mix, xc);
+    if (proj.wmma) {
+        hc_project_prompt<false>(F, fn, nullptr, z, rows, s, proj);
+    } else {
+        dense_rows(F, fn, dev::WType::F32, kHc * kHidden, 0, kHcMix, z, rows, s);
+    }
+    STRIX_HIP_LAUNCH(Rdna3Layout, hc_mix_rows_kernel<<<rows, 256, 0, s>>>(X, z, base, scale, mix, xc));
     ok(hipGetLastError(), "glm pf hc_mix_rows");
 }
 
 void hc_pre_rows_v2(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                    unsigned rows, hipStream_t s) {
+                    unsigned rows, hipStream_t s, HcProjection proj) {
     if (rows == 0) return;
-    hc_norm_rows_kernel<<<rows, 256, 0, s>>>(X, F);
+    STRIX_HIP_LAUNCH(Rdna3Layout, hc_norm_rows_kernel<<<rows, 256, 0, s>>>(X, F));
     ok(hipGetLastError(), "glm pf hc_norm_rows v2");
-    const unsigned t = hc_rows_tile();
-    if (t == 64) hc_chain_launch<64, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
-    else if (t == 16) hc_chain_launch<16, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
-    else hc_chain_launch<32, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
+    hc_project_prompt<false>(F, fn, nullptr, z, rows, s, proj);
     ok(hipGetLastError(), "glm pf hc_chain_rows v2");
-    hc_mix_rows_v2_kernel<<<(rows + kHcMixRows - 1) / kHcMixRows, 256, 0, s>>>(X, z, base, scale, mix, xc, rows);
+    STRIX_HIP_LAUNCH(Rdna3Layout, hc_mix_rows_v2_kernel<<<(rows + kHcMixRows - 1) / kHcMixRows, 256, 0, s>>>(X, z, base, scale, mix, xc, rows));
     ok(hipGetLastError(), "glm pf hc_mix_rows v2");
 }
 
 void hc_pre_rows(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                 unsigned rows, hipStream_t s) {
-    if (hc_version() == 2) hc_pre_rows_v2(X, fn, base, scale, F, z, mix, xc, rows, s);
-    else hc_pre_rows_v1(X, fn, base, scale, F, z, mix, xc, rows, s);
+                 unsigned rows, hipStream_t s, HcProjection proj) {
+    if (hc_version() == 2) hc_pre_rows_v2(X, fn, base, scale, F, z, mix, xc, rows, s, proj);
+    else hc_pre_rows_v1(X, fn, base, scale, F, z, mix, xc, rows, s, proj);
 }
 
 bool hc_mix_norm_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_MIXNORM");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_MIXNORM");
         if (e == nullptr || *e == '\0') return true;
         const std::string v(e);
         if (v != "0" && v != "1") throw std::invalid_argument("STRIX_GLM_PF_MIXNORM must be 0 or 1");
@@ -3241,26 +3098,23 @@ bool hc_mix_norm_enabled() {
 void hc_mix_rows_v2(const float* X, const float* z, const float* base, const float* scale, float* mix, float* xc,
                     unsigned rows, hipStream_t s) {
     if (rows == 0) return;
-    hc_mix_rows_v2_kernel<<<(rows + kHcMixRows - 1) / kHcMixRows, 256, 0, s>>>(X, z, base, scale, mix, xc, rows);
+    STRIX_HIP_LAUNCH(Rdna3Layout, hc_mix_rows_v2_kernel<<<(rows + kHcMixRows - 1) / kHcMixRows, 256, 0, s>>>(X, z, base, scale, mix, xc, rows));
     ok(hipGetLastError(), "glm pf hc_mix_rows v2 tail");
 }
 
 void hc_mix_norm_rows(const float* X, const float* z, const float* base, const float* scale, float* mix,
                       const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s) {
     if (rows == 0) return;
-    hc_mix_norm_rows_kernel<<<rows, 256, 0, s>>>(X, z, base, scale, mix, norm, xn, rows);
+    STRIX_HIP_LAUNCH(Rdna3Layout, hc_mix_norm_rows_kernel<<<rows, 256, 0, s>>>(X, z, base, scale, mix, norm, xn, rows));
     ok(hipGetLastError(), "glm pf hc_mix_norm_rows");
 }
 
 void hc_pre_rows_v2(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix,
-                    const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s) {
+                    const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s, HcProjection proj) {
     if (rows == 0) return;
-    hc_norm_rows_kernel<<<rows, 256, 0, s>>>(X, F);
+    STRIX_HIP_LAUNCH(Rdna3Layout, hc_norm_rows_kernel<<<rows, 256, 0, s>>>(X, F));
     ok(hipGetLastError(), "glm pf hc_norm_rows v2 mixnorm");
-    const unsigned t = hc_rows_tile();
-    if (t == 64) hc_chain_launch<64, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
-    else if (t == 16) hc_chain_launch<16, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
-    else hc_chain_launch<32, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
+    hc_project_prompt<false>(F, fn, nullptr, z, rows, s, proj);
     ok(hipGetLastError(), "glm pf hc_chain_rows v2 mixnorm");
     hc_mix_norm_rows(X, z, base, scale, mix, norm, xn, rows, s);
 }
@@ -3268,7 +3122,7 @@ void hc_pre_rows_v2(const float* X, const float* fn, const float* base, const fl
 namespace {
 unsigned hc_fuse_mode() {
     static const unsigned m = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_HC_FUSE");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_HC_FUSE");
         if (e == nullptr || *e == '\0') return 1U;  // default on: exact, pair ABBA -1.0 % 1K / -1.4 % 8K; 0 restores the unfused sites
         const std::string v(e);
         if (v != "0" && v != "1" && v != "2") throw std::invalid_argument("STRIX_GLM_PF_HC_FUSE must be 0, 1 or 2");
@@ -3283,7 +3137,7 @@ bool hc_expand_norm_split() { return hc_fuse_mode() == 2; }
 
 void hc_norm_factor_rows(const float* X, float* rr, unsigned rows, hipStream_t s) {
     if (rows == 0) return;
-    hc_norm_factor_rows_kernel<<<rows, 256, 0, s>>>(X, rr);
+    STRIX_HIP_LAUNCH(Rdna3Layout, hc_norm_factor_rows_kernel<<<rows, 256, 0, s>>>(X, rr));
     ok(hipGetLastError(), "glm pf hc_norm_factor_rows");
 }
 
@@ -3291,16 +3145,16 @@ namespace {
 template <bool kPair>
 void launch_expand_norm(unsigned hoist, const float* X, const float* mix, const float* y0, const float* y1, float* Xo, float* rr,
                         unsigned* flag, unsigned rows, hipStream_t s) {
-    if (hoist == 0) hc_expand_norm_rows_kernel<kPair, 0><<<rows, 256, 0, s>>>(X, mix, y0, y1, Xo, rr, flag);
-    else if (hoist == 1) hc_expand_norm_rows_kernel<kPair, 1><<<rows, 256, 0, s>>>(X, mix, y0, y1, Xo, rr, flag);
-    else if (hoist == 2) hc_expand_norm_rows_kernel<kPair, 2><<<rows, 256, 0, s>>>(X, mix, y0, y1, Xo, rr, flag);
+    if (hoist == 0) STRIX_HIP_LAUNCH(Rdna3Layout, hc_expand_norm_rows_kernel<kPair, 0><<<rows, 256, 0, s>>>(X, mix, y0, y1, Xo, rr, flag));
+    else if (hoist == 1) STRIX_HIP_LAUNCH(Rdna3Layout, hc_expand_norm_rows_kernel<kPair, 1><<<rows, 256, 0, s>>>(X, mix, y0, y1, Xo, rr, flag));
+    else if (hoist == 2) STRIX_HIP_LAUNCH(Rdna3Layout, hc_expand_norm_rows_kernel<kPair, 2><<<rows, 256, 0, s>>>(X, mix, y0, y1, Xo, rr, flag));
     else throw std::invalid_argument("hc expand hoist must be 0, 1 or 2");
 }
 }  // namespace
 
 unsigned hc_expand_hoist() {
     static const unsigned h = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_HC_HOIST");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_HC_HOIST");
         if (e == nullptr || *e == '\0') return 1U;  // default 1; load placement only (exact by construction); 0 = loads inside each step
         const std::string v(e);
         if (v != "0" && v != "1" && v != "2") throw std::invalid_argument("STRIX_GLM_PF_HC_HOIST must be 0, 1 or 2");
@@ -3323,29 +3177,40 @@ void hc_sum_expand_norm_rows_h(unsigned hoist, const float* X, const float* mix,
     ok(hipGetLastError(), "glm pf hc_sum_expand_norm_rows");
 }
 
+bool hc_expand_bw_enabled() {
+    // default on: same bits; 0 restores the one-row HOIST kernels; anything else is rejected (std::invalid_argument)
+    static const bool on = strix::envcfg::number<int>("STRIX_GLM_PF_HC_EXPAND_BW", 1, 0, 1) == 1;
+    return on;
+}
+bool hc_expand_bw_rows(const float* X, const float* mix, const float* y, const float* y1, float* Xo, float* rr, unsigned* flag,
+                       unsigned rows, hipStream_t s) {
+    namespace hr = ::strix::core::hc::rows;
+    if (!hr::expand_rows_admissible<GlmHcExpandPolicy>(kHcExpandBwLanes, X, mix, y, y1, Xo, rr, rows)) return false;
+    if (y1) hr::launch_expand_rows<GlmHcExpandPolicy, true, kHcExpandBwLanes, kHcExpandBwNT>(X, mix, y, y1, Xo, rr, flag, rows, s);
+    else hr::launch_expand_rows<GlmHcExpandPolicy, false, kHcExpandBwLanes, kHcExpandBwNT>(X, mix, y, nullptr, Xo, rr, flag, rows, s);
+    ok(hipGetLastError(), "glm pf hc_expand_bw_rows");
+    return true;
+}
+
 void hc_expand_norm_rows(const float* X, const float* mix, const float* y, float* Xo, float* rr, unsigned* flag, unsigned rows,
                          hipStream_t s) {
     if (rows == 0) return;
-    if (hc_expand_cta_rows() == 2) {  // STRIX_GLM_PF_HC_EXPAND_ROWS=2: two rows per block, same per-row order
-        hc_expand_norm_rows_cta(2, hc_expand_hoist(), X, mix, y, nullptr, Xo, rr, flag, rows, s);
-        return;
-    }
+    // STRIX_GLM_PF_HC_EXPAND_BW (default): the shared bandwidth-organised row expansion; ranges that break its restrict
+    // contract (aliasing or misaligned rows) keep the one-row kernel.
+    if (hc_expand_bw_enabled() && hc_expand_bw_rows(X, mix, y, nullptr, Xo, rr, flag, rows, s)) return;
     hc_expand_norm_rows_h(hc_expand_hoist(), X, mix, y, Xo, rr, flag, rows, s);
 }
 
 void hc_sum_expand_norm_rows(const float* X, const float* mix, const float* y0, const float* y1, float* Xo, float* rr, unsigned* flag,
                              unsigned rows, hipStream_t s) {
     if (rows == 0) return;
-    if (hc_expand_cta_rows() == 2) {  // STRIX_GLM_PF_HC_EXPAND_ROWS=2 also on the SUMEXP pair path
-        hc_expand_norm_rows_cta(2, hc_expand_hoist(), X, mix, y0, y1, Xo, rr, flag, rows, s);
-        return;
-    }
+    if (hc_expand_bw_enabled() && hc_expand_bw_rows(X, mix, y0, y1, Xo, rr, flag, rows, s)) return;
     hc_sum_expand_norm_rows_h(hc_expand_hoist(), X, mix, y0, y1, Xo, rr, flag, rows, s);
 }
 
 bool hc_sum_expand_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_SUMEXP");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_SUMEXP");
         if (e == nullptr || *e == '\0') return true;  // default on: exact (same sum, same expand); 0 restores sum2 + expand
         const std::string v(e);
         if (v != "0" && v != "1") throw std::invalid_argument("STRIX_GLM_PF_SUMEXP must be 0 or 1");
@@ -3354,79 +3219,22 @@ bool hc_sum_expand_enabled() {
     return on && hc_expand_norm_enabled() && !hc_expand_norm_split();
 }
 
-unsigned hc_expand_cta_rows() {
-    static const unsigned value = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_HC_EXPAND_ROWS");
-        if (e == nullptr || std::string(e) == "1") return 1U;
-        if (std::string(e) == "2") return 2U;
-        throw std::invalid_argument("STRIX_GLM_PF_HC_EXPAND_ROWS must be 1 or 2");
-    }();
-    return value;
-}
-
-void hc_expand_norm_rows_cta(unsigned cta_rows, unsigned hoist, const float* X, const float* mix,
-                             const float* y, const float* y1, float* Xo, float* rr, unsigned* flag,
-                             unsigned rows, hipStream_t s) {
-    if (cta_rows != 1 && cta_rows != 2) throw std::invalid_argument("hc expand CTA rows must be 1 or 2");
-    if (hoist > 2) throw std::invalid_argument("hc expand hoist must be 0, 1 or 2");
-    if (rows == 0) return;
-    if (cta_rows == 1 && hoist == 0 && y1 == nullptr) {
-        hc_expand_norm_rows_kernel<false, 0><<<rows, 256, 0, s>>>(X, mix, y, nullptr, Xo, rr, flag);
-        ok(hipGetLastError(), "glm pf hc_expand_norm_rows original control");
-        return;
-    }
-    if (y1) {
-        if (cta_rows == 1) hc_expand_cta_launch<true, 1>(hoist, X, mix, y, y1, Xo, rr, flag, rows, s);
-        else hc_expand_cta_launch<true, 2>(hoist, X, mix, y, y1, Xo, rr, flag, rows, s);
-    } else {
-        if (cta_rows == 1) hc_expand_cta_launch<false, 1>(hoist, X, mix, y, nullptr, Xo, rr, flag, rows, s);
-        else hc_expand_cta_launch<false, 2>(hoist, X, mix, y, nullptr, Xo, rr, flag, rows, s);
-    }
-    ok(hipGetLastError(), "glm pf hc_expand_norm_rows_cta");
-}
-
-bool hc_expand_cta_resources() {
-    hipFuncAttributes original{};
-    ok(hipFuncGetAttributes(&original, reinterpret_cast<const void*>(hc_expand_norm_rows_kernel<false, 0>)), "hc expand original attributes");
-    int blocks = 0;
-    ok(hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, hc_expand_norm_rows_kernel<false, 0>, 256, 0), "hc expand original occupancy");
-    std::printf("hc-expand-resources original threads=256 regs=%d lds=%zu local=%zu max_threads=%d blocks_per_cu=%d\n",
-                original.numRegs, original.sharedSizeBytes, original.localSizeBytes, original.maxThreadsPerBlock, blocks);
-    bool pass = original.maxThreadsPerBlock >= 256 && blocks > 0 && original.localSizeBytes == 0;
-#define HC_EXPAND_RESOURCE(P, H) \
-    pass &= hc_expand_cta_resource_case<P, H, 1>(); \
-    pass &= hc_expand_cta_resource_case<P, H, 2>()
-    HC_EXPAND_RESOURCE(false, 0);
-    HC_EXPAND_RESOURCE(false, 1);
-    HC_EXPAND_RESOURCE(false, 2);
-    HC_EXPAND_RESOURCE(true, 0);
-    HC_EXPAND_RESOURCE(true, 1);
-    HC_EXPAND_RESOURCE(true, 2);
-#undef HC_EXPAND_RESOURCE
-    return pass;
-}
 
 void hc_pre_rows_normed(const float* X, const float* fn, const float* base, const float* scale, const float* rr, float* z, float* mix,
-                        float* xc, unsigned rows, hipStream_t s) {
+                        float* xc, unsigned rows, hipStream_t s, HcProjection proj) {
     if (rows == 0) return;
     if (hc_version() != 2) throw std::logic_error("glm pf hc_pre_rows_normed: v2 sites only");
-    const unsigned t = hc_rows_tile();
-    if (t == 64) hc_chain_launch<64, true>(X, fn, z, rows, rr, hc_cols8(), s);
-    else if (t == 16) hc_chain_launch<16, true>(X, fn, z, rows, rr, hc_cols8(), s);
-    else hc_chain_launch<32, true>(X, fn, z, rows, rr, hc_cols8(), s);
+    hc_project_prompt<true>(X, fn, rr, z, rows, s, proj);
     ok(hipGetLastError(), "glm pf hc_chain_rows normed");
-    hc_mix_rows_v2_kernel<<<(rows + kHcMixRows - 1) / kHcMixRows, 256, 0, s>>>(X, z, base, scale, mix, xc, rows);
+    STRIX_HIP_LAUNCH(Rdna3Layout, hc_mix_rows_v2_kernel<<<(rows + kHcMixRows - 1) / kHcMixRows, 256, 0, s>>>(X, z, base, scale, mix, xc, rows));
     ok(hipGetLastError(), "glm pf hc_mix_rows normed");
 }
 
 void hc_pre_rows_normed(const float* X, const float* fn, const float* base, const float* scale, const float* rr, float* z, float* mix,
-                        const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s) {
+                        const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s, HcProjection proj) {
     if (rows == 0) return;
     if (hc_version() != 2) throw std::logic_error("glm pf hc_pre_rows_normed: v2 sites only");
-    const unsigned t = hc_rows_tile();
-    if (t == 64) hc_chain_launch<64, true>(X, fn, z, rows, rr, hc_cols8(), s);
-    else if (t == 16) hc_chain_launch<16, true>(X, fn, z, rows, rr, hc_cols8(), s);
-    else hc_chain_launch<32, true>(X, fn, z, rows, rr, hc_cols8(), s);
+    hc_project_prompt<true>(X, fn, rr, z, rows, s, proj);
     ok(hipGetLastError(), "glm pf hc_chain_rows normed mixnorm");
     hc_mix_norm_rows(X, z, base, scale, mix, norm, xn, rows, s);
 }
@@ -3512,7 +3320,7 @@ static void topk_overlap_diag(const std::uint32_t* tokens, const std::uint32_t* 
     if (!enabled.get([] { return strix::envcfg::flag("STRIX_GLM_PF_TOPK_OVERLAP", false); })) return;
     unsigned long long z[2][4] = {};
     ok(hipMemcpyToSymbolAsync(HIP_SYMBOL(g_topk_ovl), z, sizeof z, 0, hipMemcpyHostToDevice, s), "glm pf topk overlap clear");
-    topk_overlap_kernel<<<(C + 7) / 8, 256, 0, s>>>(tokens, n, C);
+    STRIX_HIP_LAUNCH(Rdna3Layout, topk_overlap_kernel<<<(C + 7) / 8, 256, 0, s>>>(tokens, n, C));
     ok(hipGetLastError(), "glm pf topk overlap");
     ok(hipMemcpyFromSymbolAsync(z, HIP_SYMBOL(g_topk_ovl), sizeof z, 0, hipMemcpyDeviceToHost, s), "glm pf topk overlap read");
     ok(hipStreamSynchronize(s), "glm pf topk overlap sync");
@@ -3520,20 +3328,22 @@ static void topk_overlap_diag(const std::uint32_t* tokens, const std::uint32_t* 
                 z[0][2], z[0][3], z[1][0], z[1][1], z[1][2], z[1][3]);
 }
 static void mla_flash_rows(const DsaSlot& sl, const std::uint32_t* tokens, const std::uint32_t* n, const float* qt, float* ob, unsigned C,
-                    unsigned keys, bool q16, hipStream_t s, bool ob16 = false) {
+                    unsigned keys, bool q16, hipStream_t s, bool ob16, unsigned max_keys) {
     namespace M = strix::attn_core::sparse;
     topk_overlap_diag(tokens, n, C, s);
     const GlmMlaFlashPolicy::Args a{sl.latent, tokens, n, qt, ob};
     using O16 = GlmMlaFlashOb16<GlmMlaFlashPolicy>;
     using QO16 = GlmMlaFlashOb16<GlmMlaFlashQ16Policy>;
-    if (ob16 && q16 && keys == 16) M::launch_flash_rows<QO16, 16>(a, C, s);
-    else if (ob16 && q16) M::launch_flash_rows<QO16, 32>(a, C, s);
-    else if (ob16 && keys == 16) M::launch_flash_rows<O16, 16>(a, C, s);
-    else if (ob16) M::launch_flash_rows<O16, 32>(a, C, s);
-    else if (q16 && keys == 16) M::launch_flash_rows<GlmMlaFlashQ16Policy, 16>(a, C, s);
-    else if (q16) M::launch_flash_rows<GlmMlaFlashQ16Policy, 32>(a, C, s);
-    else if (keys == 16) M::launch_flash_rows<GlmMlaFlashPolicy, 16>(a, C, s);
-    else M::launch_flash_rows<GlmMlaFlashPolicy, 32>(a, C, s);
+    // Pf auto bound (host, no sync): the caller's causal bound, never above the list capacity kMaxTokens.
+    const unsigned mk = std::min(max_keys, kMaxTokens);
+    if (ob16 && q16 && keys == 16) M::launch_flash_rows<QO16, 16>(a, C, s, mk);
+    else if (ob16 && q16) M::launch_flash_rows<QO16, 32>(a, C, s, mk);
+    else if (ob16 && keys == 16) M::launch_flash_rows<O16, 16>(a, C, s, mk);
+    else if (ob16) M::launch_flash_rows<O16, 32>(a, C, s, mk);
+    else if (q16 && keys == 16) M::launch_flash_rows<GlmMlaFlashQ16Policy, 16>(a, C, s, mk);
+    else if (q16) M::launch_flash_rows<GlmMlaFlashQ16Policy, 32>(a, C, s, mk);
+    else if (keys == 16) M::launch_flash_rows<GlmMlaFlashPolicy, 16>(a, C, s, mk);
+    else M::launch_flash_rows<GlmMlaFlashPolicy, 32>(a, C, s, mk);
     ok(hipGetLastError(), "glm pf mla flash (attn-wmma)");
     attn_wmma::calls.fetch_add(1, std::memory_order_relaxed);
 }
@@ -3550,7 +3360,8 @@ void set_mla_profile(hipEvent_t* ev6) { g_mla_prof = ev6; }
 // instead of the o-bar selector; absorb / out keep the exact GEMM selector (the image needs absorb v3 or the FAST MLA
 // WMMA GEMM, which stores the same bf16 image of its own sums; else 22/23 = 20/21).
 static unsigned obar_env_version(unsigned heads) {
-    static const bool fused = attn_wmma::enabled();
+    static const bool forced_fused = attn_wmma::configured();
+    const bool fused = forced_fused || wmma_x::profile_enabled();
     static const unsigned keys = attn_wmma::block_keys();
     static const unsigned image = attn_wmma::qt16() ? 2U : 0U;
     if (fused && heads == 32) return (keys == 16 ? 21U : 20U) + image;
@@ -3579,7 +3390,8 @@ bool mla_gemm_wmma(const float* x, const std::uint16_t* kv_b, unsigned heads, un
 
 static void mla_attention_rows_impl(const DsaSlot& slot, const std::uint32_t* tokens, const std::uint32_t* n, const float* q,
                         const std::uint16_t* kv_b, unsigned heads, float* qt, float* e, float* ob, float* o, unsigned C,
-                        hipStream_t s, unsigned scores_v, unsigned obar_v, unsigned gemm_v, const mla_gemm::Dispatch& dispatch) {
+                        hipStream_t s, unsigned scores_v, unsigned obar_v, unsigned gemm_v, const mla_gemm::Dispatch& dispatch,
+                        unsigned max_keys) {
     if (C == 0) return;
     if (heads != 32 && heads != 64) throw std::runtime_error("glm pf mla_attention_rows: heads must be 32 or 64");
     if (gemm_v != 1 && gemm_v != 2 && gemm_v != 3) throw std::runtime_error("glm pf mla_attention_rows_versions: unsupported gemm version");
@@ -3589,21 +3401,21 @@ static void mla_attention_rows_impl(const DsaSlot& slot, const std::uint32_t* to
         const unsigned keys = obar_v % 2 == 1 ? 16U : 32U;
         mla_mark(0, s);
         if (mla_gemm_wmma<false>(q, kv_b, heads, C, qt, s, dispatch, q16)) {
-        } else if (q16) mla_gemm_rows_v3_kernel<false, true><<<g3_grid(kKvLora, C, heads, dispatch.heads_mid), 256, 0, s>>>(q, kv_b, heads, C, qt, dispatch.heads_mid);
-        else if (gemm_v == 3) mla_gemm_rows_v3_kernel<false><<<g3_grid(kKvLora, C, heads, dispatch.heads_mid), 256, 0, s>>>(q, kv_b, heads, C, qt, dispatch.heads_mid);
-        else if (gemm_v == 2) mla_gemm_rows_v2_kernel<false><<<dim3((C + kG2R - 1) / kG2R, kKvLora / kG2C, heads), 256, 0, s>>>(q, kv_b, heads, C, qt);
-        else mla_gemm_rows_kernel<false><<<dim3((C + kGT - 1) / kGT, kKvLora / kGT, heads), 256, 0, s>>>(q, kv_b, heads, C, qt);
+        } else if (q16) STRIX_HIP_LAUNCH(Rdna3Layout, mla_gemm_rows_v3_kernel<false, true><<<g3_grid(kKvLora, C, heads, dispatch.heads_mid), 256, 0, s>>>(q, kv_b, heads, C, qt, dispatch.heads_mid));
+        else if (gemm_v == 3) STRIX_HIP_LAUNCH(Rdna3Layout, mla_gemm_rows_v3_kernel<false><<<g3_grid(kKvLora, C, heads, dispatch.heads_mid), 256, 0, s>>>(q, kv_b, heads, C, qt, dispatch.heads_mid));
+        else if (gemm_v == 2) STRIX_HIP_LAUNCH(Rdna3Layout, mla_gemm_rows_v2_kernel<false><<<dim3((C + kG2R - 1) / kG2R, kKvLora / kG2C, heads), 256, 0, s>>>(q, kv_b, heads, C, qt));
+        else STRIX_HIP_LAUNCH(Rdna3Layout, mla_gemm_rows_kernel<false><<<dim3((C + kGT - 1) / kGT, kKvLora / kGT, heads), 256, 0, s>>>(q, kv_b, heads, C, qt));
         ok(hipGetLastError(), "glm pf mla absorb");
         mla_mark(1, s);
         mla_mark(2, s);
         mla_mark(3, s);
         const bool ob16 = dispatch.ob16 && mla_wmma_selected(ob, kv_b, heads, C, dispatch);  // out GEMM on WMMA: FP16 o-bar image
-        mla_flash_rows(slot, tokens, n, qt, ob, C, keys, q16, s, ob16);
+        mla_flash_rows(slot, tokens, n, qt, ob, C, keys, q16, s, ob16, max_keys);
         mla_mark(4, s);
         if (mla_gemm_wmma<true>(ob, kv_b, heads, C, o, s, dispatch, false, ob16)) {
-        } else if (gemm_v == 3) mla_gemm_rows_v3_kernel<true><<<g3_grid(kMlaDim, C, heads, dispatch.heads_mid), 256, 0, s>>>(ob, kv_b, heads, C, o, dispatch.heads_mid);
-        else if (gemm_v == 2) mla_gemm_rows_v2_kernel<true><<<dim3((C + kG2R - 1) / kG2R, kMlaDim / kG2C, heads), 256, 0, s>>>(ob, kv_b, heads, C, o);
-        else mla_gemm_rows_kernel<true><<<dim3((C + kGT - 1) / kGT, kMlaDim / kGT, heads), 256, 0, s>>>(ob, kv_b, heads, C, o);
+        } else if (gemm_v == 3) STRIX_HIP_LAUNCH(Rdna3Layout, mla_gemm_rows_v3_kernel<true><<<g3_grid(kMlaDim, C, heads, dispatch.heads_mid), 256, 0, s>>>(ob, kv_b, heads, C, o, dispatch.heads_mid));
+        else if (gemm_v == 2) STRIX_HIP_LAUNCH(Rdna3Layout, mla_gemm_rows_v2_kernel<true><<<dim3((C + kG2R - 1) / kG2R, kMlaDim / kG2C, heads), 256, 0, s>>>(ob, kv_b, heads, C, o));
+        else STRIX_HIP_LAUNCH(Rdna3Layout, mla_gemm_rows_kernel<true><<<dim3((C + kGT - 1) / kGT, kMlaDim / kGT, heads), 256, 0, s>>>(ob, kv_b, heads, C, o));
         ok(hipGetLastError(), "glm pf mla out");
         mla_mark(5, s);
         return;
@@ -3616,59 +3428,59 @@ static void mla_attention_rows_impl(const DsaSlot& slot, const std::uint32_t* to
     const dim3 sg((kMaxTokens + 255) / 256, C);
     mla_mark(0, s);
     if (v1) {
-        mla_absorb_rows_kernel<<<dim3(kKvLora / 256, heads, C), 256, 0, s>>>(q, kv_b, heads, qt);
+        STRIX_HIP_LAUNCH(Rdna3Layout, mla_absorb_rows_kernel<<<dim3(kKvLora / 256, heads, C), 256, 0, s>>>(q, kv_b, heads, qt));
         mla_mark(1, s);
-        if (heads == 32) mla_scores_rows_kernel<32><<<sg, 256, 0, s>>>(slot, tokens, n, qt, e);
-        else mla_scores_rows_kernel<64><<<sg, 256, 0, s>>>(slot, tokens, n, qt, e);
+        if (heads == 32) STRIX_HIP_LAUNCH(Rdna3Layout, mla_scores_rows_kernel<32><<<sg, 256, 0, s>>>(slot, tokens, n, qt, e));
+        else STRIX_HIP_LAUNCH(Rdna3Layout, mla_scores_rows_kernel<64><<<sg, 256, 0, s>>>(slot, tokens, n, qt, e));
     } else {
         if (mla_gemm_wmma<false>(q, kv_b, heads, C, qt, s, dispatch)) {
-        } else if (gemm_v == 3) mla_gemm_rows_v3_kernel<false><<<g3_grid(kKvLora, C, heads, dispatch.heads_mid), 256, 0, s>>>(q, kv_b, heads, C, qt, dispatch.heads_mid);
-        else if (gemm_v == 2) mla_gemm_rows_v2_kernel<false><<<dim3((C + kG2R - 1) / kG2R, kKvLora / kG2C, heads), 256, 0, s>>>(q, kv_b, heads, C, qt);
-        else mla_gemm_rows_kernel<false><<<dim3((C + kGT - 1) / kGT, kKvLora / kGT, heads), 256, 0, s>>>(q, kv_b, heads, C, qt);
+        } else if (gemm_v == 3) STRIX_HIP_LAUNCH(Rdna3Layout, mla_gemm_rows_v3_kernel<false><<<g3_grid(kKvLora, C, heads, dispatch.heads_mid), 256, 0, s>>>(q, kv_b, heads, C, qt, dispatch.heads_mid));
+        else if (gemm_v == 2) STRIX_HIP_LAUNCH(Rdna3Layout, mla_gemm_rows_v2_kernel<false><<<dim3((C + kG2R - 1) / kG2R, kKvLora / kG2C, heads), 256, 0, s>>>(q, kv_b, heads, C, qt));
+        else STRIX_HIP_LAUNCH(Rdna3Layout, mla_gemm_rows_kernel<false><<<dim3((C + kGT - 1) / kGT, kKvLora / kGT, heads), 256, 0, s>>>(q, kv_b, heads, C, qt));
         mla_mark(1, s);
         if (scores_v == 2) {
-            if (heads == 32) mla_scores_v2_kernel<32><<<sg, 256, 0, s>>>(slot, tokens, n, qt, e);
-            else mla_scores_v2_kernel<64><<<sg, 256, 0, s>>>(slot, tokens, n, qt, e);
+            if (heads == 32) STRIX_HIP_LAUNCH(Rdna3Layout, mla_scores_v2_kernel<32><<<sg, 256, 0, s>>>(slot, tokens, n, qt, e));
+            else STRIX_HIP_LAUNCH(Rdna3Layout, mla_scores_v2_kernel<64><<<sg, 256, 0, s>>>(slot, tokens, n, qt, e));
         } else if (scores_v >= 5) {  // v6 / v7: heads 32 only (heads 64 runs v5)
-            constexpr unsigned tile = 32 * kS5Waves * 2;  // entries per CTA at H = 32 (half that at H = 64)
+            constexpr unsigned tile = 32 * sx::kScoreWaves * 2;  // entries per CTA at H = 32 (half that at H = 64)
             if (heads == 32 && scores_v == 7)
-                mla_scores_v6_kernel<kS7Group><<<(C + kS7Group - 1) / kS7Group * kS7Group * kS6Tiles, 32 * kS5Waves, 0, s>>>(slot, tokens, n, qt, e, C);
+                STRIX_HIP_LAUNCH(Rdna3Layout, sx::scores_paired_kernel<MlaExactSpec, kS7Group><<<(C + kS7Group - 1) / kS7Group * kS7Group * sx::kPairedTiles<MlaExactSpec>, 32 * sx::kScoreWaves, 0, s>>>(slot, tokens, n, qt, e, C));
             else if (heads == 32 && scores_v == 6)
-                mla_scores_v6_kernel<0><<<dim3((kMaxTokens + tile - 1) / tile, C), 32 * kS5Waves, 0, s>>>(slot, tokens, n, qt, e, C);
-            else if (heads == 32) mla_scores_v5_kernel<32><<<dim3((kMaxTokens + tile - 1) / tile, C), 32 * kS5Waves, 0, s>>>(slot, tokens, n, qt, e);
-            else mla_scores_v5_kernel<64><<<dim3((kMaxTokens + tile / 2 - 1) / (tile / 2), C), 32 * kS5Waves, 0, s>>>(slot, tokens, n, qt, e);
+                STRIX_HIP_LAUNCH(Rdna3Layout, sx::scores_paired_kernel<MlaExactSpec, 0><<<dim3((kMaxTokens + tile - 1) / tile, C), 32 * sx::kScoreWaves, 0, s>>>(slot, tokens, n, qt, e, C));
+            else if (heads == 32) STRIX_HIP_LAUNCH(Rdna3Layout, sx::scores_kernel<MlaExactSpec, 32><<<dim3((kMaxTokens + tile - 1) / tile, C), 32 * sx::kScoreWaves, 0, s>>>(slot, tokens, n, qt, e));
+            else STRIX_HIP_LAUNCH(Rdna3Layout, sx::scores_kernel<MlaExactSpec, 64><<<dim3((kMaxTokens + tile / 2 - 1) / (tile / 2), C), 32 * sx::kScoreWaves, 0, s>>>(slot, tokens, n, qt, e));
         } else {
             const dim3 g3((kMaxTokens + kS3Tok - 1) / kS3Tok, C);
-            if (scores_v == 4 && heads == 32) mla_scores_v4_kernel<32><<<g3, 256, 0, s>>>(slot, tokens, n, qt, e);
-            else if (scores_v == 4) mla_scores_v4_kernel<64><<<g3, 256, 0, s>>>(slot, tokens, n, qt, e);
-            else if (heads == 32) mla_scores_v3_kernel<32><<<g3, 256, 0, s>>>(slot, tokens, n, qt, e);
-            else mla_scores_v3_kernel<64><<<g3, 256, 0, s>>>(slot, tokens, n, qt, e);
+            if (scores_v == 4 && heads == 32) STRIX_HIP_LAUNCH(Rdna3Layout, mla_scores_v4_kernel<32><<<g3, 256, 0, s>>>(slot, tokens, n, qt, e));
+            else if (scores_v == 4) STRIX_HIP_LAUNCH(Rdna3Layout, mla_scores_v4_kernel<64><<<g3, 256, 0, s>>>(slot, tokens, n, qt, e));
+            else if (heads == 32) STRIX_HIP_LAUNCH(Rdna3Layout, mla_scores_v3_kernel<32><<<g3, 256, 0, s>>>(slot, tokens, n, qt, e));
+            else STRIX_HIP_LAUNCH(Rdna3Layout, mla_scores_v3_kernel<64><<<g3, 256, 0, s>>>(slot, tokens, n, qt, e));
         }
     }
     ok(hipGetLastError(), "glm pf mla absorb/scores");
     mla_mark(2, s);
     const bool lane_major_ob = obar_v == 5 || obar_v == 7 || obar_v == 10;  // v5 / v7 / v10: heads 32 only
     const unsigned obv = v1 ? 1U : lane_major_ob && heads == 64 ? 2U : obar_v;
-    if (obv == 5 || obv == 7 || obv == 10) mla_softmax_rows_kernel<true><<<dim3(heads, C), 256, 0, s>>>(n, heads, e);
-    else mla_softmax_rows_kernel<false><<<dim3(heads, C), 256, 0, s>>>(n, heads, e);
+    if (obv == 5 || obv == 7 || obv == 10) STRIX_HIP_LAUNCH(Rdna3Layout, sx::softmax_kernel<MlaExactSpec, true><<<dim3(heads, C), 256, 0, s>>>(n, heads, e));
+    else STRIX_HIP_LAUNCH(Rdna3Layout, sx::softmax_kernel<MlaExactSpec, false><<<dim3(heads, C), 256, 0, s>>>(n, heads, e));
     ok(hipGetLastError(), "glm pf mla_softmax_rows");
     mla_mark(3, s);
     if (v1) {
-        mla_obar_rows_kernel<<<dim3(kKvLora / kObLat, C), 256, 0, s>>>(slot, tokens, n, heads, e, ob);
+        STRIX_HIP_LAUNCH(Rdna3Layout, mla_obar_rows_kernel<<<dim3(kKvLora / kObLat, C), 256, 0, s>>>(slot, tokens, n, heads, e, ob));
         mla_mark(4, s);
-        mla_out_rows_kernel<<<dim3(heads, C), 256, 0, s>>>(ob, kv_b, heads, o);
+        STRIX_HIP_LAUNCH(Rdna3Layout, mla_out_rows_kernel<<<dim3(heads, C), 256, 0, s>>>(ob, kv_b, heads, o));
     } else {
-        if (obv == 10) mla_obar_v7_kernel<2><<<dim3(kOb7Tiles, C), 256, 0, s>>>(slot, tokens, n, e, ob);
-        else if (obv == 7) mla_obar_v7_kernel<kOb7Steps><<<dim3(kOb7Tiles, C), 256, 0, s>>>(slot, tokens, n, e, ob);
-        else if (obv == 6) mla_obar_v6_kernel<<<dim3(heads / kOb6Heads, kKvLora / kOb6Dims, C), 256, 0, s>>>(slot, tokens, n, heads, e, ob);
-        else if (obv == 5) mla_obar_v5_kernel<<<dim3(kKvLora / kOb5Dims, C), 256, 0, s>>>(slot, tokens, n, e, ob);
-        else if (obv == 4) mla_obar_v4_kernel<<<dim3(heads / kOb4Heads, kKvLora / kOb4Dims, C), 256, 0, s>>>(slot, tokens, n, heads, e, ob);
-        else mla_obar_v2_kernel<<<dim3(kKvLora / kOb2Lat, C), 256, 0, s>>>(slot, tokens, n, heads, e, ob);
+        if (obv == 10) STRIX_HIP_LAUNCH(Rdna3Layout, sx::obar_lanes_kernel<MlaExactSpec, 2><<<dim3(sx::kLanesTiles<MlaExactSpec>, C), 256, 0, s>>>(slot, tokens, n, e, ob));
+        else if (obv == 7) STRIX_HIP_LAUNCH(Rdna3Layout, sx::obar_lanes_kernel<MlaExactSpec, kOb7Steps><<<dim3(sx::kLanesTiles<MlaExactSpec>, C), 256, 0, s>>>(slot, tokens, n, e, ob));
+        else if (obv == 6) STRIX_HIP_LAUNCH(Rdna3Layout, mla_obar_v6_kernel<<<dim3(heads / kOb6Heads, kKvLora / kOb6Dims, C), 256, 0, s>>>(slot, tokens, n, heads, e, ob));
+        else if (obv == 5) STRIX_HIP_LAUNCH(Rdna3Layout, mla_obar_v5_kernel<<<dim3(kKvLora / kOb5Dims, C), 256, 0, s>>>(slot, tokens, n, e, ob));
+        else if (obv == 4) STRIX_HIP_LAUNCH(Rdna3Layout, mla_obar_v4_kernel<<<dim3(heads / kOb4Heads, kKvLora / kOb4Dims, C), 256, 0, s>>>(slot, tokens, n, heads, e, ob));
+        else STRIX_HIP_LAUNCH(Rdna3Layout, sx::obar_tree_kernel<MlaExactSpec><<<dim3(kKvLora / sx::kTreeDims, C), 256, 0, s>>>(slot, tokens, n, heads, e, ob));
         mla_mark(4, s);
         if (mla_gemm_wmma<true>(ob, kv_b, heads, C, o, s, dispatch)) {
-        } else if (gemm_v == 3) mla_gemm_rows_v3_kernel<true><<<g3_grid(kMlaDim, C, heads, dispatch.heads_mid), 256, 0, s>>>(ob, kv_b, heads, C, o, dispatch.heads_mid);
-        else if (gemm_v == 2) mla_gemm_rows_v2_kernel<true><<<dim3((C + kG2R - 1) / kG2R, kMlaDim / kG2C, heads), 256, 0, s>>>(ob, kv_b, heads, C, o);
-        else mla_gemm_rows_kernel<true><<<dim3((C + kGT - 1) / kGT, kMlaDim / kGT, heads), 256, 0, s>>>(ob, kv_b, heads, C, o);
+        } else if (gemm_v == 3) STRIX_HIP_LAUNCH(Rdna3Layout, mla_gemm_rows_v3_kernel<true><<<g3_grid(kMlaDim, C, heads, dispatch.heads_mid), 256, 0, s>>>(ob, kv_b, heads, C, o, dispatch.heads_mid));
+        else if (gemm_v == 2) STRIX_HIP_LAUNCH(Rdna3Layout, mla_gemm_rows_v2_kernel<true><<<dim3((C + kG2R - 1) / kG2R, kMlaDim / kG2C, heads), 256, 0, s>>>(ob, kv_b, heads, C, o));
+        else STRIX_HIP_LAUNCH(Rdna3Layout, mla_gemm_rows_kernel<true><<<dim3((C + kGT - 1) / kGT, kMlaDim / kGT, heads), 256, 0, s>>>(ob, kv_b, heads, C, o));
     }
     ok(hipGetLastError(), "glm pf mla obar/out");
     mla_mark(5, s);
@@ -3677,21 +3489,22 @@ static void mla_attention_rows_impl(const DsaSlot& slot, const std::uint32_t* to
 void mla_attention_rows_versions(const DsaSlot& slot, const std::uint32_t* tokens, const std::uint32_t* n, const float* q,
                         const std::uint16_t* kv_b, unsigned heads, float* qt, float* e, float* ob, float* o, unsigned C,
                         hipStream_t s, unsigned scores_v, unsigned obar_v, unsigned gemm_v) {
-    mla_attention_rows_impl(slot, tokens, n, q, kv_b, heads, qt, e, ob, o, C, s, scores_v, obar_v, gemm_v, {});
+    mla_attention_rows_impl(slot, tokens, n, q, kv_b, heads, qt, e, ob, o, C, s, scores_v, obar_v, gemm_v, {}, ~0U);
 }
 
 void mla_attention_rows_selected(const DsaSlot& slot, const std::uint32_t* tokens, const std::uint32_t* n, const float* q,
                         const std::uint16_t* kv_b, unsigned heads, float* qt, float* e, float* ob, float* o, unsigned C,
                         hipStream_t s, unsigned scores_v, unsigned obar_v, unsigned gemm_v, unsigned query_window,
-                        mla_gemm::Dispatch dispatch) {
+                        mla_gemm::Dispatch dispatch, unsigned max_keys) {
     if (C == 0) return;
     const unsigned Q = attention_scratch_rows(C, query_window);
     // All KV is already appended/selected. Reuse qt/e/ob on the existing stream;
     // only the query/list/count/output origins move. No recursion or extra waits.
+    // max_keys bounds every row of the call, so it also bounds each window.
     for (unsigned begin = 0; begin < C; begin += Q) {
         const std::size_t offset = std::size_t{begin} * heads * kMlaDim;
         mla_attention_rows_impl(slot, tokens + std::size_t{begin} * kMaxTokens, n + begin, q + offset,
-            kv_b, heads, qt, e, ob, o + offset, std::min(Q, C - begin), s, scores_v, obar_v, gemm_v, dispatch);
+            kv_b, heads, qt, e, ob, o + offset, std::min(Q, C - begin), s, scores_v, obar_v, gemm_v, dispatch, max_keys);
     }
 }
 
@@ -3699,7 +3512,7 @@ void mla_attention_rows_versions(const DsaSlot& slot, const std::uint32_t* token
                         const std::uint16_t* kv_b, unsigned heads, float* qt, float* e, float* ob, float* o, unsigned C,
                         hipStream_t s, unsigned scores_v, unsigned obar_v, unsigned gemm_v, unsigned query_window) {
     mla_attention_rows_selected(slot, tokens, n, q, kv_b, heads, qt, e, ob, o, C, s,
-                                scores_v, obar_v, gemm_v, query_window, {});
+                                scores_v, obar_v, gemm_v, query_window, {}, ~0U);
 }
 
 void mla_attention_rows(const DsaSlot& slot, const std::uint32_t* tokens, const std::uint32_t* n, const float* q,
@@ -3707,15 +3520,15 @@ void mla_attention_rows(const DsaSlot& slot, const std::uint32_t* tokens, const 
                         hipStream_t s) {
     mla_attention_rows_impl(slot, tokens, n, q, kv_b, heads, qt, e, ob, o, C, s,
         mla_v1() ? 1U : scores_version(), mla_v1() ? 1U : obar_env_version(heads), mla_gemm_version(),
-        mla_gemm::automatic_dispatch());
+        mla_gemm::automatic_dispatch(), ~0U);
 }
 
 void mla_attention_rows(const DsaSlot& slot, const std::uint32_t* tokens, const std::uint32_t* n, const float* q,
                         const std::uint16_t* kv_b, unsigned heads, float* qt, float* e, float* ob, float* o, unsigned C,
-                        hipStream_t s, unsigned query_window) {
+                        hipStream_t s, unsigned query_window, unsigned max_keys) {
     mla_attention_rows_selected(slot, tokens, n, q, kv_b, heads, qt, e, ob, o, C, s,
         mla_v1() ? 1U : scores_version(), mla_v1() ? 1U : obar_env_version(heads), mla_gemm_version(),
-        query_window, mla_gemm::automatic_dispatch());
+        query_window, mla_gemm::automatic_dispatch(), max_keys);
 }
 
 }  // namespace strix::glm::pf

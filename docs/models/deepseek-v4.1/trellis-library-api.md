@@ -1,17 +1,21 @@
 # Trellis library adapters
 
-`STRIX_DS41_TRELLIS_API` is a CMake cache string. Its default is `v12`, the
-existing adapter. Every value requires an explicitly supplied library archive
-and matching header directory (there is no default location); the opt-in
-values `tp03` and `splitk04` need an archive that provides their entry points:
+`STRIX_DS41_TRELLIS_API` selects the library adapter at build time and defaults
+to `dense_r1`. The library is linked when an archive and its matching header
+directory are supplied. The `tp03` and `splitk04` adapters require an archive
+with their entry points:
 
 ```sh
 cmake -S . -B build \
-  -DSTRIX_ENABLE_HIP_RUNTIME=ON -DSTRIX_DS41_TRELLIS=ON \
+  -DSTRIX_ENABLE_HIP_RUNTIME=ON \
   -DSTRIX_DS41_TRELLIS_API=splitk04 \
   -DSTRIX_DS41_TRELLIS_LIBRARY=/absolute/path/libstrix_trellis.a \
   -DSTRIX_DS41_TRELLIS_INCLUDE_DIR=/absolute/path/include
 ```
+
+Select packs at runtime with `STRIX_DS41_TRELLIS` and
+`STRIX_DS41_TRELLIS_MIX`. Setting both to `0` disables pack selection in
+the production resolver.
 
 The opt-in adapters remain qualification candidates. Selecting one does not
 establish model exactness or workload performance. Pack transports, weight

@@ -14,6 +14,7 @@
 #include <tuple>
 #include <vector>
 #include <unistd.h>
+#include "strix/levers.hpp"
 
 namespace strix::ds41 {
 namespace {
@@ -122,7 +123,7 @@ struct DenseFp16Cache::Impl {
             lt(hipblasLtMatrixLayoutCreate(&p.b,HIP_R_16F,v.width,v.rows,v.width));
             lt(hipblasLtMatrixLayoutCreate(&p.c,HIP_R_32F,v.count,v.rows,v.count));
             std::string id="v1-"+arch+"-"+std::to_string(version)+"-"+revision+"-"+std::to_string(v.rows)+"-"+std::to_string(v.count)+"-"+std::to_string(v.width);
-            const char* dir=std::getenv("STRIX_DS41_FP16_CACHE");
+            const char* dir=::strix::levers::raw("STRIX_DS41_FP16_CACHE");
             std::filesystem::path path=dir?std::filesystem::path(dir)/(id+".pick"):std::filesystem::path{};
             bool cached=false;int index=-1;std::size_t bytes=0;
             if(!path.empty()){
@@ -135,7 +136,7 @@ struct DenseFp16Cache::Impl {
                 }
             }
             if(!cached){
-                const char* readonly=std::getenv("STRIX_DS41_FP16_CACHE_READONLY");
+                const char* readonly=::strix::levers::raw("STRIX_DS41_FP16_CACHE_READONLY");
                 if(readonly && std::string(readonly)=="1")throw std::runtime_error("dense FP16 missing/invalid frozen solution "+id);
 
                 hipblasLtMatmulPreference_t pref=nullptr;lt(hipblasLtMatmulPreferenceCreate(&pref));
@@ -144,7 +145,7 @@ struct DenseFp16Cache::Impl {
                 lt(hipblasLtMatmulAlgoGetHeuristic(handle,p.op,p.a,p.b,p.c,p.c,pref,16,results,&count));hipblasLtMatmulPreferenceDestroy(pref);
                 if(!count)throw std::runtime_error("dense FP16 no supported solution");
                 p.algo=results[0].algo;
-                const char* tune=std::getenv("STRIX_DS41_FP16_TUNE");
+                const char* tune=::strix::levers::raw("STRIX_DS41_FP16_TUNE");
                 if(tune && std::string(tune)=="1"){
                     hipEvent_t start,end;ck(hipEventCreate(&start));ck(hipEventCreate(&end));float best=1e30f;
                     for(int j=0;j<count;++j){if(results[j].state!=HIPBLAS_STATUS_SUCCESS||results[j].workspaceSize>workspace)continue;
@@ -179,7 +180,7 @@ struct DenseFp16Cache::Impl {
         lt(hipblasLtMatrixLayoutCreate(&p.c,HIP_R_16F,n,rows,ldc));
         unsigned bucket=1;while(bucket<rows)bucket*=2;
         std::string id="v3h-"+arch+"-"+std::to_string(version)+"-"+revision+"-"+std::to_string(bucket)+"-"+std::to_string(n)+"-"+std::to_string(k)+"-"+std::to_string(ldb)+(ldc!=n?"-c"+std::to_string(ldc):"");
-        const char* dir=std::getenv("STRIX_DS41_FP16_CACHE");
+        const char* dir=::strix::levers::raw("STRIX_DS41_FP16_CACHE");
         std::filesystem::path path=dir?std::filesystem::path(dir)/(id+".pick"):std::filesystem::path{};
         bool cached=false;int index=-1;std::size_t bytes=0;
         if(!path.empty()){
@@ -192,7 +193,7 @@ struct DenseFp16Cache::Impl {
             }
         }
         if(!cached){
-            const char* readonly=std::getenv("STRIX_DS41_FP16_CACHE_READONLY");
+            const char* readonly=::strix::levers::raw("STRIX_DS41_FP16_CACHE_READONLY");
             if(readonly && std::string(readonly)=="1")throw std::runtime_error("dense FP16 missing/invalid frozen solution "+id);
             hipblasLtMatmulPreference_t pref=nullptr;lt(hipblasLtMatmulPreferenceCreate(&pref));
             auto cap=workspace;lt(hipblasLtMatmulPreferenceSetAttribute(pref,HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,&cap,sizeof(cap)));
@@ -200,7 +201,7 @@ struct DenseFp16Cache::Impl {
             lt(hipblasLtMatmulAlgoGetHeuristic(handle,p.op,p.a,p.b,p.c,p.c,pref,64,results.data(),&count));hipblasLtMatmulPreferenceDestroy(pref);
             if(!count)throw std::runtime_error("dense FP16 output: no supported solution");
             p.algo=results[0].algo;
-            const char* tune=std::getenv("STRIX_DS41_FP16_TUNE");
+            const char* tune=::strix::levers::raw("STRIX_DS41_FP16_TUNE");
             if(tune && std::string(tune)=="1"){
                 tune_in.reserve(std::size_t(rows)*ldb);tune_out.reserve(std::size_t(rows)*ldc);
                 ck(hipMemsetAsync(tune_in.p,0,tune_in.n*2,stream));

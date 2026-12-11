@@ -1,5 +1,5 @@
 // Wiring test of TrellisGroupRunner's grouped-library path (not a ctest; run explicitly on a GPU): the library does not have the grouped
-// strided GEMV yet, so this test compiles hip_ds41_trellis_group.hip against a SHIM of the requested entry
+// strided GEMV yet, so this test compiles core/lowprec_hip/ds41_trellis_group.hip against a SHIM of the requested entry
 // (strix_grouped_gemv: strided input/output, every row the bits of strix_gemv R1) built from strix_gemv R1 calls, and
 // checks: the runner selects the grouped path, its rows == the per-group enqueue_trellis_linear path for R = 1..16; a
 // shim with R-dependent bits (submits the chunk's rows together: R2 differs, ds41-trellis-k5-v1 o_a classes) is
@@ -104,7 +104,7 @@ extern "C" strix_status strix_grouped_gemv(strix_context c, const strix_grouped_
 #ifndef STRIX_DS41_TRELLIS_LIB
 #define STRIX_DS41_TRELLIS_LIB 1
 #endif
-#include "../src/hip_ds41_trellis_group.hip"
+#include "../src/core/lowprec_hip/ds41_trellis_group.hip"
 
 #include <cstdio>
 #include <string>

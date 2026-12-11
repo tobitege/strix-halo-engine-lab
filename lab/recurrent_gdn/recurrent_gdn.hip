@@ -83,7 +83,7 @@ Options parse_args(int argc, char** argv) {
 
 template <int Tokens>
 __global__ __launch_bounds__(kThreads)
-void gdn_window_kernel(
+void gdn_row_span_kernel(
     const float* __restrict__ query,
     const float* __restrict__ key,
     const float* __restrict__ value,
@@ -256,7 +256,7 @@ void launch_window(
     hipStream_t stream) {
     const dim3 launch_grid(static_cast<unsigned>(heads * kTiles), 1U, 1U);
     hipLaunchKernelGGL(
-        HIP_KERNEL_NAME(gdn_window_kernel<Tokens>),
+        HIP_KERNEL_NAME(gdn_row_span_kernel<Tokens>),
         launch_grid,
         dim3(kThreads),
         0,
@@ -553,25 +553,25 @@ int main(int argc, char** argv) try {
     case 1:
         check(hipFuncGetAttributes(
                   &attributes,
-                  reinterpret_cast<const void*>(gdn_window_kernel<1>)),
+                  reinterpret_cast<const void*>(gdn_row_span_kernel<1>)),
               "hipFuncGetAttributes");
         break;
     case 2:
         check(hipFuncGetAttributes(
                   &attributes,
-                  reinterpret_cast<const void*>(gdn_window_kernel<2>)),
+                  reinterpret_cast<const void*>(gdn_row_span_kernel<2>)),
               "hipFuncGetAttributes");
         break;
     case 4:
         check(hipFuncGetAttributes(
                   &attributes,
-                  reinterpret_cast<const void*>(gdn_window_kernel<4>)),
+                  reinterpret_cast<const void*>(gdn_row_span_kernel<4>)),
               "hipFuncGetAttributes");
         break;
     case 8:
         check(hipFuncGetAttributes(
                   &attributes,
-                  reinterpret_cast<const void*>(gdn_window_kernel<8>)),
+                  reinterpret_cast<const void*>(gdn_row_span_kernel<8>)),
               "hipFuncGetAttributes");
         break;
     }

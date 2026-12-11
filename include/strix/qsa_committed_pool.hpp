@@ -5,6 +5,13 @@
 #include <stdexcept>
 
 namespace strix {
+// Target roles of one committed key service: twelve target entries plus one predictor entry (the 13 entries of
+// MtpQsaPoolPlan; roles are assigned first-free per raw owner, src/hip_qsa_committed_pool.inc). A model with 1..12
+// full-attention (QSA) layers fits; unused target entries stay unleased.
+inline constexpr std::uint32_t kMtpQsaTargetRoles=12;
+[[nodiscard]] constexpr bool mtp_qsa_pool_target_layers_admitted(std::uint64_t layers) noexcept {
+    return layers>=1 && layers<=kMtpQsaTargetRoles;
+}
 struct MtpQsaPoolPlan {
     std::uint64_t capacity=0, blocks=0, entry_stride=0, key_bytes=0, scratch_bytes=0, metadata_bytes=16384, reserved_bytes=0;
     std::uint32_t entries=13, maximum_writer_rows=9, provisional_blocks=3, maxima_stride=0;

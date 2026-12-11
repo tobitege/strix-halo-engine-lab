@@ -52,6 +52,27 @@ int main() {
     expect(c1.mlp_intermediate_bytes ==
                (2ULL * 640ULL + 2560ULL) * 4ULL + 4ULL,
            "C1 MoE temporary stores gate/up, FP32 output accumulation and validation");
+    {
+        // moe-wave-rows: the incumbent block rounded to 16 bytes, then top_k x 2I FP32 slots (Flash Next: K 10, I 640).
+        auto wave = request;
+        wave.moe_wave_rows = true;
+        const auto w1 = strix::build_serial_execution_buffer_plan(model, wave);
+        const auto block = (((2ULL * 640ULL + 2560ULL) * 4ULL + 4ULL) + 15ULL) & ~15ULL;
+        expect(w1.mlp_intermediate_bytes == block + 10ULL * 2ULL * 640ULL * 4ULL,
+            "moe-wave-rows MoE temporary = aligned incumbent block + top_k x 2I FP32 slots");
+        expect(block == 15'376ULL, "aligned incumbent block (15,364 -> 15,376 bytes)");
+        auto wave8 = wave;
+        wave8.logical_rows = 8;
+        expect(strix::build_serial_execution_buffer_plan(model, wave8).mlp_intermediate_bytes ==
+                   8ULL * w1.mlp_intermediate_bytes,
+            "moe-wave-rows temporary scales with logical rows");
+        const auto q4 = strix::ModelContract::qwen4_35b_a3b();
+        strix::ExecutionBufferRequest q4_request;
+        q4_request.moe_wave_rows = true;
+        expect(strix::build_serial_execution_buffer_plan(q4, q4_request).mlp_intermediate_bytes >=
+                   ((((2ULL * 512ULL + 2048ULL) * 4ULL + 4ULL) + 15ULL) & ~15ULL) + 8ULL * 2ULL * 512ULL * 4ULL,
+            "qwen4 moe-wave-rows temporary covers 12,304 + 32,768 bytes");
+    }
     expect(c1.gdn_workspace_bytes ==
                22'624ULL * 4ULL,
            "C1 FP32 analytical GDN workspace covers qkv z a b and core");
@@ -89,7 +110,47 @@ int main() {
     expect(invalid,
            "zero-row execution buffer plan is rejected");
 
+    {
+        // HipResidualPrecision: FP32 HC streams double the stream buffer; the FP32 router input sizes every hidden
+        // slot for FP32 elements; a model without HC streams refuses both.
+        strix::ExecutionBufferRequest wide;
+        wide.stream_element_bytes = 4;
+        const auto streams = strix::build_serial_execution_buffer_plan(model, wide);
+        expect(streams.expanded_hidden_bytes == 2ULL * c1.expanded_hidden_bytes && streams.hidden_bytes == c1.hidden_bytes,
+               "FP32 streams widen only the HC stream buffer");
+        wide.fp32_router_input = true;
+        const auto routed = strix::build_serial_execution_buffer_plan(model, wide);
+        expect(routed.hidden_bytes == 2560ULL * 4ULL && routed.expanded_hidden_bytes == streams.expanded_hidden_bytes,
+               "FP32 router input sizes the hidden slots for FP32");
+        auto plain = model;
+        plain.hc_count = 1;
+        bool refused = false;
+        try { (void)strix::build_serial_execution_buffer_plan(plain, wide); } catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, "residual precision requires HC streams");
+        strix::ExecutionBufferRequest odd;
+        odd.stream_element_bytes = 3;
+        refused = false;
+        try { (void)strix::build_serial_execution_buffer_plan(model, odd); } catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, "stream element bytes are 2 or 4");
+    }
+
     strix::ExecutionBufferRequest router_request;
+    router_request.moe_route_validation = true;
+    expect(strix::build_serial_execution_buffer_plan(model, router_request).route_index_bytes == 40U,
+        "fused validation requires parallel router topology");
+    router_request.parallel_moe_router = true;
+    const auto validated = strix::build_serial_execution_buffer_plan(model, router_request);
+    expect(validated.route_index_bytes == 52U && validated.route_weight_bytes == 40U,
+        "C1 top-10 reserves one aligned validation word without changing weights");
+    router_request.shared_router_gate = true;
+    const auto combined = strix::build_serial_execution_buffer_plan(model, router_request);
+    expect(combined.route_index_bytes == 52U && combined.route_weight_bytes == 44U,
+        "shared gate and route validation own separate tails");
+    router_request.logical_rows = 8U;
+    const auto wide = strix::build_serial_execution_buffer_plan(model, router_request);
+    expect(wide.route_index_bytes == 320U && wide.route_weight_bytes == 320U,
+        "wide routes keep the incumbent layout");
+    router_request = {};
     expect(strix::build_serial_execution_buffer_plan(model, router_request).router_workspace_bytes == 0,
            "default request admits no router workspace");
     router_request.parallel_moe_router = true;
@@ -116,6 +177,19 @@ int main() {
     expect(strix::build_serial_execution_buffer_plan(model, a8_down).mlp_intermediate_bytes ==
                quantized_down_buffers.mlp_intermediate_bytes,
            "Q8 extension reuses the same exclusive down workspace");
+    {
+        // Review P2-1: A8 and moe-wave-rows together reserve the max of both layouts (a layer without the A8 pack
+        // falls through to the wave-row launches, whose slots follow the incumbent block).
+        auto both = a8_down;
+        both.moe_wave_rows = true;
+        strix::ExecutionBufferRequest wave_only;
+        wave_only.moe_wave_rows = true;
+        const auto both_bytes = strix::build_serial_execution_buffer_plan(model, both).mlp_intermediate_bytes;
+        const auto wave_bytes = strix::build_serial_execution_buffer_plan(model, wave_only).mlp_intermediate_bytes;
+        expect(both_bytes >= quantized_down_buffers.mlp_intermediate_bytes && both_bytes >= wave_bytes &&
+                   (both_bytes == quantized_down_buffers.mlp_intermediate_bytes || both_bytes == wave_bytes),
+            "A8 + moe-wave-rows MoE temporary = max(A8 layout, wave-row layout)");
+    }
     for (unsigned failure_case = 0; failure_case != 4; ++failure_case) {
         auto bad = a8_down;
         if (failure_case == 0) bad.a8_down_q51 = false;

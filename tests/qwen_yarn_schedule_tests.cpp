@@ -4,6 +4,7 @@
 #include <iostream>
 #include <memory>
 #include <set>
+#include "strix/levers.hpp"
 
 using namespace strix;
 using namespace strix::decode_cli;
@@ -30,7 +31,7 @@ struct Window final : KnownPromptWindowBackend, SerialGreedyStepBackend {
 };
 }
 int main() {
-    const std::string schedule = std::getenv("STRIX_QPF2K_SCHED");
+    const std::string schedule = ::strix::levers::raw("STRIX_QPF2K_SCHED");
     const bool yarn = schedule == "12";
     const auto refusal = yarn_environment_refusal({{"STRIX_QPF2K_SCHED",schedule}},2);
     if (refusal.empty() != yarn || (!yarn && refusal.find("STRIX_QPF2K_SCHED") == std::string::npos)) return 1;

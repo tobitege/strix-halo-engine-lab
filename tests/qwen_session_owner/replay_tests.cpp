@@ -3,22 +3,38 @@
 // compiles the production binding and links the actual shared owner.
 #include "strix/serve/api.hpp"
 #include "strix/serve/health.hpp"
+#include "strix/serve/job_sampling.hpp"
+#include "strix/serve/slot_capacity.hpp"
 #include "strix/token_sampling.hpp"
 #include "../../apps/http_session_completion.hpp"
 #ifndef QWEN_ENTRY
-#include "qwen/http_session_owner.hpp"
+#include "strix/serve/native_batch_owner.hpp"
 #endif
+#include "strix/serve/group_member_outcomes.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <future>
 #include <thread>
 
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(std::string("check: ") + #x); } while (false)
+#include "strix/device/dispatch_keepalive_lifecycle.hpp"
+
+// The production cohort binding opens the shared dispatch keepalive lifecycle; the host ABI has no device, so its
+// factory answers "off" and the lifecycle never leases (the lease policy itself is tested in dispatch_keepalive_tests).
+namespace strix::device {
+std::unique_ptr<DispatchKeepaliveOwner> make_hip_dispatch_keepalive(std::string* receipt) {
+    if (receipt) *receipt = "dispatch keepalive: off (host replay, no device)";
+    return {};
+}
+}  // namespace strix::device
+namespace strix { struct PrefixLookupTicket; }  // the binding forwards the prepared prefix lookup opaquely
 namespace strix::decode_cli {
 namespace serve = strix::serve;
 static std::vector<std::string> events;
+static std::vector<std::string> conversations; // cache_conversation of every admitted batch request (non-empty only)
 static std::mutex* named_mutex = nullptr;
 static bool available(std::mutex& mutex) {
     return std::async(std::launch::async,[&] {
@@ -26,27 +42,40 @@ static bool available(std::mutex& mutex) {
     }).get();
 }
 struct Receipt { std::string json() const { return "{\"witness\":7}"; } };
-struct Options { std::uint64_t context_tokens=64; Receipt product_profile; };
+struct Options { std::uint64_t context_tokens=64; Receipt product_profile; bool http_build_slots_at_admission=false; };
+// The production binding calls make_http_mtp_sampler (apps/hip_decode_options.hpp) with the server options; here the
+// startup acceptance is the HTTP default, coupled.
+inline std::shared_ptr<TokenSampler> make_http_mtp_sampler(const serve::SamplingParameters& s, std::string& error, const Options&) {
+    return serve::make_job_sampler(s, error, TokenSamplerOptions{SampledAcceptance::coupled});
+}
 struct MtpConstraintRow {};
 struct HttpConstraintRequests {
+    bool fail_next = false;
     std::shared_ptr<MtpConstraintRow> make(const std::shared_ptr<const serve::ConstraintSpec>& s) {
+        if (std::exchange(fail_next, false)) throw std::runtime_error("constraint setup failure");
         events.push_back(s ? "constraint:on" : "constraint:off"); return s ? std::make_shared<MtpConstraintRow>() : nullptr;
     }
 };
 struct MtpServeResult : serve::GenerationStats {
     std::uint64_t restored_tokens=0, final_state_position=3;
     double prompt_ms=1;
-    std::string error, cache_refusal="native-only", final_state_digest="final", final_target_state_digest, prompt_state_digest="prompt", final_state_components="{\"a\":1}";
+    std::string error, cache_refusal="native-only", final_state_digest="final", final_target_state_digest, prompt_state_digest="prompt", final_state_components="{\"a\":1}", rtx_import_json, capture_refusal;
+    bool execution_failed=false;
     Receipt shared_execution;
     unsigned service=3;
 };
 static std::string batch_service_receipt(unsigned s) { return "\"points\":"+std::to_string(s); }
-static void add_prefill_stats(serve::GenerationStats& s) { s.engine_extra.emplace_back("prefill", "{\"identity\":17}"); }
+static void add_prefill_stats(serve::GenerationStats& s,const MtpServeResult& = {}) { s.engine_extra.emplace_back("prefill", "{\"identity\":17}"); }
 static void append_mtp_pool_receipt(serve::GenerationStats& s,const MtpServeResult&) { s.engine_extra.emplace_back("pool","11"); }
 struct MtpBatchRequest {
     std::shared_ptr<MtpConstraintRow> constraint;
     serve::CacheRetention cache_retention=serve::CacheRetention::server_policy;
+    std::string cache_conversation;
     std::vector<std::uint32_t> prompt, stop_tokens;
+    std::uint32_t stable_prefix=0;
+    std::optional<std::uint64_t> prefix_intermediate_limit;
+    std::vector<std::uint32_t> message_starts;
+    std::shared_ptr<const PrefixLookupTicket> prepared_prefix{};
     std::uint64_t max_tokens=0;
     std::shared_ptr<TokenSampler> sampler;
     std::optional<bool> ngram_draft,tool_draft,ngram_peers;
@@ -74,6 +103,8 @@ struct MtpBatchRunner {
     // No prefix store in the replay: the queue protection binding is empty (owner protection inert).
     strix::serve::QueuedPrefixProtection::Binding queue_protection_binding() { return {}; }
     bool session_run=true, memory_refusal=false, check_mutex=false, completed=true, empty_error=false, unknown_error=false;
+    bool abandon_error=false;
+    bool recover_step_error=false;
     bool stop_when_empty=true;
     int fault=0;
     serve::GenerationQueue& queue;
@@ -84,6 +115,8 @@ struct MtpBatchRunner {
     std::size_t slots() const {return physical.size();}
     std::size_t active() const {return std::count_if(physical.begin(),physical.end(),[](const auto& s){return s.active;});}
     bool has_free_slot() const {return active()<slots();}
+    bool http_can_admit() const {return has_free_slot() || active()==0;}
+    bool http_named_available() const {return session_run;}
     void add_slot(bool q) {
         events.push_back(std::string("grow:")+(q?"queued":"spare"));
         if(fault==1)throw std::runtime_error("growth failure");
@@ -92,8 +125,18 @@ struct MtpBatchRunner {
             else {physical.emplace_back();events.push_back("built:"+std::to_string(slots()-1));}
         }
     }
+    bool prepare_admission_slots(std::uint64_t pending) {
+        return serve::prepare_admission_slots(pending, active(), slots(), slots(), slots_capacity, false, [&] {
+            CHECK(active() == 0 && queue.snapshot().running == 0 && available(mutex));
+            if (memory_refusal) { events.push_back("memory:refused"); return false; }
+            physical.emplace_back();
+            events.push_back("built:"+std::to_string(slots()-1));
+            return true;
+        });
+    }
     void set_service_admission(std::function<std::size_t()> q,AdmissionPump p) {queued=std::move(q);pump=std::move(p);}
     void admit(MtpBatchRequest r) {
+        if(!r.cache_conversation.empty())conversations.push_back(r.cache_conversation);
         if(check_mutex)CHECK(!available(mutex));
         if(fault==2) {if(unknown_error)throw 9;throw std::runtime_error(empty_error ? "" : "before admit failure");}
         const auto it=std::find_if(physical.begin(),physical.end(),[](const auto& s){return !s.active;});
@@ -137,7 +180,18 @@ struct MtpBatchRunner {
         events.push_back("fail_requests:"+e);
         for(auto& s:physical)if(s.request.on_finish) {s.result.finish="execution_failure";s.result.error=e;s.request.on_finish(s.result);s.request.on_finish={};}
     }
-    void abandon() {events.push_back("abandon");for(auto& s:physical){s.active=false;s.request={};}}
+    void recover_http_step(std::exception_ptr error) {
+        if (!recover_step_error) std::rethrow_exception(error);
+        try { std::rethrow_exception(error); }
+        catch (const std::exception& e) { fail_requests(e.what()); }
+        abandon();
+        fault = 0;
+    }
+    void abandon() {
+        events.push_back("abandon");
+        for (auto& slot : physical) { slot.active=false; slot.request={}; }
+        if (abandon_error) throw std::runtime_error("abandon failure");
+    }
 };
 struct MtpBridgeEngine {
     bool bad=false;
@@ -152,11 +206,64 @@ struct MtpBridgeEngine {
     }
     bool failed()const{return bad;}
 };
+// Image-job helpers the production binding names (apps/hip_http_serve.hpp): this host replay serves text jobs only.
+static bool batch_embed_rows(const Options&) noexcept { return false; }
+static bool bind_batch_image_request(const Options&, const serve::GenerationJob& j, MtpBatchRequest&,
+                                     serve::NativeBatchOwner::Callbacks& callbacks) {
+    serve::GenerationStats s;s.prompt_tokens=j.prompt.size();s.error_status=400;
+    callbacks.finish(std::move(s),"unsupported or invalid request field: embeds");return false;
+}
+static serve::GenerationStats generate_named_job(MtpBridgeEngine& engine, const Options&, serve::GenerationJob& j) {
+    return engine.generate(j);
+}
 static serve::GenerationJob job(unsigned id,unsigned count=1) {
     serve::GenerationJob j;j.prompt={id};j.max_tokens=count;
     j.on_admitted=[id]{events.push_back("admitted:"+std::to_string(id));};
     return j;
 }
+#ifndef QWEN_ENTRY
+static void admission_slot_growth(bool memory_refusal) {
+    events.clear(); stop=false;
+    Options options;
+    options.http_build_slots_at_admission=true;
+    HttpConstraintRequests constraints;
+    Probe probe;
+    const bool probing=false, samples=true;
+    std::atomic<bool> failed{false};
+    serve::GenerationQueue queue;
+    MtpBatchRunner runner(queue);
+    runner.slots_capacity=2;
+    runner.check_mutex=true;
+    runner.memory_refusal=memory_refusal;
+    conversations.clear();
+    auto history=job(10,3);history.cache_conversation="history";
+    const auto first=queue.submit(std::move(history));
+    std::shared_ptr<serve::GenerationTicket> second, third;
+    runner.arrivals=[&] { second=queue.submit(job(20)); third=queue.submit(job(30)); };
+#include "current_binding.inc"
+    owner.run();
+    CHECK(!failed && queue.snapshot().running==0 && queue.snapshot().queued==0);
+    CHECK(conversations==std::vector<std::string>{"history"}); // the batch binding forwards the job's conversation id
+    const auto event=[&](std::string_view text) {
+        const auto found=std::find(events.begin(),events.end(),text);
+        CHECK(found!=events.end());
+        return found;
+    };
+    const auto growth=event(memory_refusal ? "memory:refused" : "built:1");
+    CHECK(event("output:10") < event("output:11") && event("output:11") < event("output:12"));
+    CHECK(event("output:12") < growth && growth < event("admit:20:0"));
+    CHECK(std::none_of(events.begin(),events.end(),[](const auto& item) { return item.starts_with("grow:"); }));
+    const auto verify=[](const auto& ticket, std::vector<std::uint32_t> expected) {
+        CHECK(ticket);
+        bool done=false;
+        CHECK(ticket->wait(std::chrono::milliseconds(1),done,false)==expected && done && ticket->error().empty());
+        const auto digest=std::pair<std::string,std::string>{"final_state_digest","\"final\""};
+        const auto stats=ticket->stats();
+        CHECK(std::find(stats.engine_extra.begin(),stats.engine_extra.end(),digest)!=stats.engine_extra.end());
+    };
+    verify(first,{10,11,12}); verify(second,{20}); verify(third,{30});
+}
+#endif
 static serve::Json stats_json(const serve::GenerationStats& s) {
     auto j=serve::Json::object();
     // Only real queue wall time is outside this deterministic comparison.
@@ -447,7 +554,8 @@ static void native_boundary_contracts(bool counter=false) {
     named_mutex=nullptr;
     CHECK(!failed && queue.snapshot().running==0 && queue.snapshot().queued==0);
     if(counter) {
-        CHECK(std::count(events.begin(),events.end(),"sampler:41:1")==1 && std::count(events.begin(),events.end(),"sampler:41:2")==1);
+        // Two requests with one seed draw the same stream (identity 1) whatever their admission order.
+        CHECK(std::count(events.begin(),events.end(),"sampler:41:1")==2 && std::count(events.begin(),events.end(),"sampler:41:2")==0);
     } else {
         const auto named=std::find(events.begin(),events.end(),"named:barrier");CHECK(named!=events.end());
         CHECK(std::find(events.begin(),named,"output:12")!=named && std::find(events.begin(),named,"output:21")!=named);
@@ -458,14 +566,14 @@ static void native_boundary_contracts(bool counter=false) {
         CHECK(tickets[2]->stats().engine_extra==session_receipt);
     }
 }
-static void reserved_failure_cleanup() {
+static void reserved_failure_cleanup(bool abandon_error) {
     events.clear();stop=false;serve::GenerationQueue queue;
     Options options;HttpConstraintRequests constraints;Probe probe;bool probing=true,samples=true;std::atomic<bool> failed{false};
-    MtpBatchRunner runner(queue);runner.fault=4;runner.check_mutex=true;
+    MtpBatchRunner runner(queue);runner.fault=4;runner.check_mutex=true;runner.abandon_error=abandon_error;
 #include "current_binding.inc"
     auto ordinary=queue.submit(job(10,2));std::shared_ptr<serve::GenerationTicket> named,queued;
     runner.arrivals=[&] {auto j=job(20);j.session_id="waiting";named=queue.submit(j);queued=queue.submit(job(30));};
-    bool threw=false;try{owner.run();}catch(const std::runtime_error& e){threw=std::string(e.what())=="step failure";}
+    bool threw=false;try{owner.runtime().run();}catch(const std::runtime_error& e){threw=std::string(e.what())=="step failure";}
     CHECK(threw && failed && named && queued);
     CHECK(ordinary->stats().finish=="execution_failure" && ordinary->error()=="step failure");
     CHECK(named->stats().finish=="length" && named->error()=="step failure");
@@ -488,13 +596,51 @@ static void owner_failure_texts() {
         CHECK(queue.snapshot().running==0 && queue.snapshot().queued==0 && available(runner.mutex));
     }
 }
+static void request_failure_keeps_serving(bool fail_prepare) {
+    events.clear();
+    stop = false;
+    serve::GenerationQueue queue;
+    Options options;
+    HttpConstraintRequests constraints;
+    constraints.fail_next = fail_prepare;
+    Probe probe;
+    bool probing = true, samples = true;
+    std::atomic<bool> failed{false};
+    MtpBatchRunner runner(queue);
+    runner.fault = fail_prepare ? 0 : 4;
+    runner.recover_step_error = true;
+    runner.stop_when_empty = false;
+#include "current_binding.inc"
+    serve::ApiConfig config;
+    config.model_id = "qwen-owner-host";
+    config.timed_completion_envelope = true;
+    serve::ApiService api(config, serve::ApiTokenizerBinding(std::make_shared<ByteTokenizer>()), queue, 64, true);
+    serve::HttpRequest request;
+    request.method = "POST";
+    request.path = "/v1/completions";
+    request.body = R"({"prompt":"A","max_tokens":1})";
+    auto run = std::async(std::launch::async, [&] {
+        try { owner.run(); }
+        catch (...) { queue.shutdown(); throw; }
+    });
+    Writer first, second;
+    try {
+        api.handle(request, first);
+        api.handle(request, second);
+    } catch (...) { queue.shutdown(); throw; }
+    queue.shutdown();
+    run.get();
+    CHECK(first.status == 500 && first.body.find(fail_prepare ? "constraint setup failure" : "step failure") != std::string::npos);
+    CHECK(second.status == 200 && !failed);
+    CHECK(queue.snapshot().running == 0 && queue.snapshot().queued == 0 && available(runner.mutex));
+}
 #endif
 }
 #ifndef QWEN_ENTRY
 // The actual owner, eight occupied slots, and no native nested-pump calls.
 static void queue_protection_without_nesting() {
     namespace serve = strix::serve;
-    using Owner = strix::qwen::HttpSessionOwner;
+    using Owner = strix::serve::NativeBatchOwner;
     serve::GenerationQueue queue;
     std::vector<std::shared_ptr<serve::GenerationTicket>> tickets;
     for (std::uint32_t i = 0; i < 10; ++i) {
@@ -546,6 +692,11 @@ int main(int argc,char** argv) try {
     if(argc==2 && std::string(argv[1])=="--failure-probe") {CHECK(argc==0);}
 #ifndef QWEN_ENTRY
     if(argc==2 && std::string(argv[1])=="--queue-protection") {queue_protection_without_nesting();return 0;}
+    if(argc==2 && std::string(argv[1])=="--admission-slot-growth") {
+        strix::decode_cli::admission_slot_growth(false);
+        strix::decode_cli::admission_slot_growth(true);
+        return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--readiness-phases") {
         for(unsigned mode=0;mode<3;++mode)(void)strix::decode_cli::http_scenario(mode);
         std::cout<<"Qwen idle, completion, pre-admission disconnect and teardown phases passed\n";return 0;
@@ -569,8 +720,11 @@ int main(int argc,char** argv) try {
         strix::decode_cli::logical_generation_and_lifecycle();
         strix::decode_cli::idle_request_wake();
         strix::decode_cli::native_boundary_contracts();
-        strix::decode_cli::reserved_failure_cleanup();
+        strix::decode_cli::reserved_failure_cleanup(false);
+        strix::decode_cli::reserved_failure_cleanup(true);
         strix::decode_cli::owner_failure_texts();
+        strix::decode_cli::request_failure_keeps_serving(false);
+        strix::decode_cli::request_failure_keeps_serving(true);
         for(unsigned i=0;i<3;++i)(void)strix::decode_cli::http_scenario(i);
 #endif
         std::cout<<"Qwen native-control host checks passed\n";

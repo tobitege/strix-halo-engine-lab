@@ -61,7 +61,7 @@
 #include "strix/cuda/ds41_prefill.hpp"
 #include "strix/cuda/ds41_weights.hpp"
 #include "strix/deepseek41_attention_state.hpp"
-#include "strix/ds41_pipeline_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_pipeline_dspark.hpp"
 #include "strix/ds41_pipeline_wire.hpp"
 
 #include <algorithm>

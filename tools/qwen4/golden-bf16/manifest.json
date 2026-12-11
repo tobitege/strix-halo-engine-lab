@@ -1,0 +1,67 @@
+{
+ "tool": "tools/qwen4/ref_forward.py",
+ "source": "official BF16 release Qwen/Qwen4-35B-A3B rev 849378c8 (path on the authoring host)",
+ "gen": 64,
+ "arith": "BF16 weights, float32 activations, greedy",
+ "torch": "2.10.0+cpu",
+ "prompts": [
+  {
+   "name": "code-0",
+   "file": "code-0.gen.u32",
+   "sha256": "f6c6a10faf6801b40314d14eef256c1de6e4273e42384fb2dc9d02badf4f1165",
+   "min_margin": 0.057098388671875,
+   "seconds": 61.4
+  },
+  {
+   "name": "code-1",
+   "file": "code-1.gen.u32",
+   "sha256": "204a63a6fbcbd93fc9568ca3af5ae45a874ab483b66b8f9feca0675b3576f839",
+   "min_margin": 0.033570289611816406,
+   "seconds": 61.1
+  },
+  {
+   "name": "code-2",
+   "file": "code-2.gen.u32",
+   "sha256": "8b600e851e4da22d09088c54f612dbd72032b535030be78a7bcb244d5f1d0bc2",
+   "min_margin": 0.028554916381835938,
+   "seconds": 63.9
+  },
+  {
+   "name": "en-prose",
+   "file": "en-prose.gen.u32",
+   "sha256": "f08734d7f55493d7ecfd82b4f3dc30ed991dcf5aa40492d234ebd982edf439ad",
+   "min_margin": 0.0025472640991210938,
+   "seconds": 62.7
+  },
+  {
+   "name": "ja-prose",
+   "file": "ja-prose.gen.u32",
+   "sha256": "7e13b14245729987abb6019d08b1bc2cbec11eb100f9aee441cb76808e4c6c09",
+   "min_margin": 0.01534271240234375,
+   "seconds": 58.3
+  },
+  {
+   "name": "json-0",
+   "file": "json-0.gen.u32",
+   "sha256": "cad3170aa1cd1979050ab6d0b865f20fd24b368cd68002a377034aa58d994b53",
+   "min_margin": 0.015821456909179688,
+   "seconds": 59.7
+  },
+  {
+   "name": "json-1",
+   "file": "json-1.gen.u32",
+   "sha256": "0521cdae95d8429c791923912f4fd2df716980dffd0d1d46a5de74862553e9a4",
+   "min_margin": 0.10022830963134766,
+   "seconds": 57.3
+  },
+  {
+   "name": "think",
+   "file": "think.gen.u32",
+   "sha256": "caa252f359cc07d8f53669305ba5292e4af2144d8fdad5360b32d7c1907ec780",
+   "min_margin": 0.02396392822265625,
+   "seconds": 58.8
+  }
+ ],
+ "ple_context": "the token's own EOS does not cut its n-gram context (ref_forward.py, src/ple_embedding_lookup.cpp)",
+ "prompts_note": "8 q4_ref prompts (user turns cut at 64 ids, no assistant header): continuation of a user turn, low margins; not a free-running top-1 target"
+}

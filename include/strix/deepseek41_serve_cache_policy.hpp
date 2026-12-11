@@ -12,6 +12,10 @@ namespace strix::deepseek41 {
 // Host policy only: resolving this bundle never changes the numerical identity.
 struct ServeCachePolicy {
     std::uint64_t prefix_cache_mb = 0, prefix_reserve_mb = 4096, prefix_disk_mb = 0;
+    // --prefix-cache-ceiling-mb: the host cache this user's servers on one host may reserve together
+    // (strix/deepseek41_cache_lease.hpp). 0: automatic, the lease's default ceiling or this server's own
+    // --prefix-cache-mb when that is larger. A request above an explicit ceiling is refused, never reduced.
+    std::uint64_t prefix_ceiling_mb = 0;
     std::uint32_t prefix_block = 256, prefix_inrun_reach = 512;
     std::string prefix_dir, cache_profile = "agent";
     bool prefix_before_tail = false, prefix_session = false, prefix_inrun = false;
@@ -23,7 +27,7 @@ struct ServeCachePolicy {
     std::string continuation_decline;
 
     static bool takes_value(std::string_view s) {
-        return s == "--prefix-cache-mb" || s == "--prefix-reserve-mb" || s == "--prefix-cache-disk-mb" ||
+        return s == "--prefix-cache-mb" || s == "--prefix-cache-ceiling-mb" || s == "--prefix-reserve-mb" || s == "--prefix-cache-disk-mb" ||
                s == "--prefix-block" || s == "--prefix-inrun-reach" || s == "--prefix-cache-dir" || s == "--cache-profile";
     }
     bool parse(std::string_view s, std::string_view value = {}) {
@@ -40,7 +44,8 @@ struct ServeCachePolicy {
         if (s == "--prefix-cache-mb") {
             prefix_cache_mb = number(max_mb); set_cache_mb = true;
             if (prefix_cache_mb == 0U) no_cache = true;
-        } else if (s == "--prefix-reserve-mb") prefix_reserve_mb = number(max_mb), set_reserve = true;
+        } else if (s == "--prefix-cache-ceiling-mb") prefix_ceiling_mb = number(max_mb);
+        else if (s == "--prefix-reserve-mb") prefix_reserve_mb = number(max_mb), set_reserve = true;
         else if (s == "--prefix-cache-disk-mb") prefix_disk_mb = number(max_mb), set_disk_mb = true;
         else if (s == "--prefix-block") prefix_block = static_cast<std::uint32_t>(number(max_u32));
         else if (s == "--prefix-inrun-reach") prefix_inrun_reach = static_cast<std::uint32_t>(number(max_u32)), set_reach = true;
@@ -76,7 +81,7 @@ struct ServeCachePolicy {
         }
         if (!prefix_dir.empty() && !set_disk_mb) prefix_disk_mb = 4096;
         if (no_cache || !continuation_decline.empty()) {
-            prefix_cache_mb = prefix_disk_mb = 0;
+            prefix_cache_mb = prefix_disk_mb = prefix_ceiling_mb = 0;
             prefix_dir.clear();
             prefix_before_tail = prefix_session = prefix_inrun = false;
         }
@@ -84,6 +89,9 @@ struct ServeCachePolicy {
         if (no_before_tail) prefix_before_tail = false;
         if (no_session) prefix_session = false;
         if (no_inrun) prefix_inrun = false;
+        if (prefix_ceiling_mb != 0U && prefix_cache_mb > prefix_ceiling_mb)
+            throw std::invalid_argument("--prefix-cache-mb " + std::to_string(prefix_cache_mb) + " exceeds --prefix-cache-ceiling-mb " +
+                                        std::to_string(prefix_ceiling_mb) + " (the cache is never reduced to fit: raise the ceiling or request less)");
     }
 };
 

@@ -5,6 +5,7 @@
 #include "strix/runtime_allocator.hpp"
 #include "strix/serial_prefix_lifecycle.hpp"
 #include "strix/serial_session.hpp"
+#include "strix/session/prefix_cache.hpp"
 #include "strix/session_snapshot_memory.hpp"
 #include "strix/session_snapshot_transfer.hpp"
 #include "strix/session_state_layout.hpp"
@@ -169,18 +170,12 @@ public:
         const SerialPrefixProducerRecipe&);
     // Evicts only unpinned snapshots; outstanding handles retain their owners.
     [[nodiscard]] std::size_t evict_unpinned() noexcept;
-    [[nodiscard]] std::size_t size() const noexcept { return slots_.size(); }
-    [[nodiscard]] std::uint64_t snapshot_bytes() const noexcept { return snapshot_bytes_; }
+    [[nodiscard]] std::size_t size() const noexcept { return cache_.size(); }
+    [[nodiscard]] std::uint64_t snapshot_bytes() const noexcept { return cache_.bytes(); }
     [[nodiscard]] std::uint64_t snapshot_byte_budget() const noexcept { return byte_budget_; }
 private:
-    struct Slot {
-        std::shared_ptr<const SerialPrefixCacheEntry> entry;
-        std::uint64_t bytes = 0;
-    };
-    const std::size_t max_entries_;
     const std::uint64_t byte_budget_;
-    std::uint64_t snapshot_bytes_ = 0;
-    std::vector<Slot> slots_; // least recently used first
+    session::PrefixCache cache_;
 };
 
 }  // namespace strix

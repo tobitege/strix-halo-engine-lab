@@ -10,14 +10,19 @@
 // (0998a0e5); hip_qsa_fast_prefill.inc and hip_qsa_prefill_flash.inc are included from src/.
 // Selection helpers additionally mirror the production union-cap score-preservation control (default false).
 #include "strix/qpf2k_defaults.hpp"
+#include "strix/attn/norm_rope_append.hpp"
+#include "strix/qsa_shape.hpp"  // qsa_shape:: used by hip_qsa_prefill_index.inc and hip_qsa_fast_prefill.inc
 #include "strix/env_flags.hpp"  // envcfg::flag used by hip_qsa_prefill_flash.inc
 #include "strix/hip_qwen_dpp_reduce.hpp"  // qwen_dpp::xor32 used by hip_qsa_prefill_flash.inc
 #include <hip/hip_runtime.h>
 #include "../src/attn_core/index_score_wmma.hpp"
+#include "../src/attn_core/qsa_rows_input_hip.hpp"
 #include "../src/attn_core/index_score_band.hpp"
+#include "../src/attn_core/index_score_decode_hip.hpp"
 #include <hip/hip_fp16.h>
 #include "../src/hip_rounded_stage_image.hpp"
 #include "../src/attn_core/selected_flash_prefill.hpp"
+#include "../src/attn_core/select_radix3.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -37,6 +42,7 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
 #pragma clang diagnostic ignored "-Wunneeded-internal-declaration"
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"  // strix::mtp_stage_halted (hip_qsa_pooled_score.inc)
 namespace strix {
 namespace {
 constexpr std::uint32_t kThreads = 256;
@@ -69,6 +75,8 @@ template <SmallWeightKind Kind> __device__ float load_small_weight(const void* w
 // ---- verbatim production kernels (hip_indexed_attention_launcher.hip) ----
 constexpr std::uint32_t kSelectThreads = 1024;
 constexpr std::uint32_t kSelectWaves = kSelectThreads / 32U;
+// hip_qsa_prefill_flash.inc names the shared Radix3 select schedule through this alias, as the launcher does.
+namespace radix3 = strix::attn_core::select::radix3;
 __device__ __forceinline__ std::uint32_t select_key(float value) {
     auto bits = __float_as_uint(value);
     if ((bits & 0x7fffffffU) == 0) bits = 0;
@@ -169,11 +177,7 @@ __device__ void select_blocks_parallel_body(float* block_scores, std::uint32_t n
     for (auto token = complete_tokens + tid; token < visible_tokens; token += kSelectThreads)
         selected[selected_complete + token - complete_tokens] = token;
 }
-template <unsigned Rows> struct QsaRowsScoreViews {
-    const float* index_query[Rows];
-    float* block_scores[Rows];
-    std::uint32_t blocks[Rows];
-};
+#include "../src/hip_qsa_score_views.inc"  // the shared views (with the MTP stage gate word)
 template <unsigned Rows> struct QsaRowsSelectViews {
     float* block_scores[Rows];
     std::uint32_t* selected[Rows];
@@ -194,26 +198,11 @@ __global__ __launch_bounds__(kSelectThreads) void select_rows_kernel(QsaRowsSele
 }
 #include "../src/hip_qsa_scatter.inc"
 #include "../src/hip_qsa_prefill_stages.inc"
-template <unsigned Rows> struct QsaRowsInputViews {
-    const std::uint16_t* input[Rows];
-    const void* weights[5];
-    std::uint32_t first[6]; // output-row prefix of the group's matrices
-    float* output[5][Rows];
-    std::uint32_t count;
-};
-template <unsigned Rows>
-__device__ __forceinline__ unsigned qsa_rows_matrix(const QsaRowsInputViews<Rows>& views, std::uint32_t block, std::uint32_t& row) {
-    unsigned m = 0;
-    while (m + 1U < views.count && block >= views.first[m + 1U]) ++m;
-    row = block - views.first[m];
-    return m;
-}
-
 #include "../src/hip_qsa_prefill_index.inc"
 #include "../src/hip_qsa_pooled_score.inc"
 // ---- end verbatim ----
 #include "../src/hip_qsa_fast_prefill.inc"
-#include "../src/hip_qsa_fast_prefill_kv_pair.inc"
+#include "../src/attn_core/selected_flash_prefill_kv_pair.hpp"
 #include "../src/hip_qsa_fast_prefill_pipe.inc"
 #include "../src/hip_qsa_fast_prefill_share.inc"
 #include "../src/hip_qsa_fast_prefill_shadow.inc"

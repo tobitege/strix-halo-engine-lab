@@ -5,7 +5,7 @@
 // budget). Also checks that the default options keep the previous identity and uniforms, forced rejection at every
 // depth, an adaptive schedule, cohort permutations against C1 references keyed by seed and request identity, budget
 // tails, dense EOS, the argmax-draft gate and more filter combinations.
-#include "strix/speculation_rng.hpp"
+#include "strix/spec/verify/speculation_rng.hpp"
 #include "strix/token_sampling.hpp"
 
 #include <algorithm>
@@ -507,9 +507,50 @@ void test_tails_eos_filters() {
         "EOS at window rows after row 0 and budget-cut windows were reached");
 }
 
+void test_keyed_race() {
+    for (const auto filter : {0U, 1U, 2U, 3U}) {
+        strix::TokenSamplingPolicy policy{
+            .temperature = 0.55F, .top_k = filter == 2U ? 20U : 0U,
+            .top_p = filter == 3U ? 0.83F : 1.0F, .min_p = filter == 1U ? 0.08F : 0.0F,
+            .seed = 0xf012345678901234ULL, .identity = strix::SamplingPolicyIdentity::keyed_race_v3};
+        auto options = coupled_options();
+        const auto reference = plain(policy, options, 29U, 129U, {});
+        for (std::uint32_t depth = 1U; depth <= 17U; ++depth) {
+            for (const auto kind : {DraftKind::identical, DraftKind::close_subset, DraftKind::unrelated}) {
+                const auto run = speculative(policy, options, kind, depth, 0U, 29U, 129U, {});
+                expect(run.tokens == reference.tokens, "keyed race differs from plain at depth " + std::to_string(depth));
+                if (kind == DraftKind::identical)
+                    expect(run.rejected == 0U && run.accepted != 0U, "identical heads shared keyed noise");
+            }
+        }
+        options.force_reject_row = strix::TokenSamplerOptions::forced_rejection_rotate;
+        const auto forced = speculative(policy, options, DraftKind::identical, 7U, 0U, 29U, 129U, {});
+        expect(forced.tokens == reference.tokens && forced.forced != 0U, "keyed race survived replay");
+    }
+
+    strix::TokenSamplingPolicy policy{.temperature = 1.0F, .seed = 91823U};
+    const auto legacy_identity = strix::token_sampling_policy_identity(policy);
+    policy.identity = strix::SamplingPolicyIdentity::keyed_race_v3;
+    expect(strix::token_sampling_policy_identity(policy) != legacy_identity, "keyed race has a separate receipt identity");
+    const auto pos = 0x200000001ULL;
+    const auto noise = strix::keyed_token_sampling_noise(policy.seed, pos, 2U);
+    expect(std::isfinite(noise) && noise == strix::keyed_token_sampling_noise(policy.seed, pos, 2U) &&
+        noise != strix::keyed_token_sampling_noise(policy.seed, pos + 1U, 2U) &&
+        noise != strix::keyed_token_sampling_noise(policy.seed, pos ^ 0x100000000ULL, 2U) &&
+        noise != strix::keyed_token_sampling_noise(policy.seed + 1U, pos, 2U) &&
+        noise != strix::keyed_token_sampling_noise(policy.seed, pos, 3U), "seed, 64-bit position and token all key the race");
+    strix::TokenSampler sampler(policy, coupled_options());
+    const float scores[]{1.0F, 2.0F, 1.0F}, reordered[]{2.0F, 1.0F, 1.0F};
+    const std::uint32_t ids[]{4U, 19U, 3U}, reversed[]{19U, 3U, 4U};
+    expect(sampler.draft(scores, ids, pos).token == sampler.draft(reordered, reversed, pos).token,
+        "keyed draw uses token ids under reordered sparse heads");
+    std::cout << "keyed sampling matched plain at all tested windows (2..18 rows) and after forced rollback\n";
+}
+
 }  // namespace
 
 int main() {
+    test_keyed_race();
     test_defaults();
     test_equality();
     test_forced_rejection();

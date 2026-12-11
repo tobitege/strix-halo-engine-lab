@@ -17,15 +17,17 @@
 // fails closed on the card exactly as when the card computes the expert). Like the card (down_rows_kernel returns when
 // the job summary has a failure), the down phase is then skipped for the whole job: rawdots stay untouched.
 // Model-agnostic: shapes come from Shape, formats from the stored tensor types; a model adapter only fills LayerWeights.
+#include "strix/weight/decoder_format.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include "strix/numeric/math_gfx1151.hpp"
 
 namespace strix::cpu::expert {
 
-enum class GateFormat : std::uint8_t { q4_k, q5_k };
-enum class DownFormat : std::uint8_t { q5_1, q8_0 };
+using GateFormat = ::strix::weight::DecoderFormat;
+using DownFormat = ::strix::weight::DecoderFormat;
 
 struct Shape {
     std::uint32_t hidden = 0;  // multiple of 256
@@ -65,7 +67,7 @@ struct Job {
     std::uint32_t* status = nullptr;        // per row, OR-ed
 };
 
-// Host twin of amd_expf (src/cuda/qwen_amd_math.cuh): gfx1151 v_exp_f32 emulation from the probe tables.
+// Owns the probe table storage for the shared gfx1151 expf implementation.
 class Gfx1151Exp {
 public:
     explicit Gfx1151Exp(const std::string& tables_dir);  // reads tbl_exp_pm.bin, hard_v_exp_f32.bin
@@ -89,11 +91,17 @@ public:
     Executor& operator=(const Executor&) = delete;
     void run(const Job& job);
     unsigned threads() const noexcept;
+    bool atomic_doorbell() const noexcept;
+    unsigned l3_workers() const noexcept;  // successful worker affinity calls with STRIX_CPU_EXPERT_L3=1
     const char* isa() const noexcept;  // "scalar", "avx2", ...
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Hint the first gate/up tile for a valid expert in a mapped layer. The
+// service may call this between jobs while device work is still in flight.
+void prefetch_gate_up(const LayerWeights& weights, std::uint32_t expert) noexcept;
 
 // Single-threaded scalar reference of the whole contract (the bitwise oracle of the tests).
 void reference_run(const Job& job, const Gfx1151Exp& exp);

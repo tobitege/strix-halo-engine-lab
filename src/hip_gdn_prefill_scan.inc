@@ -14,7 +14,7 @@ constexpr unsigned kChains = 256U;
 template <unsigned D> __device__ __forceinline__ float lane_down(float value) {
     if constexpr (D == 16U) {
         const auto bits = __float_as_uint(value);
-        return __uint_as_float(__builtin_amdgcn_permlanex16(bits, bits, 0x76543210U, 0xfedcba98U, false, false));
+        return __uint_as_float(STRIX_HIP_EXCHANGE16(bits, bits, false, false));
     } else {
         const auto bits = __float_as_int(value);
         return __int_as_float(__builtin_amdgcn_update_dpp(bits, bits, 0x100 + static_cast<int>(D), 0xf, 0xf, false));
@@ -99,14 +99,14 @@ __global__ __launch_bounds__(S * 256U) void gdn_gates_rows_kernel(const std::uin
 #pragma unroll
             for (unsigned j = 0; j < 8U; ++j) v[j] = tree[c * kChains + lane + 32U * j];
 #pragma unroll
-            for (unsigned j = 0; j < 4U; ++j) v[j] = gdn_window_add(v[j], v[j + 4U]);
-            v[0] = gdn_window_add(v[0], v[2]); v[1] = gdn_window_add(v[1], v[3]);
-            float total = gdn_window_add(v[0], v[1]);
-            total = gdn_window_add(total, lane_down<16U>(total));
-            total = gdn_window_add(total, lane_down<8U>(total));
-            total = gdn_window_add(total, lane_down<4U>(total));
-            total = gdn_window_add(total, lane_down<2U>(total));
-            total = gdn_window_add(total, lane_down<1U>(total));
+            for (unsigned j = 0; j < 4U; ++j) v[j] = gwin::add(v[j], v[j + 4U]);
+            v[0] = gwin::add(v[0], v[2]); v[1] = gwin::add(v[1], v[3]);
+            float total = gwin::add(v[0], v[1]);
+            total = gwin::add(total, lane_down<16U>(total));
+            total = gwin::add(total, lane_down<8U>(total));
+            total = gwin::add(total, lane_down<4U>(total));
+            total = gwin::add(total, lane_down<2U>(total));
+            total = gwin::add(total, lane_down<1U>(total));
             const unsigned p = c0 + c, g = g0 + p / RB, row = r0 + p % RB;
             if (lane == 0U) {
                 const bool alpha = g >= heads;
@@ -147,7 +147,8 @@ void gdn_prefill_lanes_norm_kernel(GdnPrefillRows rows, std::uint32_t count, flo
     const auto value_head = static_cast<std::uint32_t>(blockIdx.x);
     const auto column = local;
     const auto key_width = key_heads * 128U, key_offset = value_head % key_heads * 128U;
-    const auto value_offset = key_width * 2U + value_head * 128U;
+    const auto z_offset = value_head * 128U;
+    const auto value_offset = key_width * 2U + z_offset;
     float4 key_query[KeyQuads], values[ValueQuads];
     float scalar = 0.0F;
     const auto fetch = [&](std::uint32_t first) {
@@ -162,7 +163,7 @@ void gdn_prefill_lanes_norm_kernel(GdnPrefillRows rows, std::uint32_t count, flo
         for (unsigned i = 0; i < ValueQuads; ++i) {
             const auto q = thread + i * Threads, row = q / (Columns / 4U);
             if (q < Chunk * Columns / 4U)
-                values[i] = *reinterpret_cast<const float4*>(rows.qkv + (first + row) * rows.stride + value_offset + q % (Columns / 4U) * 4U);
+                values[i] = gdn_prefill_value4(rows, first + row, value_offset + q % (Columns / 4U) * 4U);
         }
         if (thread < 2U * Chunk)
             scalar = (thread < Chunk ? rows.beta : rows.gate)[(first + thread % Chunk) * rows.stride + value_head];
@@ -195,11 +196,11 @@ void gdn_prefill_lanes_norm_kernel(GdnPrefillRows rows, std::uint32_t count, flo
             value[part] = s.value[r][part * 32U + lane];
             square[part] = value[part] * value[part];
         }
-        const float inv = rsqrtf(gdn_window_key_sum(square) / static_cast<float>(128U) + epsilon);
+        const float inv = rsqrtf(gwin::key_sum(square) / static_cast<float>(128U) + epsilon);
 #pragma unroll
         for (std::uint32_t part = 0; part < 4U; ++part) {
             const auto channel = part * 32U + lane;
-            const float gate_value = 1.0F / (1.0F + expf(-rows.z[base + channel]));
+            const float gate_value = 1.0F / (1.0F + expf(-rows.gate_z(row, z_offset + channel)));
             const float result = value[part] * inv * load_small(norm_weights, norm_kind, channel) * gate_value;
             rows.core[base + channel] = result;
             if constexpr (A8) {
@@ -213,7 +214,7 @@ void gdn_prefill_lanes_norm_kernel(GdnPrefillRows rows, std::uint32_t count, flo
     float retained[K];
 #pragma unroll
     for (unsigned j = 0; j < K; ++j)
-        retained[j] = state[gdn_window_state_index<Storage>(value_head, sub + j * G, column, 128U)];
+        retained[j] = state[gwin::state_index<Storage>(value_head, sub + j * G, column, 128U)];
     fetch(0U);
     commit(stage[0]);
     __syncthreads();
@@ -261,6 +262,6 @@ void gdn_prefill_lanes_norm_kernel(GdnPrefillRows rows, std::uint32_t count, flo
     }
 #pragma unroll
     for (unsigned j = 0; j < K; ++j)
-        state[gdn_window_state_index<Storage>(value_head, sub + j * G, column, 128U)] = retained[j];
+        state[gwin::state_index<Storage>(value_head, sub + j * G, column, 128U)] = retained[j];
 }
 } // namespace gdn_gates

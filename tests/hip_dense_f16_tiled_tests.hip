@@ -7,10 +7,14 @@
 //                               probes and a raster sweep.
 //   STRIX_QPF2K_DENSE_AB=1:     form 3 vs form 4 interleaved (complete FP16-scratch linears at T 2048/4096/8192, and
 //                               a K sweep with probes), wall-clock stamped.
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "../src/hip_q8_rows_gemv.hpp"
 #include "../src/hip_dense_f16_tiled.hpp"
+#include "serve/resident_dense_rows.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -18,13 +22,16 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #pragma clang fp contract(off)
@@ -70,8 +77,8 @@ __global__ void dequant_tiled_kernel(std::uint16_t* out) {
 void dequant_gate(hipStream_t stream) {
     constexpr unsigned items = 65536U * 64U;
     Buffer a(items * 8U), b(items * 8U);
-    hipLaunchKernelGGL(dequant_reference_kernel, dim3(items / 256U), dim3(256U), 0, stream, a.as<std::uint16_t>());
-    hipLaunchKernelGGL(dequant_tiled_kernel, dim3(items / 256U), dim3(256U), 0, stream, b.as<std::uint16_t>());
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, dequant_reference_kernel, dim3(items / 256U), dim3(256U), 0, stream, a.as<std::uint16_t>());
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, dequant_tiled_kernel, dim3(items / 256U), dim3(256U), 0, stream, b.as<std::uint16_t>());
     check(hipStreamSynchronize(stream), "dequant gate");
     std::vector<std::uint16_t> x(items * 4U), y(items * 4U);
     check(hipMemcpy(x.data(), a.p, a.bytes, hipMemcpyDeviceToHost), "download"); check(hipMemcpy(y.data(), b.p, b.bytes, hipMemcpyDeviceToHost), "download");
@@ -262,6 +269,86 @@ template <class In, unsigned EngineRows> void reference(const Problem& p, float*
         q8_rows::launch_dense_f16(site, stream, false);
     }
 }
+// Two packed segments and a partial output tile. Use the same FP32 FMA
+// oracle for both WMMA forms, without a model or the whole-T benchmark.
+template <class In, unsigned Rows>
+void check_q8_operand(hipStream_t stream, unsigned width) {
+    constexpr unsigned outputs = 129U, split = 67U;
+    std::mt19937 rng(4192U);
+    const auto w = make_weights(width, outputs, 0U, rng);
+    const auto x = make_inputs(Rows, width, sizeof(In) == 2U, 0U, rng);
+    std::vector<In> input(x.size());
+    std::transform(x.begin(), x.end(), input.begin(), [](float v) -> In {
+        if constexpr (sizeof(In) == 2U) return bf16(v);
+        else return v;
+    });
+    Buffer weights(w.size()), activation(input.size() * sizeof(In)), output((Rows * outputs + 1U) * sizeof(float));
+    weights.upload(w);
+    activation.upload(input);
+    const auto* packed = weights.as<unsigned char>();
+    RefSite<In, Rows> site{activation.as<unsigned char>(), width * sizeof(In),
+        q8_rows::segments({{packed, split}, {packed + split * (width / 32U) * 34U, outputs - split}}),
+        width, outputs, output.as<float>()};
+    std::vector<float> exact(Rows * outputs);
+    double reference_abs = 0.0;
+    for (unsigned r = 0; r < Rows; ++r)
+        for (unsigned c = 0; c < outputs; ++c) {
+            float sum = 0.0F;
+            for (unsigned j = 0; j < width / 32U; ++j) {
+                const auto* block = w.data() + (c * (width / 32U) + j) * 34U;
+                const auto bits = static_cast<std::uint16_t>(block[0] | (block[1] << 8U));
+                const float scale = std::bit_cast<_Float16>(bits);
+                for (unsigned k = 0; k < 32U; ++k)
+                    sum = std::fma(x[r * width + 32U * j + k], scale * static_cast<float>(static_cast<std::int8_t>(block[2U + k])), sum);
+            }
+            exact[r * outputs + c] = sum;
+            reference_abs += std::fabs(sum);
+        }
+    for (const auto form : {q8_rows::OperandForm::F16Product, q8_rows::OperandForm::Bf16CodeScaleK32}) {
+        check(hipMemsetAsync(output.p, 0xff, output.bytes, stream), "poison output");
+        q8_rows::launch_dense_f16(site, stream, false, form);
+        check(hipGetLastError(), "Q8 operand launch");
+        check(hipStreamSynchronize(stream), "Q8 operand completion");
+        std::vector<float> actual(exact.size() + 1U);
+        check(hipMemcpy(actual.data(), output.p, output.bytes, hipMemcpyDeviceToHost), "Q8 operand download");
+        double sum = 0.0, max = 0.0;
+        for (std::size_t i = 0; i < exact.size(); ++i) {
+            require(std::isfinite(actual[i]), "Q8 operand produced nonfinite output or missed a store");
+            const auto abs = std::fabs(static_cast<double>(exact[i]) - actual[i]);
+            sum += abs;
+            max = std::max(max, abs);
+        }
+        const bool candidate = form == q8_rows::OperandForm::Bf16CodeScaleK32;
+        std::cout << "dense " << Rows << 'x' << width << " " << (sizeof(In) == 2U ? "bf16" : "fp32")
+                  << " " << (candidate ? "Bf16CodeScaleK32" : "F16Product")
+                  << " max_abs=" << max << " mean_abs=" << sum / static_cast<double>(exact.size()) << '\n';
+        require(std::bit_cast<std::uint32_t>(actual.back()) == 0xffffffffU && sum < 0.01 * reference_abs,
+            "Q8 operand excess error or padding overwrite");
+    }
+}
+template <class In>
+void check_q8_code_epoch(hipStream_t stream, unsigned flavor) {
+    constexpr unsigned rows = 264U;
+    const Shape shape{"BF16 code epoch", 640U, {128U, 130U}, sizeof(In) == 2U, 256U};
+    const auto p = make_problem(shape, rows, flavor, 194U);
+    Buffer ref(p.out->bytes);
+    for (unsigned r = 0; r < p.rows_up; r += 256U) {
+        const RefSite<In, 256U> site{p.input->as<unsigned char>() + r * p.stride(), p.stride(), p.segments(),
+            p.width, p.outputs, ref.as<float>() + static_cast<std::size_t>(r) * p.outputs};
+        q8_rows::launch_dense_f16(site, stream, false, q8_rows::OperandForm::Bf16CodeScaleK32);
+    }
+    check(hipMemsetAsync(p.out->p, 0xa5, p.out->bytes, stream), "poison full-span output");
+    q8_rows::tiled::launch_bf16_code_epoch(tiled_site<In>(p, p.out->as<float>()), rows, stream);
+    check(hipGetLastError(), "BF16 code epoch launch");
+    check(hipStreamSynchronize(stream), "BF16 code epoch sync");
+    std::vector<std::uint32_t> expected(rows * p.outputs), actual(p.rows_up * p.outputs);
+    check(hipMemcpy(expected.data(), ref.p, expected.size() * sizeof(float), hipMemcpyDeviceToHost), "striped BF16 code result");
+    check(hipMemcpy(actual.data(), p.out->p, p.out->bytes, hipMemcpyDeviceToHost), "full-span BF16 code result");
+    require(std::equal(expected.begin(), expected.end(), actual.begin()), "BF16 code epoch differs from the striped K32 chain");
+    require(std::all_of(actual.begin() + static_cast<std::ptrdiff_t>(expected.size()), actual.end(),
+            [](std::uint32_t word) { return word == 0xa5a5a5a5U; }), "BF16 code epoch wrote padded rows");
+}
+
 unsigned overflow_now() { return q8_rows::dense_f16_overflow_count(); }
 
 std::vector<std::uint32_t> download_u32(const Buffer& b, std::size_t n) {
@@ -511,7 +598,7 @@ template <class In, unsigned EngineRows> void bench_shape(const Shape& shape, st
     _Float16* a16 = q8_rows::tiled::scratch(stream, static_cast<std::uint64_t>(p.rows_up) * q8_rows::tiled::scratch_pitch(p.width));
     const auto items = static_cast<std::uint64_t>(rows) * (p.width / 8U);
     const auto convert = [&] {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_rows::tiled::convert_kernel<TiledSite<In>>), dim3(static_cast<unsigned>((items + 255U) / 256U)), dim3(256U), 0,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_rows::tiled::convert_kernel<TiledSite<In>>), dim3(static_cast<unsigned>((items + 255U) / 256U)), dim3(256U), 0,
             stream, site, rows, a16, q8_rows::dense_f16_overflow_counter());
     };
     convert();
@@ -608,7 +695,7 @@ void bench_ab_raster(hipStream_t stream) {
         const double flop = 2.0 * p.rows * p.width * p.outputs;
         _Float16* a16 = q8_rows::tiled::scratch(stream, static_cast<std::uint64_t>(p.rows_up) * q8_rows::tiled::scratch_pitch(p.width));
         const auto items_c = static_cast<std::uint64_t>(p.rows) * (p.width / 8U);
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_rows::tiled::convert_kernel<TiledSite<std::uint16_t>>), dim3(static_cast<unsigned>((items_c + 255U) / 256U)), dim3(256U), 0,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_rows::tiled::convert_kernel<TiledSite<std::uint16_t>>), dim3(static_cast<unsigned>((items_c + 255U) / 256U)), dim3(256U), 0,
             stream, site, p.rows, a16, q8_rows::dense_f16_overflow_counter());
         const std::string name = std::string(it.shape.name) + " K " + std::to_string(p.width) + " T " + std::to_string(p.rows);
         for (const unsigned r : {1U, 2U, 4U, 8U}) {
@@ -659,7 +746,7 @@ void bench_ab_fp16a(hipStream_t stream) {
             _Float16* a16 = q8_rows::tiled::scratch(stream, static_cast<std::uint64_t>(p.rows_up) * q8_rows::tiled::scratch_pitch(p.width));
             const auto items_c = static_cast<std::uint64_t>(p.rows) * (p.width / 8U);
             const auto convert = [&] {
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_rows::tiled::convert_kernel<TiledSite<float>>), dim3(static_cast<unsigned>((items_c + 255U) / 256U)), dim3(256U), 0,
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_rows::tiled::convert_kernel<TiledSite<float>>), dim3(static_cast<unsigned>((items_c + 255U) / 256U)), dim3(256U), 0,
                     stream, site, p.rows, a16, q8_rows::dense_f16_overflow_counter());
             };
             convert();
@@ -689,7 +776,7 @@ void bench_ab_ksweep(hipStream_t stream) {
         const auto site = tiled_site<std::uint16_t>(p, p.out->as<float>());
         _Float16* a16 = q8_rows::tiled::scratch(stream, static_cast<std::uint64_t>(p.rows_up) * q8_rows::tiled::scratch_pitch(p.width));
         const auto items = static_cast<std::uint64_t>(p.rows) * (p.width / 8U);
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_rows::tiled::convert_kernel<TiledSite<std::uint16_t>>), dim3(static_cast<unsigned>((items + 255U) / 256U)), dim3(256U), 0,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_rows::tiled::convert_kernel<TiledSite<std::uint16_t>>), dim3(static_cast<unsigned>((items + 255U) / 256U)), dim3(256U), 0,
             stream, site, p.rows, a16, q8_rows::dense_f16_overflow_counter());
         const double flop = 2.0 * p.rows * p.width * p.outputs;
         const auto f = [&](unsigned form) { return [&, form] { q8_rows::tiled::launch_projection<TiledSite<std::uint16_t>, q8_rows::tiled::kPre>(site, p.rows, stream, false, form, 1U, a16); }; };
@@ -697,10 +784,10 @@ void bench_ab_ksweep(hipStream_t stream) {
     }
 }
 void bench_ab(hipStream_t stream) {
-    if (std::getenv("STRIX_QPF2K_DENSE_AB")[0] == '5') { bench_ab_ksweep(stream); return; }
-    if (std::getenv("STRIX_QPF2K_DENSE_AB")[0] == '4') { bench_ab_fp16a(stream); return; }
-    if (std::getenv("STRIX_QPF2K_DENSE_AB")[0] == '2') { bench_ab_raster(stream); return; }
-    if (std::getenv("STRIX_QPF2K_DENSE_AB")[0] == '3') { bench_ab_inline(stream); return; }
+    if (::strix::levers::raw("STRIX_QPF2K_DENSE_AB")[0] == '5') { bench_ab_ksweep(stream); return; }
+    if (::strix::levers::raw("STRIX_QPF2K_DENSE_AB")[0] == '4') { bench_ab_fp16a(stream); return; }
+    if (::strix::levers::raw("STRIX_QPF2K_DENSE_AB")[0] == '2') { bench_ab_raster(stream); return; }
+    if (::strix::levers::raw("STRIX_QPF2K_DENSE_AB")[0] == '3') { bench_ab_inline(stream); return; }
     Buffer flush(256U << 20U);
     const unsigned reps = 16U;  // even: balanced AB / BA order
     // 1. Complete linears (convert + projection) of the FP16-scratch sites, forms 3 and 4.
@@ -724,7 +811,7 @@ void bench_ab(hipStream_t stream) {
         const auto site = tiled_site<std::uint16_t>(p, p.out->as<float>());
         _Float16* a16 = q8_rows::tiled::scratch(stream, static_cast<std::uint64_t>(p.rows_up) * q8_rows::tiled::scratch_pitch(p.width));
         const auto items = static_cast<std::uint64_t>(p.rows) * (p.width / 8U);
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_rows::tiled::convert_kernel<TiledSite<std::uint16_t>>), dim3(static_cast<unsigned>((items + 255U) / 256U)), dim3(256U), 0,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_rows::tiled::convert_kernel<TiledSite<std::uint16_t>>), dim3(static_cast<unsigned>((items + 255U) / 256U)), dim3(256U), 0,
             stream, site, p.rows, a16, q8_rows::dense_f16_overflow_counter());
         const double flop = 2.0 * p.rows * p.width * p.outputs;
         const auto run = [&]<unsigned Probe>(unsigned form) {
@@ -739,14 +826,14 @@ void bench_ab(hipStream_t stream) {
 }
 void bench(hipStream_t stream) {
     Buffer flush(256U << 20U);
-    const char* only = std::getenv("STRIX_QPF2K_DENSE_BENCH_SHAPE");
+    const char* only = ::strix::levers::raw("STRIX_QPF2K_DENSE_BENCH_SHAPE");
     for (const auto& shape : shapes()) {
         if (std::string(shape.name).rfind("tail", 0) == 0) continue;
         if (only && std::string(shape.name).find(only) == std::string::npos) continue;
         // STRIX_QPF2K_DENSE_BENCH_ROWS=8192: that row count only; a comma list (e.g. 512,1024,1536) benches those
         // counts (short calls such as the tail chunk of a 17.7K prompt also take the tiled form from min_rows 512).
         std::vector<std::uint32_t> row_list{2048U, 4096U, 8192U};
-        if (const char* only_rows = std::getenv("STRIX_QPF2K_DENSE_BENCH_ROWS")) {
+        if (const char* only_rows = ::strix::levers::raw("STRIX_QPF2K_DENSE_BENCH_ROWS")) {
             row_list.clear();
             for (const char* s = only_rows; *s;) {
                 char* end = nullptr;
@@ -766,13 +853,336 @@ void bench(hipStream_t stream) {
         }
     }
 }
+
+void fixed_bf16_rows(hipStream_t stream) {
+    using namespace core;
+    constexpr unsigned max_rows = 65U;
+    constexpr unsigned a_cols = 41U, b_cols = 67U;
+    constexpr auto policy = serve::ResidentDensePolicy::resolve(profile::all_on::Tier::fast, true, false, true);
+    std::mt19937 rng(347U);
+    for (const unsigned width : {80U, 2304U}) {
+        const unsigned pitch = width == 80U ? width + 8U : width;
+        auto inputs = make_inputs(max_rows, width, false, 0U, rng);
+        std::normal_distribution<float> dist(0.0F, 0.1F);
+        std::vector<std::uint16_t> weights(std::size_t{pitch} * (a_cols + b_cols));
+        for (auto& value : weights) value = bf16(dist(rng));
+        Buffer dinput(inputs.size() * sizeof(float)), dweights(weights.size() * sizeof(std::uint16_t));
+        dinput.upload(inputs);
+        dweights.upload(weights);
+        std::vector<float> a(max_rows * a_cols), b(max_rows * b_cols);
+        Buffer da(a.size() * sizeof(float)), db(b.size() * sizeof(float));
+        Buffer solo_a(da.bytes), solo_b(db.bytes);
+        const auto projections = [&](float* pa, float* pb, bool round) {
+            return std::array{
+                Bf16RowProjection{dweights.as<std::uint16_t>(), a_cols, pa, round, pitch * sizeof(std::uint16_t), round},
+                Bf16RowProjection{dweights.as<std::uint16_t>() + a_cols * pitch, b_cols, pb, round,
+                                  pitch * sizeof(std::uint16_t), round}};
+        };
+        for (const bool round : {false, true}) {
+            const auto group = projections(da.as<float>(), db.as<float>(), round);
+            for (unsigned row = 0U; row < max_rows; ++row) {
+                const auto solo = projections(solo_a.as<float>() + row * a_cols, solo_b.as<float>() + row * b_cols, round);
+                check(serve::enqueue_resident_hip_dense(policy, dinput.as<float>() + row * width,
+                    width, 1U, solo, b_cols, stream), "fixed BF16 M1");
+            }
+            const auto download = [&](const Buffer& buffer, std::vector<float>& out) {
+                check(hipMemcpy(out.data(), buffer.p, buffer.bytes, hipMemcpyDeviceToHost), "fixed BF16 download");
+            };
+            std::vector<float> ref_a(a.size()), ref_b(b.size());
+            check(hipStreamSynchronize(stream), "fixed BF16 M1 reference");
+            download(solo_a, ref_a);
+            download(solo_b, ref_b);
+            const auto read_and_compare = [&](unsigned rows, bool ragged) {
+                check(hipStreamSynchronize(stream), "fixed BF16 output");
+                download(da, a);
+                download(db, b);
+                for (unsigned row = 0U; row < rows; ++row) {
+                    if (ragged && row % 3U == 1U) continue;
+                    require(std::memcmp(a.data() + row * a_cols, ref_a.data() + row * a_cols, a_cols * sizeof(float)) == 0 &&
+                            std::memcmp(b.data() + row * b_cols, ref_b.data() + row * b_cols, b_cols * sizeof(float)) == 0,
+                            "fixed BF16 M" + std::to_string(rows) + " row " + std::to_string(row) + " differs from M1");
+                }
+                const auto untouched = [](float value) { return std::bit_cast<std::uint32_t>(value) == 0xa5a5a5a5U; };
+                require(std::ranges::all_of(std::span(a).subspan(rows * a_cols), untouched) &&
+                        std::ranges::all_of(std::span(b).subspan(rows * b_cols), untouched), "fixed BF16 tail store");
+            };
+            const auto poison_output = [&] {
+                check(hipMemsetAsync(da.p, 0xa5, da.bytes, stream), "poison fixed BF16 output A");
+                check(hipMemsetAsync(db.p, 0xa5, db.bytes, stream), "poison fixed BF16 output B");
+            };
+            for (unsigned rows = 1U; rows <= max_rows; ++rows) {
+                poison_output();
+                const serve::ResidentHipDenseRows dense{policy, b_cols, rows % 2U != 0U, true, true};
+                require(dense.admits(dinput.as<float>(), width, rows, group), "fixed BF16 admission");
+                check(dense.enqueue(dinput.as<float>(), width, rows, group, stream), "fixed BF16 projection");
+                read_and_compare(rows, false);
+            }
+            // Opt-in rows32 placement (STRIX_HIP_BF16_FIXED_M32): the 64-row tile's fragments on two waves store
+            // the bits of every other placement, hence of M1, at rows 17..32 (and below).
+            for (unsigned rows = 1U; rows <= f16_tile_gemm::Bf16Rows32Shape::rows; ++rows) {
+                poison_output();
+                f16_tile_gemm::Bf16ProjectionGroup<fma_rows::kGroupMax> placed{};
+                for (const auto& member : group)
+                    placed.append({member.weights, member.outputs, member.output, member.round_bf16});
+                fma_rows::with_round_store(group.front(), [&](auto store) {
+                    check(f16_tile_gemm::gemm_bf16_rows32_projections<decltype(store)::value>(
+                              dinput.as<float>(), rows, width, pitch, placed, stream), "fixed BF16 rows32 placement");
+                    return 0;
+                });
+                read_and_compare(rows, false);
+            }
+            // Register-direct placement (STRIX_HIP_BF16_FIXED_REGISTER): every row count 1..64 in one CTA per
+            // 64-column panel, B straight from global memory; the bits of every other placement, hence of M1.
+            for (unsigned rows = 1U; rows <= f16_tile_gemm::Bf16RegisterRowsShape::rows; ++rows) {
+                poison_output();
+                f16_tile_gemm::Bf16ProjectionGroup<fma_rows::kGroupMax> placed{};
+                for (const auto& member : group)
+                    placed.template append<f16_tile_gemm::Bf16RegisterRowsShape::panel>(
+                        {member.weights, member.outputs, member.output, member.round_bf16});
+                fma_rows::with_round_store(group.front(), [&](auto store) {
+                    check(f16_tile_gemm::gemm_bf16_register_rows_projections<decltype(store)::value>(
+                              dinput.as<float>(), rows, width, pitch, placed, stream), "fixed BF16 register placement");
+                    return 0;
+                });
+                read_and_compare(rows, false);
+            }
+            hipGraph_t graph = nullptr;
+            hipGraphExec_t executable = nullptr;
+            const serve::ResidentHipDenseRows padded{policy, b_cols, true, true, true};
+            check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture fixed BF16 M64");
+            poison_output();
+            check(padded.enqueue(dinput.as<float>(), width, 64U, group, stream), "capture fixed BF16 projection");
+            check(hipStreamEndCapture(stream, &graph), "end fixed BF16 capture");
+            check(hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "instantiate fixed BF16 capture");
+            check(hipGraphLaunch(executable, stream), "fixed BF16 first replay");
+            read_and_compare(64U, false);
+            auto ragged_input = inputs;
+            for (unsigned row = 1U; row < 64U; row += 3U)
+                std::ranges::fill(std::span(ragged_input).subspan(row * width, width),
+                                  std::numeric_limits<float>::quiet_NaN());
+            dinput.upload(ragged_input);
+            check(hipGraphLaunch(executable, stream), "fixed BF16 ragged replay");
+            read_and_compare(64U, true);
+            check(hipGraphExecDestroy(executable), "destroy fixed BF16 executable");
+            check(hipGraphDestroy(graph), "destroy fixed BF16 graph");
+            dinput.upload(inputs);
+        }
+    }
+    std::cout << "BF16 fixed WMMA rows M1..65 (and the rows32 placement M1..32): byte-identical across positions, pitches, stores and replay\n";
+    std::cout << "BF16 fixed WMMA register placement M1..64: byte-identical to M1 (K tail, pitch, round)\n";
+}
+
+// Served-condition replay of the fixed identity (STRIX_TEST_BF16_FIXED_CONCURRENT=1): four streams run the same
+// two-member groups at different widths at once, eagerly and as captured graphs, while a fifth stream rewrites the
+// bytes between their buffers and each call's input rows past M hold NaN. Every stored row must be the M1 row of a
+// serial reference, rows past M untouched, on every repeat. Shapes: STRIX_FIXED_REPLAY_SHAPES="K:N:pitch,..." (pitch
+// in BF16 elements, 0 = K; the shapes a STRIX_HIP_BF16_FIXED_TRACE run names), STRIX_FIXED_REPLAY_REPS repeats.
+// With STRIX_HIP_BF16_FIXED_TRACE set the run also exercises the trace: strix-bf16-fixed-trace-check must say CLEAN.
+void fixed_bf16_rows_concurrent(hipStream_t serial) {
+    using namespace core;
+    constexpr unsigned kRows = 64U, kStreams = 4U;
+    constexpr auto policy = serve::ResidentDensePolicy::resolve(profile::all_on::Tier::fast, true, false, true);
+    fixed_trace::bf16_fixed_trace_receipt(std::cerr);  // allocates before any capture when the trace is set
+    struct Shape { unsigned K, N, pitch; };
+    std::vector<Shape> shapes{{2304U, 2304U, 0U}, {2304U, 512U, 0U}, {4096U, 2304U, 4096U + 64U}};
+    if (const char* raw = ::strix::levers::raw("STRIX_FIXED_REPLAY_SHAPES"); raw && *raw) {
+        shapes.clear();
+        const std::string text(raw);
+        for (std::size_t at = 0; at < text.size();) {
+            const auto end = std::min(text.find(',', at), text.size());
+            unsigned K = 0U, N = 0U, pitch = 0U;
+            require(std::sscanf(text.substr(at, end - at).c_str(), "%u:%u:%u", &K, &N, &pitch) >= 2,
+                    "STRIX_FIXED_REPLAY_SHAPES item K:N[:pitch]");
+            shapes.push_back({K, N, pitch});
+            at = end + 1U;
+        }
+    }
+    const char* reps_raw = ::strix::levers::raw("STRIX_FIXED_REPLAY_REPS");
+    const unsigned reps = reps_raw ? static_cast<unsigned>(std::strtoul(reps_raw, nullptr, 10)) : 20U;
+    std::array<hipStream_t, kStreams> streams{};
+    hipStream_t noise = nullptr;
+    for (auto& s : streams) check(hipStreamCreateWithFlags(&s, hipStreamNonBlocking), "create replay stream");
+    check(hipStreamCreateWithFlags(&noise, hipStreamNonBlocking), "create noise stream");
+    std::mt19937 rng(9157U);
+    std::normal_distribution<float> dist(0.0F, 0.05F);
+    std::size_t calls = 0U;
+    for (const auto& shape : shapes) {
+        const unsigned K = shape.K, pitch = shape.pitch != 0U ? shape.pitch : shape.K;
+        const unsigned n0 = shape.N, n1 = std::max(16U, shape.N / 4U);
+        const std::size_t pitch_bytes = std::size_t{pitch} * sizeof(std::uint16_t);
+        std::vector<std::uint16_t> weights(std::size_t{pitch} * (n0 + n1));
+        for (auto& value : weights) value = bf16(dist(rng));
+        Buffer dweights(weights.size() * sizeof(std::uint16_t));
+        dweights.upload(weights);
+        const auto inputs = make_inputs(kRows, K, false, 0U, rng);
+        Buffer master(inputs.size() * sizeof(float));
+        master.upload(inputs);
+        const std::size_t in_bytes = inputs.size() * sizeof(float), gap = 4096U;
+        const std::size_t out_bytes = std::size_t{kRows} * (n0 + n1) * sizeof(float);
+        // One pool per kind: [gap | buffer 0 | gap | buffer 1 | ... | gap]; the noise stream rewrites only the gaps.
+        Buffer in_pool(kStreams * (in_bytes + gap) + gap), out_pool(kStreams * (out_bytes + gap) + gap);
+        const auto in_of = [&](unsigned s) {
+            return reinterpret_cast<float*>(static_cast<char*>(in_pool.p) + gap + s * (in_bytes + gap));
+        };
+        const auto out_of = [&](unsigned s) {
+            return reinterpret_cast<float*>(static_cast<char*>(out_pool.p) + gap + s * (out_bytes + gap));
+        };
+        // Member 0 rows at out, member 1 rows after kRows rows of member 0 (row stride = the member's N).
+        const auto members = [&](float* out0, float* out1) {
+            return std::array{
+                Bf16RowProjection{dweights.as<std::uint16_t>(), n0, out0, false, pitch_bytes, false},
+                Bf16RowProjection{dweights.as<std::uint16_t>() + std::size_t{n0} * pitch, n1, out1, false, pitch_bytes,
+                                  false}};
+        };
+        Buffer ref_out(out_bytes);
+        for (unsigned row = 0U; row < kRows; ++row) {
+            const auto solo = members(ref_out.as<float>() + std::size_t{row} * n0,
+                                      ref_out.as<float>() + std::size_t{kRows} * n0 + std::size_t{row} * n1);
+            check(serve::enqueue_resident_hip_dense(policy, master.as<float>() + std::size_t{row} * K, K, 1U, solo, n0,
+                                                    serial), "replay M1 reference");
+        }
+        check(hipStreamSynchronize(serial), "replay reference");
+        std::vector<float> ref(out_bytes / sizeof(float)), got(ref.size());
+        check(hipMemcpy(ref.data(), ref_out.p, out_bytes, hipMemcpyDeviceToHost), "replay reference download");
+        const auto stage = [&](unsigned s, unsigned rows) {
+            float* in = in_of(s);
+            check(hipMemcpyAsync(in, master.p, in_bytes, hipMemcpyDeviceToDevice, streams[s]), "replay input");
+            if (rows < kRows)
+                check(hipMemsetAsync(in + std::size_t{rows} * K, 0xff, std::size_t{kRows - rows} * K * sizeof(float),
+                                     streams[s]), "replay NaN tail rows");
+            check(hipMemsetAsync(out_of(s), 0xa5, out_bytes, streams[s]), "replay poison output");
+        };
+        const auto launch = [&](unsigned s, unsigned rows) {
+            const auto group = members(out_of(s), out_of(s) + std::size_t{kRows} * n0);
+            check(serve::enqueue_resident_hip_dense(policy, in_of(s), K, rows, group, n0, streams[s]), "replay call");
+        };
+        const auto stir = [&](unsigned rep) {
+            for (unsigned s = 0U; s <= kStreams; ++s) {
+                check(hipMemsetAsync(static_cast<char*>(in_pool.p) + s * (in_bytes + gap),
+                                     static_cast<int>(rep & 0xffU), gap, noise), "noise input gap");
+                check(hipMemsetAsync(static_cast<char*>(out_pool.p) + s * (out_bytes + gap),
+                                     static_cast<int>((rep * 7U) & 0xffU), gap, noise), "noise output gap");
+            }
+        };
+        const auto verify = [&](unsigned s, unsigned rows, const std::string& what) {
+            check(hipMemcpy(got.data(), out_of(s), out_bytes, hipMemcpyDeviceToHost), "replay download");
+            for (unsigned row = 0U; row < kRows; ++row)
+                for (unsigned m = 0U; m < 2U; ++m) {
+                    const unsigned n = m == 0U ? n0 : n1;
+                    const std::size_t at = (m == 0U ? 0U : std::size_t{kRows} * n0) + std::size_t{row} * n;
+                    const bool stored = row < rows;
+                    const auto first = got.begin() + static_cast<std::ptrdiff_t>(at);
+                    const bool ok = stored ? std::memcmp(got.data() + at, ref.data() + at, n * sizeof(float)) == 0 :
+                        std::all_of(first, first + static_cast<std::ptrdiff_t>(n),
+                                    [](float v) { return std::bit_cast<std::uint32_t>(v) == 0xa5a5a5a5U; });
+                    require(ok, "fixed replay K" + std::to_string(K) + " N" + std::to_string(n) + " pitch" +
+                        std::to_string(pitch) + " " + what + " stream " + std::to_string(s) + " M" +
+                        std::to_string(rows) + " member " + std::to_string(m) + " row " + std::to_string(row) +
+                        (stored ? " differs from M1" : " tail store"));
+                }
+        };
+        // Captured graphs at four widths, one per stream (served buckets), replayed beside the eager calls.
+        constexpr std::array<unsigned, kStreams> graph_rows{8U, 17U, 33U, 64U};
+        std::array<hipGraphExec_t, kStreams> graphs{};
+        for (unsigned s = 0U; s < kStreams; ++s) {
+            hipGraph_t graph = nullptr;
+            check(hipStreamBeginCapture(streams[s], hipStreamCaptureModeThreadLocal), "replay capture");
+            launch(s, graph_rows[s]);
+            check(hipStreamEndCapture(streams[s], &graph), "replay end capture");
+            check(hipGraphInstantiate(&graphs[s], graph, nullptr, nullptr, 0), "replay instantiate");
+            check(hipGraphDestroy(graph), "replay graph destroy");
+        }
+        for (unsigned rep = 0U; rep < reps; ++rep) {
+            std::array<unsigned, kStreams> rows{};
+            for (unsigned s = 0U; s < kStreams; ++s) {
+                rows[s] = 1U + (rep * 7U + s * 13U) % kRows;
+                stage(s, rows[s]);
+                launch(s, rows[s]);
+            }
+            stir(rep);
+            for (auto s : streams) check(hipStreamSynchronize(s), "replay eager");
+            check(hipStreamSynchronize(noise), "replay noise");
+            for (unsigned s = 0U; s < kStreams; ++s) verify(s, rows[s], "eager rep " + std::to_string(rep));
+            for (unsigned s = 0U; s < kStreams; ++s) {
+                stage(s, graph_rows[s]);
+                check(hipGraphLaunch(graphs[s], streams[s]), "replay graph launch");
+            }
+            stir(rep + 1U);
+            for (auto s : streams) check(hipStreamSynchronize(s), "replay graph");
+            check(hipStreamSynchronize(noise), "replay noise");
+            for (unsigned s = 0U; s < kStreams; ++s) verify(s, graph_rows[s], "graph rep " + std::to_string(rep));
+            calls += 2U * kStreams;
+        }
+        for (auto& g : graphs) check(hipGraphExecDestroy(g), "replay graph exec destroy");
+    }
+    for (auto& s : streams) check(hipStreamDestroy(s), "destroy replay stream");
+    check(hipStreamDestroy(noise), "destroy noise stream");
+    std::cout << "fixed BF16 concurrent replay PASS shapes=" << shapes.size() << " reps=" << reps << " calls=" << calls
+              << " (4 streams + noise, graphs M8/17/33/64, NaN tail rows)\n";
+}
+
+void bench_fixed_bf16_rows(hipStream_t stream) {
+    using strix::core::Bf16RowProjection;
+    constexpr unsigned width = 2304U, max_rows = 64U, q = 3072U, kv = 1024U;
+    constexpr auto tier = profile::all_on::Tier::fast;
+    constexpr auto baseline = serve::ResidentDensePolicy::resolve(tier, true, false, false);
+    constexpr auto fixed = serve::ResidentDensePolicy::resolve(tier, true, false, true);
+    Buffer input(max_rows * width * sizeof(float)), weights((q + 2U * kv) * width * sizeof(std::uint16_t));
+    Buffer output(max_rows * (q + 2U * kv) * sizeof(float)), flush(128U << 20U);
+    std::mt19937 rng(349U);
+    input.upload(make_inputs(max_rows, width, false, 0U, rng));
+    std::normal_distribution<float> dist(0.0F, 0.02F);
+    std::vector<std::uint16_t> image((q + 2U * kv) * width);
+    for (auto& value : image) value = bf16(dist(rng));
+    weights.upload(image);
+    const auto* w = weights.as<std::uint16_t>();
+    auto* out = output.as<float>();
+    const std::array group{Bf16RowProjection{w, q, out},
+                           Bf16RowProjection{w + q * width, kv, out + max_rows * q},
+                           Bf16RowProjection{w + (q + kv) * width, kv, out + max_rows * (q + kv)}};
+    for (const unsigned rows : {1U, 8U, 16U, 32U, 64U}) {
+        const auto enqueue = [&](const serve::ResidentDensePolicy& policy) {
+            const serve::ResidentHipDenseRows dense{policy, q, rows > 16U, true, true};
+            check(dense.enqueue(input.as<float>(), width, rows, group, stream), "bench BF16 rows");
+        };
+        const auto times = time_ab([&] { enqueue(baseline); }, [&] { enqueue(fixed); }, stream, &flush, 12U);
+        std::cout << "BF16 QKV cold M" << rows << " tight_us=" << stat(times[0]).med
+                  << " fixed_us=" << stat(times[1]).med << " paired_ratio=" << stat(times[2]).med << '\n';
+        // Register-direct placement of the same identity (no switch read: called directly), against the fixed route.
+        core::f16_tile_gemm::Bf16ProjectionGroup<core::fma_rows::kGroupMax> placed{};
+        for (const auto& member : group)
+            placed.template append<core::f16_tile_gemm::Bf16RegisterRowsShape::panel>(
+                {member.weights, member.outputs, member.output, member.round_bf16});
+        const auto reg = time_ab([&] { enqueue(fixed); }, [&] {
+            check(core::f16_tile_gemm::gemm_bf16_register_rows_projections<core::RoundStore::incumbent>(
+                      input.as<float>(), rows, width, width, placed, stream), "bench BF16 register rows");
+        }, stream, &flush, 12U);
+        std::cout << "BF16 QKV cold M" << rows << " fixed_us=" << stat(reg[0]).med
+                  << " register_us=" << stat(reg[1]).med << " paired_ratio=" << stat(reg[2]).med << '\n';
+    }
+}
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
+    const bool q8_operand = argc == 2 && std::string_view(argv[1]) == "--q8-operand";
+    require(argc == 1 || q8_operand, "expected --q8-operand or no arguments");
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
-    if (std::getenv("STRIX_QPF2K_DENSE_AB")) bench_ab(stream);
-    else if (std::getenv("STRIX_QPF2K_DENSE_BENCH")) bench(stream);
+    if (q8_operand) {
+        check_q8_operand<std::uint16_t, 64U>(stream, 2048U);
+        check_q8_operand<float, 32U>(stream, 512U);
+        for (unsigned flavor = 0; flavor < 2U; ++flavor) {
+            check_q8_code_epoch<std::uint16_t>(stream, flavor);
+            check_q8_code_epoch<float>(stream, flavor);
+        }
+        check(hipStreamDestroy(stream), "destroy stream");
+        return 0;
+    }
+    if (::strix::levers::raw("STRIX_TEST_BF16_FIXED_ROWS")) fixed_bf16_rows(stream);
+    else if (::strix::levers::raw("STRIX_TEST_BF16_FIXED_CONCURRENT")) fixed_bf16_rows_concurrent(stream);
+    else if (::strix::levers::raw("STRIX_TEST_BF16_FIXED_BENCH")) bench_fixed_bf16_rows(stream);
+    else if (::strix::levers::raw("STRIX_QPF2K_DENSE_AB")) bench_ab(stream);
+    else if (::strix::levers::raw("STRIX_QPF2K_DENSE_BENCH")) bench(stream);
     else gates(stream);
     check(hipStreamDestroy(stream), "destroy stream");
     return 0;

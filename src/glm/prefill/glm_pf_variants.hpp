@@ -5,7 +5,7 @@
 // silently selecting the default, and the printer reports the variant that actually runs.
 // Unset = default. Any set value (including empty) must be one of `allowed`.
 
-#include <cstdlib>
+#include "strix/levers.hpp"
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -26,7 +26,7 @@ inline constexpr PfVariant kPfVariants[] = {
     {"STRIX_GLM_PF_OBAR", "10|7|6|5|4|2", 10U},
     {"STRIX_GLM_PF_MLA_GEMM", "3|2|1", 3U},
     {"STRIX_GLM_PF_SCORES", "7|6|5|4|3|2", 7U},
-    {"STRIX_GLM_PF_KDA_SCAN", "5|3|1", 5U},
+    {"STRIX_GLM_PF_KDA_SCAN", "6|5|3|1", 6U},
     {"STRIX_GLM_PF_DENSE_ROWS", "4|3|2|1", 4U},
     // Physical form of dense rows version 4 (core::fma_rows::Form): 0 = automatic per shape, 1..7 force one form
     // where the shape admits it. A selector of the same table so startup rejects an unknown value.
@@ -58,6 +58,6 @@ inline unsigned pf_variant_parse(const PfVariant& p, const char* value) {
                                 allowed + "; unset = " + std::to_string(p.def) + ")");
 }
 
-inline unsigned pf_variant_from_env(const PfVariant& p) { return pf_variant_parse(p, std::getenv(p.env)); }
+inline unsigned pf_variant_from_env(const PfVariant& p) { return pf_variant_parse(p, levers::raw(p.env)); }
 
 }  // namespace strix::glm::pf

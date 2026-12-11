@@ -3,10 +3,12 @@
 #include "strix/file_snapshot.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/deepseek41_device_forward.hpp"
+#include "strix/ds41_dense_geometry.hpp"
 
 #include "strix/deepseek41_attention_host.hpp"
-#include "strix/dist/communicator.hpp"
+#include "strix/dist/communicator_hip.hpp"
 #include "hip_ds41_staged_ready.hpp"
+#include "hip_ds41_carry_restore.hpp"
 #include "xport/ds41_adapter.hpp"
 #include "strix/hip_ds41_attention.hpp"
 #include "strix/ds41_engram.hpp"
@@ -29,7 +31,9 @@
 #include "hip_ds41_prepared_load.hpp"
 
 #include "core/hip_range_weight_loader.hpp"
+#include "core/tp_join_sum.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -164,19 +168,6 @@ __global__ void touch_kernel(const uint4* __restrict__ p, std::uint64_t n, std::
     }
     if (acc == 0x9e3779b9U && n == 0U) never[0] = acc;  // never true: keeps the loads
 }
-
-// Engram output-row TP (ds41::engram_tp()): rows [first, first + half) of every token row of ekv ([rows][n]) packed
-// contiguous for the exchange, and the peer's half scattered back into its rows: plain copies, the same bits.
-__global__ void engram_pack(const float* __restrict__ ekv, float* __restrict__ tx, std::uint32_t rows, std::uint32_t n, std::uint32_t half,
-                            std::uint32_t first) {
-    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < rows * half) tx[i] = ekv[std::size_t{i / half} * n + first + i % half];
-}
-__global__ void engram_scatter(const float* __restrict__ rx, float* __restrict__ ekv, std::uint32_t rows, std::uint32_t n, std::uint32_t half,
-                               std::uint32_t first) {
-    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < rows * half) ekv[std::size_t{i / half} * n + first + i % half] = rx[i];
-}
 // Up to 16 spans read by one launch (ds41::touch_batch()): span k is the 16-byte words [end[k - 1], end[k]) of the
 // concatenation, each read once as by touch_kernel; a thread's index only grows, so its span index only moves forward.
 struct TouchSpans {
@@ -195,22 +186,11 @@ __global__ void touch_spans_kernel(TouchSpans s, std::uint32_t* __restrict__ nev
     if (acc == 0x9e3779b9U && total == 0U) never[0] = acc;  // never true: keeps the loads
 }
 
-__global__ void add_halves(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out, std::uint32_t n) {
-    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = a[i] + b[i];
-}
-// The same add for one column chunk of STRIX_DS41_OB_SPLIT: a and b hold [rows][cols], out the rows of `width` values
-// from column col0.
-__global__ void add_halves_cols(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out, std::uint32_t rows,
-                                std::uint32_t cols, std::uint32_t col0, std::uint32_t width) {
-    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < rows * cols) out[std::size_t{i / cols} * width + col0 + i % cols] = a[i] + b[i];
-}
 // STRIX_DS41_OB_SPLIT=K: the tensor-parallel o_b half in K column chunks, each one's exchange overlapping the next one's
 // product (every output's product and add unchanged, so the same bits). 1 / unset: one product, one exchange.
 std::uint32_t ob_split(std::uint32_t hidden) {
     static const std::uint32_t k = [] {
-        const char* v = std::getenv("STRIX_DS41_OB_SPLIT");
+        const char* v = ::strix::levers::raw("STRIX_DS41_OB_SPLIT");
         return v && *v ? static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10)) : 1U;
     }();
     if (k <= 1U) return 1U;
@@ -220,43 +200,10 @@ std::uint32_t ob_split(std::uint32_t hidden) {
 // STRIX_DS41_LATE_HC_LAYERS=all (default since P17.5) | none | <comma-separated layers>: see late_mix in the forward.
 bool late_hc_layer(std::uint32_t layer) {
     static const std::vector<bool> on = [] {
-        std::vector<bool> r(1024, false);
-        const char* v = std::getenv("STRIX_DS41_LATE_HC_LAYERS");
-        if (!v || !*v) return std::vector<bool>(1024, true);
-        const std::string s(v);
-        if (s == "all") return std::vector<bool>(1024, true);
-        if (s == "none" || s == "off") return r;
-        std::size_t i = 0;
-        while (i < s.size()) {
-            const std::size_t j = s.find(',', i);
-            const auto l = std::stoul(s.substr(i, j == std::string::npos ? std::string::npos : j - i));
-            if (l >= r.size()) throw std::invalid_argument("STRIX_DS41_LATE_HC_LAYERS: layer out of range");
-            r[l] = true;
-            if (j == std::string::npos) break;
-            i = j + 1U;
-        }
-        return r;
+        constexpr const char* key = "STRIX_DS41_LATE_HC_LAYERS";
+        return strix::ds41::exact_layer_switch(key, std::getenv(key));
     }();
     return layer < on.size() && on[layer];
-}
-
-// STRIX_DS41_COMPRESS_RING: the ratio-2 carries of a rolled-back window, every layer in one launch (block b: layer b),
-// exactly the copies and memsets of commit_window: open, the kept last row's (kv, score) and valid 1; else zeros.
-struct CarryRestore {
-    std::uint32_t* state;  // 2 x kHeadDim words: kv, score
-    std::uint32_t* valid;
-    const std::uint32_t* kv;
-    const std::uint32_t* score;
-};
-constexpr std::uint32_t max_carry_restores = 64;  // per launch: 2 KiB of kernel arguments
-struct CarryRestores {
-    CarryRestore layer[max_carry_restores];
-};
-__global__ void restore_carries(CarryRestores a, std::uint32_t open) {
-    const CarryRestore& c = a.layer[blockIdx.x];
-    constexpr std::uint32_t D = ds41::attn::kHeadDim;
-    for (std::uint32_t i = threadIdx.x; i < 2U * D; i += blockDim.x) c.state[i] = open != 0U ? (i < D ? c.kv[i] : c.score[i - D]) : 0U;
-    if (threadIdx.x == 0U) *c.valid = open;
 }
 
 std::uint64_t row_bytes(ds41::WeightFormat f, std::uint32_t width) {
@@ -439,7 +386,7 @@ struct DeviceForward::Impl {
     std::vector<std::vector<std::uint32_t>> boundary_topk;  // host staging of the boundary's top-k sections
     Dev<std::uint8_t> control;        // exchange_host staging: [send | receive] x control_chunk
     static constexpr std::size_t control_chunk = 1U << 20U;  // a whole verify window's STEP frame in one exchange
-    [[nodiscard]] bool distributed() const noexcept { return options.world == 2U; }
+    [[nodiscard]] bool distributed() const noexcept { return options.world == ds41::dense_geometry::kTpWorld; }
     [[nodiscard]] double comm_seconds() const { return distributed() ? options.communicator->stats().seconds : 0.0; }
 
     std::span<const std::uint8_t> host_tensor(const std::string& name) const {
@@ -512,9 +459,9 @@ namespace {
 // the exact storage forms STRIX_DS41_ROUTER_BF16 / STRIX_DS41_F16_AS_F8 (0 off, 1 on; unset: the caller's option).
 DeviceForwardOptions with_env_overlay(DeviceForwardOptions o) {
     if (o.weights_overlay.empty())
-        if (const char* e = std::getenv("STRIX_DS41_OVERLAY"); e != nullptr && *e != 0) {
+        if (const char* e = ::strix::levers::raw("STRIX_DS41_OVERLAY"); e != nullptr && *e != 0) {
             o.weights_overlay = e;
-            if (const char* c = std::getenv("STRIX_DS41_CB4"); c != nullptr && *c == '1') o.cb4_overlay = true;
+            if (const char* c = ::strix::levers::raw("STRIX_DS41_CB4"); c != nullptr && *c == '1') o.cb4_overlay = true;
         }
     const auto flag = [](const char* name, bool& value) {
         if (const char* v = std::getenv(name); v != nullptr && (*v == '0' || *v == '1')) value = *v == '1';
@@ -524,13 +471,13 @@ DeviceForwardOptions with_env_overlay(DeviceForwardOptions o) {
     flag("STRIX_DS41_F16_AS_F8", o.f16_as_f8);
     // native FP8 dense weights (default off): STRIX_DS41_NATIVE_FP8=DIR of the original checkpoint, STRIX_DS41_NATIVE_FP8_SITES=classes
     if (o.native_fp8.empty())
-        if (const char* e = std::getenv("STRIX_DS41_NATIVE_FP8"); e != nullptr && *e != 0) o.native_fp8 = e;
-    if (const char* e = std::getenv("STRIX_DS41_NATIVE_FP8_SITES"); e != nullptr && *e != 0) o.native_fp8_sites = e;
+        if (const char* e = ::strix::levers::raw("STRIX_DS41_NATIVE_FP8"); e != nullptr && *e != 0) o.native_fp8 = e;
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_NATIVE_FP8_SITES"); e != nullptr && *e != 0) o.native_fp8_sites = e;
     // trellis dense sites (default off): STRIX_DS41_TRELLIS=pack dir or STRIX_DS41_TRELLIS_MIX=class=dir,... (mixed K
     // per class, ds41_trellis.hpp), STRIX_DS41_TRELLIS_SITES=classes
     if (o.trellis.empty())
         if (const auto spec = ds41::trellis_env_spec(); !spec.empty()) o.trellis = spec;
-    if (const char* e = std::getenv("STRIX_DS41_TRELLIS_SITES"); e != nullptr && *e != 0) o.trellis_sites = e;
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_TRELLIS_SITES"); e != nullptr && *e != 0) o.trellis_sites = e;
     flag("STRIX_DS41_SHEXP_TP", o.trellis_shexp_tp);
     return o;
 }
@@ -550,9 +497,11 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     const auto t_load = std::chrono::steady_clock::now();
     auto& m = *impl_;
     m.options = options;
-    if (options.world != 1U && options.world != 2U) throw std::invalid_argument("deepseek41 device forward: world must be 1 or 2");
-    if (options.world == 2U && (options.communicator == nullptr || options.rank > 1U))
-        throw std::invalid_argument("deepseek41 device forward: world 2 needs a communicator and rank 0 or 1");
+    if (options.world != 1U && !m.distributed())
+        throw std::invalid_argument("deepseek41 device forward: world must be 1 or the declared TP width");
+    if (m.distributed() && (!options.communicator || options.rank >= options.world ||
+                            options.communicator->group().rank != options.rank || options.communicator->group().world != options.world))
+        throw std::invalid_argument("deepseek41 device forward: needs a matching TP rank and communicator");
     m.model = validate_target(read_file(gguf));
     if (options.first_layer != 0U && (options.first_layer >= options.layers || !options.head))
         throw std::invalid_argument("deepseek41 device forward: a pipeline TAIL runs layers [first_layer, layers) and the head");
@@ -566,8 +515,8 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     for (const auto& t : m.model.manifest.tensors) m.tensors.emplace(t.name, &t);
     check(hipStreamCreateWithFlags(&m.stream, hipStreamNonBlocking), "stream");
     if (options.world == 2U) {  // default 2 MB per row (=0 off)
-        const char* pf = std::getenv("STRIX_DS41_DECODE_PREFETCH");
-        m.prefetch_bytes = (pf && *pf ? std::strtoull(pf, nullptr, 10) : 2U) << 20U;
+        const char* pf = ::strix::levers::raw("STRIX_DS41_DECODE_PREFETCH");
+        m.prefetch_bytes = strix::ds41::prefetch_bytes(pf, strix::ds41::PrefetchPath::decode);
         if (m.prefetch_bytes) {
             int least = 0, greatest = 0;
             check(hipDeviceGetStreamPriorityRange(&least, &greatest), "stream priorities");
@@ -578,9 +527,9 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     }
     {
         const auto& cfg = m.model.config;
-        const std::uint32_t per_rank = cfg.n_routed_experts / options.world;
-        m.expert_first = options.rank * per_rank;
-        m.expert_end = m.expert_first + per_rank;
+        const auto resident = plan::uniform_rank_range(cfg.n_routed_experts, options.world, options.rank);
+        m.expert_first = resident.begin;
+        m.expert_end = resident.end;
         m.expert_tp = ds41::expert_tp::decode_enabled(options.world, cfg.moe_intermediate_size, options.stream_experts);  // default on since P16
         if (m.expert_tp) {
             if (!m.distributed() || options.stream_experts || cfg.moe_intermediate_size != ds41::expert_tp::inter)
@@ -588,7 +537,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
             m.expert_first = 0;
             m.expert_end = cfg.n_routed_experts;
         }
-        m.head_slice = m.distributed() ? ds41::vocab_slice(cfg.vocab_size, 2U, options.rank) : ds41::VocabSlice{0U, cfg.vocab_size};
+        m.head_slice = m.distributed() ? ds41::vocab_slice(cfg.vocab_size, options.world, options.rank) : ds41::VocabSlice{0U, cfg.vocab_size};
     }
     std::set<std::string> names;
     for (const auto& s : m.plan.steps)
@@ -849,7 +798,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
                 }
     }
     m.shexp_tp = !m.trellis_shexp_tp.empty();
-    ds41::trellis_shared_grouped_admit(m.shexp_tp, !m.trellis_shared_halves.empty(), 8U);
+    ds41::trellis_shared_grouped_admit(m.shexp_tp, !m.trellis_shared_halves.empty());
     {  // STRIX_DS41_SHARED_DOWN_FUSED: inventory of every shared down site + startup probe, before any capture
         std::vector<const ds41::TrellisSite*> downs;
         std::size_t shared_layers = 0;
@@ -1027,7 +976,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     // two ranks: the split shared expert is opt-in (options.split_shared or STRIX_DS41_SPLIT_SHARED=1). P10 measured it
     // equal to the overlapped form at R1 and 6-7 ms slower per verify window at R >= 2 (its extra exchanges).
     m.split_shared = m.distributed() && (options.split_shared || [] {
-        const char* v = std::getenv("STRIX_DS41_SPLIT_SHARED");
+        const char* v = ::strix::levers::raw("STRIX_DS41_SPLIT_SHARED");
         return v && *v == '1';
     }());
     // P13 defaults (after P12): HC_SITE, QA_KV, ENGRAM_ASYNC and COMPRESS_RING on, =0 turns each off.
@@ -1339,26 +1288,25 @@ void DeviceForward::exchange_host(std::span<const std::byte> out, std::span<std:
     auto& m = *impl_;
     if (!m.distributed()) throw std::logic_error("deepseek41 device forward: exchange_host needs world 2");
     if (!in.empty() && out.size() != in.size()) throw std::invalid_argument("deepseek41 device forward: exchange_host sizes differ");
-    // STRIX_DS41_HOST_EXCHANGE=1: host to host through the communicator's pinned buffers (no device round trip; the same
-    // messages on the wire, so the peer may use either path). Default: through the device control buffer.
-    static const bool host_only = [] {
-        const char* v = std::getenv("STRIX_DS41_HOST_EXCHANGE");
-        return v != nullptr && std::string_view(v) == "1";
-    }();
-    if (host_only) {
-        for (std::size_t at = 0; at < out.size(); at += Impl::control_chunk) {
-            const std::size_t n = std::min(Impl::control_chunk, out.size() - at);
-            m.options.communicator->exchange_host(out.subspan(at, n), in.empty() ? std::span<std::byte>{} : in.subspan(at, n),
-                                                  dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0xC1U, at});
-        }
-        return;
-    }
-    if (m.control.p == nullptr) m.control = Dev<std::uint8_t>(2U * Impl::control_chunk);
+    // Host-routed chunks (every chunk up to the host route's limit, 64 KiB on the default table): host to host through
+    // the communicator's pinned buffers, the same messages on the wire (trailer, sequence, CRC), so the peer may use
+    // either path. The caller's buffers may be written or read by work queued on the model stream, so the stream is
+    // drained once first, as the device round trip ends drained. Device-routed chunks (a GPU-direct route) and
+    // STRIX_DS41_HOST_EXCHANGE=0: through the device control buffer.
+    static const bool host_control = strix::envcfg::flag("STRIX_DS41_HOST_EXCHANGE", true);
+    bool drained = false;
     for (std::size_t at = 0; at < out.size(); at += Impl::control_chunk) {
         const std::size_t n = std::min(Impl::control_chunk, out.size() - at);
+        const dist::Tag tag{static_cast<std::uint32_t>(dist::TagKind::control), 0xC1U, at};
+        if (host_control && m.options.communicator->host_routed(n)) {
+            if (!drained) check(hipStreamSynchronize(m.stream), "control");
+            drained = true;
+            m.options.communicator->exchange_host(out.subspan(at, n), in.empty() ? std::span<std::byte>{} : in.subspan(at, n), tag);
+            continue;
+        }
+        if (m.control.p == nullptr) m.control = Dev<std::uint8_t>(2U * Impl::control_chunk);
         check(hipMemcpyAsync(m.control.p, out.data() + at, n, hipMemcpyHostToDevice, m.stream), "control upload");
-        m.options.communicator->exchange(m.stream, m.control.p, m.control.p + Impl::control_chunk, n,
-                                         dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0xC1U, at});
+        m.options.communicator->exchange(m.stream, m.control.p, m.control.p + Impl::control_chunk, n, tag);
         if (!in.empty())  // an empty `in`: the peer's bytes are not wanted
             check(hipMemcpyAsync(in.data() + at, m.control.p + Impl::control_chunk, n, hipMemcpyDeviceToHost, m.stream), "control download");
         check(hipStreamSynchronize(m.stream), "control");
@@ -1759,7 +1707,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
     };
     // Native FP8 shared expert (fp8_swiglu_identity): gate and up rows [first, first + count) as products, then the clamped
     // SwiGLU and its A8 rows (count values each) into act_codes / act_deltas / act_sums.
-    const auto fp8_shared_gate_up = [&](const Step& s, std::uint32_t first, std::uint32_t count, std::int8_t* act_codes, float* act_deltas,
+    const auto fp8_shared_expert_gate_and_up = [&](const Step& s, std::uint32_t first, std::uint32_t count, std::int8_t* act_codes, float* act_deltas,
                                         std::int32_t* act_sums) {
         fp8_site(s.weights[0], H, first, count, m.codes.p, m.deltas.p, m.fp8_gate.p, count);
         fp8_site(s.weights[1], H, first, count, m.codes.p, m.deltas.p, m.fp8_up.p, count);
@@ -1788,7 +1736,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             return;
         }
         if (m.native_fp8.contains(s.weights[0])) {
-            fp8_shared_gate_up(s, 0U, I, m.sh_act_codes.p, m.sh_act_deltas.p, m.sh_act_sums.p);
+            fp8_shared_expert_gate_and_up(s, 0U, I, m.sh_act_codes.p, m.sh_act_deltas.p, m.sh_act_sums.p);
             fp8_site(s.weights[2], I, 0U, H, m.sh_act_codes.p, m.sh_act_deltas.p, m.shared.p, H);
             return;
         }
@@ -1847,8 +1795,21 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
     static const bool attn_a8 = strix::envcfg::flag("STRIX_DS41_ATTN_A8", false);
     const bool fuse_hc = hc_site_flag && !hashing && !m.options.layer_timing;
     const bool fuse_qa_kv = qa_kv_flag && !hashing;
-    struct PendingPost { bool on = false; const float* sub = nullptr; const float* residual = nullptr; const ds41::HcMix* mixes = nullptr; };
+    // sub_low / sub_high (both or neither): the expansion reads (sub + sub_low) + sub_high, the canonical rank sum, where it
+    // reads sub (HcSiteView::sub_low); the three buffers stay unwritten until the expansion is enqueued (stored_post).
+    struct PendingPost {
+        bool on = false;
+        const float* sub = nullptr;
+        const float* residual = nullptr;
+        const ds41::HcMix* mixes = nullptr;
+        const float* sub_low = nullptr;
+        const float* sub_high = nullptr;
+    };
     PendingPost post;              // an expansion not yet enqueued; stream_now() is already its output
+    // The routed halves of a combine whose canonical sum (shared + low) + high was not stored in y: the hc_post(ffn) right
+    // after it takes them as its expansion's sub terms (low is rank 0's half on both ranks).
+    struct SumTerms { const float* low = nullptr; const float* high = nullptr; };
+    SumTerms sum_terms;
     std::int64_t capture_at = -1;  // the layer whose input is captured once the pending expansion is stored
     const Step* site_mix = nullptr;
     // STRIX_DS41_LATE_HC_LAYERS (P17.5, default all; none = off; measured R1 -0.2, R6 -0.35, batch N=2..8 -0.6..-1.5 ms): on those layers, with HC_SITE and tensor-parallel attention, the attention site
@@ -1909,7 +1870,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
     };
     const auto flush_post = [&] {
         if (!post.on) return;
-        ds41::enqueue_hc_expand(post.sub, post.residual, post.mixes, R, H, stream_now(), st);
+        ds41::enqueue_hc_expand(post.sub, post.residual, post.mixes, R, H, stream_now(), st, post.sub_low, post.sub_high);
         stored_post();
     };
     // One hc site: the pending expansion (if any), the mixes of `mix` (if any) into mixes_out, then the collapse by
@@ -1923,6 +1884,8 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             v.sub = post.sub;
             v.residual = post.residual;
             v.expand_mixes = post.mixes;
+            v.sub_low = post.sub_low;
+            v.sub_high = post.sub_high;
         }
         v.stream = stream_now();
         if (mix) {
@@ -2025,6 +1988,18 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
     using SplitRawExchange = xport::Ds41RawSlotsExchange<
         std::remove_reference_t<decltype(*m.options.communicator)>, hipStream_t, dist::Tag>;
     std::optional<SplitRawExchange> split_raw_exchange;
+    // A combine's y = (shared + low) + high. When the next plan step is this layer's fused hc_post(ffn), the only reader
+    // of y, the sum is not stored: that expansion reads the three buffers (same expression and order), which nothing
+    // writes before the next site, the Engram flush, the head or the stage-end flush enqueues it. Otherwise y is stored.
+    const auto canonical_sum_or_terms = [&](const Step* at, const float* low, const float* high) {
+        const Step* end = m.plan.steps.data() + m.plan.steps.size();
+        const Step* next = at + 1;
+        if (fuse_hc && next != end && next->op == Op::hc_post && next->site == "ffn" && next->layer == at->layer) {
+            sum_terms = {low, high};
+            return;
+        }
+        ds41::enqueue_canonical_sum(m.shared.p, low, high, std::size_t{R} * H, m.y.p, st);
+    };
     for (const auto& s : m.plan.steps) {
         const double comm_before = step_events || tr ? m.comm_seconds() : 0.0;
         const auto layer = static_cast<std::uint32_t>(std::max(s.layer, 0));
@@ -2073,11 +2048,14 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 v.out_stride = n;
                 ds41::enqueue_f16_rows(v, st);
                 const std::uint32_t total = R * half, blocks = (total + 255U) / 256U;
-                engram_pack<<<blocks, 256, 0, st>>>(m.ekv.p, m.ekv_tx.p, R, n, half, v.first);
+                // Engram output-row TP: this rank's rows [first, first + half) of every token row packed for the
+                // exchange, the peer's half placed back (shared pack / place copies, the same bits).
+                core::tp_join::tp_pack_kernel<<<blocks, 256, 0, st>>>(m.ekv.p, m.ekv_tx.p, core::tp_join::Columns{R, half, v.first, n});
                 check(hipGetLastError(), "engram_pack");
                 xport::ds41_exchange_raw_slots(*m.options.communicator, st, m.ekv_tx.p, m.ekv_rx.p, std::size_t{total} * 4U,
                                               dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), 0x10000U | static_cast<std::uint32_t>(layer), position}, [] {});
-                engram_scatter<<<blocks, 256, 0, st>>>(m.ekv_rx.p, m.ekv.p, R, n, half, (1U - m.options.rank) * half);
+                core::tp_join::tp_place_kernel<<<blocks, 256, 0, st>>>(m.ekv_rx.p, m.ekv.p,
+                                                                        core::tp_join::Columns{R, half, (1U - m.options.rank) * half, n});
                 check(hipGetLastError(), "engram_scatter");
             } else {
                 ds41::enqueue_f16_rows(v, st);
@@ -2211,7 +2189,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                         const float* h0 = m.options.rank == 0U ? m.half_own.p : m.half_other.p;
                         const float* h1 = m.options.rank == 0U ? m.half_other.p : m.half_own.p;
                         const std::uint32_t n = R * H;
-                        add_halves<<<(n + 255U) / 256U, 256, 0, st>>>(h0, h1, m.y.p, n);
+                        core::tp_join::tp_join_kernel<<<(n + 255U) / 256U, 256, 0, st>>>(h0, h1, m.y.p, core::tp_join::Sum{n});
                         check(hipGetLastError(), "add_halves");
                     } else {
                         for (std::size_t k = 0; k < 2U; ++k)
@@ -2280,8 +2258,8 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                             const float* own = m.half_own.p + k * ob_chunk;
                             const float* other = m.half_other.p + k * ob_chunk;
                             const auto n = static_cast<std::uint32_t>(ob_chunk);
-                            add_halves_cols<<<(n + 255U) / 256U, 256, 0, st>>>(m.options.rank == 0U ? own : other, m.options.rank == 0U ? other : own, m.y.p, R, ob_c,
-                                                                              k * ob_c, H);
+                            core::tp_join::tp_join_kernel<<<(n + 255U) / 256U, 256, 0, st>>>(
+                                m.options.rank == 0U ? own : other, m.options.rank == 0U ? other : own, m.y.p, core::tp_join::SumColumns{R, ob_c, k * ob_c, H});
                             check(hipGetLastError(), "add_halves_cols");
                         };
                         product(0U);
@@ -2323,7 +2301,8 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                         }, [&](const void* raw_peer) {
                                 const auto* peer = static_cast<const float*>(raw_peer);
                             const std::uint32_t n = R * H;
-                            add_halves<<<(n + 255U) / 256U, 256, 0, st>>>(m.options.rank == 0U ? staged : peer, m.options.rank == 0U ? peer : staged, m.y.p, n);
+                            core::tp_join::tp_join_kernel<<<(n + 255U) / 256U, 256, 0, st>>>(
+                                m.options.rank == 0U ? staged : peer, m.options.rank == 0U ? peer : staged, m.y.p, core::tp_join::Sum{n});
                             check(hipGetLastError(), "add_halves");
                         });
                         break;
@@ -2338,7 +2317,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                     const float* h0 = m.options.rank == 0U ? m.half_own.p : m.half_other.p;
                     const float* h1 = m.options.rank == 0U ? m.half_other.p : m.half_own.p;
                     const std::uint32_t n = R * H;
-                    add_halves<<<(n + 255U) / 256U, 256, 0, st>>>(h0, h1, m.y.p, n);
+                    core::tp_join::tp_join_kernel<<<(n + 255U) / 256U, 256, 0, st>>>(h0, h1, m.y.p, core::tp_join::Sum{n});
                     check(hipGetLastError(), "add_halves");
                 } else {
                     for (std::uint32_t part = 0; part < 2U; ++part) {
@@ -2583,6 +2562,14 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 post.sub = m.y.p;
                 post.residual = stream_now();
                 post.mixes = s.site == "attn" ? m.mix_attn.p : m.mix_ffn.p;
+                post.sub_low = nullptr;
+                post.sub_high = nullptr;
+                if (sum_terms.low) {  // the combine just before (ffn only) left y unstored: the site sums its terms
+                    post.sub = m.shared.p;
+                    post.sub_low = sum_terms.low;
+                    post.sub_high = sum_terms.high;
+                    sum_terms = {};
+                }
                 m.cur = next;
                 if (s.site == "ffn") {
                     m.identity_pre = false;
@@ -2653,7 +2640,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 // activation halves are exchanged while the routed experts run; the down rows follow in the combine.
                 const std::uint32_t hI = I / 2U;
                 if (m.native_fp8.contains(s.weights[0])) {
-                    fp8_shared_gate_up(s, hI * m.options.rank, hI, reinterpret_cast<std::int8_t*>(m.shx_own.p),
+                    fp8_shared_expert_gate_and_up(s, hI * m.options.rank, hI, reinterpret_cast<std::int8_t*>(m.shx_own.p),
                                        reinterpret_cast<float*>(m.shx_own.p + std::size_t{R} * hI), m.sh_act_sums.p);
                     split_raw_exchange.emplace(*m.options.communicator, st, m.shx_own.p, m.shx_other.p, std::size_t{R} * hI + std::size_t{R} * hI / 32U * 4U,
                                                   dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), layer, position});
@@ -2718,14 +2705,16 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                         std::copy(u.begin(), u.end(), out + gs);
                         std::copy(d.begin(), d.end(), out + 2U * gs);
                     }));
-                for (auto& f : copies) f.get();
-                m.stream_seconds += seconds_since(t0);
+                // Each expert's upload is queued as soon as its own read is in staging, not after every read: the copy
+                // engine moves expert j while later reads still run. Same bytes, slots and kernels as before.
                 for (std::size_t j = 0; j < experts.size(); ++j) {
+                    copies[j].get();
                     const std::uint8_t* in = m.slot_pinned + j * (2U * gs + ds);
                     check(hipMemcpyAsync(m.slot_gate.p + j * gs, in, gs, hipMemcpyHostToDevice, st), "expert gate");
                     check(hipMemcpyAsync(m.slot_up.p + j * gs, in + gs, gs, hipMemcpyHostToDevice, st), "expert up");
                     check(hipMemcpyAsync(m.slot_down.p + j * ds, in + 2U * gs, ds, hipMemcpyHostToDevice, st), "expert down");
                 }
+                m.stream_seconds += seconds_since(t0);  // reads + upload enqueue (the reads dominate)
                 const std::vector<std::uint32_t> counts{static_cast<std::uint32_t>(routes.experts.size()), routes.max_rows};
                 m.built.experts.upload(routes.experts, st);
                 m.built.begins.upload(routes.begins, st);
@@ -2918,7 +2907,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                     });
                 const float* low = m.options.rank == 0U ? m.half_own.p : m.half_other.p;
                 const float* high = m.options.rank == 0U ? m.half_other.p : m.half_own.p;
-                ds41::enqueue_canonical_sum(m.shared.p, low, high, std::size_t{R} * H, m.y.p, st);
+                canonical_sum_or_terms(&s, low, high);
                 break;
             }
             // two ranks emulated on one node: each rank's weighted half sum, then (shared + low) + high
@@ -2941,7 +2930,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 ds41::enqueue_add_f32(m.low.p, m.high.p, std::size_t{R} * H, m.y.p, st);
                 break;
             }
-            ds41::enqueue_canonical_sum(m.shared.p, m.low.p, m.high.p, std::size_t{R} * H, m.y.p, st);
+            canonical_sum_or_terms(&s, m.low.p, m.high.p);
             break;
         }
         case Op::head: {

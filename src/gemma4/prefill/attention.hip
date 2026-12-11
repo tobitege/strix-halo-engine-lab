@@ -1,3 +1,5 @@
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "device.hpp"
 #include "attention.hpp"
 #include <hip/hip_runtime.h>
@@ -9,6 +11,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::prefill {
 namespace {
@@ -107,7 +110,7 @@ __global__ __launch_bounds__(128) void flash(const float* q, const gpu::KvRead* 
                 for (unsigned d = 0; d < 16; ++d) {
                     a[d] = query[(d0 + d) * 16 + lane % 16]; b[d] = keys[(d0 + d) * 16 + lane % 16];
                 }
-                score = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, score);
+                score = STRIX_HIP_WMMA_F16(a, b, score);
             }
 #pragma unroll
             for (unsigned e = 0; e < 8; ++e) scores[(2 * e + lane / 16) * 16 + lane % 16] = score[e];
@@ -155,8 +158,8 @@ __global__ __launch_bounds__(128) void flash(const float* q, const gpu::KvRead* 
                 negative[j] = bit_cast<_Float16>(static_cast<unsigned short>(bits & 0x8000U ? bits & 0x7fffU : 0U));
             }
             Float8 zero{};
-            const auto pos = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, positive, zero);
-            const auto neg = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, negative, zero);
+            const auto pos = STRIX_HIP_WMMA_F16(a, positive, zero);
+            const auto neg = STRIX_HIP_WMMA_F16(a, negative, zero);
 #pragma unroll
             for (unsigned e = 0; e < 8; ++e) {
                 const unsigned row = row0 + 2 * e + lane / 16;
@@ -306,7 +309,7 @@ __global__ __launch_bounds__(256) void flash_split(const float* q, const gpu::Kv
 #pragma unroll
                     for (unsigned d = 0; d < 16; ++d) b[d] = d0 + d < Dim ? k[d0 + d] : _Float16(0);
                 }
-                score = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, score);
+                score = STRIX_HIP_WMMA_F16(a, b, score);
                 if (d0 % 64 == 48) __builtin_amdgcn_sched_barrier(0);
             }
 #pragma unroll
@@ -381,8 +384,8 @@ __global__ __launch_bounds__(256) void flash_split(const float* q, const gpu::Kv
                     negative = *reinterpret_cast<const Half16*>(vneg + offset);
                 }
                 Float8 zero{};
-                const auto pos = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, positive, zero);
-                const auto neg = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, negative, zero);
+                const auto pos = STRIX_HIP_WMMA_F16(a, positive, zero);
+                const auto neg = STRIX_HIP_WMMA_F16(a, negative, zero);
 #pragma unroll
                     for (unsigned e = 0; e < 8; ++e) {
                         const float part = pos[e] - neg[e];
@@ -412,18 +415,18 @@ __global__ __launch_bounds__(256) void flash_split(const float* q, const gpu::Kv
 } // namespace
 // Diagnostic: V operand prefetch group of the split kernel (identical bits).
 unsigned attention_group() {
-    static const unsigned group = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_ATTN_GROUP"); return p ? unsigned(std::atoi(p)) : 2U; }();
+    static const unsigned group = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_ATTN_GROUP"); return p ? unsigned(std::atoi(p)) : 2U; }();
     return group;
 }
 // Waves per head doubled by default (D256: 2, D512: 4; identical bits):
 // fewer accumulators per wave, twice the occupancy. STRIX_G4_PREFILL_ATTN_WIDE=0
 // restores one/two waves per head.
 bool attention_wide() {
-    static const bool wide = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_ATTN_WIDE"); return !p || std::string_view(p) != "0"; }();
+    static const bool wide = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_ATTN_WIDE"); return !p || std::string_view(p) != "0"; }();
     return wide;
 }
 bool attention_split_enabled() {
-    static const bool enabled = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_ATTN_SPLIT"); return !p || std::string_view(p) != "0"; }();
+    static const bool enabled = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_ATTN_SPLIT"); return !p || std::string_view(p) != "0"; }();
     return enabled;
 }
 constexpr unsigned kAbsSegTiles = max_positions / 16U / 8U; // 512 tiles = 8192 keys
@@ -454,14 +457,14 @@ void attention(const float* q, const gpu::KvRead* reads, unsigned rows, unsigned
         // layer sharing its producer's KV within the same chunk).
         if (!repack) {}
         else if (split)
-            hipLaunchKernelGGL(pack_split<true>, dim3((key_capacity + 61U) / 32U, (width + 31U) / 32U), dim3(256), 0, stream,
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, pack_split<true>, dim3((key_capacity + 61U) / 32U, (width + 31U) / 32U), dim3(256), 0, stream,
                                reads, rows, width, packed_stride, static_cast<_Float16*>(packed), failure);
         else
-            hipLaunchKernelGGL(pack, dim3(unsigned((std::size_t(key_capacity) * width + 255) / 256)), dim3(256), 0, stream,
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, pack, dim3(unsigned((std::size_t(key_capacity) * width + 255) / 256)), dim3(256), 0, stream,
                                reads, rows, width, packed_stride, static_cast<_Float16*>(packed), failure);
     }
     switch (dim) {
-#define G4_FLASH(D) case D:         if (split && (D == 256 || D == 512) && attention_wide()) hipLaunchKernelGGL((flash_split<D, 2, (D > 256 ? 4U : D == 256 ? 2U : 1U)>), dim3(heads / (D > 256 ? 2U : 4U), (rows + 15U) / 16U), dim3(D >= 256 ? 256 : 128), 0, stream, q, reads, rows, heads, out, failure, static_cast<const _Float16*>(packed), packed_stride);         else if (split && (D == 256 || D == 512) && attention_group() == 4) hipLaunchKernelGGL((flash_split<D, 4>), dim3(heads / (D > 256 ? 2U : 4U), (rows + 15U) / 16U), dim3(128), 0, stream, q, reads, rows, heads, out, failure, static_cast<const _Float16*>(packed), packed_stride);         else if (split && (D == 256 || D == 512) && attention_group() == 1) hipLaunchKernelGGL((flash_split<D, 1>), dim3(heads / (D > 256 ? 2U : 4U), (rows + 15U) / 16U), dim3(128), 0, stream, q, reads, rows, heads, out, failure, static_cast<const _Float16*>(packed), packed_stride);         else if (split) hipLaunchKernelGGL((flash_split<D>), dim3(heads / (D > 256 ? 2U : 4U), (rows + 15U) / 16U), dim3(128), 0, stream, q, reads, rows, heads, out, failure, static_cast<const _Float16*>(packed), packed_stride);         else hipLaunchKernelGGL((flash<D>), dim3((rows + 15U) / 16U, heads), dim3(128), 0, stream, q, reads, rows, heads, out, failure, static_cast<const _Float16*>(packed), packed_stride);         break
+#define G4_FLASH(D) case D:         if (split && (D == 256 || D == 512) && attention_wide()) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_split<D, 2, (D > 256 ? 4U : D == 256 ? 2U : 1U)>), dim3(heads / (D > 256 ? 2U : 4U), (rows + 15U) / 16U), dim3(D >= 256 ? 256 : 128), 0, stream, q, reads, rows, heads, out, failure, static_cast<const _Float16*>(packed), packed_stride);         else if (split && (D == 256 || D == 512) && attention_group() == 4) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_split<D, 4>), dim3(heads / (D > 256 ? 2U : 4U), (rows + 15U) / 16U), dim3(128), 0, stream, q, reads, rows, heads, out, failure, static_cast<const _Float16*>(packed), packed_stride);         else if (split && (D == 256 || D == 512) && attention_group() == 1) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_split<D, 1>), dim3(heads / (D > 256 ? 2U : 4U), (rows + 15U) / 16U), dim3(128), 0, stream, q, reads, rows, heads, out, failure, static_cast<const _Float16*>(packed), packed_stride);         else if (split) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_split<D>), dim3(heads / (D > 256 ? 2U : 4U), (rows + 15U) / 16U), dim3(128), 0, stream, q, reads, rows, heads, out, failure, static_cast<const _Float16*>(packed), packed_stride);         else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash<D>), dim3((rows + 15U) / 16U, heads), dim3(128), 0, stream, q, reads, rows, heads, out, failure, static_cast<const _Float16*>(packed), packed_stride);         break
         G4_FLASH(8); G4_FLASH(16); G4_FLASH(32); G4_FLASH(64); G4_FLASH(256); G4_FLASH(512);
 #undef G4_FLASH
         default: throw std::invalid_argument("WMMA attention head dimension");
@@ -482,6 +485,9 @@ struct FlashPolicy {
     using Shape = attn_core::dense::Shape<D, group, D / 128U>;
     static constexpr float kScaleLog2 = attention_scale * 1.44269504088896341F;
     static constexpr attn_core::tile::Operand kOp = attn_core::tile::Operand::f16; // pack_split<false> FP16 K/V
+    // The core's 8-wave cap is kept (dense_flash_budget.hpp would pick 6 for D 256): E4B 8K FAST prefill measured
+    // 0.6 % slower at 6 (split-K launch; same bits either way). D 512 (16 waves) gets 8 from the rule anyway.
+    static constexpr unsigned kWavesPerEu = 8U;
     __device__ static bool valid(const Args& a) {
         const auto& r = a.reads[0];
         return r.position < max_positions && a.rows <= max_positions - r.position && r.width == a.width &&
@@ -512,7 +518,7 @@ void attention_flash(const float* q, const gpu::KvRead* reads, unsigned rows, un
     if (!key_capacity) key_capacity = packed_stride;
     if (key_capacity > packed_stride) throw std::invalid_argument("flash attention key capacity");
     if (repack)
-        hipLaunchKernelGGL(pack_split<false>, dim3((key_capacity + 61U) / 32U, (width + 31U) / 32U), dim3(256), 0, stream,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, pack_split<false>, dim3((key_capacity + 61U) / 32U, (width + 31U) / 32U), dim3(256), 0, stream,
                            reads, rows, width, packed_stride, static_cast<_Float16*>(packed), failure, pack_from);
     const auto* k = static_cast<const _Float16*>(packed);
     const FlashArgs a{q, reads, out, failure, k, k + std::size_t(split_stride(packed_stride)) * width, rows, heads, width,
@@ -521,7 +527,7 @@ void attention_flash(const float* q, const gpu::KvRead* reads, unsigned rows, un
     // split keeps >= 32 key tiles. STRIX_G4_PREFILL_FLASH_SPLITS=n forces n (1 = off).
     unsigned splits = 1;
     if (workspace && context) {
-        static const unsigned forced = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_FLASH_SPLITS"); return p ? unsigned(std::atoi(p)) : 0U; }();
+        static const unsigned forced = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_FLASH_SPLITS"); return p ? unsigned(std::atoi(p)) : 0U; }();
         const unsigned groups = (rows + 15U) / 16U * (heads / group), tiles = context / 16U;
         splits = forced ? forced : std::max(1U, std::min({8U, (160U + groups - 1U) / groups, tiles / 32U}));
         while (splits > 1 && attn_core::dense::workspace_floats(rows, heads, dim, splits) * sizeof(float) > workspace_bytes) --splits;

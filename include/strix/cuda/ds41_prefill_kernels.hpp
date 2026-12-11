@@ -16,6 +16,7 @@
 // partner's copy of it, so every kept value is the butterfly's v[l] + v[l ^ d] at every step (the same tree, the
 // same operand pairs).
 
+#include "strix/weight/decoder_format.hpp"
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/cuda/ds41_core.hpp"
 
@@ -34,7 +35,7 @@ struct LaneDotJob {
     float* out = nullptr;
     std::uint32_t out_stride = 0;          // 0 = count
 };
-enum class WeightType : std::uint8_t { f16 = 0, f32 = 1 };
+using WeightType = ::strix::weight::DecoderFormat;
 enum class Epilogue : std::uint8_t { none = 0, router_score = 1 };
 // Up to four jobs of one weight type per launch (they may read different x and have different widths).
 struct LaneDotView {

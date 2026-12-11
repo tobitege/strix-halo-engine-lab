@@ -1,6 +1,7 @@
 #include "strix/prepared_execution.hpp"
 #include "strix/prepared_tensor_views.hpp"
 #include "strix/prepared_arena_views.hpp"
+#include "strix/step_fold.hpp"
 
 #include <array>
 #include <limits>
@@ -73,8 +74,8 @@ struct PreparedEagerExecution::Impl {
         state_layout = *resources.session_state_layout;
         scratch_binding = *resources.scratch;
         state_binding = *resources.session_state_memory;
-        ple_backend_identity = resources.ple_lookup ? resources.ple_lookup->implementation_identity() : 0;
-        ple_contract_identity = resources.ple_hash_contract ? ple_hash_contract_identity(*resources.ple_hash_contract) : 0;
+        ple_backend_identity = resources.ple_embedding_lookup ? resources.ple_embedding_lookup->implementation_identity() : 0;
+        ple_contract_identity = resources.ple_history_hash_contract ? ple_history_hash_contract_identity(*resources.ple_history_hash_contract) : 0;
         order.reserve(compiled.execution.steps.size());
         for (const auto& step : compiled.execution.steps) {
             if (!ple_step && step.op == SerialOp::ple) ple_step = step.id;
@@ -122,13 +123,13 @@ struct PreparedEagerExecution::Impl {
         // every source field and allocation generation, even unhashed metadata.
         validate_execution_memory_binding(compiled.execution_identity, compiled.arena, *resources.scratch);
         validate_session_state_memory_binding(*resources.session_state_layout, *resources.session_state_memory);
-        if ((resources.ple_hash_contract || resources.ple_prefetch) && !resources.ple_lookup)
+        if ((resources.ple_history_hash_contract || resources.ple_prefetch) && !resources.ple_embedding_lookup)
             throw std::invalid_argument("PLE prefetch resources require lookup backend");
-        const auto backend = resources.ple_lookup ? resources.ple_lookup->implementation_identity() : 0;
-        const auto contract = resources.ple_hash_contract ? ple_hash_contract_identity(*resources.ple_hash_contract) : 0;
-        if (resources.ple_lookup && !backend)
+        const auto backend = resources.ple_embedding_lookup ? resources.ple_embedding_lookup->implementation_identity() : 0;
+        const auto contract = resources.ple_history_hash_contract ? ple_history_hash_contract_identity(*resources.ple_history_hash_contract) : 0;
+        if (resources.ple_embedding_lookup && !backend)
             throw std::invalid_argument("PLE lookup backend identity must be non-zero");
-        if (resources.ple_hash_contract && !contract)
+        if (resources.ple_history_hash_contract && !contract)
             throw std::invalid_argument("PLE hash contract identity must be non-zero");
         const auto& scratch = *resources.scratch;
         const auto& state = *resources.session_state_memory;
@@ -153,8 +154,9 @@ struct PreparedEagerExecution::Impl {
         PreparedEagerExecutionResult result;
         result.state = request.state;
         result.completion_order = order;
-        for (const auto& step : compiled.execution.steps) {
-            const auto& binding = compiled.bindings.bindings[step.id];
+        ExecutionSharedGate shared_gate;
+        ExecutionRouteValidation route_validation;
+        const auto make_context = [&](const ExecutionStep& step) {
             const auto& io = compiled.io.steps[step.id];
             ExecutionDispatchContext context;
             context.execution_identity = compiled.execution_identity;
@@ -178,6 +180,31 @@ struct PreparedEagerExecution::Impl {
             context.input_token_id = request.input_token_id;
             context.input_tokens = request.input_tokens;
             context.position = request.position;
+            context.shared_gate = &shared_gate;
+            context.route_validation = &route_validation;
+            return context;
+        };
+        const std::span<const ExecutionStep> steps(compiled.execution.steps);
+        const auto kernel_step = [&](std::size_t i) {
+            const auto& b = compiled.bindings.bindings[steps[i].id];
+            return !b.host_or_runtime_step && b.kernel_id.has_value();
+        };
+        for (std::size_t index = 0; index < steps.size(); ++index) {
+            const auto& step = steps[index];
+            const auto& binding = compiled.bindings.bindings[step.id];
+            auto context = make_context(step);
+            // An admitted one-row pair (strix/step_fold.hpp): both steps are stateless kernel steps.
+            if (step_fold::inject_mix_pair(steps, index, request.logical_rows, kernel_step)) {
+                auto second = make_context(steps[index + 1U]);
+                context.kernel_id = std::string_view(*binding.kernel_id);
+                second.kernel_id = std::string_view(*compiled.bindings.bindings[steps[index + 1U].id].kernel_id);
+                if (dispatcher.dispatch_kernel_pair(context, second)) {
+                    result.kernel_steps += 2U;
+                    result.completed_steps += 2U;
+                    ++index;
+                    continue;
+                }
+            }
             if (binding.host_or_runtime_step) {
                 dispatcher.dispatch_runtime_step(context);
                 ++result.runtime_steps;

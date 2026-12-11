@@ -116,13 +116,12 @@ float dequantized_value(
 void dequantize_block(
     std::span<const std::byte, block_bytes> block,
     std::span<float, block_elements> output) {
-    for (std::size_t element = 0;
-         element < block_elements;
-         ++element) {
-        output[element] =
-            dequantized_value(
-                block,
-                element);
+    constexpr std::size_t half = block_elements / 2U;
+    const float scale = fp16_bits_to_float(scale_bits(block));
+    for (std::size_t i = 0; i < half; ++i) {
+        const unsigned packed = byte_at(block, 2U + i);
+        output[i] = scale * static_cast<float>(codebook[packed & 0x0fU]);
+        output[i + half] = scale * static_cast<float>(codebook[packed >> 4U]);
     }
 }
 

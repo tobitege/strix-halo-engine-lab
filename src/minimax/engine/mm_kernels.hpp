@@ -1,7 +1,8 @@
 #pragma once
 // Small FP32 kernels of the MiniMax engine. The first six are copied verbatim from the minimax-m3 layer gates
-// (tests/minimax_gate_common.hpp) so the engine reproduces the G4 harness bit for bit; include from ONE translation unit.
+// (tests/minimax_gate_common.hpp) so the engine reproduces the G4 harness bit for bit; used by the native phase bindings.
 #include "mm_common.hpp"
+#include "ops/norm/row_reduction.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -13,23 +14,18 @@ inline void hip_ok(hipError_t e, const char* what) {
 
 namespace {
 
-__global__ void rmsnorm_gemma_kernel(const float* x, const float* w, float* y, unsigned d) {
+[[maybe_unused]] __global__ void rmsnorm_gemma_kernel(const float* x, const float* w, float* y, unsigned d) {
     __shared__ float red[256];
     const float* xr = x + static_cast<std::size_t>(blockIdx.x) * d;
     float* yr = y + static_cast<std::size_t>(blockIdx.x) * d;
     float s = 0.0F;
     for (unsigned i = threadIdx.x; i < d; i += 256) s = __builtin_fmaf(xr[i], xr[i], s);
-    red[threadIdx.x] = s;
-    __syncthreads();
-    for (unsigned k = 128; k > 0; k >>= 1U) {
-        if (threadIdx.x < k) red[threadIdx.x] += red[threadIdx.x + k];
-        __syncthreads();
-    }
-    const float r = 1.0F / __builtin_sqrtf(red[0] / static_cast<float>(d) + kEps);
+    const float sum = ops::norm::lds_halving_sum<256, ops::norm::BlockBarrier, false>(red, s);
+    const float r = 1.0F / __builtin_sqrtf(sum / static_cast<float>(d) + kEps);
     for (unsigned i = threadIdx.x; i < d; i += 256) yr[i] = (xr[i] * r) * (1.0F + w[i]);
 }
 // y[t][o] = sum_d x[t][d] * wt[d][o]; wt is the transposed weight [d][n] in FP32. Block: one token, 128 outputs.
-__global__ void dense_t_kernel(const float* x, const float* wt, float* y, unsigned d, unsigned n) {
+[[maybe_unused]] __global__ void dense_t_kernel(const float* x, const float* wt, float* y, unsigned d, unsigned n) {
     __shared__ float xs[kHidden];
     const float* xr = x + static_cast<std::size_t>(blockIdx.x) * d;
     for (unsigned i = threadIdx.x; i < d; i += 128) xs[i] = xr[i];
@@ -74,7 +70,7 @@ __global__ void dense_t16_kernel(const float* x, const _Float16* wt, float* y, u
 // 4 KB contiguous); all 256 threads prefetch the next tile (+ the rows' 64 inputs) into registers while wave 0 runs the
 // chains on the current tile in LDS (double buffer). Blocks [0, nb_q) do the q matrix, the rest the k matrix.
 constexpr unsigned kDecOut = 32, kDecTile = 64;
-__global__ __launch_bounds__(256) void index_proj_decode_kernel(const float* x, const _Float16* wq, float* yq, unsigned nq,
+[[maybe_unused]] __global__ __launch_bounds__(256) void index_proj_decode_kernel(const float* x, const _Float16* wq, float* yq, unsigned nq,
                                                                 const _Float16* wk, float* yk, unsigned nk, unsigned d,
                                                                 unsigned rows) {
     __shared__ _Float16 ws[2][kDecTile * kDecOut];  // 2 x 4 KB
@@ -125,7 +121,7 @@ __global__ __launch_bounds__(256) void index_proj_decode_kernel(const float* x, 
     if (tid < kDecOut)
         for (unsigned t = 0; t < rows; ++t) y[static_cast<std::size_t>(t) * n + ob * kDecOut + tid] = acc[t];
 }
-__global__ void add_kernel(float* h, const float* y, std::size_t n) {
+[[maybe_unused]] __global__ void add_kernel(float* h, const float* y, std::size_t n) {
     const std::size_t i = blockIdx.x * std::size_t{256} + threadIdx.x;
     if (i < n) h[i] = h[i] + y[i];
 }
@@ -136,18 +132,18 @@ __global__ void swiglu_kernel(const float* g, const float* u, float* a, std::siz
     const float uu = u[i] < -kLimit ? -kLimit : (u[i] > kLimit ? kLimit : u[i]);
     a[i] = gg * (1.0F / (1.0F + expf(-kAlpha * gg))) * (uu + 1.0F);
 }
-__global__ void gather_kernel(const float* x, const std::uint32_t* rows, float* out, unsigned d) {
+[[maybe_unused]] __global__ void gather_kernel(const float* x, const std::uint32_t* rows, float* out, unsigned d) {
     const float* src = x + static_cast<std::size_t>(rows[blockIdx.x]) * d;
     float* dst = out + static_cast<std::size_t>(blockIdx.x) * d;
     for (unsigned i = threadIdx.x; i < d; i += 256) dst[i] = src[i];
 }
-__global__ void scatter_add_kernel(const float* in, const std::uint32_t* rows, const float* w, float* y, unsigned d) {
+[[maybe_unused]] __global__ void scatter_add_kernel(const float* in, const std::uint32_t* rows, const float* w, float* y, unsigned d) {
     float* dst = y + static_cast<std::size_t>(rows[blockIdx.x]) * d;
     const float* src = in + static_cast<std::size_t>(blockIdx.x) * d;
     const float s = w[blockIdx.x];
     for (unsigned i = threadIdx.x; i < d; i += 256) dst[i] = __builtin_fmaf(s, src[i], dst[i]);
 }
-__global__ void embed_kernel(const std::uint16_t* table, const std::uint32_t* tokens, float* out, unsigned d) {
+[[maybe_unused]] __global__ void embed_kernel(const std::uint16_t* table, const std::uint32_t* tokens, float* out, unsigned d) {
     const std::uint16_t* src = table + static_cast<std::size_t>(tokens[blockIdx.x]) * d;
     float* dst = out + static_cast<std::size_t>(blockIdx.x) * d;
     for (unsigned i = threadIdx.x; i < d; i += 256) dst[i] = __uint_as_float(static_cast<std::uint32_t>(src[i]) << 16U);

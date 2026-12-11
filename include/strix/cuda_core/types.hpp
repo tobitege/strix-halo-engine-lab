@@ -1,9 +1,11 @@
 #pragma once
+#include "strix/weight/decoder_format.hpp"
+#include "strix/exec/cohort_limits.hpp"
 // CUDA core v0: model-agnostic device building blocks. No model names here; callers pass views, dims and a stream.
 // Numeric identity rule (Home: shared, backend core CUDA): every reduction has ONE documented fixed order that does not
 // depend on the row count or the launch shape, all arithmetic is IEEE FP32 (no FMA contraction: the library is built with
 // --fmad=false, and the kernels spell mul/add as __fmul_rn/__fadd_rn), division/sqrt are IEEE. Transcendentals go through
-// one point (cc_expf/cc_log1pf in src/cuda_core/common.cuh) so a HIP twin can adopt the same bits.
+// one point (cc_expf/cc_log1pf in src/cuda/core/common.cuh) so a HIP twin can adopt the same bits.
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -32,12 +34,7 @@ public:
     T* put() noexcept { reset(); return &value_; }
 };
 
-enum class WeightFormat : std::uint8_t {
-    bf16,  // 2 bytes per element, row-major [out][in]
-    q8_0,  // GGUF Q8_0: per 32 elements {f16 d, int8 q[32]} = 34 bytes, row-major [out][in/32 blocks]
-    f32,   // 4 bytes per element (small tensors)
-    nvfp4, // TURBO: e2m1 + e4m3 scale per 16 + FP32 global scale (gscale); tile layout in nvfp4.hpp (rows 1..32)
-};
+using WeightFormat = ::strix::weight::DecoderFormat;
 
 // A 2-D weight [out][in] in device memory (no ownership).
 struct DenseWeight {
@@ -60,7 +57,9 @@ struct GroupedView {
 // Programmatic dependent launch between consecutive kernels (default on); takes effect for graphs captured afterwards.
 void set_programmatic_launch(bool on);
 
-constexpr std::uint32_t kMaxRows = 32;  // verify window
+constexpr std::uint32_t kMaxRows = exec::kCohortTableMaxRows;
+constexpr std::uint32_t kMaxDecodeRows = kMaxRows;
+constexpr std::uint32_t kMaxShortRows = 32;  // geometry of the short-row operators
 
 // Per-row indirection for multi-session decode (null members = single-session behaviour). Device arrays [rows]:
 // pos[r] = absolute position of row r (null: *pos0_dev + r); slot[r] = cache slot of row r (null: slot 0); a cache
@@ -69,6 +68,10 @@ struct RowMap {
     const std::uint32_t* pos = nullptr;
     const std::uint32_t* slot = nullptr;
     std::size_t slot_stride = 0;
+    // Token tree (strix/spec/tree_window.hpp): K/V index of each row's OWN key (null: its position). kv_store writes the row
+    // there and attention reads key pos[r] from there; every other key comes from its position. Rows of a tree window share
+    // positions (a leaf and the chain node of its depth): positions are then non-decreasing instead of ascending.
+    const std::uint32_t* self = nullptr;
 };
 
 }  // namespace strix::cuda_core

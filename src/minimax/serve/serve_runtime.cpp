@@ -1,18 +1,33 @@
+#include "minimax/engine/mm_defaults.hpp"
 #include "strix/route_receipt.hpp"
+#include "strix/model_content_hash.hpp"
+#include "strix/serve/deployment.hpp"
 #include "serve_runtime.hpp"
 #include <stdexcept>
+#include "strix/levers.hpp"
 #ifdef STRIX_MINIMAX_NATIVE
+#include "strix/dist/communicator_hip.hpp"
+#include "strix/device/hip_gate.hpp"
+#include "strix/deploy/minimax_layercut.hpp"
 #include "serve_runner.hpp"
+#include "strix/model_data/minimax_m3_1_flash.hpp"
+#include "minimax/serve/minimax_cohort.hpp"
 #include "minimax/serve/minimax_tokenizer.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "xport/borrowed_transport.hpp"
 #include "minimax/xfer/minimax_xfer.hpp"
+#include "minimax/pfx/pf_startup.hpp"
 #include "strix/minimax/session_startup.hpp"
+#include "strix/serve/cohort_pair_hello.hpp"
 #include "strix/serve/startup_phases.hpp"
+#include "strix/serve/co_forward_policy.hpp"
+#include "strix/serve/cohort_session_cli.hpp"
 #include <csignal>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <iostream>
+#include <string_view>
 
 namespace strix::minimax::serve {
 namespace {
@@ -28,27 +43,139 @@ double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::dura
 // Signal storage outlives every Lead and transport; no monitor thread.
 std::atomic<bool> g_stop{false};
 void on_signal(int) { g_stop.store(true); }
-std::unique_ptr<strix::dist::Transport> open_transport(const std::string& spec, std::uint32_t rank, std::string& receipt,
-    std::unique_ptr<strix::dist::DeviceExchange>& gpu_direct) {
-    // transport_capabilities 0 preserves the serving capability contract.
-    auto opened = strix::dist::open_pair(spec, rank, {std::chrono::seconds(300), 0});
-    gpu_direct = std::move(opened.direct);
-    receipt = std::move(opened.receipt);
-    return std::move(opened.host);
-}
-
 // The transport shared in turn by the communicator and the exchange module (as strix-minimax-rank).
 using Borrowed = strix::xport::BorrowedTransport<
     strix::xport::BorrowedAbort::forward, strix::xport::BorrowedState::base_default>;
 
+// The shared multi-request decoder route (default with two or more slots; STRIX_MM_SERVE_COHORT=0 on a rank keeps the private lead; minimax_cohort.hpp): the
+// engine calls it binds. Prefill is the private lead's whole-prompt call sequence (a task opened, with the drafter's
+// prefill taps when the lane holds a context, then resumed to completion); decode the runner's step with the drafter
+// context appends; draft the runner's DSpark block (both ranks); sampling the runner's pair slice exchange. Task ids and
+// generations count the calls, the same on both ranks.
+struct CohortNative {
+    explicit CohortNative(Runner& runner, bool by_slot) : run(runner), slot_draft(by_slot) {}
+    Runner& run;
+    bool slot_draft;
+    std::uint64_t task = 0;
+    std::uint32_t slots() const { return run.eng.slots(); }
+    bool drafter() const { return run.dd != nullptr; }
+    void set_taps(bool on) { run.eng.set_taps(on); }
+    void retire(std::uint64_t mask) { run.retire_contexts(mask); }
+    std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0, bool context) {
+        // pos0 != 0: the slot's retained prefix (the decoder's restore, aligned to prefill_reuse_rows; the runner checks it
+        // against the rows the slot's last prefill wrote)
+        ++task;
+        run.prefill_begin(slot, tokens, context, task, 0, task, pos0);
+        std::uint32_t next = 0;
+        while (!run.prefill_unit(~0U, &next)) {}
+        return next;
+    }
+    // Stepped prompts (the decoder's bounded pieces): the same task as prefill(), run one chunk (all layers of the open
+    // chunk or group, the engine's resumable unit) at a time until the rows the scheduler handed are read; the other
+    // slots decode between two calls, as the private lead's prefill units allow.
+    void prefill_begin(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0, bool context) {
+        ++task;
+        stepped_rows = tokens.size();
+        run.prefill_begin(slot, tokens, context, task, 0, task, pos0);
+    }
+    // The engine's unit is one chunk or a group of chunks (a 6K prompt can be ONE grouped unit), resumable at every
+    // layer boundary (the same arithmetic: the private lead pauses there too). A piece of `rows` reads the open unit in
+    // layer slices: `at` of L layers counts as at/L of its rows, so pieces finer than the unit still bound the gap.
+    bool prefill_advance(std::uint64_t rows, std::uint32_t& next) {
+        constexpr unsigned layers = static_cast<unsigned>(strix::model_data::minimax_m3_1_flash::dims::layers);
+        for (;;) {
+            const std::uint64_t left = run.eng.prefill_rows_left(), unit = run.eng.prefill_unit_rows();
+            const unsigned at = run.eng.prefill_layer();
+            const std::uint64_t base = stepped_rows - left;  // rows of the finished units
+            if (left != 0U && unit != 0U && base + unit * at / layers >= rows) return false;
+            unsigned budget = layers - at;  // the rest of the open unit
+            if (unit != 0U && rows < base + unit) {
+                const std::uint64_t want = ((rows - base) * layers + unit - 1U) / unit;  // the layers that read `rows`
+                budget = static_cast<unsigned>(std::max<std::uint64_t>(want, std::uint64_t{at} + 1U) - at);
+            }
+            if (run.prefill_unit(budget, &next)) return true;
+        }
+    }
+    void prefill_cancel() { run.prefill_cancel(task); }
+    std::uint64_t stepped_rows = 0;
+    // Grouped prompts (the decoder's prefill_group_first): the runner's multi-slot prefill; one task id per member, as
+    // the members' solo prefill calls would count them.
+    unsigned group_width() const { return run.eng.prefill_slots_width(); }
+    std::uint64_t group_member_rows() const { return run.eng.prefill_slots_member_rows(); }
+    bool int4_regime(std::uint64_t rows) const { return run.eng.prefill_int4_regime(rows); }
+    void prefill_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+                       std::span<std::uint32_t> firsts) {
+        std::vector<mm::Engine::PrefillMember> members(slots.size());
+        for (std::size_t i = 0; i < slots.size(); ++i) members[i] = {slots[i], prompts[i], 0U};
+        const std::uint64_t generation0 = task + 1U;
+        task += members.size();
+        const auto next = run.prefill_slots(members, generation0);
+        std::copy(next.begin(), next.end(), firsts.begin());
+    }
+    std::vector<std::uint32_t> step(std::span<const mm::Row> rows, std::uint64_t append) {
+        auto next = run.step(rows, append);
+        if (append != 0U) Runner::synchronize();  // as the private lead's step plan: appends complete before the next call
+        return next;
+    }
+    void draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t pos, std::vector<std::uint32_t>& tokens,
+               std::vector<double>& probability) {
+        const auto d = run.draft(slot, anchor, pos);
+        tokens.assign(d.tokens.begin(), d.tokens.end());
+        probability.clear();  // the device block carries tokens only (greedy DSpark), as the cohort's propose_slot
+    }
+    void draft_batch(std::span<const sv::CohortProposal> lanes,
+                     std::span<std::array<std::uint32_t, ds::block>> tokens) {
+        run.draft_batch(lanes, tokens);
+    }
+    bool owns_draft_slots() const { return slot_draft; }
+    void draft_owned_slots(std::span<const strix::spec::pair_round::SlotDraft> lanes,
+                           std::span<std::array<std::uint32_t, ds::block>> tokens) {
+        run.draft_owned_slots(lanes, tokens);
+    }
+    void sample_outputs(std::size_t rows, const sv::SamplingRowMask& mask, std::span<const sv::PairSamplingRow> choices,
+                        std::span<std::uint32_t> out) {
+        run.sample_cohort_outputs(rows, mask, choices, out);
+    }
+    // Lane state (the shared KV home): this rank's K / V / index rows of the slot, rank-local, no exchange.
+    std::size_t state_row_bytes() const { return mm::Engine::kStateRowBytes; }
+    std::string state_layout() const {  // a share is this rank's half of the pair at this capacity and row size
+        return "minimax-kv-rows-v1 rank " + std::to_string(run.eng.rank()) + " capacity " +
+               std::to_string(run.eng.capacity()) + " row " + std::to_string(mm::Engine::kStateRowBytes);
+    }
+    std::vector<std::uint8_t> export_state(std::uint32_t slot, std::uint64_t rows) {
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(rows) * mm::Engine::kStateRowBytes);
+        run.eng.export_rows(slot, 0, rows, bytes.data());
+        return bytes;
+    }
+    void import_state(std::uint32_t slot, std::uint64_t rows, std::uint64_t captured, std::span<const std::uint8_t> bytes) {
+        if (rows > captured || bytes.size() != static_cast<std::size_t>(captured) * mm::Engine::kStateRowBytes)
+            throw std::invalid_argument("MiniMax cohort route: slot state size");
+        // every captured row (export layout); the frontier is `rows`, rows past it are rewritten before any read
+        run.eng.import_rows(slot, 0, captured, bytes.data());
+        run.install_resident(slot, rows);  // the next prefill of the slot may restart at `rows`
+    }
+};
+inline bool cohort_prefix_requested() {
+    // on the cohort route prefix reuse is default on; only STRIX_MM_SERVE_PREFIX=0 turns it off
+    // (read as text: the private lead reads the same switch default-off)
+    const char* v = strix::envcfg::text("STRIX_MM_SERVE_PREFIX");
+    return v == nullptr || std::string_view(v) != "0";
+}
+inline bool cohort_route_requested(std::uint32_t slots) {
+    // default by slots (cohort::default_route: one slot keeps the private lead's lane speculator)
+    return strix::envcfg::flag("STRIX_MM_SERVE_COHORT", cohort::default_route(slots), strix::EnvFlagMatch::exact);
+}
+
 
 class NativeAssets final : public ServiceAssets {
     // Reverse destruction: Lead -> sessions -> Runner/drafter -> engine ->
-    // communicator -> exchanger -> host transport. Base queue/Shared live longer.
+    // communicator -> exchange modules -> host transport. Base queue/Shared live longer.
     ServePreparation settings;
     std::unique_ptr<strix::dist::DeviceExchange> gpu_direct;
     std::unique_ptr<strix::dist::Transport> transport;
     std::unique_ptr<strix::minimax::xfer::Exchanger> exchanger;
+
+    pfx::Startup prefill_exchange;
     std::unique_ptr<strix::dist::Communicator> comm_owner;
     std::unique_ptr<mm::Engine> engine_owner;
     std::unique_ptr<ds::DraftFile> draft_file;
@@ -57,7 +184,31 @@ class NativeAssets final : public ServiceAssets {
     std::unique_ptr<strix::minimax::session::Runtime> session_runtime;
     ms::SessionCounts session_counts;
     std::unique_ptr<lead::Lead<mm::Engine,Runner>> lead_owner;
+    // Shared multi-request decoder route (both ranks voted): replaces lead_owner on rank 0 and native::follow on
+    // rank 1. Destroyed before the runner / engine; the replica is closed first (ends rank 1's follow).
+    bool cohort_route = false;
+    bool slot_draft = false;
+    cohort::Options cohort_options;  // the same on both ranks (pair-agreed capacity, sampling and DSpark settings)
+    std::unique_ptr<CohortNative> cohort_native;
+    cohort::Lead<CohortNative> cohort_lead;
+    std::unique_ptr<sv::CohortSession> cohort_session;
     std::optional<int> exit_code;
+    void close_cohort() noexcept {
+        if (cohort_session) if (const auto* home = cohort_session->lane_store()) {
+            const auto st = home->stats();
+            std::fprintf(stderr, "rank 0: cohort home entries %llu hits %llu misses %llu restored rows %llu turn hits %llu "
+                         "turns kept %llu refused %llu checkpoints %llu declined=%llu capture failed %llu\n",
+                         static_cast<unsigned long long>(st.entries), static_cast<unsigned long long>(st.hits),
+                         static_cast<unsigned long long>(st.misses), static_cast<unsigned long long>(st.restored_rows),
+                         static_cast<unsigned long long>(st.turn_hits), static_cast<unsigned long long>(st.turn_admitted),
+                         static_cast<unsigned long long>(st.turn_refused), static_cast<unsigned long long>(st.checkpoints),
+                         static_cast<unsigned long long>(st.restore_declined), static_cast<unsigned long long>(st.capture_failed));
+        }
+        cohort_session.reset();
+        cohort_lead.close();
+        if (cohort_options.lane_spec == sv::PairLaneSpec::speculate && settings.opt.rank == 0 && runner_owner)
+            runner_owner->report_packed_drafts();
+    }
 public:
     explicit NativeAssets(const ServePreparation& p) : settings(p) {
         try {
@@ -70,6 +221,8 @@ public:
         const auto check_only=p.check_only;
         const auto dspark_mode=p.dspark_mode; const auto dspark_prior=p.dspark_prior;
         const auto dspark_inflight=p.dspark_inflight;
+        const auto lane_spec = p.lane_spec;
+        const bool wide_cohort = lane_spec != sv::PairLaneSpec::legacy;
         auto deploy_spec=p.deploy_spec; auto deploy_provider=p.deploy_provider;
         std::shared_ptr<const strix::deploy::Plan> deployment_plan;
         // Parse the retained native session CLI before constructing transport/device.
@@ -86,34 +239,57 @@ public:
         strix::minimax::defaults::apply_host_defaults("serve");  // the one host-path table, serving column
         g_stop.store(false);
         std::signal(SIGINT,on_signal); std::signal(SIGTERM,on_signal);
-        std::string receipt;
-        transport = open_transport(transport_spec, opt.rank, receipt, gpu_direct);
+        const auto capabilities = strix::minimax::defaults::transport_capabilities(transport_spec, lookup);
+        const auto pair_model_identity = mm::Engine::pair_model_identity(opt.model_dir);
+        auto opened = strix::dist::open_pair(transport_spec, opt.rank, {std::chrono::seconds(300), capabilities});
+        transport = std::move(opened.host);
+        gpu_direct = std::move(opened.direct);
+        auto receipt = std::move(opened.receipt);
         if (deploy_spec) {
-            auto plan = strix::deploy::resolve_pair(*deploy_spec,*deploy_provider,opt.rank,strix::deploy::probe_device(),
-                [&](auto out, auto in) { transport->exchange(out,in); });
+            const auto exchange = [&](auto out, auto in) { transport->exchange(out,in); };
+            auto plan = strix::deploy::resolve_native_route(*deploy_spec,
+                strix::deploy::exchange_pair_facts(opt.rank, strix::deploy::probe_device(), exchange),
+                strix::deploy::MinimaxLayercutProvider(*deploy_provider));
+            strix::deploy::agree_plan(plan, exchange);
+            std::fprintf(stderr, "%s\n", plan.to_json().c_str());
             strix::deploy::require_plan(plan);
+            if (plan.chosen.topology != "tp2") throw std::logic_error("MiniMax serve requires the admitted TP2 route");
             opt.capacity = plan.chosen.context; opt.slots = plan.chosen.slots;
             cli.capacity = opt.capacity; cli.slots = opt.slots;
             deployment_plan = std::make_shared<const strix::deploy::Plan>(std::move(plan));
         }
+        opt.step_rows = sv::pair_step_rows(wide_cohort && sv::wide_cohort_rows_enabled(),
+            cohort::kStepRows, opt.slots, lane_spec == sv::PairLaneSpec::speculate ? cohort::kStepRows : 1U, opt.max_rows,
+            sv::cohort_startup_step_limits());
+        const auto copy_verify_choice = strix::envcfg::choice("STRIX_MM_COPY_VERIFY_ROWS", {"0", "8", "16", "32"}, 0);
+        const std::uint32_t copy_verify_rows = copy_verify_choice > 0 && opt.slots == 1U && !wide_cohort
+            ? cohort::kStepRows << static_cast<unsigned>(copy_verify_choice - 1) : 0U;
+        if (copy_verify_rows != 0U && opt.max_rows >= copy_verify_rows) opt.step_rows = copy_verify_rows;
         strix::dist::Group group;
-        group.transport_capabilities = 0;
+        group.transport_capabilities = capabilities;
         group.rank = opt.rank;
         group.world = 2;
         group.plan = 0x4d4d5331ULL;  // "MMS1"
         if (deployment_plan) group.plan ^= std::stoull(deployment_plan->hash(),nullptr,16);
         const std::size_t max_bytes = std::max<std::size_t>(std::size_t{opt.max_rows} * 6144, 256 * 782 * 128) * sizeof(float);
         // exchange module for the decode steps (default on, STRIX_MM_XFER=off disables)
-        const char* xfer_env = std::getenv("STRIX_MM_XFER");
-
-        if (xfer_env == nullptr || std::string(xfer_env) != "off") {
+        namespace md = strix::minimax::defaults;
+        const auto xfer_mode = md::decode_exchange([](const char* key) { return std::getenv(key); });
+        if (xfer_mode != md::DecodeExchange::off) {
             strix::minimax::xfer::Options xo;
             xo.rank = opt.rank;
-            xo.capacity = strix::minimax::xfer::MmSchedule::row_bytes(8);
+            xo.capacity = strix::minimax::xfer::MmSchedule::row_bytes(opt.step_rows);
             xo.stream = nullptr;
             xo.from_env();
             exchanger = std::make_unique<strix::minimax::xfer::Exchanger>(std::make_unique<Borrowed>(*transport), xo);
         }
+        // The served path can opt in before model loading. Pair hello checks
+        // the same route, chunk size and CRC settings before either rank serves work.
+        // STRIX_MM_SERVE_PFX=1 (outside baseline mode) keeps the earlier load-and-enable default;
+        // STRIX_MM_PFX=on|load|off applies as on the rank CLI.
+        const bool serve_pfx = strix::envcfg::flag("STRIX_MM_SERVE_PFX", false, strix::EnvFlagMatch::exact) &&
+                               !md::baseline(lookup) && !strix::envcfg::flag("STRIX_BASELINE", false, strix::EnvFlagMatch::exact);
+        prefill_exchange = pfx::open(*transport, opt.rank, opt.max_rows, serve_pfx, serve_pfx);
         comm_owner = std::make_unique<strix::dist::Communicator>(group, std::make_unique<Borrowed>(*transport),
                                                                  std::move(gpu_direct), max_bytes);
         auto& comm = *comm_owner;
@@ -130,42 +306,45 @@ public:
         }, draft_overlap);
         engine_owner = std::make_unique<mm::Engine>(opt, comm);
         auto& eng = *engine_owner;
-        if (exchanger) eng.set_exchanger(exchanger.get(), true);
+        if (exchanger) eng.set_exchanger(exchanger.get(), xfer_mode == md::DecodeExchange::active);
+        if (prefill_exchange.exchanger) {
+            eng.set_prefill_exchanger(prefill_exchange.exchanger.get(), prefill_exchange.enabled);
+            std::printf("rank %u: prefill exchange module %s, %s\n", opt.rank,
+                        prefill_exchange.exchanger->name().c_str(), prefill_exchange.enabled ? "on" : "loaded (off)");
+        }
         const auto lr = eng.load();
         phases.mark("weights");
-        const std::uint32_t dspark_config = 0x4d4d0400U | (static_cast<std::uint32_t>(dspark_prior) << 7) | (static_cast<std::uint32_t>(dspark_mode) << 5) |
-                                            (dspark_dir.empty() ? 0U : 16U) | dspark_inflight;
-        if (eng.peer(dspark_config) != dspark_config) {
-            eng.abort("DSpark startup mode / assets / protocol mismatch");
-            throw std::runtime_error("DSpark startup mode / assets / protocol mismatch");
-        }
-        // Shared route receipt: both ranks must have resolved the same numerical route before any product runs.
-        try {
-            const auto route_fp = strix::route::compare_ranks([&](const void* o, void* i, std::size_t n) { eng.exchange_bytes(o, i, n); });
-            std::printf("rank %u: route fingerprint %016llx agreed with the peer\n", opt.rank, static_cast<unsigned long long>(route_fp));
-        } catch (...) { eng.abort("route receipt: numerical-route fingerprint mismatch"); throw; }
-        try {  // FAST prefill profile rows (STRIX_MM_FAST_PREFILL and members): both ranks must resolve the same
-            strix::minimax::defaults::check_peer([&](const void* o, void* i, std::size_t n) { eng.exchange_bytes(o, i, n); });
-        } catch (...) { eng.abort("product profile: MiniMax FAST prefill profile differs between the ranks"); throw; }
+        slot_draft = !wide_cohort && strix::envcfg::flag("STRIX_MM_SERVE_SLOT_DRAFT", false, strix::EnvFlagMatch::exact) &&
+                     !strix::envcfg::flag("STRIX_MM_BASELINE", false, strix::EnvFlagMatch::exact) &&
+                     !strix::envcfg::flag("STRIX_BASELINE", false, strix::EnvFlagMatch::exact);
+        const std::uint32_t legacy_dspark_config = 0x4d4d0400U | (static_cast<std::uint32_t>(dspark_prior) << 7) | (static_cast<std::uint32_t>(dspark_mode) << 5) |
+                                            (dspark_dir.empty() ? 0U : 16U) | dspark_inflight | (slot_draft ? 0x200U : 0U);
+        const std::uint32_t dspark_config = wide_cohort ?
+            0x4d4d4000U | dspark_inflight | (static_cast<std::uint32_t>(dspark_mode) << 6U) |
+                (static_cast<std::uint32_t>(dspark_prior) << 8U) | (dspark_dir.empty() ? 0U : 0x400U) |
+                (static_cast<std::uint32_t>(lane_spec) << 11U) |
+                (lane_spec == sv::PairLaneSpec::speculate && !p.grouped_draft ? 0x2000U : 0U) : legacy_dspark_config;
+        eng.agree_pair(pair_model_identity, true, dspark_config);
         std::printf("rank %u: load %.1f s, device used %.1f GiB\n", opt.rank, lr.seconds, lr.device_gib);
         std::fflush(stdout);
         phases.mark("peer-agree");
         // DSpark drafter on both ranks (both run every draft command; the target's residual taps are replicated)
         runner_owner = std::make_unique<Runner>(eng, comm);
         auto& run = *runner_owner;
+        run.grouped_draft = p.grouped_draft;
         if (!dspark_dir.empty()) {
             const auto t0 = Clock::now();
             draft_file = draft_read.get();
             phases.mark(draft_overlap ? "drafter-read-join" : "drafter-read");
             ds::DeviceDrafter::Options dopt;
             dopt.slots = opt.slots;
+            dopt.packed_blocks = lane_spec == sv::PairLaneSpec::speculate;
             dopt.capacity = opt.capacity;
-            if (const char* e = std::getenv("STRIX_MM_DSPARK_ATTN")) dopt.attn_variant = static_cast<std::uint32_t>(std::atoi(e));  // as the rank app
+            if (const char* e = ::strix::levers::raw("STRIX_MM_DSPARK_ATTN")) dopt.attn_variant = static_cast<std::uint32_t>(std::atoi(e));  // as the rank app
             drafter = std::make_unique<ds::DeviceDrafter>(draft_file->weights(), dopt);
             if (!dspark_exl3.empty()) eng.attach_draft_exl3(dspark_exl3, *drafter);
             eng.set_taps(true);  // for the drafter-context gate; then the startup policy below (both ranks)
             run.dd = drafter.get();
-            std::tie(run.v0, run.vn) = eng.vocab_range();
             std::printf("rank %u: dspark %s%s loaded in %.1f s (%.2f GB device, rings %.0f MB, %u slots)\n", opt.rank, dspark_dir.c_str(),
                         dspark_exl3.empty() ? "" : (" + EXL3 " + dspark_exl3).c_str(), secs(t0, Clock::now()),
                         static_cast<double>(drafter->weight_bytes()) / 1e9, static_cast<double>(drafter->ring_bytes()) / 1e6, opt.slots);
@@ -183,16 +362,56 @@ public:
         const bool session_cli = !session_options.prompt.empty() || !session_options.load.empty();
         try { session_config = strix::minimax::defaults::session_policy(cli, lookup, session_cli); }
         catch (const std::exception& e) { session_config.enabled = false; session_config.reason = e.what(); }
-        const char* session_switch = std::getenv("STRIX_SESSION_CACHE");
+        const char* session_switch = ::strix::levers::raw("STRIX_SESSION_CACHE");
         const bool session_explicit = session_cli || (session_switch &&
             (std::string(session_switch) == "1" || std::string(session_switch) == "on"));
         bool prefix_agreed = false;
-        const bool prefix_requested = session_config.reason != "baseline" && lead::prefix_cache_requested();
+        // The cohort route retains prefixes by default (its slots' prefill rows, restored at the reuse alignment: ids equal
+        // the cold prefill); STRIX_MM_SERVE_PREFIX=0 turns that off. The private lead keeps its opt-in.
+        const bool copy_verify = copy_verify_rows != 0U && eng.max_step_rows() == copy_verify_rows;
+        const bool cohort_request = wide_cohort || copy_verify || cohort_route_requested(eng.slots());
+        const bool cohort_prefix = cohort_request && cohort_prefix_requested();
+        const bool prefix_requested = session_config.reason != "baseline" && (lead::prefix_cache_requested() || cohort_prefix);
         bool conversation_agreed = false;
         const bool conversation_requested = prefix_requested && lead::conversation_cache_requested();
+        bool cohort_agreed = false;
         const bool session_vote = ms::session_hello(eng, session_config.reason != "baseline" &&
             (session_config.enabled || session_explicit), prefix_requested, &prefix_agreed, eng.prefill_reuse_rows(),
-            conversation_requested, &conversation_agreed);
+            conversation_requested, &conversation_agreed, sv::pair_sampling_replays_seeds() ? &shared.sampling : nullptr,
+            cohort_request, &cohort_agreed);
+        // Every condition below is agreed by both ranks (hello votes, negotiated transport), so both take one route.
+        if (cohort_agreed) {
+            const char* refused = nullptr;  // the session command line runs on the shared route too (cohort_session_cli)
+            if (refused) std::printf("minimax serve: cohort route off (%s); private lead\n", refused);
+            cohort_route = refused == nullptr;
+        }
+        if (!cohort_route && opt.rank == 0U) {
+            const char* reason = opt.slots == 1U ? "native-single-slot" : "cohort-disabled";
+            const char* group_setting = lookup("STRIX_SERVE_PREFILL_GROUP");
+            if (group_setting && std::string_view(group_setting) == "auto")
+                sv::report_prefill_group({.explicit_mode = true}, sv::PrefillGroupCapacity::refused(reason), opt.slots);
+            if (strix::envcfg::parse_flag(lookup("STRIX_SERVE_BURST_ADMISSION"), false, strix::EnvFlagMatch::exact))
+                strix::profile::record_decline({"STRIX_SERVE_BURST_ADMISSION", "1", "0",
+                    strix::profile::DeclineOrigin::backend, "phase=prefill", reason}, std::cerr);
+            if (strix::envcfg::parse_flag(lookup("STRIX_SERVE_ROLLING_PREFILL"), false, strix::EnvFlagMatch::exact))
+                strix::profile::record_decline({"STRIX_SERVE_ROLLING_PREFILL", "on", "off",
+                    strix::profile::DeclineOrigin::load, {}, reason}, std::cerr);
+        }
+        if (wide_cohort && !cohort_route) throw std::invalid_argument("MiniMax lane speculation needs the shared cohort route");
+        if (lane_spec == sv::PairLaneSpec::speculate && (!drafter || dspark_mode == ds::Mode::off || dspark_inflight == 0U))
+            throw std::invalid_argument("STRIX_MM_SERVE_LANE_SPEC=1 requires an enabled DSpark drafter and context capacity");
+        if (slot_draft && (!cohort_route || !drafter || dspark_mode == ds::Mode::off || dspark_inflight < 2U))
+            throw std::invalid_argument("STRIX_MM_SERVE_SLOT_DRAFT needs the shared cohort route and an enabled DSpark drafter with inflight >= 2");
+        if (slot_draft) std::printf("rank %u: MiniMax cohort DSpark slot owners (local vocabulary shard)\n", opt.rank);
+        // Agreed on both ranks: a prefix vote cast only for the cohort route does not turn reuse on in the private lead.
+        if (!cohort_route && prefix_agreed && !lead::prefix_cache_requested()) prefix_agreed = false;
+        cohort_options.reuse_rows = cohort_route && prefix_agreed ? eng.prefill_reuse_rows() : 0U;
+        // Named sessions on the shared route (both ranks voted sessions and prefix reuse): their complete turns are kept
+        // (decode rows included) and restored cut to the prefill reuse alignment, so ids equal the cold run.
+        const bool cohort_turns = cohort_route && prefix_agreed && session_vote && session_config.enabled;
+        cohort_options.keep_turns = cohort_route && prefix_agreed && (conversation_agreed || cohort_turns);
+        if (cohort_route)
+            std::printf("minimax serve: cohort route prefix reuse %s\n", prefix_agreed ? "on (slot prefixes, aligned)" : "off");
         if (prefix_requested && !prefix_agreed)
             std::printf("minimax serve: prefix reuse off (peer vote or prefill alignment differs)\n");
         if (conversation_requested && !conversation_agreed)
@@ -213,7 +432,12 @@ public:
                 reinterpret_cast<const std::uint8_t*>(record.data()), record.size()));
             shared.prefix_identity = {digest, digest, "minimax-resident-prefill-tp2-v1", 2};
         }
-        if (session_vote) {
+        if (session_vote && cohort_route) {
+            session_config.enabled = false;
+            session_config.reason = cohort_turns ? "cohort route (named sessions in the shared KV home)" :
+                                                   "cohort route (named sessions off)";
+        }
+        if (session_vote && !cohort_route) {
             try {
                 if (session_cli) {
                     session_config = strix::minimax::defaults::session_config(cli, lookup, UINT64_MAX, true,
@@ -235,7 +459,7 @@ public:
             // first turn took 22 s instead of 13 s) and fixed-width-one drafting gave no decode gain there; output ids
             // are the same either way (target greedy). STRIX_MM_SESSION_DRAFT=1 keeps the drafter for named sessions.
             if (!session_cli) {
-                const char* draft_env = std::getenv("STRIX_MM_SESSION_DRAFT");
+                const char* draft_env = ::strix::levers::raw("STRIX_MM_SESSION_DRAFT");
                 session_options.draft = drafter != nullptr && draft_env != nullptr && std::string_view(draft_env) == "1";
             }
             session_runtime = strix::minimax::session::admit_runtime_pair(
@@ -269,8 +493,31 @@ public:
             }
         }
         // taps only while DSpark is on (both ranks read the same STRIX_MM_SERVE_DSPARK; runtime switches via Command::taps)
-        const bool dspark_on = drafter != nullptr && dspark_mode == ds::Mode::on;
+        if (!drafter || dspark_mode == ds::Mode::off)
+            std::fprintf(stderr, "rank %u: MiniMax decode: plain (DSpark %s)\n",
+                         opt.rank, dspark_mode == ds::Mode::off ? "off" : "assets missing");
+        const bool dspark_on = drafter != nullptr && dspark_mode == ds::Mode::on && lane_spec != sv::PairLaneSpec::plain;
         if (drafter != nullptr) eng.set_taps(dspark_on);
+        if (cohort_route) {
+            // Drafter contexts as the private lead keeps them: auto only while one request is in flight, on while at
+            // most --dspark-inflight are.
+            cohort_options.capacity = eng.capacity();
+            cohort_options.lane_spec = lane_spec;
+            cohort_options.step_rows = eng.max_step_rows();
+            cohort_options.single_slot_copy_verify = copy_verify;
+            cohort_options.sampling = shared.sampling && eng.slots() <= cohort::score_rows(cohort_options.step_rows);
+            cohort_options.drafter_inflight = drafter == nullptr || dspark_mode == ds::Mode::off || lane_spec == sv::PairLaneSpec::plain ? 0U :
+                dspark_mode == ds::Mode::automatic && !slot_draft && !wide_cohort ? std::min<std::uint32_t>(dspark_inflight, 1U) : dspark_inflight;
+            if (wide_cohort)
+                std::printf("rank %u: MiniMax lane-spec=%s round-rows=%u verify-pass-rows=%u\n", opt.rank,
+                            sv::pair_lane_spec_name(lane_spec), sv::pair_round_rows(lane_spec, eng.slots(), cohort_options.step_rows),
+                            cohort_options.step_rows);
+            cohort_options.taps_always = dspark_on;
+            std::printf("rank %u: MiniMax serve: cohort route (shared multi-request decoder, %u lanes, sampling %s, "
+                        "dspark %s, drafter contexts <= %u live)\n", opt.rank, eng.slots(),
+                        cohort_options.sampling ? "on" : "off", ds::mode_name(dspark_mode), cohort_options.drafter_inflight);
+            std::fflush(stdout);
+        }
         if (opt.rank != 0) {
             std::printf("%s\n", phases.line("rank 1").c_str());
             std::fflush(stdout);
@@ -281,14 +528,14 @@ public:
             shared.nest_rows = eng.nested_rows();
             shared.nest_reason = eng.nested_reason();
             shared.nest_taps = drafter != nullptr;
-            shared.policy.sched = ms::sched_mode(std::getenv("STRIX_MM_SERVE_SCHED"));
-            shared.policy.service_ms = ms::service_ms(std::getenv("STRIX_MM_SERVE_SERVICE_MS"));
+            shared.policy.sched = ms::sched_mode(::strix::levers::raw("STRIX_MM_SERVE_SCHED"));
+            shared.policy.service_ms = ms::service_ms(::strix::levers::raw("STRIX_MM_SERVE_SERVICE_MS"));
             shared.policy.short_first = env_num("STRIX_MM_SERVE_SHORT_FIRST", 1) != 0;
             shared.unlimited_reason = eng.prefill_unlimited_reason();
-            shared.policy.gap_ms = ms::gap_ms(std::getenv("STRIX_MM_SERVE_GAP_MS"));
+            shared.policy.gap_ms = ms::gap_ms(::strix::levers::raw("STRIX_MM_SERVE_GAP_MS"));
             shared.policy.dspark_mode = dspark_mode;
-            const char* lookup_env = std::getenv("STRIX_MM_LOOKUP");
-            shared.policy.lookup = lookup_env == nullptr || std::strcmp(lookup_env, "0") != 0;
+            const char* lookup_env = ::strix::levers::raw("STRIX_MM_LOOKUP");
+            shared.policy.lookup = lookup_env == nullptr ? draft_data::lookup : std::strcmp(lookup_env, "0") != 0;
             shared.policy.dspark_prior = dspark_prior;
             shared.policy.inflight = dspark_inflight;
             shared.policy.draft_slots = static_cast<std::uint32_t>(std::clamp(env_num("STRIX_MM_SERVE_DRAFT_SLOTS", 8), 1.0, 8.0));
@@ -322,33 +569,202 @@ public:
         oi.prefix_cache = prefix_agreed;
 
         session_enabled = session_runtime != nullptr;
+        session_admin = session_enabled;
         if(deployment_plan) {
             deployment.deployment_json=[deployment_plan]{return deployment_plan->to_json();};
             deployment.deployment_id=[deployment_plan]{return deployment_plan->hash();};
         }
+        {
+            // Replica router admission: the pair hello's values (pack content, profile and route fingerprints) and
+            // the drafter, so two workers admit each other only when they return the same tokens.
+            const auto resolution = strix::minimax::defaults::profile_resolution(strix::envcfg::text);
+            char levers[64];
+            std::snprintf(levers, sizeof levers, "profile=%016llx|route=%016llx|draft=%u",
+                static_cast<unsigned long long>(resolution.fingerprint()),
+                static_cast<unsigned long long>(strix::route::fingerprint()), drafter != nullptr ? 1U : 0U);
+            sv::bind_worker_execution_identity(deployment, "minimax", strix::model_content_identity_hex(pair_model_identity),
+                strix::profile::name(resolution.profile), levers);
+        }
         const auto tok=MinimaxTokenizer::load(opt.model_dir + "/tokenizer.json");
+        run.sampling_vocab = tok->vocab_size();
         tokenizer=api_tokenizer(tok);
-        lead_owner=make_lead<mm::Engine,Runner>(eng,run,opt.max_rows,dspark_on,g_stop,
-            [tok](const std::vector<std::uint32_t>& ids){return tok->decode(ids,true);},
-            session_runtime ? &sessions : nullptr);
+        if (cohort_route) {
+            cohort_native = std::make_unique<CohortNative>(run, slot_draft);
+            cohort_lead = cohort::make_lead(*cohort_native, eng, eng.slots(), cohort_options);
+            {  // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt rides the step where the lanes verify.
+                const auto phase = strix::serve::co_forward_phase_program(strix::minimax::defaults::profile_resolution(lookup, settings.opt.rank).profile, {});
+                cohort_lead.backend->set_phase_program(phase);
+                strix::serve::print_co_forward_receipt(stderr, "minimax", phase, cohort_lead.backend->forward_prompt_rows().phase_programs);
+            }
+            cohort::DrafterPolicy drafter_policy;
+            drafter_policy.mode = dspark_mode;
+            drafter_policy.prior = dspark_prior;
+            drafter_policy.assets = drafter != nullptr;
+            drafter_policy.inflight = cohort_options.drafter_inflight;
+            drafter_policy.max_rows = opt.max_rows;
+            drafter_policy.prompt_text = [tok](const std::vector<std::uint32_t>& ids) { return tok->decode(ids, true); };
+            auto hooks = cohort::session_hooks(eng.capacity(), cohort_options.sampling, shared.sampler_options,
+                                               std::move(drafter_policy), [this] {
+                if (g_stop.load()) queue.shutdown();  // a signal ends the owner between requests
+                cohort_lead.replica->keepalive();
+                runner_owner->quiesce();  // both ranks idle (rank 1 quiesces on the keepalive), as the private lead's heartbeat
+            });
+            if (cohort_options.reuse_rows != 0U) {
+                // The shared KV home (CohortLaneStore): prompt checkpoints of the slots' reuse-aligned prefill rows, each
+                // rank holding its own share (one logical payload per lane), under the session layer's RAM budget.
+                hooks.retention.identity = {opt.model_dir.substr(opt.model_dir.find_last_of('/') + 1), "default",
+                                            "minimax-kv-rows-v1-c" + std::to_string(eng.capacity()), 1};
+                hooks.retention.policy.max_entries = 64;
+                hooks.retention.policy.max_bytes = session_config.ram_bytes != 0U ? session_config.ram_bytes : 4ULL << 30U;
+                if (cohort_turns || conversation_agreed) {
+                    // conversation mode: named sessions keep their complete turns (session / session_id), at most
+                    // max_parked of them, each bounded by the whole context's rows
+                    hooks.retention.policy.completed_turns = true;
+                    hooks.retention.policy.max_entries = std::max<std::uint64_t>(session_config.max_parked, 1U);
+                    hooks.retention.resident = sv::CohortRetention::Resident::conversation;
+                    const std::uint64_t turn_bytes = eng.capacity() * mm::Engine::kStateRowBytes;
+                    session_enabled = true;  // the API passes `session` to the job (the shared home keeps the turns)
+                    hooks.turn = [turn_bytes](const sv::GenerationJob& job) -> std::shared_ptr<const sv::CohortTurn> {
+                        const std::string& id = !job.session_id.empty() ? job.session_id : job.session;
+                        if (id.empty()) return {};
+                        auto turn = std::make_shared<sv::CohortTurn>();
+                        turn->metadata = {id, "minimax-chat", "pair-tp2", ""};
+                        turn->max_state_bytes = turn_bytes;
+                        return turn;
+                    };
+                }
+            }
+            const auto regime_cap = p.lane_spec_regime ? std::optional{sv::kLaneSpecRegimeMaxLive} : std::nullopt;
+            auto cohort_config = cohort::config(eng.capacity(), true, eng.slots(), lane_spec, cohort_options.step_rows,
+                                                regime_cap, settings.round_prices ? &*settings.round_prices : nullptr,
+                                                shared.policy.short_first);
+            if (regime_cap) {
+                std::string caps;
+                for (const auto cap : cohort_config.max_draft_by_live)
+                    caps += (caps.empty() ? "" : ",") + std::to_string(cap);
+                std::fprintf(stderr, "strix-pair-lane-spec/v1 mode=regime verify_pass_rows=%u prices=%s draft_caps=%s\n",
+                             cohort_options.step_rows, settings.round_prices ? "frozen-table" : "prior", caps.c_str());
+            }
+            {  // Bounded prompt pieces beside decoding lanes (stepped engine prefill tasks, read in layer slices): a quarter
+               // of the engine chunk per piece, one decode round each (share 0); the task's units and bits do not depend
+               // on it. A co-forward phase program keeps whole prompts.
+               // STRIX_SERVE_PROMPT_PIECES=0 = whole prompts (the shared binder's off switch).
+                const bool co_forward = cohort_lead.backend->phase_program().enabled;
+                const std::uint32_t piece = co_forward ? 0U : std::max(1U, settings.opt.max_rows / 4U);
+                if (piece != 0U && piece < cohort_config.prompt_slice)
+                    sv::bind_mixed_service(cohort_config, {piece, 0.0}, sv::PromptPieceRule{1U, 0U}, cohort_config.prompt_slice);
+                std::fprintf(stderr, "minimax prompt pieces: %s rows=%u share=%.1f%s\n",
+                             cohort_config.prompt_slice_decoding != 0U ? "on" : "off", cohort_config.prompt_slice_decoding,
+                             cohort_config.prompt_share,
+                             cohort_config.prompt_slice_decoding != 0U ? "" : co_forward ? " reason=co-forward"
+                             : piece == 0U || piece >= cohort_config.prompt_slice ? " reason=one-piece" : " reason=off-switch");
+            }
+            const char* lookup_windows = lookup("STRIX_MM_LOOKUP");  // =0 drops the lookup windows, as on the Lead
+            cohort_config.context_draft = lane_spec != sv::PairLaneSpec::plain &&
+                (lookup_windows == nullptr || std::strcmp(lookup_windows, "0") != 0);
+            if (copy_verify) {
+                cohort_config.sampled_drafts = false;
+                const auto depth = copy_verify_rows - 1U;
+                cohort_config.max_draft = depth;
+                cohort_config.max_draft_by_live = {depth, depth, 0U};
+                cohort_config.draft.max_rows = depth;
+                std::fprintf(stderr, "strix-minimax-copy-verify/v1 max_rows=%u mode=greedy\n", copy_verify_rows);
+            }
+            // STRIX_SERVE_STEP_TRACE=1: one stderr line per scheduler step (diagnostic; no schedule or bits change)
+            const char* step_trace = lookup("STRIX_SERVE_STEP_TRACE");
+            cohort_config.trace_steps = step_trace != nullptr && std::strcmp(step_trace, "1") == 0;
+            if (cohort_config.trace_steps) {
+                // diagnostic: each request's prompt ids and, when it ends, its ids and restored rows (the home's keys)
+                auto prepare = std::move(hooks.prepare);
+                hooks.prepare = [prepare = std::move(prepare)](const sv::GenerationJob& job, sv::CohortRequest& request) {
+                    if (prepare) prepare(job, request);
+                    std::string line = "cohort-trace prompt session '" + (!job.session_id.empty() ? job.session_id : job.session) +
+                                       "' n " + std::to_string(job.prompt.size()) + " ids";
+                    for (const auto id : job.prompt) line += " " + std::to_string(id);
+                    std::fprintf(stderr, "%s\n", line.c_str());
+                };
+                auto finished = std::move(hooks.finished);
+                hooks.finished = [finished = std::move(finished), wide_cohort](const sv::GenerationJob& job, const sv::CohortResult& result) {
+                    if (wide_cohort) sv::trace_pair_lane_ids(job.prompt, result);
+                    std::string line = "cohort-trace result restored " + std::to_string(result.restored) + " n " +
+                                       std::to_string(result.ids.size()) + " ids";
+                    for (const auto id : result.ids) line += " " + std::to_string(id);
+                    std::fprintf(stderr, "%s\n", line.c_str());
+                    if (finished) finished(job, result);
+                };
+            }
+            cohort_session = std::make_unique<sv::CohortSession>(queue, *cohort_lead.replica, cohort_config,
+                                                                 std::move(hooks));
+            if (session_cli) {
+                // the session command line through the shared home's disk tier (one named session, then exit)
+                if (!cohort_turns) throw std::runtime_error("MiniMax session command line: named sessions are off");
+                sv::CohortCliOptions cli_options;
+                cli_options.id = session_options.id;
+                cli_options.prompt = session_options.prompt;
+                cli_options.load = session_options.load;
+                cli_options.save = session_options.save;
+                cli_options.suffix = session_options.suffix;
+                cli_options.output = session_options.output;
+                cli_options.control_output = session_options.control_output;
+                cli_options.generate = session_options.generate;
+                cli_options.suffix_generate = session_options.suffix_generate;
+                const std::uint64_t turn_bytes = eng.capacity() * mm::Engine::kStateRowBytes;
+                const auto r = sv::run_cohort_cli(*cohort_session, queue, cli_options,
+                    [turn_bytes](const std::string& id) -> std::shared_ptr<const sv::CohortTurn> {
+                        auto turn = std::make_shared<sv::CohortTurn>();
+                        turn->metadata = {id, "minimax-chat", "pair-tp2", ""};
+                        turn->max_state_bytes = turn_bytes;
+                        return turn;
+                    });
+                std::printf("rank 0: session cli (shared home): history %zu ids, continuation %zu ids, restored %llu rows\n",
+                            r.history.size(), r.suffix_ids.size(), static_cast<unsigned long long>(r.restored));
+                std::fflush(stdout);
+                exit_code = 0;
+                return;
+            }
+        } else {
+            lead_owner=make_lead<mm::Engine,Runner>(eng,run,opt.max_rows,dspark_on,g_stop,
+                session_runtime ? &sessions : nullptr);
+        }
+        if (!p.token_prompts.empty()) {
+            const std::array stops{tok->eos_id()};
+            std::cout << sv::run_token_cli_batch(runtime(), queue, p.token_prompts, p.max_tokens, stops).dump() << '\n';
+            exit_code = 0;
+            return;
+        }
         phases.mark("tokenizer+lead");
         std::printf("%s\n", phases.line("rank 0").c_str());
         std::fflush(stdout);
         } catch (...) { fail(); throw; }
     }
-    ~NativeAssets() override { close(); }
+    ~NativeAssets() override { close(); close_cohort(); }
     std::optional<int> startup() override {return exit_code;}
+    [[nodiscard]] bool supports_sampling() const noexcept override {
+        if(cohort_session)return cohort_options.sampling;
+        return lead_owner && lead_owner->supports_sampling();
+    }
     sv::SessionRuntime& runtime() override {
+        if(cohort_session)return cohort_session->runtime();
         if(!lead_owner)throw std::logic_error("MiniMax follower/qualification has no leader runtime");
         return lead_owner->runtime();
     }
     int follow() override {
+        if(cohort_route) {
+            cohort_native=std::make_unique<CohortNative>(*runner_owner, slot_draft);
+            // after rank 0's idle keepalive both ranks are at an idle boundary: the private follower's heartbeat quiesce
+            const auto messages=cohort::follow(*cohort_native,*engine_owner,engine_owner->slots(),cohort_options,
+                                               [this]{ runner_owner->quiesce(); });
+            if (cohort_options.lane_spec == sv::PairLaneSpec::speculate) runner_owner->report_packed_drafts();
+            std::printf("rank 1: cohort route, %llu control messages\n",static_cast<unsigned long long>(messages));
+            std::printf("rank 1: STOPPED\n"); return 0;
+        }
         native::follow(*engine_owner,*runner_owner,session_runtime.get());
         std::printf("rank 1: STOPPED\n"); return 0;
     }
     void close() noexcept override {
         g_stop.store(true); ServiceAssets::close();
         if(lead_owner)lead_owner->runtime().shutdown();
+        if(cohort_session)cohort_session->runtime().shutdown();
     }
     void fail() noexcept override {
         close();
@@ -360,6 +776,7 @@ public:
 };
 } // namespace
 std::unique_ptr<ServiceAssets> load_native_service(const ServePreparation& p) {
+    strix::device::bind_hip_service();
     return std::make_unique<NativeAssets>(p);
 }
 } // namespace strix::minimax::serve

@@ -4,8 +4,13 @@
 // rsqrtf/expf are the gfx1151 emulations of amd_math.cuh.
 #include "../../weight/arch/sm120_sources.cuh"
 #include "strix/cuda/qwen_plemtp.hpp"
+#include "strix/cuda/qwen_mtp_v2_shape.hpp"
+#include "../../core/lookup_cuda.cuh"
 #include "../../core/mma_tile.cuh"
 #include "strix/env_flags.hpp"
+#include "strix/ggml_dequant.hpp"
+#include "strix/iq4_nl.hpp"
+#include "../../core/lookup_ple.cuh"
 
 #include <cuda_fp16.h>
 
@@ -37,7 +42,7 @@ __host__ __device__ __forceinline__ std::uint16_t f2bf(float v) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Host: hash contract and 3-gram hashing (literal port of src/ple_lookup.cpp:15-256)
+// Host: hash contract and 3-gram hashing (literal port of src/ple_embedding_lookup.cpp:15-256)
 constexpr std::uint64_t kGamma = 0x9E3779B97F4A7C15ULL, kM1 = 0xBF58476D1CE4E5B9ULL, kM2 = 0x94D049BB133111EBULL;
 std::uint64_t splitmix64(std::uint64_t v) {
     v = v + kGamma;
@@ -55,9 +60,9 @@ std::uint64_t next_prime(std::uint64_t v) { ++v; while (!is_prime(v)) ++v; retur
 
 }  // namespace
 
-PleHashContract ple_hash_contract() {
-    constexpr std::uint64_t vocab = 248320, seed = 1234, base = 20000000;
-    PleHashContract c;
+PleHistoryHashContract ple_history_hash_contract() {
+    constexpr std::uint64_t vocab = ::strix::cuda::qwen_exp::kShape.vocab, seed = ::strix::cuda::qwen_exp::kShape.ple_history_hash_seed, base = ::strix::cuda::qwen_exp::kShape.ple_history_hash_base;
+    PleHistoryHashContract c;
     const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
     const auto half_bound = std::max<std::uint64_t>(1ULL, maximum / vocab / 2ULL);
     for (std::uint32_t i = 0; i < kNgram; ++i)
@@ -71,7 +76,7 @@ PleHashContract ple_hash_contract() {
     return c;
 }
 
-void ple_hash_rows(const PleHashContract& c, const std::uint32_t* tokens, std::uint32_t rows, std::uint64_t position0,
+void ple_history_hash_rows(const PleHistoryHashContract& c, const std::uint32_t* tokens, std::uint32_t rows, std::uint64_t position0,
     std::uint32_t history[2], std::uint64_t* row_ids) {
     // hip_ple_launcher.hip:2493-2497: position 0 starts from {EOS, EOS}, otherwise the n-gram history word.
     std::uint32_t prev[2] = {history[0], history[1]};
@@ -99,23 +104,6 @@ void ple_hash_rows(const PleHashContract& c, const std::uint32_t* tokens, std::u
     history[0] = prev[0]; history[1] = prev[1];
 }
 
-namespace {
-constexpr std::int8_t kIq4Codebook[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-__constant__ std::int8_t d_iq4_codebook[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-
-// src/iq4_nl.cpp fp16_bits_to_float (exact widening)
-float host_half(std::uint16_t bits) {
-    const std::uint32_t sign = static_cast<std::uint32_t>(bits & 0x8000U) << 16U, e = (bits >> 10U) & 0x1fU, m = bits & 0x3ffU;
-    std::uint32_t f;
-    if (e == 0) {
-        if (m == 0) f = sign;
-        else { std::uint32_t n = m, s = 0; while ((n & 0x400U) == 0) { n <<= 1U; ++s; } n &= 0x3ffU; f = sign | ((127U - 15U - s + 1U) << 23U) | (n << 13U); }
-    } else if (e == 0x1fU) f = sign | 0x7f800000U | (m << 13U) | (m ? 0x00400000U : 0U);
-    else f = sign | ((e + 112U) << 23U) | (m << 13U);
-    float out; std::memcpy(&out, &f, 4); return out;
-}
-}  // namespace
-
 void ple_gather_iq4nl_host(const std::uint8_t* table, std::uint64_t table_rows, const std::uint64_t* row_ids,
     std::uint32_t rows, std::uint16_t* out, std::uint64_t out_stride, unsigned threads) {
     threads = std::max(1U, std::min(threads, 64U));
@@ -128,17 +116,17 @@ void ple_gather_iq4nl_host(const std::uint8_t* table, std::uint64_t table_rows, 
                     const std::uint64_t id = row_ids[r * kPleHeads + h];
                     if (id >= table_rows) throw std::out_of_range("PLE row id exceeds table row count");
                     const std::uint8_t* row = table + id * kIq4RowBytes;
-                    for (std::uint32_t b = 0; b < kPleHeadDim / 32U; ++b) {
-                        const std::uint8_t* blk = row + b * 18U;
-                        const float d = host_half(static_cast<std::uint16_t>(blk[0] | (blk[1] << 8U)));
-                        if (!std::isfinite(d)) throw std::invalid_argument("IQ4_NL PLE scale must be finite");
-                        for (std::uint32_t e = 0; e < 32U; ++e) {
-                            const std::uint8_t p = blk[2U + e % 16U];
-                            const std::uint8_t code = e < 16U ? (p & 0x0fU) : (p >> 4U);
-                            const float v = d * static_cast<float>(kIq4Codebook[code]);   // exact (11 x 7 bits)
-                            decoded[h * kPleHeadDim + b * 32U + e] = f2bf(v);
-                        }
+                    const auto packed = std::as_bytes(std::span(row, kIq4RowBytes));
+                    for (std::size_t offset = 0; offset < packed.size(); offset += iq4_nl::block_bytes) {
+                        const std::span<const std::byte, iq4_nl::block_bytes> block(packed.data() + offset, iq4_nl::block_bytes);
+                        if (!std::isfinite(iq4_nl::fp16_bits_to_float(iq4_nl::scale_bits(block))))
+                            throw std::invalid_argument("IQ4_NL PLE scale must be finite");
                     }
+                    constexpr auto iq4_type = static_cast<std::uint32_t>(ggml_dequant::Type::iq4_nl);
+                    float values[kPleHeadDim];
+                    ggml_dequant::dequantize_row(iq4_type, packed, values);
+                    for (std::uint32_t e = 0; e < kPleHeadDim; ++e)
+                        decoded[h * kPleHeadDim + e] = f2bf(values[e]);
                 }
                 std::memcpy(out + r * out_stride, decoded, sizeof(decoded));
             }
@@ -151,39 +139,16 @@ void ple_gather_iq4nl_host(const std::uint8_t* table, std::uint64_t table_rows, 
     for (auto& e : errors) if (e) std::rethrow_exception(e);
 }
 
-namespace {
-// One thread per output element: row r, head h, element e (0..159).
-__global__ void ple_gather_iq4nl_kernel(const std::uint8_t* __restrict__ table, std::uint64_t table_rows,
-    const std::uint64_t* __restrict__ row_ids, std::uint32_t rows, std::uint16_t* __restrict__ out, std::uint64_t out_stride,
-    std::uint32_t* status) {
-    const std::uint64_t t = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (t >= static_cast<std::uint64_t>(rows) * kPleWidth) return;
-    const std::uint64_t r = t / kPleWidth;
-    const std::uint32_t c = static_cast<std::uint32_t>(t % kPleWidth), h = c / kPleHeadDim, e = c % kPleHeadDim;
-    const std::uint64_t id = row_ids[r * kPleHeads + h];
-    std::uint16_t value = 0;
-    if (id >= table_rows) { if (status) atomicOr(status, 2U); }
-    else {
-        const std::uint8_t* blk = table + id * kIq4RowBytes + (e / 32U) * 18U;
-        const std::uint32_t w = e % 32U;
-        const auto scale = static_cast<unsigned short>(blk[0] | (blk[1] << 8U));
-        const float d = __half2float(__ushort_as_half(scale));   // exact widening
-        if ((scale & 0x7c00U) == 0x7c00U && status) atomicOr(status, 1U);
-        const std::uint8_t p = blk[2U + w % 16U];
-        const std::uint8_t code = w < 16U ? (p & 0x0fU) : (p >> 4U);
-        value = f2bf(__fmul_rn(d, static_cast<float>(d_iq4_codebook[code])));
-    }
-    out[r * out_stride + c] = value;
+void launch_ple_gather(std::uint32_t type, const std::uint8_t* table, std::uint64_t table_rows,
+    const std::uint64_t* row_ids, std::uint32_t rows, std::uint16_t* out, std::uint64_t out_stride,
+    std::uint32_t* status, cudaStream_t stream) {
+    check(core::lookup::enqueue_ple_heads<kPleHeads, kPleHeadDim>(type, table, table_rows, row_ids, rows, out,
+        out_stride, status, stream), "PLE gather launch");
 }
-}  // namespace
 
 void launch_ple_gather_iq4nl(const std::uint8_t* table, std::uint64_t table_rows, const std::uint64_t* row_ids,
     std::uint32_t rows, std::uint16_t* out, std::uint64_t out_stride, std::uint32_t* status, cudaStream_t stream) {
-    if (!rows) return;
-    const std::uint64_t n = static_cast<std::uint64_t>(rows) * kPleWidth;
-    ple_gather_iq4nl_kernel<<<static_cast<unsigned>((n + 255U) / 256U), 256, 0, stream>>>(table, table_rows, row_ids, rows, out,
-        out_stride, status);
-    check(cudaGetLastError(), "PLE gather launch");
+    launch_ple_gather(quant::t_iq4_nl, table, table_rows, row_ids, rows, out, out_stride, status, stream);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -311,17 +276,21 @@ __device__ __forceinline__ float tree256(float* s, unsigned lane, float v) {
     return r;
 }
 
-__global__ __launch_bounds__(256) void ple_rows_gate_norm_kernel(PleTailArgs a, am::Tables t) {
+__device__ __forceinline__ float ple_stream_value(std::uint16_t value) { return bf16f(value); }
+__device__ __forceinline__ float ple_stream_value(float value) { return value; }
+
+template <class Stream>
+__global__ __launch_bounds__(256) void ple_rows_gate_norm_kernel(PleTailArgsT<Stream> a, am::Tables t) {
     const unsigned stream = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
     float* key = a.keys + static_cast<std::uint64_t>(row) * a.key_stride;
     const float* value = a.values + static_cast<std::uint64_t>(row) * a.value_stride;
-    const std::uint16_t* query = a.input + static_cast<std::uint64_t>(row) * a.input_stride;
+    const Stream* query = a.input + static_cast<std::uint64_t>(row) * a.input_stride;
     __shared__ float red[kTailThreads], red2[kTailThreads];
     __shared__ float inv_k, inv_q, gate_s, inv_rms;
     const std::uint32_t base = stream * kHidden;
     float ks = 0.0F, qs = 0.0F;
     for (std::uint32_t f = lane; f < kHidden; f += kTailThreads) {
-        const float k = key[base + f], q = bf16f(query[base + f]);
+        const float k = key[base + f], q = ple_stream_value(query[base + f]);
         ks = __fmaf_rn(k, k, ks);
         qs = __fmaf_rn(q, q, qs);
     }
@@ -341,7 +310,7 @@ __global__ __launch_bounds__(256) void ple_rows_gate_norm_kernel(PleTailArgs a, 
     for (std::uint32_t f = lane; f < kHidden; f += kTailThreads) {
         const std::uint32_t i = base + f;
         const float nk = __fmul_rn(__fmul_rn(key[i], inv_k), a.norm_key[i]);
-        const float nq = __fmul_rn(__fmul_rn(bf16f(query[i]), inv_q), a.norm_query[i]);
+        const float nq = __fmul_rn(__fmul_rn(ple_stream_value(query[i]), inv_q), a.norm_query[i]);
         dot = __fmaf_rn(nk, nq, dot);
     }
     const float dsum = tree256(red, lane, dot);
@@ -371,7 +340,8 @@ __global__ __launch_bounds__(256) void ple_rows_gate_norm_kernel(PleTailArgs a, 
 
 // ple_rows_conv_residual_kernel (ISA hip_ple_launcher.s:3203-3628): conv v_fmac_f32 taps ascending; gated v_mul;
 // (hidden + gated) then + silu (v_add_f32 :3501, :3530); silu = conv / (1 + expf(-conv)) (expf folded as above).
-__global__ __launch_bounds__(256) void ple_rows_conv_residual_kernel(PleTailArgs a, am::Tables t) {
+template <class Stream>
+__global__ __launch_bounds__(256) void ple_rows_conv_residual_kernel(PleTailArgsT<Stream> a, am::Tables t) {
     const std::uint32_t channel = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (channel >= kExpanded) return;
     const std::uint16_t* state = (a.conv_state_slot ? *a.conv_state_slot : a.conv_state) + static_cast<std::uint64_t>(channel) * kConvHistory;
@@ -388,8 +358,12 @@ __global__ __launch_bounds__(256) void ple_rows_conv_residual_kernel(PleTailArgs
     const std::uint32_t stream = channel / kHidden, feature = channel % kHidden;
     const float gated = __fmul_rn(a.values[static_cast<std::uint64_t>(row) * a.value_stride + feature], a.gates[static_cast<std::uint64_t>(row) * kHc + stream]);
     const float silu = __fdiv_rn(conv, __fadd_rn(1.0F, am::amd_expf(t, -conv)));
-    const float h = bf16f(a.input[static_cast<std::uint64_t>(row) * a.input_stride + channel]);
-    a.output[static_cast<std::uint64_t>(row) * a.output_stride + channel] = f2bf(__fadd_rn(__fadd_rn(h, gated), silu));
+    const float h = ple_stream_value(a.input[static_cast<std::uint64_t>(row) * a.input_stride + channel]);
+    const float value = __fadd_rn(__fadd_rn(h, gated), silu);
+    if constexpr (sizeof(Stream) == sizeof(float))
+        a.output[static_cast<std::uint64_t>(row) * a.output_stride + channel] = value;
+    else
+        a.output[static_cast<std::uint64_t>(row) * a.output_stride + channel] = f2bf(value);
 }
 
 __global__ __launch_bounds__(256) void ple_rows_conv_state_kernel(PleTailArgs a) {
@@ -424,15 +398,32 @@ void launch_ple_conv_rollback(const std::uint16_t* before, const float* keys, st
     if (e != cudaSuccess) throw std::runtime_error(std::string("ple conv rollback launch: ") + cudaGetErrorString(e));
 }
 
-void launch_ple_tail(const PleTailArgs& args, const amdmath::Tables& tables, cudaStream_t stream) {
+namespace {
+template <class Stream>
+void launch_ple_tail_storage(const PleTailArgsT<Stream>& args, const amdmath::Tables& tables, cudaStream_t stream) {
     if (!args.rows) return;
     ple_rows_gate_norm_kernel<<<dim3(kHc, args.rows), kTailThreads, 0, stream>>>(args, tables);
     check(cudaGetLastError(), "PLE gate/norm launch");
     const unsigned blocks = (kExpanded + kTailThreads - 1U) / kTailThreads;
     ple_rows_conv_residual_kernel<<<dim3(blocks, args.rows), kTailThreads, 0, stream>>>(args, tables);
     check(cudaGetLastError(), "PLE convolution launch");
-    ple_rows_conv_state_kernel<<<blocks, kTailThreads, 0, stream>>>(args);
+    // The persistent history has the same BF16 layout and rounding for both residual widths.
+    PleTailArgs history{};
+    history.keys = args.keys;
+    history.key_stride = args.key_stride;
+    history.conv_state = args.conv_state;
+    history.conv_state_slot = args.conv_state_slot;
+    history.rows = args.rows;
+    ple_rows_conv_state_kernel<<<blocks, kTailThreads, 0, stream>>>(history);
     check(cudaGetLastError(), "PLE convolution state launch");
+}
+}  // namespace
+
+void launch_ple_tail(const PleTailArgs& args, const amdmath::Tables& tables, cudaStream_t stream) {
+    launch_ple_tail_storage(args, tables, stream);
+}
+void launch_ple_tail(const PleTailF32Args& args, const amdmath::Tables& tables, cudaStream_t stream) {
+    launch_ple_tail_storage(args, tables, stream);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -503,6 +494,8 @@ MtpLayout mtp_layout(std::uint32_t rows) {
 }
 
 // 1. embedding_kernel<bf16, q8_0>: BF16 RNE of scale * code (exact).
+// The K10c fixture extracts this incumbent as its independent byte oracle.
+template <class = void>
 __global__ void mtp_embedding_kernel(const std::uint8_t* table, std::uint32_t vocab, const std::uint32_t* tokens,
     std::uint16_t* out, std::uint32_t* status) {
     const std::uint32_t row = blockIdx.y, f = blockIdx.x * blockDim.x + threadIdx.x;
@@ -652,18 +645,25 @@ __global__ __launch_bounds__(256) void mtp_hyper_norm_kernel(const std::uint16_t
 // f = 640 t + 128 s + 4 L + j (s = 0..4, j = 0..3 ascending) from +0; butterfly xor 16..1; total = 0 + red[0] + .. + red[15];
 // scaled = total / 4; low = scaled * (1 / (1 + expf(-scaled))). Block: 2 outputs x 4 rows.
 constexpr unsigned kSplitOuts = 2U, kSplitRows = 4U;
+// 16 tiles (waves) of kExpanded / 16 features each, walked in sub-chunks of 128 (32 lanes x 4): 640 = 5 sub-chunks (Flash Next),
+// 512 = 4 (Qwen4). A tile is kSplitTileBlocks Q8 blocks of 32 features.
+constexpr unsigned kSplitTiles = 16U, kSplitTile = kExpanded / kSplitTiles, kSplitSubs = kSplitTile / 128U, kSplitTileBlocks = kSplitTile / 32U;
+static_assert(kSplitTiles * kSplitTile == kExpanded && kSplitTile % 128U == 0U && kSplitSubs * 128U == kSplitTile,
+              "mtp hyper low: 16 tiles of whole 128-feature sub-chunks");
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || (kSplitTile == 640U && kSplitSubs == 5U && kSplitTileBlocks == 20U),
+              "flash next: 640-feature tiles, 5 sub-chunks, 20 Q8 blocks");
 __global__ __launch_bounds__(512) void mtp_hyper_low_kernel(const float* hc_normalized, const std::uint8_t* down,
     std::uint32_t rows, float* low, am::Tables tb) {
-    __shared__ float red[kSplitRows][16][kSplitOuts];
+    __shared__ float red[kSplitRows][kSplitTiles][kSplitOuts];
     const unsigned lane = threadIdx.x & 31U, tile = threadIdx.x >> 5U;
     const unsigned o0 = blockIdx.x * kSplitOuts, r0 = blockIdx.y * kSplitRows;
-    float coef[kSplitOuts][5][4];
+    float coef[kSplitOuts][kSplitSubs][4];
 #pragma unroll
     for (unsigned o = 0; o < kSplitOuts; ++o)
 #pragma unroll
-        for (unsigned s = 0; s < 5U; ++s) {
+        for (unsigned s = 0; s < kSplitSubs; ++s) {
             const std::uint8_t* blk = down + static_cast<std::uint64_t>(o0 + o) * (kExpanded / 32U) * 34U +
-                static_cast<std::uint64_t>(tile * 20U + 4U * s + lane / 8U) * 34U;
+                static_cast<std::uint64_t>(tile * kSplitTileBlocks + 4U * s + lane / 8U) * 34U;
             const float scale = half_at(blk);
 #pragma unroll
             for (unsigned j = 0; j < 4U; ++j)
@@ -671,15 +671,15 @@ __global__ __launch_bounds__(512) void mtp_hyper_low_kernel(const float* hc_norm
         }
 #pragma unroll
     for (unsigned r = 0; r < kSplitRows; ++r) {
-        const float* x = hc_normalized + static_cast<std::uint64_t>(min(r0 + r, rows - 1U)) * kExpanded + tile * 640U + lane * 4U;
-        float xs[5][4];
+        const float* x = hc_normalized + static_cast<std::uint64_t>(min(r0 + r, rows - 1U)) * kExpanded + tile * kSplitTile + lane * 4U;
+        float xs[kSplitSubs][4];
 #pragma unroll
-        for (unsigned s = 0; s < 5U; ++s) { const float4 v = *reinterpret_cast<const float4*>(x + s * 128U); xs[s][0] = v.x; xs[s][1] = v.y; xs[s][2] = v.z; xs[s][3] = v.w; }
+        for (unsigned s = 0; s < kSplitSubs; ++s) { const float4 v = *reinterpret_cast<const float4*>(x + s * 128U); xs[s][0] = v.x; xs[s][1] = v.y; xs[s][2] = v.z; xs[s][3] = v.w; }
 #pragma unroll
         for (unsigned o = 0; o < kSplitOuts; ++o) {
             float sum = 0.0F;
 #pragma unroll
-            for (unsigned s = 0; s < 5U; ++s)
+            for (unsigned s = 0; s < kSplitSubs; ++s)
 #pragma unroll
                 for (unsigned j = 0; j < 4U; ++j) sum = __fmaf_rn(xs[s][j], coef[o][s][j], sum);
 #pragma unroll
@@ -692,7 +692,7 @@ __global__ __launch_bounds__(512) void mtp_hyper_low_kernel(const float* hc_norm
         const unsigned r = threadIdx.x / kSplitOuts, o = threadIdx.x % kSplitOuts;
         if (r0 + r < rows && o0 + o < kMtpRank) {
             float total = 0.0F;
-            for (unsigned k = 0; k < 16U; ++k) total = __fadd_rn(total, red[r][k][o]);
+            for (unsigned k = 0; k < kSplitTiles; ++k) total = __fadd_rn(total, red[r][k][o]);
             const float scaled = __fdiv_rn(total, static_cast<float>(kHc));
             const float sig = __fdiv_rn(1.0F, __fadd_rn(1.0F, am::amd_expf(tb, -scaled)));
             low[static_cast<std::uint64_t>(r0 + r) * kMtpRank + o0 + o] = __fmul_rn(scaled, sig);
@@ -769,74 +769,94 @@ __global__ __launch_bounds__(256) void mtp_cache_projection_kernel(const std::ui
     }
 }
 
-// ---- Decode-side (rows <= 8) forms, EXACT vs the kernels above: same per-output FP32 chains, only operand staging / row
-// predication / vector loads differ. Selector STRIX_QRTX_MTP_STEP (default on), launcher branch rows <= 8.
+// ---- v2 forms, EXACT vs the kernels above: same per-output FP32 chains, only operand staging / row predication / vector
+// loads / work per warp or CTA differ. Selector STRIX_QRTX_MTP_STEP (default on; 0 = the kernels above at every row count).
+// Decode rows (<= 8) use every v2 form; prefill rows (> 8) use the fused projection and the hyper output (launch_mtp_cache_rows).
 __device__ __forceinline__ float4 ldf4(const float* p) { return *reinterpret_cast<const float4*>(p); }
 __device__ __forceinline__ float pick4(const float4& v, unsigned c) { return c == 0 ? v.x : c == 1 ? v.y : c == 2 ? v.z : v.w; }
 
 // Same chain as mtp_fused_projection_kernel; R rows per CTA predicated by r0 + r < rows (no clamped duplicate rows), x by float4.
-template <unsigned R>
+// NO outputs per warp (outputs NO w .. NO w + NO - 1 of warp w = 8 blockIdx.x + warp): the x float4 a lane loads serves NO outputs
+// (v1 reads x by one 4-byte load per FMA, 8 L1 wavefronts per load). Every (output, row) keeps lane L's chain over columns
+// 8 L + 256 k + i (k, then i ascending), its coefficient values, the xor butterfly and lane 0's store, so the bits do not depend on NO.
+template <unsigned R, unsigned NO = 1U>
 __global__ __launch_bounds__(256) void mtp_fused_projection_v2_kernel(const float* normalized, const std::uint8_t* eh_q4,
     std::uint32_t rows, std::uint16_t* fused, MtpRounding rd) {
-    const unsigned lane = threadIdx.x & 31U, o = blockIdx.x * 8U + (threadIdx.x >> 5U), r0 = blockIdx.y * R;
-    if (o >= kHidden) return;
-    const std::uint8_t* packed = eh_q4 + static_cast<std::uint64_t>(o) * kMtpEhRowQ4;
-    float emb[R], sums[R][kHc];
+    static_assert(kHidden % (8U * NO) == 0U, "whole output groups");
+    constexpr int kUnroll = NO == 1U ? 2 : 1;
+    const unsigned lane = threadIdx.x & 31U, o0 = (blockIdx.x * 8U + (threadIdx.x >> 5U)) * NO, r0 = blockIdx.y * R;
+    if (o0 >= kHidden) return;
+    float emb[NO][R], sums[NO][R][kHc];
 #pragma unroll
-    for (unsigned r = 0; r < R; ++r) { emb[r] = 0.0F; for (unsigned s = 0; s < kHc; ++s) sums[r][s] = 0.0F; }
-#pragma unroll 2
+    for (unsigned n = 0; n < NO; ++n)
+#pragma unroll
+        for (unsigned r = 0; r < R; ++r) { emb[n][r] = 0.0F; for (unsigned s = 0; s < kHc; ++s) sums[n][r][s] = 0.0F; }
+#pragma unroll kUnroll
     for (unsigned base = 8U * lane; base < kHidden; base += 256U) {
-        const std::uint8_t* e = packed + (base / 32U) * 18U;
-        const std::uint8_t* wq = packed + ((kHidden + base) / 32U) * 18U;
-        const float es = half_at(e), ws = half_at(wq);
         const unsigned j0 = base % 32U, sh = j0 >= 16U ? 4U : 0U;
-        const std::uint16_t* pe = reinterpret_cast<const std::uint16_t*>(e + 2U + (j0 & 15U));
-        const std::uint16_t* pw = reinterpret_cast<const std::uint16_t*>(wq + 2U + (j0 & 15U));
-        std::uint32_t we[4], ww[4];
+        float ce[NO][8], cw[NO][8];
 #pragma unroll
-        for (unsigned t = 0; t < 4; ++t) { we[t] = pe[t]; ww[t] = pw[t]; }
-        float ce[8], cw[8];
+        for (unsigned n = 0; n < NO; ++n) {
+            const std::uint8_t* packed = eh_q4 + static_cast<std::uint64_t>(o0 + n) * kMtpEhRowQ4;
+            const std::uint8_t* e = packed + (base / 32U) * 18U;
+            const std::uint8_t* wq = packed + ((kHidden + base) / 32U) * 18U;
+            const float es = half_at(e), ws = half_at(wq);
+            const std::uint16_t* pe = reinterpret_cast<const std::uint16_t*>(e + 2U + (j0 & 15U));
+            const std::uint16_t* pw = reinterpret_cast<const std::uint16_t*>(wq + 2U + (j0 & 15U));
+            std::uint32_t we[4], ww[4];
 #pragma unroll
-        for (unsigned i = 0; i < 8; ++i) {
-            const unsigned ne = ((we[i >> 1U] >> (8U * (i & 1U))) >> sh) & 15U, nw = ((ww[i >> 1U] >> (8U * (i & 1U))) >> sh) & 15U;
-            ce[i] = __fmul_rn(es, static_cast<float>(static_cast<int>(ne) - 8));
-            cw[i] = __fmul_rn(ws, static_cast<float>(static_cast<int>(nw) - 8));
+            for (unsigned t = 0; t < 4; ++t) { we[t] = pe[t]; ww[t] = pw[t]; }
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                const unsigned ne = ((we[i >> 1U] >> (8U * (i & 1U))) >> sh) & 15U, nw = ((ww[i >> 1U] >> (8U * (i & 1U))) >> sh) & 15U;
+                ce[n][i] = __fmul_rn(es, static_cast<float>(static_cast<int>(ne) - 8));
+                cw[n][i] = __fmul_rn(ws, static_cast<float>(static_cast<int>(nw) - 8));
+            }
         }
 #pragma unroll
         for (unsigned r = 0; r < R; ++r) {
             if (r0 + r < rows) {
                 const float* x = normalized + static_cast<std::uint64_t>(r0 + r) * (kHidden + kExpanded);
-                float4 xa[1 + kHc][2];
-                xa[0][0] = ldf4(x + base); xa[0][1] = ldf4(x + base + 4U);
+                {   // embedding half: x[base + i] against ce
+                    const float4 xa[2] = {ldf4(x + base), ldf4(x + base + 4U)};
 #pragma unroll
-                for (unsigned s = 0; s < kHc; ++s) { xa[1 + s][0] = ldf4(x + kHidden + s * kHidden + base); xa[1 + s][1] = ldf4(x + kHidden + s * kHidden + base + 4U); }
+                    for (unsigned i = 0; i < 8; ++i)
 #pragma unroll
-                for (unsigned i = 0; i < 8; ++i) {
-                    emb[r] = __fmaf_rn(ce[i], pick4(xa[0][i >> 2U], i & 3U), emb[r]);
+                        for (unsigned n = 0; n < NO; ++n) emb[n][r] = __fmaf_rn(ce[n][i], pick4(xa[i >> 2U], i & 3U), emb[n][r]);
+                }
 #pragma unroll
-                    for (unsigned s = 0; s < kHc; ++s) sums[r][s] = __fmaf_rn(cw[i], pick4(xa[1 + s][i >> 2U], i & 3U), sums[r][s]);
+                for (unsigned s = 0; s < kHc; ++s) {   // HC stream s: x[2560 (s + 1) + base + i] against cw
+                    const float4 xa[2] = {ldf4(x + kHidden + s * kHidden + base), ldf4(x + kHidden + s * kHidden + base + 4U)};
+#pragma unroll
+                    for (unsigned i = 0; i < 8; ++i)
+#pragma unroll
+                        for (unsigned n = 0; n < NO; ++n) sums[n][r][s] = __fmaf_rn(cw[n][i], pick4(xa[i >> 2U], i & 3U), sums[n][r][s]);
                 }
             }
         }
     }
 #pragma unroll
-    for (unsigned r = 0; r < R; ++r)
+    for (unsigned n = 0; n < NO; ++n)
 #pragma unroll
-        for (unsigned d = 16U; d; d >>= 1U) {
-            emb[r] = __fadd_rn(emb[r], __shfl_xor_sync(0xffffffffU, emb[r], d));
+        for (unsigned r = 0; r < R; ++r)
 #pragma unroll
-            for (unsigned s = 0; s < kHc; ++s) sums[r][s] = __fadd_rn(sums[r][s], __shfl_xor_sync(0xffffffffU, sums[r][s], d));
-        }
+            for (unsigned d = 16U; d; d >>= 1U) {
+                emb[n][r] = __fadd_rn(emb[n][r], __shfl_xor_sync(0xffffffffU, emb[n][r], d));
+#pragma unroll
+                for (unsigned s = 0; s < kHc; ++s) sums[n][r][s] = __fadd_rn(sums[n][r][s], __shfl_xor_sync(0xffffffffU, sums[n][r][s], d));
+            }
     if (lane) return;
 #pragma unroll
-    for (unsigned r = 0; r < R; ++r) {
-        if (r0 + r >= rows) break;
-        const float projected = rd.projection_bf16 ? bf16f(f2bf_quiet(emb[r])) : emb[r];
-        for (unsigned s = 0; s < kHc; ++s) {
-            const float sk = rd.projection_bf16 ? bf16f(f2bf_quiet(sums[r][s])) : sums[r][s];
-            fused[static_cast<std::uint64_t>(r0 + r) * kExpanded + s * kHidden + o] = f2bf_quiet(__fadd_rn(projected, sk));
+    for (unsigned n = 0; n < NO; ++n)
+#pragma unroll
+        for (unsigned r = 0; r < R; ++r) {
+            if (r0 + r >= rows) break;
+            const float projected = rd.projection_bf16 ? bf16f(f2bf_quiet(emb[n][r])) : emb[n][r];
+            for (unsigned s = 0; s < kHc; ++s) {
+                const float sk = rd.projection_bf16 ? bf16f(f2bf_quiet(sums[n][r][s])) : sums[n][r][s];
+                fused[static_cast<std::uint64_t>(r0 + r) * kExpanded + s * kHidden + o0 + n] = f2bf_quiet(__fadd_rn(projected, sk));
+            }
         }
-    }
 }
 
 // Block tree 128..1 of 256 per-thread partials: smem stages 128/64/32, last five stages in warp 0 by xor shuffles (lane 0 = same pairs).
@@ -887,14 +907,18 @@ __global__ __launch_bounds__(256) void mtp_input_norms_v2_kernel(const std::uint
     else mtp_norm_body<kHidden / 256U>(embedding + static_cast<std::uint64_t>(row) * kHidden, enorm, out, rd, sums, inv_s);
 }
 
-// Same chain as mtp_hyper_output_kernel; each warp stages its contiguous 32 x 340 B weight rows by coalesced uint4 into smem.
+// Same chain as mtp_hyper_output_kernel; each warp stages its contiguous 32 x 340 B weight rows by coalesced uint4 into smem
+// (lane stride 340 B = 85 words, odd => conflict-free reads). RB rows per CTA reuse the staged rows and each decoded coefficient
+// (v1 re-reads the weights per row, uncoalesced); every (row, feature, stream) gate keeps the chain k = 0..319 ascending from 0,
+// the same coefficient value scale * float(code), the same sigmoid and the same stream-ordered mix, so the bits do not depend on RB.
 constexpr unsigned kHyperRowBytes = (kMtpRank / 32U) * 34U;   // 340
+template <unsigned RB = 1U>
 __global__ __launch_bounds__(128) void mtp_hyper_output_v2_kernel(const float* hc_normalized, const float* low,
-    const std::uint8_t* up, std::uint16_t* hidden0, am::Tables tb) {
+    const std::uint8_t* up, std::uint16_t* hidden0, am::Tables tb, std::uint32_t rows) {
     __shared__ __align__(16) std::uint8_t stage[kHc][32U * kHyperRowBytes];
-    __shared__ float sig[kHc * 32U];
-    const unsigned lane = threadIdx.x & 31U, stream = threadIdx.x >> 5U, row = blockIdx.y;
-    const unsigned feature = blockIdx.x * 32U + lane;
+    __shared__ float sig[RB][kHc * 32U];
+    const unsigned lane = threadIdx.x & 31U, stream = threadIdx.x >> 5U, row0 = blockIdx.y * RB;
+    const unsigned feature = blockIdx.x * 32U + lane, nr = min(RB, rows - row0);
     {
         const uint4* src = reinterpret_cast<const uint4*>(up + (static_cast<std::uint64_t>(stream) * kHidden + blockIdx.x * 32U) * kHyperRowBytes);
         uint4* dst = reinterpret_cast<uint4*>(stage[stream]);
@@ -907,29 +931,64 @@ __global__ __launch_bounds__(128) void mtp_hyper_output_v2_kernel(const float* h
     }
     __syncwarp();
     const std::uint8_t* w = stage[stream] + lane * kHyperRowBytes;
-    const float* lr = low + static_cast<std::uint64_t>(row) * kMtpRank;
-    float gate = 0.0F;
+    float gate[RB];
+#pragma unroll
+    for (unsigned r = 0; r < RB; ++r) gate[r] = 0.0F;
     for (unsigned b = 0; b < kMtpRank / 32U; ++b) {
         const std::uint8_t* blk = w + b * 34U;
         const float scale = __half2float(__ushort_as_half(*reinterpret_cast<const std::uint16_t*>(blk)));
 #pragma unroll
         for (unsigned k = 0; k < 32U; k += 4U) {
-            const float4 l = ldf4(lr + b * 32U + k);
             const std::uint32_t a = *reinterpret_cast<const std::uint16_t*>(blk + 2U + k), c = *reinterpret_cast<const std::uint16_t*>(blk + 4U + k);
-            gate = __fmaf_rn(l.x, __fmul_rn(scale, static_cast<float>(static_cast<std::int8_t>(a & 255U))), gate);
-            gate = __fmaf_rn(l.y, __fmul_rn(scale, static_cast<float>(static_cast<std::int8_t>(a >> 8U))), gate);
-            gate = __fmaf_rn(l.z, __fmul_rn(scale, static_cast<float>(static_cast<std::int8_t>(c & 255U))), gate);
-            gate = __fmaf_rn(l.w, __fmul_rn(scale, static_cast<float>(static_cast<std::int8_t>(c >> 8U))), gate);
+            const float c0 = __fmul_rn(scale, static_cast<float>(static_cast<std::int8_t>(a & 255U)));
+            const float c1 = __fmul_rn(scale, static_cast<float>(static_cast<std::int8_t>(a >> 8U)));
+            const float c2 = __fmul_rn(scale, static_cast<float>(static_cast<std::int8_t>(c & 255U)));
+            const float c3 = __fmul_rn(scale, static_cast<float>(static_cast<std::int8_t>(c >> 8U)));
+#pragma unroll
+            for (unsigned r = 0; r < RB; ++r) {
+                if (r < nr) {
+                    const float4 l = ldf4(low + static_cast<std::uint64_t>(row0 + r) * kMtpRank + b * 32U + k);
+                    gate[r] = __fmaf_rn(l.x, c0, gate[r]);
+                    gate[r] = __fmaf_rn(l.y, c1, gate[r]);
+                    gate[r] = __fmaf_rn(l.z, c2, gate[r]);
+                    gate[r] = __fmaf_rn(l.w, c3, gate[r]);
+                }
+            }
         }
     }
-    sig[stream * 32U + lane] = __fdiv_rn(1.0F, __fadd_rn(1.0F, am::amd_expf(tb, -gate)));
+#pragma unroll
+    for (unsigned r = 0; r < RB; ++r)
+        if (r < nr) sig[r][stream * 32U + lane] = __fdiv_rn(1.0F, __fadd_rn(1.0F, am::amd_expf(tb, -gate[r])));
     __syncthreads();
     if (stream == 0U) {
-        float mixed = 0.0F;
-        for (unsigned t = 0; t < kHc; ++t)
-            mixed = __fmaf_rn(hc_normalized[static_cast<std::uint64_t>(row) * kExpanded + t * kHidden + feature], sig[t * 32U + lane], mixed);
-        hidden0[static_cast<std::uint64_t>(row) * kHidden + feature] = f2bf(__fdiv_rn(mixed, static_cast<float>(kHc)));
+#pragma unroll
+        for (unsigned r = 0; r < RB; ++r) {
+            if (r >= nr) break;
+            const std::uint64_t row = row0 + r;
+            float mixed = 0.0F;
+            for (unsigned t = 0; t < kHc; ++t)
+                mixed = __fmaf_rn(hc_normalized[row * kExpanded + t * kHidden + feature], sig[r][t * 32U + lane], mixed);
+            hidden0[row * kHidden + feature] = f2bf(__fdiv_rn(mixed, static_cast<float>(kHc)));
+        }
     }
+}
+
+// Exact v2 launches (shared by launch_mtp_cache_rows and the exactness test); shapes from qwen_mtp_v2_shape.hpp.
+static_assert(kV2Hidden == kHidden, "v2 shape header width");
+void mtp_fused_projection_v2(const float* normalized, const std::uint8_t* eh_q4, std::uint32_t rows, std::uint16_t* fused,
+    const MtpRounding& rd, cudaStream_t stream) {
+    const MtpV2ProjectionShape sh = mtp_v2_projection_shape(rows);
+    const dim3 grid(sh.grid_x, sh.grid_y);
+    if (sh.outs_per_warp == 4U) mtp_fused_projection_v2_kernel<4, 4><<<grid, 256, 0, stream>>>(normalized, eh_q4, rows, fused, rd);
+    else if (sh.rows_per_cta == 4U) mtp_fused_projection_v2_kernel<4><<<grid, 256, 0, stream>>>(normalized, eh_q4, rows, fused, rd);
+    else mtp_fused_projection_v2_kernel<1><<<grid, 256, 0, stream>>>(normalized, eh_q4, rows, fused, rd);
+}
+void mtp_hyper_output_v2(const float* hc_normalized, const float* low, const std::uint8_t* up, std::uint16_t* hidden0,
+    const am::Tables& tb, std::uint32_t rows, cudaStream_t stream) {
+    const MtpV2HyperShape sh = mtp_v2_hyper_shape(rows);
+    const dim3 grid(sh.grid_x, sh.grid_y);
+    if (sh.rows_per_cta == 8U) mtp_hyper_output_v2_kernel<8><<<grid, 128, 0, stream>>>(hc_normalized, low, up, hidden0, tb, rows);
+    else mtp_hyper_output_v2_kernel<1><<<grid, 128, 0, stream>>>(hc_normalized, low, up, hidden0, tb, rows);
 }
 
 // Same chain as mtp_cache_projection_kernel; rows beyond `rows` not computed, fixed unroll, last tree stages by shuffle.
@@ -1079,6 +1138,15 @@ void launch_mtp_fused_projection(const float* normalized, const void* eh_q4, std
     check(cudaGetLastError(), "MTP fused projection launch");
 }
 
+namespace {
+void launch_mtp_embedding(const MtpWeights& w, const std::uint32_t* tokens, std::uint32_t rows,
+    std::uint16_t* out, std::uint32_t* status, cudaStream_t stream) {
+    const core::lookup::View view{{w.token_embd, w.vocab, kHidden}, core::lookup::Form::q8_0_to_bf16_row_zero,
+                                  out, rows, 1U, nullptr, status};
+    check(core::lookup::enqueue(view, core::lookup::TokenIds{tokens}, stream), "MTP embedding launch");
+}
+}  // namespace
+
 void launch_mtp_cache_rows(const MtpWeights& w, const MtpRounding& rd, const std::uint16_t* hidden,
     const std::uint32_t* next_tokens, std::uint32_t rows, std::uint64_t position0, std::uint16_t* kv, std::uint16_t* raw_index,
     void* workspace, std::uint32_t* status, const amdmath::Tables& tables, cudaStream_t stream, const std::uint64_t* position_dev) {
@@ -1087,27 +1155,23 @@ void launch_mtp_cache_rows(const MtpWeights& w, const MtpRounding& rd, const std
     const auto v = mtp_workspace_views(workspace, rows);
     auto* first_bad = reinterpret_cast<std::uint32_t*>(static_cast<unsigned char*>(workspace) + l.first_bad);
     check(cudaMemsetAsync(first_bad, 0xff, 4, stream), "MTP first-bad reset");
-    mtp_embedding_kernel<<<dim3(kHidden / 256U, rows), 256, 0, stream>>>(static_cast<const std::uint8_t*>(w.token_embd), w.vocab,
-        next_tokens, v.embedding, status);
-    // STRIX_QRTX_MTP_STEP=0: old decode-side kernels (reference). rows <= 8 only; many-row forms below untouched.
+    launch_mtp_embedding(w, next_tokens, rows, v.embedding, status, stream);
+    // STRIX_QRTX_MTP_STEP=0: the v1 kernels (reference) at every row count. Decode rows (<= 8) use every v2 form; prefill rows
+    // use the v2 fused projection and hyper output (more outputs per warp / rows per CTA, same chains); the other many-row forms are v1.
     static const bool step_v2 = strix::envcfg::flag("STRIX_QRTX_MTP_STEP", true);
     const bool v2 = step_v2 && rows <= 8U;
-    const bool v2_up = v2 && (reinterpret_cast<std::uintptr_t>(w.hc_up) & 15U) == 0U;
+    const bool v2_up = step_v2 && (reinterpret_cast<std::uintptr_t>(w.hc_up) & 15U) == 0U;
     if (v2) mtp_input_norms_v2_kernel<<<dim3(2, rows), 256, 0, stream>>>(v.embedding, hidden, w.enorm, w.hnorm, v.normalized, rd);
     else mtp_input_norms_kernel<<<dim3(2, rows), 256, 0, stream>>>(v.embedding, hidden, w.enorm, w.hnorm, v.normalized, rd);
     // FAST MTP rounding (rd.mma): the tensor-core projection at every row count, as before the decode-step forms.
     if (rd.mma) launch_mtp_fused_projection(v.normalized, w.eh_q4, rows, v.fused, rd, stream);
-    else if (v2 && rows == 1U) mtp_fused_projection_v2_kernel<1><<<dim3(kHidden / 8U, 1), 256, 0, stream>>>(v.normalized,
-        static_cast<const std::uint8_t*>(w.eh_q4), rows, v.fused, rd);
-    else if (v2) mtp_fused_projection_v2_kernel<4><<<dim3(kHidden / 8U, (rows + 3U) / 4U), 256, 0, stream>>>(v.normalized,
-        static_cast<const std::uint8_t*>(w.eh_q4), rows, v.fused, rd);
+    else if (step_v2) mtp_fused_projection_v2(v.normalized, static_cast<const std::uint8_t*>(w.eh_q4), rows, v.fused, rd, stream);
     else mtp_fused_projection_kernel<<<dim3(kHidden / 8U, (rows + kFuseRows - 1U) / kFuseRows), 256, 0, stream>>>(v.normalized,
         static_cast<const std::uint8_t*>(w.eh_q4), rows, v.fused, rd);
     mtp_hyper_norm_kernel<<<dim3(kHc, rows), 256, 0, stream>>>(v.fused, w.hc_norm, rd.epsilon, v.hc_normalized, tables);
     mtp_hyper_low_kernel<<<dim3(kMtpRank / kSplitOuts, (rows + kSplitRows - 1U) / kSplitRows), 512, 0, stream>>>(v.hc_normalized,
         static_cast<const std::uint8_t*>(w.hc_down), rows, v.low, tables);
-    if (v2_up) mtp_hyper_output_v2_kernel<<<dim3(kHidden / 32U, rows), 128, 0, stream>>>(v.hc_normalized, v.low,
-        static_cast<const std::uint8_t*>(w.hc_up), v.hidden0, tables);
+    if (v2_up) mtp_hyper_output_v2(v.hc_normalized, v.low, static_cast<const std::uint8_t*>(w.hc_up), v.hidden0, tables, rows, stream);
     else mtp_hyper_output_kernel<<<dim3(kHidden / 32U, rows), 128, 0, stream>>>(v.hc_normalized, v.low,
         static_cast<const std::uint8_t*>(w.hc_up), v.hidden0, tables);
     if (v2) mtp_cache_projection_v2_kernel<<<dim3(kMtpIndexDim + 2U * kMtpKvWidth, (rows + kLinRows - 1U) / kLinRows), 256, 0, stream>>>(

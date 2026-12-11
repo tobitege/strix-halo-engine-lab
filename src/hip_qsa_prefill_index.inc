@@ -15,7 +15,7 @@ namespace qsa_index {
 template <unsigned D> __device__ __forceinline__ float lane_down(float value) {
     if constexpr (D == 16U) {
         const auto bits = __float_as_uint(value);
-        return __uint_as_float(__builtin_amdgcn_permlanex16(bits, bits, 0x76543210U, 0xfedcba98U, false, false));
+        return __uint_as_float(STRIX_HIP_EXCHANGE16(bits, bits, false, false));
     } else {
         const auto bits = __float_as_int(value);
         return __int_as_float(__builtin_amdgcn_update_dpp(bits, bits, 0x100 + static_cast<int>(D), 0xf, 0xf, false));
@@ -23,8 +23,8 @@ template <unsigned D> __device__ __forceinline__ float lane_down(float value) {
 }
 // grid (outputs / (W * OW), Rows / RB), block W * 32, dynamic LDS width * RB floats; width % 256 == 0 and
 // 16-byte aligned rows (checked by the caller).
-template <unsigned Rows, unsigned RB, unsigned OW, unsigned W>
-__global__ __launch_bounds__(W * 32U) void rows_kernel(QsaRowsInputViews<Rows> views, std::uint32_t width) {
+template <bool Compact, unsigned Rows, unsigned RB, unsigned OW, unsigned W>
+__device__ __forceinline__ void rows_form(const QsaRowsInputViews<Rows>& views, std::uint32_t width) {
     static_assert(Rows % RB == 0U && (RB == 4U || RB == 8U));
     extern __shared__ __align__(16) float act[];
     const unsigned tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U, r0 = blockIdx.y * RB;
@@ -95,18 +95,35 @@ __global__ __launch_bounds__(W * 32U) void rows_kernel(QsaRowsInputViews<Rows> v
             if (lane == 0U && g[o] < outputs) {
                 std::uint32_t row = 0;
                 const auto m = qsa_rows_matrix(views, g[o], row);
-                views.output[m][r0 + r][row] = round_bf16(x);
+                views.template image<Compact>(m, r0 + r)[row] = round_bf16(x);
             }
         }
 }
+
+template <unsigned Rows, unsigned RB, unsigned OW, unsigned W>
+__global__ __launch_bounds__(W * 32U) void rows_kernel(QsaRowsInputViews<Rows> views, std::uint32_t width) {
+    rows_form<false, Rows, RB, OW, W>(views, width);
+}
+
+template <unsigned Rows, unsigned RB, unsigned OW, unsigned W>
+__global__ __launch_bounds__(W * 32U) void rows_kernel_compact(QsaRowsInputViews<Rows> views, std::uint32_t width) {
+    rows_form<true, Rows, RB, OW, W>(views, width);
+}
 // rows_body: a verbatim copy of rows_kernel's body (r0 = the workgroup's first row of views) for rows_batch_kernel;
 // rows_kernel itself is left untouched (instruction-identical).
-template <unsigned Rows, unsigned RB, unsigned OW, unsigned W>
+// RB = 8 (STRIX_QPF2K_QSA_INDEX_SHAPE=4): the same chains, tree and FMA order for 8 rows per workgroup, so each weight
+// read serves 8 rows instead of 4 (half of the 2,048 reads of the whole matrix per 8K call) and each LDS read feeds
+// both outputs of the wave for 8 rows (1 B of LDS per FMA instead of 2). The rows are staged as their raw BF16 bits,
+// act16[feature * 8 + row] (8 x width x 2 B: the same 40 KiB as RB = 4 in FP32), and widened at the read with the
+// word << 16 / word & 0xffff0000 that the FP32 staging applies, so every FMA operand is bit-identical. RB = 4 unchanged.
+template <bool Compact, unsigned Rows, unsigned RB, unsigned OW, unsigned W>
 __device__ __forceinline__ void rows_body(const QsaRowsInputViews<Rows>& views, std::uint32_t width, unsigned r0) {
     static_assert(Rows % RB == 0U && (RB == 4U || RB == 8U));
     extern __shared__ __align__(16) float act[];
+    [[maybe_unused]] std::uint16_t* const act16 = reinterpret_cast<std::uint16_t*>(act);
     const unsigned tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U;
     const unsigned outputs = views.first[views.count];
+    if constexpr (RB == 4U) {
     // Stage the block's rows: unit u = (row u % RB, features 8 (u / RB) .. + 7).
     const unsigned units = RB * width / 8U;
     for (unsigned u = tid; u < units; u += W * 32U) {
@@ -117,6 +134,23 @@ __device__ __forceinline__ void rows_body(const QsaRowsInputViews<Rows>& views, 
         for (unsigned j = 0; j < 4U; ++j) {
             act[(f + 2U * j) * RB + r] = __uint_as_float(words[j] << 16U);
             act[(f + 2U * j + 1U) * RB + r] = __uint_as_float(words[j] & 0xffff0000U);
+        }
+    }
+    } else {
+        // Unit u = features 2u and 2u + 1 of the 8 rows: one 4-byte load per row (lanes read consecutive words of a
+        // row), repacked so word i of a feature holds rows 2i (low half) and 2i + 1 (high half); two 16-byte LDS stores
+        // (lane stride 32 B: no bank conflict). Needs 4-byte aligned rows (the batch path requires 16).
+        for (unsigned u = tid; u < width / 2U; u += W * 32U) {
+            unsigned even[4], odd[4];
+#pragma unroll
+            for (unsigned i = 0; i < 4U; ++i) {
+                const unsigned a = *reinterpret_cast<const unsigned*>(views.input[r0 + 2U * i] + 2U * u);
+                const unsigned b = *reinterpret_cast<const unsigned*>(views.input[r0 + 2U * i + 1U] + 2U * u);
+                even[i] = (a & 0xffffU) | (b << 16U);
+                odd[i] = (a >> 16U) | (b & 0xffff0000U);
+            }
+            *reinterpret_cast<uint4*>(act16 + 2U * u * 8U) = make_uint4(even[0], even[1], even[2], even[3]);
+            *reinterpret_cast<uint4*>(act16 + (2U * u + 1U) * 8U) = make_uint4(odd[0], odd[1], odd[2], odd[3]);
         }
     }
     const std::uint16_t* weight[OW];
@@ -145,10 +179,20 @@ __device__ __forceinline__ void rows_body(const QsaRowsInputViews<Rows>& views, 
 #pragma unroll
             for (unsigned o = 0; o < OW; ++o) w[o] = bf16_to_float(weight[o][k * 256U + 32U * j]);
             float a[RB];
+            if constexpr (RB == 4U) {
 #pragma unroll
             for (unsigned q = 0; q < RB / 4U; ++q) {
                 const float4 x = *reinterpret_cast<const float4*>(&act[f * RB + 4U * q]);
                 a[4U * q] = x.x; a[4U * q + 1U] = x.y; a[4U * q + 2U] = x.z; a[4U * q + 3U] = x.w;
+            }
+            } else {
+                const uint4 x = *reinterpret_cast<const uint4*>(act16 + f * 8U);
+                const unsigned words[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+                for (unsigned i = 0; i < 4U; ++i) {
+                    a[2U * i] = __uint_as_float(words[i] << 16U);
+                    a[2U * i + 1U] = __uint_as_float(words[i] & 0xffff0000U);
+                }
             }
 #pragma unroll
             for (unsigned o = 0; o < OW; ++o)
@@ -173,7 +217,7 @@ __device__ __forceinline__ void rows_body(const QsaRowsInputViews<Rows>& views, 
             if (lane == 0U && g[o] < outputs) {
                 std::uint32_t row = 0;
                 const auto m = qsa_rows_matrix(views, g[o], row);
-                views.output[m][r0 + r][row] = round_bf16(x);
+                views.template image<Compact>(m, r0 + r)[row] = round_bf16(x);
             }
         }
 }
@@ -181,10 +225,20 @@ __device__ __forceinline__ void rows_body(const QsaRowsInputViews<Rows>& views, 
 // rows_body over group y / (Rows / RB) (views read from the device table instead of the kernel arguments), rows
 // (y % (Rows / RB)) * RB ..: each output is the one rows_kernel computes for that group (same body, operands,
 // chains and tree); grid (ceil(outputs / (W * OW)), groups * Rows / RB), every group with the same matrices.
+template <bool Compact, unsigned Rows, unsigned RB, unsigned OW, unsigned W>
+__device__ __forceinline__ void rows_batch_form(const QsaRowsInputViews<Rows>* groups, std::uint32_t width) {
+    constexpr unsigned per = Rows / RB;
+    rows_body<Compact, Rows, RB, OW, W>(groups[blockIdx.y / per], width, (blockIdx.y % per) * RB);
+}
+
 template <unsigned Rows, unsigned RB, unsigned OW, unsigned W>
 __global__ __launch_bounds__(W * 32U) void rows_batch_kernel(const QsaRowsInputViews<Rows>* groups, std::uint32_t width) {
-    constexpr unsigned per = Rows / RB;
-    rows_body<Rows, RB, OW, W>(groups[blockIdx.y / per], width, (blockIdx.y % per) * RB);
+    rows_batch_form<false, Rows, RB, OW, W>(groups, width);
+}
+
+template <unsigned Rows, unsigned RB, unsigned OW, unsigned W>
+__global__ __launch_bounds__(W * 32U) void rows_batch_kernel_compact(const QsaRowsInputViews<Rows>* groups, std::uint32_t width) {
+    rows_batch_form<true, Rows, RB, OW, W>(groups, width);
 }
 // Candidate (outside READY) numerical identity: native BF16 WMMA with C=+0 per K16,
 // then ascending K16 FP32 additions starting from +0 (no native C feedback).
@@ -207,8 +261,10 @@ __device__ __forceinline__ index_bf16x16 index_wmma_fragment(const std::uint16_t
 // Trace is instantiated only by the same-TU fixture. Capture the actual operand
 // vectors, including both replicated half-waves, before issuing WMMA. No trace
 // branch, storage or feedback accumulator exists in the production instantiation.
+// Trace panels read an opaque +0 C (same value, same zero-C WMMA per panel as
+// production); production keeps the literal zero C and its machine code.
 // FeedbackControl retains the old uninstrumented identity for the fixture only.
-template <bool Trace = false, bool FeedbackControl = false>
+template <bool Trace = false, bool FeedbackControl = false, bool Compact = false>
 __device__ __forceinline__ void rows_wmma_body(
     const QsaRowsInputViews<64U>* groups, std::uint32_t width,
     std::uint16_t* operands = nullptr, float* steps = nullptr,
@@ -266,16 +322,22 @@ __device__ __forceinline__ void rows_wmma_body(
 #pragma unroll
                 for (unsigned i = 0U; i < 2U; ++i) {
                     if constexpr (FeedbackControl) {
-                        acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(av[i], bv, acc[i][j]);
+                        acc[i][j] = STRIX_HIP_WMMA_BF16(av[i], bv, acc[i][j]);
                     } else {
                         // Keep cross-panel cancellation in ordinary FP32 addition.
                         // Feeding the running sum back through native BF16 WMMA is
                         // a different arithmetic identity; do not hide its residuals
                         // with a tolerance or a near-zero clamp in the fixture.
-                        const f32x8 panel = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(av[i], bv, f32x8{});
+                        // Trace: hide the +0 C from the compiler so every traced
+                        // panel is its own zero-C WMMA, as in production; otherwise
+                        // the instrumented body may share or chain C registers and
+                        // record a panel production never computes.
+                        f32x8 zero_c{};
+                        if constexpr (Trace) asm volatile("" : "+v"(zero_c));
+                        const f32x8 panel = STRIX_HIP_WMMA_BF16(av[i], bv, zero_c);
                         acc[i][j] += panel;
                         if constexpr (Trace) {
-                            feedback[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(av[i], bv, feedback[i][j]);
+                            feedback[i][j] = STRIX_HIP_WMMA_BF16(av[i], bv, feedback[i][j]);
                             if (blockIdx.y == 0U && blockIdx.x == trace_column / 64U &&
                                 wm + i * 16U == trace_row / 16U * 16U &&
                                 wn + j * 16U == trace_column % 64U / 16U * 16U &&
@@ -297,19 +359,28 @@ __device__ __forceinline__ void rows_wmma_body(
         for (unsigned j = 0U; j < 2U; ++j)
 #pragma unroll
             for (unsigned e = 0U; e < 8U; ++e)
-                v.output[matrix][wm + i * 16U + 2U * e + lane / 16U]
+                v.template image<Compact>(matrix, wm + i * 16U + 2U * e + lane / 16U)
                     [column + wn + j * 16U + lane % 16U] = round_bf16(acc[i][j][e]);
 #else
-    // Host/device builds for other architectures retain the exact launcher.
     (void)groups;
     (void)width;
     (void)operands; (void)steps; (void)trace_row; (void)trace_column;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_trap();
+#endif
 #endif
 }
 __global__ __launch_bounds__(128) void rows_wmma_kernel(
     const QsaRowsInputViews<64U>* groups, std::uint32_t width) {
     rows_wmma_body(groups, width);
 }
+
+#if STRIX_HIP_COMPACT_PREFILL_STORAGE
+__global__ __launch_bounds__(128) void rows_wmma_kernel_compact(
+    const QsaRowsInputViews<64U>* groups, std::uint32_t width) {
+    rows_wmma_body<false, false, true>(groups, width);
+}
+#endif
 } // namespace qsa_index
 
 // q / k / index-query norm + partial RoPE of a prefill group in one launch (norm_rope_rows_kernel runs one launch
@@ -325,6 +396,14 @@ template <unsigned Rows> struct NormGroupViews {
     std::uint64_t position[Rows];
     float2* table; // [Rows][rotary_dim / 2] (cosine, sine)
 };
+__device__ __forceinline__ float2 native_rope_coefficients(std::uint64_t position, unsigned pair, unsigned rotary_dim, float theta) {
+    const float exponent = 2.0F * static_cast<float>(pair) / static_cast<float>(rotary_dim);
+    const float angle = static_cast<float>(position) * powf(theta, -exponent);
+    const float cosine = cosf(angle);
+    const float sine = sinf(angle);
+    return make_float2(cosine, sine);
+}
+
 template <unsigned Rows, bool Batch = false, class... Source>
 __global__ __launch_bounds__(64) void rope_table_kernel(NormGroupViews<Rows> single, std::uint32_t rotary_dim, float theta, const NormGroupViews<Rows>* groups = nullptr, Source... rotary_source) {
     const auto& views = [&]() -> const NormGroupViews<Rows>& {
@@ -336,11 +415,8 @@ __global__ __launch_bounds__(64) void rope_table_kernel(NormGroupViews<Rows> sin
     const auto half = rotary_dim / 2U;
     if (pair >= half) return;
     if constexpr (sizeof...(Source) == 0) {
-        const float exponent = 2.0F * static_cast<float>(pair) / static_cast<float>(rotary_dim);
-        const float angle = static_cast<float>(views.position[row]) * powf(theta, -exponent);
-        const float cosine = cosf(angle);
-        const float sine = sinf(angle);
-        views.table[static_cast<std::uint64_t>(row) * half + pair] = make_float2(cosine, sine);
+        views.table[static_cast<std::uint64_t>(row) * half + pair] =
+            native_rope_coefficients(views.position[row], pair, rotary_dim, theta);
     } else {
         const float2 cs = (rotary_source.cs[views.position[row] * 32ULL + pair], ...);
         const float cosine = cs.x;
@@ -349,8 +425,8 @@ __global__ __launch_bounds__(64) void rope_table_kernel(NormGroupViews<Rows> sin
     }
 }
 // grid (heads[0] + heads[1] + heads[2], Rows), block 256 (dim <= 256).
-template <SmallWeightKind Kind, unsigned Rows, bool Batch = false>
-__global__ __launch_bounds__(256) void norm_rope_group_kernel(NormGroupViews<Rows> single, float epsilon, std::uint32_t rotary_dim, const NormGroupViews<Rows>* groups = nullptr) {
+template <bool Compact, SmallWeightKind Kind, unsigned Rows, bool Batch>
+__device__ __forceinline__ void norm_rope_group_form(const NormGroupViews<Rows>& single, float epsilon, std::uint32_t rotary_dim, const NormGroupViews<Rows>* groups) {
     const auto& views = [&]() -> const NormGroupViews<Rows>& {
         if constexpr (Batch) return groups[blockIdx.z];
         else return single;
@@ -363,7 +439,7 @@ __global__ __launch_bounds__(256) void norm_rope_group_kernel(NormGroupViews<Row
     while (s < 2U && head >= views.heads[s]) head -= views.heads[s++];
     const auto head_dim = views.dim[s];
     const bool active = feature < head_dim;
-    float* values = views.values[s][row];
+    const RoundedStageImage values{views.values[s][row], Compact && s != 0U};
     const auto index = static_cast<std::uint64_t>(head) * views.stride[s] + feature;
     const float input = active ? values[index] : 0.0F;
     if (active) { source[feature] = input; reduction[feature] = input * input; }
@@ -389,6 +465,16 @@ __global__ __launch_bounds__(256) void norm_rope_group_kernel(NormGroupViews<Row
     }
     values[index] = round_bf16(result);
 }
+
+template <SmallWeightKind Kind, unsigned Rows, bool Batch = false>
+__global__ __launch_bounds__(256) void norm_rope_group_kernel(NormGroupViews<Rows> single, float epsilon, std::uint32_t rotary_dim, const NormGroupViews<Rows>* groups = nullptr) {
+    norm_rope_group_form<false, Kind, Rows, Batch>(single, epsilon, rotary_dim, groups);
+}
+
+template <SmallWeightKind Kind, unsigned Rows, bool Batch = false>
+__global__ __launch_bounds__(256) void norm_rope_group_kernel_compact(NormGroupViews<Rows> single, float epsilon, std::uint32_t rotary_dim, const NormGroupViews<Rows>* groups = nullptr) {
+    norm_rope_group_form<true, Kind, Rows, Batch>(single, epsilon, rotary_dim, groups);
+}
 } // namespace qsa_index
 
 // Indexer block scores of a prefill group with the per-block epilogue moved out of the block loop. In
@@ -397,11 +483,11 @@ __global__ __launch_bounds__(256) void norm_rope_group_kernel(NormGroupViews<Row
 // after the reduce-scatter) park them in LDS, and after the loop lane i forms its block's relu sum, in head order
 // from 0, and the division once: the same operands and operations.
 namespace qsa_index {
-template <unsigned Rows, unsigned RowsPerWave>
-__global__ __launch_bounds__(256) void block_score_parked_kernel(QsaRowsScoreViews<Rows> views, const float* pooled_keys,
+template <unsigned Rows, unsigned RowsPerWave, class Key = float>
+__global__ __launch_bounds__(256) void block_score_parked_kernel(QsaRowsScoreViews<Rows> views, const Key* pooled_keys,
     std::uint32_t scored_blocks, std::uint32_t head_dim) {
 #pragma clang fp contract(off)
-    constexpr unsigned Heads = 4U, Dim = 128U;
+    constexpr unsigned Heads = qsa_shape::kIndexHeads, Dim = qsa_shape::kIndexHeadDim;
     __shared__ float park[8][RowsPerWave][32][Heads];
     const auto lane = threadIdx.x % 32U, w = threadIdx.x / 32U;
     const auto wave = blockIdx.x * 8U + w;
@@ -423,7 +509,11 @@ __global__ __launch_bounds__(256) void block_score_parked_kernel(QsaRowsScoreVie
     const unsigned head = lane / 8U;
     for (unsigned i = 0; i < last; ++i) {
         const auto* key = pooled_keys + static_cast<std::uint64_t>(base + i) * Dim + lane;
-        const float k0 = key[0], k1 = key[32], k2 = key[64], k3 = key[96];
+        const auto feature = [&](unsigned at) {
+            if constexpr (std::is_same_v<Key, std::uint16_t>) return bf16_to_float(key[at]);
+            else return key[at];
+        };
+        const float k0 = feature(0U), k1 = feature(32U), k2 = feature(64U), k3 = feature(96U);
 #pragma unroll
         for (unsigned rr = 0; rr < RowsPerWave; ++rr) {
             float partial[Heads];

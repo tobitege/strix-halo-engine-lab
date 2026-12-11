@@ -90,7 +90,7 @@
                         hc_wide2_output_step(g, c[0], c[1], c[2], c[3], low[h]);
                         if constexpr (Q != 0U) {
                             const unsigned i = 4U * m + j;  // step index in the U-step iteration (h == 0 here)
-                            if (h == 0U && i % Q == 0U && lead && k + 2U * Q <= 320U) {
+                            if (h == 0U && i % Q == 0U && lead && k + 2U * Q <= kHcwRank) {
                                 // After this batch's wait: the Q steps of the next group into the scalar cache.
                                 const std::uint64_t at = low_bytes + static_cast<std::uint64_t>(k + Q) * pitch * 4U;
                                 const unsigned lo = static_cast<unsigned>(at), hi = static_cast<unsigned>(at >> 32U), stride = pitch * 4U;

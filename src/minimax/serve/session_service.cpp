@@ -1,12 +1,19 @@
 #include "session_service.hpp"
+#include "strix/profile/decline.hpp"
 #include "serve_runtime.hpp"
 #include "minimax/model_graph.hpp"
 #include "strix/minimax/model_description.hpp"
 #include "minimax/engine/mm_defaults.hpp"
+#include "strix/deploy/minimax_layercut.hpp"
 #include "strix/serve/session_api.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
+#include <array>
 #include <charconv>
+#include "strix/cli/registry_root.hpp"
+#include "strix/levers.hpp"
+
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <cstring>
 #include <cstdlib>
@@ -187,17 +194,21 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
     args.insert(args.end(), arguments.begin(), arguments.end());
     std::vector<char*> argv;
     for (auto& arg : args) argv.push_back(arg.data());
-    const auto argc = static_cast<int>(argv.size());
+    auto argc = static_cast<int>(argv.size());
+    namespace kvp = strix::session::kv_precision;
+    const auto kv_request = kvp::extract(argc, argv.data());
     // Preserve resolver precedence and its pre-device effective-config exit.
-    if (defaults::print_or_apply("serve", argc, argv.data())) { p.exit_code = 0; return p; }
-    if (arguments.empty() || arguments[0] == "--help" || arguments[0] == "-h") {
-        p.output = "usage: strix-minimax-serve MODEL_DIR --rank R --transport T [--port P] [--bind ADDR] [--slots S] [--capacity C] [--max-rows R] [--model-id ID] [--max-tokens N] [--dspark-mode off|auto|on] [--dspark DIR] [--admin] [--resume-check P.u32] [--print-model-graph] [--print-plan] [--deploy FILE|auto] [--deploy-check]\n";
-        p.exit_code = arguments.empty() ? 2 : 0; return p;
+    const bool print_config = defaults::print_or_apply("serve", argc, argv.data());
+    p.kv = defaults::rank_kv_resolution(kv_request, strix::envcfg::text);
+    if (print_config) { p.exit_code = 0; return p; }
+    if (argc == 1 || std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h") {
+        p.output = "usage: strix-minimax-serve MODEL_DIR --rank R --transport T [--port P] [--bind ADDR] [--slots S] [--capacity C] [--max-rows R] [--model-id ID] [--max-tokens N] [--token-prompt FILE.u32 ...] [--pair-round-costs FILE.json] [--dspark-mode off|auto|on] [--dspark DIR] [--admin] [--resume-check P.u32] [--print-model-graph] [--print-plan] [--deploy FILE|auto] [--deploy-check]\n";
+        p.exit_code = argc == 1 ? 2 : 0; return p;
     }
     SessionInputs session_options;
     auto& opt = p.opt;
     opt.model_dir = argv[1]; opt.slots = 8;
-    std::string deploy_file;
+    std::string deploy_file, round_costs_file;
     bool deploy_check = false, slots_given = false;
     auto& transport_spec=p.transport_spec; auto& bind=p.bind; auto& model_id=p.model_id;
     auto& dspark_dir=p.dspark_dir; auto& dspark_exl3=p.dspark_exl3; auto& check=p.check; auto& check_nested=p.check_nested;
@@ -207,7 +218,6 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
         bool no_mtp = false;
         bool print_graph = strix::minimax::graph::requested("STRIX_PRINT_MODEL_GRAPH");
         bool print_plan = strix::minimax::graph::requested("STRIX_PRINT_EXEC_PLAN");
-        const auto dspark_inflight = ds::parse_inflight(std::getenv("STRIX_MM_SERVE_DSPARK_INFLIGHT"));
         for (int i = 2; i < argc; ++i) {
             const std::string a = argv[i];
             auto next = [&]() -> std::string {
@@ -227,6 +237,8 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
             else if (a == "--max-rows") opt.max_rows = static_cast<std::uint32_t>(number(next(), UINT32_MAX, a.c_str()));
             else if (a == "--model-id") model_id = next();
             else if (a == "--max-tokens") max_tokens = static_cast<std::uint32_t>(number(next(), UINT32_MAX, a.c_str()));
+            else if (a == "--token-prompt") p.token_prompts.push_back(next());
+            else if (a == "--pair-round-costs") round_costs_file = next();
             else if (a == "--dspark") dspark_dir = next();
             else if (a == "--dspark-prior") dspark_prior_value = next();
             else if (a == "--dspark-mode") dspark_mode_value = next();
@@ -245,11 +257,12 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
             else if (defaults::product_option(a, next, nullptr)) {}  // --profile NAME, --turbo-weights*: print_or_apply()
             else throw std::invalid_argument("unknown option " + a);
         }
-        if (no_mtp && dspark_mode_value.empty()) dspark_mode_value = "off";  // shared opt-out; --dspark-mode wins
+        if (no_mtp || strix::session::speculation_environment_requested_off()) dspark_mode_value = "off";
         if (opt.rank > 1) throw std::invalid_argument("--rank: 0 or 1");
         if (opt.capacity == 0 || opt.max_rows == 0) throw std::invalid_argument("capacity and max-rows must be positive");
-        const auto dspark_prior = ds::parse_prior(dspark_prior_value.empty() ? std::getenv("STRIX_MM_DSPARK_PRIOR") : dspark_prior_value.c_str());
-        const auto dspark_mode = ds::parse_mode(dspark_mode_value.empty() ? std::getenv("STRIX_MM_SERVE_DSPARK") : dspark_mode_value.c_str());
+        const auto dspark_prior = ds::parse_prior(dspark_prior_value.empty() ? ::strix::levers::raw("STRIX_MM_DSPARK_PRIOR") : dspark_prior_value.c_str());
+        const char* const env_mode = ::strix::levers::raw("STRIX_MM_SERVE_DSPARK");
+        const auto dspark_mode = ds::parse_mode(dspark_mode_value.empty() ? (env_mode ? env_mode : "auto") : dspark_mode_value);
         if (check_child_layers == 0 || (check_child_layers != ~0U && check_child_layers >= 60))
             throw std::invalid_argument("--resume-check-child-layers: 1..59");
         if ((!check_nested.empty() || check_child_layers != ~0U) && check.empty())
@@ -259,14 +272,42 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
         if (check_child_layers != ~0U && check_tokens < 2 + 59 / check_child_layers)
             throw std::invalid_argument("bounded child requires enough continuation tokens for every background step");
         if(!session_options.save.empty() && !session_options.load.empty()) throw std::invalid_argument("choose session save or load");
-        if (opt.slots == 0 || opt.slots > 8) throw std::invalid_argument("--slots 1..8");
-        if (!dspark_exl3.empty() && dspark_dir.empty()) dspark_dir = opt.model_dir + "/dspark";
-        if (dspark_dir.empty() && dspark_mode != ds::Mode::off && std::filesystem::is_directory(opt.model_dir + "/dspark"))
-            for (const auto& entry : std::filesystem::directory_iterator(opt.model_dir + "/dspark"))
-                if (entry.is_regular_file() && entry.path().extension() == ".safetensors") {
-                    dspark_dir = opt.model_dir + "/dspark";
-                    break;
-                }
+        dspark_dir = ms::serve_draft_dir(opt.model_dir, std::move(dspark_dir), !dspark_exl3.empty(), dspark_mode);
+        const auto env = [](const char* key) {
+            return std::string_view(key) == ms::kLaneSpecEnv ? strix::envcfg::text(key) : strix::envcfg::lookup_unrecorded(key);
+        };
+        const auto draft = ms::pair_draft_policy(env, opt.slots, dspark_mode, dspark_prior, !dspark_dir.empty());
+        p.lane_spec = draft.lanes.mode;
+        p.lane_spec_regime = draft.lanes.regime;
+        p.grouped_draft = p.lane_spec == sv::PairLaneSpec::speculate &&
+            strix::envcfg::flag("STRIX_MM_SERVE_DSPARK_GROUPED", false, strix::EnvFlagMatch::exact);
+        if (!p.token_prompts.empty() && (p.token_prompts.size() > opt.slots || max_tokens == 0U ||
+            !p.session_arguments.empty() || !check.empty() || check_only))
+            throw std::invalid_argument("--token-prompt requires at most --slots files, positive --max-tokens and a generation route");
+        if (!round_costs_file.empty()) {
+            if (!p.lane_spec_regime)
+                throw std::invalid_argument("--pair-round-costs requires admitted STRIX_SERVE_MIXED_ROUNDS=1");
+            std::ifstream input(round_costs_file, std::ios::binary);
+            if (!input) throw std::runtime_error("--pair-round-costs: cannot open input");
+            std::array<char, 8192> bytes{};
+            input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            if (!input.eof() || input.bad())
+                throw std::runtime_error("--pair-round-costs: input exceeds size limit or could not be read");
+            const auto json = sv::parse_json_unique(std::string_view(bytes.data(), static_cast<std::size_t>(input.gcount())));
+            p.round_prices = sv::parse_pair_round_prices(json);
+        }
+        const auto slots = p.lane_spec == sv::PairLaneSpec::legacy ? 8U : sv::kPairLaneSpecSlots;
+        if (opt.slots == 0U || opt.slots > slots)
+            throw std::invalid_argument("--slots 1.." + std::to_string(slots));
+        const auto regime = profile::decline_regime("serve", opt.capacity, opt.slots, {}, opt.rank);
+        if (draft.lanes.refusal)
+            profile::record_decline({sv::kPairLaneSpecRegimeEnv, "on", sv::pair_lane_spec_name(p.lane_spec),
+                profile::DeclineOrigin::resolver, regime, draft.lanes.refusal}, std::cerr);
+        if (draft.cap_refusal)
+            profile::record_decline({sv::kDrafterInflightEnv, std::to_string(draft.cap), "legacy-context-policy",
+                profile::DeclineOrigin::resolver, regime, draft.cap_refusal}, std::cerr);
+        else if (draft.cap != 0U)
+            std::fprintf(stderr, "strix-drafter-inflight/v1 cap=%u configured=%u\n", draft.cap, draft.inflight);
         const strix::minimax::graph::Attachments graph_attachments{!dspark_dir.empty(), !dspark_exl3.empty(), 0};
         if (strix::minimax::graph::inspect_or_check(opt.model_dir, opt.rank, graph_attachments, print_graph, print_plan)) { p.exit_code = 0; return p; }
         auto& deploy_spec = p.deploy_spec;
@@ -284,12 +325,12 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
             if (spec.profile != "auto" && spec.profile != "default")
                 throw std::invalid_argument("MiniMax deployment profile pin unavailable in this build");
             if (!dspark_dir.empty()) throw std::invalid_argument("deployment DSpark peak sizing unavailable; disable DSpark");
-            const auto* session_cache = std::getenv("STRIX_SESSION_CACHE");
+            const auto* session_cache = ::strix::levers::raw("STRIX_SESSION_CACHE");
             if (!session_cache || (std::string_view(session_cache) != "0" && std::string_view(session_cache) != "off") ||
                 !session_options.load.empty() || !session_options.save.empty() || !session_options.prompt.empty())
                 throw std::invalid_argument("deployment session-cache peak sizing unavailable; use --session-cache off and no session restore/save");
             std::uint64_t scratch_extra = 0;
-            if (const auto* cap = std::getenv("STRIX_MM_PF_MSA_SCRATCH_MB")) {
+            if (const auto* cap = ::strix::levers::raw("STRIX_MM_PF_MSA_SCRATCH_MB")) {
                 std::size_t end = 0; const auto mb = std::stoull(cap,&end);
                 if (end != std::string_view(cap).size() || mb < 64 || mb > 8192)
                     throw std::invalid_argument("deployment invalid MSA scratch cap");
@@ -298,13 +339,14 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
             deploy_provider = std::make_shared<mm::FootprintProvider>(mm::deployment_model(opt.model_dir),opt.max_rows,model_id,scratch_extra);
             if (deploy_check) {
                 // Pair inspection needs the orchestrator's measured peer entry; never invented.
-                auto plan = strix::deploy::resolve(spec,
-                    strix::deploy::inspection_devices(spec,opt.rank,strix::deploy::probe_device()),*deploy_provider);
+                auto plan = strix::deploy::resolve_native_route(spec,
+                    strix::deploy::inspection_devices(spec,opt.rank,strix::deploy::probe_device()),
+                    strix::deploy::MinimaxLayercutProvider(*deploy_provider));
                 p.output = plan.to_json() + '\n'; p.exit_code = plan.refused ? 2 : 0; return p;
             }
             deploy_spec = std::move(spec);
         }
-    p.dspark_mode=dspark_mode; p.dspark_prior=dspark_prior; p.dspark_inflight=dspark_inflight;
+    p.dspark_mode=dspark_mode; p.dspark_prior=dspark_prior; p.dspark_inflight=draft.inflight;
     return p;
 }
 
@@ -335,6 +377,7 @@ public:
             ao.http_slots=assets_->info.slots; ao.model_id=p.model_id;
             ao.default_max_tokens=p.max_tokens; ao.context_tokens=assets_->info.context_tokens;
             ao.session_enabled=assets_->session_enabled; ao.deployment=assets_->deployment;
+            ao.engine_samples=assets_->supports_sampling();
             ao.deployment.capacity_provider=[this] {
                 const auto q=assets_->queue.snapshot();
                 return sv::ServeCapacity{assets_->info.slots,q.running,std::nullopt,q.queued};
@@ -373,7 +416,7 @@ public:
     }
     void stopped() override { std::printf("rank 0: STOPPED\n"); }
     void handle(const sv::HttpRequest& r, sv::HttpResponseWriter& w) override {
-        if(assets_->session_enabled && (r.path.starts_with("/v1/sessions") || r.path=="/v1/cache/stats")) {
+        if(assets_->session_admin && (r.path.starts_with("/v1/sessions") || r.path=="/v1/cache/stats")) {
             try {
                 const auto command=sv::session_command(r.method,r.path,r.body);
                 auto reply=assets_->sessions.tasks.submit(command);
@@ -403,23 +446,32 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
         s.preparation=std::make_shared<ServePreparation>(prepare_serve(s.arguments));
     };
     f.early_exit=[](const sv::ServiceSelection& s,std::ostream& out)->std::optional<int> {
-        const auto& p=prepared(s); if(p.exit_code) {out<<p.output;return p.exit_code;}return {};
+        const auto& p=prepared(s);
+        if (p.exit_code) {
+            if (*p.exit_code == 0 && p.output.empty()) out << p.kv.receipt() << '\n';
+            out << p.output;
+            return p.exit_code;
+        }
+        return {};
     };
     f.inspect=[](const sv::ServiceSelection& s,std::ostream& out) {
         const auto& p=prepared(s);
         defaults::Cli cli;cli.app="serve";cli.transport=p.transport_spec;cli.slots=p.opt.slots;cli.capacity=p.opt.capacity;cli.max_rows=p.opt.max_rows;
+        out << p.kv.receipt() << '\n';
         out<<defaults::effective_config(cli,[](const char* k){return std::getenv(k);});
     };
-    f.create=[loader](const sv::ServiceSelection& s) {const auto& p=prepared(s);return std::make_unique<Service>(p,loader(p));};
+    f.create=[loader](const sv::ServiceSelection& s) {
+        const auto& p=prepared(s);
+        strix::session::kv_precision::emit_receipt(p.kv);
+        auto assets=loader(p);
+        if (assets) assets->shared.sampler_options=s.sampler_options;
+        return std::make_unique<Service>(p,std::move(assets));
+    };
     factories.install("minimax",std::move(f));
 }
-int legacy_serve(int argc,char** argv) {
+int legacy_serve(int argc,char** argv,const std::filesystem::path& shipped_root) {
     // Preserve MiniMax's family --model-id spelling behind the shell delimiter.
-#ifdef STRIX_SERVE_REGISTRY_ROOT
-    const std::string registry_root=STRIX_SERVE_REGISTRY_ROOT;
-#else
-    const std::string registry_root=".";
-#endif
+    const std::string registry_root=strix::cli::registry_root(".",shipped_root).string();
     std::vector<std::string> args{argc ? argv[0] : "strix-minimax-serve","--registry-root",registry_root,"--model","minimax","--"};
     for(int i=1;i<argc;++i)args.emplace_back(argv[i]);
     std::vector<char*> pointers;for(auto& a:args)pointers.push_back(a.data());

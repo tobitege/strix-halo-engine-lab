@@ -208,8 +208,10 @@ struct Fixture {
 } // namespace
 int main() {
     try {
-        for (const unsigned rows : {4U,8U}) for (const auto direction : {Direction::bf16_to_fp32,Direction::fp32_to_bf16})
-            for (const std::uint32_t width : {2560U,6144U}) for (const std::uint32_t outputs : {1U,7U,9U,17U}) {
+        // 16/32/64: the known-prefill row sites (all-Q8 gates included); 2048/4096: the hidden/value widths of a
+        // 2048-hidden GDN model, so each row's bytes equal the R2 pair entry it replaces.
+        for (const unsigned rows : {4U,8U,16U,32U,64U}) for (const auto direction : {Direction::bf16_to_fp32,Direction::fp32_to_bf16})
+            for (const std::uint32_t width : {2048U,2560U,4096U,6144U}) for (const std::uint32_t outputs : {1U,7U,9U,17U,32U}) {
                 Fixture fixture(rows,width,outputs,direction);
                 for (unsigned flavor = 0; flavor < 3U; ++flavor) {
                     fixture.prepare(flavor);
@@ -227,7 +229,7 @@ int main() {
                     require(fixture.run(true) == expected, "wide GDN cannot retry after pure metadata rejection");
                 }
             }
-        std::cout << "wide GDN projections R4/R8 complete bitwise fixture passed\n";
+        std::cout << "wide GDN projections R4/R8/R16/R32/R64 complete bitwise fixture passed\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

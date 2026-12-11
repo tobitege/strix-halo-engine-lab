@@ -1,4 +1,6 @@
 #pragma once
+
+#include "strix/profile/decline.hpp"
 #include "strix/serve/chat_template.hpp"
 
 #include "strix/serve/short_first.hpp"
@@ -22,6 +24,10 @@
 
 namespace strix::session {
 class EmbedTable;
+}
+
+namespace strix::levers {
+struct LeverSet;
 }
 
 namespace strix::serve {
@@ -149,7 +155,11 @@ public:
     // ticket wakes its HTTP drain. Capture family context weakly: it owns this
     // presentation, while completed tickets may outlive the execution context.
     std::function<bool(std::span<const std::uint32_t>)> consume_tokens = {};
-    // Written before ticket completion and read only after it.
+    // Run by the HTTP drain after ticket completion and before reading the final deltas.
+    std::function<void()> finish_tokens = {};
+    // Tool delimiters are decided by the parser, even when identical bytes occur in content.
+    bool tool_frames_parsed = false;
+    // Written by the producer before ticket completion or by finish_tokens.
     AssistantOutput parsed;
     Json receipt;
 private:
@@ -172,6 +182,7 @@ struct GenerationJob {
     std::shared_ptr<const ConstraintSpec> constraint; // null: existing route; otherwise JSON and/or thinking selection
     CacheRetention cache_retention = CacheRetention::server_policy;
     std::string session_id;
+    std::string cache_conversation;
     std::vector<std::uint32_t> prompt;
     // Optional early admission: the prompt is still being tokenized. `prompt` holds the ids final so far (the first
     // chunk at least) and the session runtime appends the rest from here; it runs prefill only on ids it holds and
@@ -181,6 +192,14 @@ struct GenerationJob {
     // chat requests: the prompt's first tokens that render the system prompt and the tools (a prefix every turn of the
     // conversation, and often other conversations, repeat: a prefix cache may snapshot there); 0: none known
     std::uint32_t stable_prefix = 0;
+    // named chat sessions (ApiConfig::session_anchor): the prompt's tokens before its generation header, proven
+    // against the prompt's own ids. The next turn's prompt repeats them whatever the reply re-renders to (reasoning
+    // the client does not send back, stripped whitespace), so a session engine may keep its state there; 0: none
+    std::uint32_t session_anchor = 0;
+    // Snapshot publication hints. The engine still checks its capture geometry,
+    // restore identity, cache permissions and the committed frontier.
+    std::optional<std::uint64_t> prefix_intermediate_limit = {};
+    std::vector<std::uint32_t> message_starts = {};
     std::uint32_t max_tokens = 256;
     std::vector<std::uint32_t> stop_tokens;
     SamplingParameters sampling;
@@ -219,6 +238,9 @@ struct GenerationJob {
     std::shared_ptr<const session::EmbedTable> embeds = {};
     // Diagnostic only: record committed publish groups without requesting scores or changing decode.
     bool trace_emissions = false;
+    // Installed by the owner queue at admission. All lanes on this loaded engine
+    // share its resolved startup values. Prompt-specific decisions are scoped at submission.
+    std::shared_ptr<const levers::LeverSet> levers = {};
 };
 
 struct TokenEmission {
@@ -250,6 +272,10 @@ struct GenerationStats {
     std::string sampling = "greedy";
     // Engine receipts added to the response's "strix" object: (member name, JSON value text). Empty: none.
     std::vector<std::pair<std::string, std::string>> engine_extra;
+    // Levers this request asked for (its tier column, explicit setting or --all-on) and did not run, one record each
+    // (strix/profile/decline.hpp; DeclineOrigin::request for a resident lever outside the request's regime). The
+    // response's "strix" object states them as "declined"; empty: none (the member is absent).
+    std::vector<profile::Decline> declined;
     // Steady-clock nanoseconds of the job's execution span, stamped by the queue when the job finishes (0: not
     // stamped). The power receipt of a request is taken over this span, not over the time its response is rendered.
     std::int64_t exec_begin_ns = 0, exec_end_ns = 0;
@@ -274,6 +300,8 @@ public:
     [[nodiscard]] virtual bool supports_sampling() const { return false; }
     [[nodiscard]] virtual bool supports_constraints() const { return false; }
     [[nodiscard]] virtual bool supports_thinking_budget() const { return false; }
+    // GenerationJob::embeds (prompts with provided rows, e.g. images): the serial owner admits them only when true.
+    [[nodiscard]] virtual bool supports_embed_rows() const { return false; }
     [[nodiscard]] virtual std::vector<std::string> constraint_execution_routes() const { return {}; }
 };
 
@@ -299,6 +327,8 @@ public:
     // Engine side. Progress replaces the snapshot without allocating or waking the HTTP thread.
     void report_progress(GenerationProgress progress);
     bool publish(std::span<const std::uint32_t> tokens);
+    // Ordinary cohort output: make decode progress and the IDs visible together.
+    bool publish_decode(std::uint64_t prompt_tokens, std::span<const std::uint32_t> tokens);
     void finish(GenerationStats stats, std::string error = {});
     // Waiting jobs ahead; running jobs do not contribute. The immutable submission
     // snapshot is safe to expose even if the engine takes the job before headers.
@@ -310,9 +340,14 @@ public:
     std::atomic<std::uint64_t> queue_position_{0};
 private:
     void notify();
+    bool publish_impl(std::span<const std::uint32_t>, std::optional<std::uint64_t> prompt_tokens);
+    [[nodiscard]] bool has_tokens() const noexcept { return staged_count_ != 0U || !pending_.empty(); }
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     std::vector<std::uint32_t> pending_;
+    // Ordinary replies fit while the consumer keeps up. A slow reader spills into pending_ in order.
+    std::array<std::uint32_t, 16> staged_ids_;
+    std::size_t staged_count_ = 0;
     bool trace_emissions_ = false;
     std::vector<TokenEmission> token_emissions_;
     std::shared_ptr<GenerationOutput> output_;
@@ -386,7 +421,6 @@ struct QueueSnapshot {
 };
 
 // FIFO is the default; MiniMax short-first also gives cancellation precedence.
-enum class QueueSelection { fifo, short_first };
 // Serial generate() measures TTFT from entry, unlike native batched producers.
 enum class QueueCompletion { taken, serial };
 
@@ -402,6 +436,8 @@ public:
     struct Work { unsigned take_locks = 0, cancel_visits = 0, selection_visits = 0, lookahead_locks = 0, lookahead_visits = 0; };
     mutable Work work;
     explicit GenerationQueue(std::size_t max_queued = 64) : max_queued_(max_queued) {}
+    // Lazily capture after engine initialization, before request admission or execution.
+    [[nodiscard]] const std::shared_ptr<const levers::LeverSet>& request_levers() const;
     // Install before starting the owner. HTTP wakeups share the existing idle wait.
     void set_idle_control(std::function<void()> control) { idle_control_ = std::move(control); }
     void wake_control();
@@ -436,6 +472,8 @@ public:
     // nullopt when none is queued; cancelled entries are finished here. Selection preserves
     // submission times and updates arrival-order queue positions after removal.
     std::optional<TakenJob> take(bool wait, bool short_first = false);
+    std::optional<TakenJob> take_ordered(bool wait, QueueSelection selection,
+        const std::function<bool(std::chrono::steady_clock::time_point)>& reorder = {});
     // Under the queue lock, reorder may veto short-first using the FIFO head's submission time;
     // timed_eligible sees original submission times. Callbacks must not re-enter the queue.
     std::optional<TakenJob> take(bool wait, QueueSelection selection,
@@ -486,7 +524,7 @@ public:
     [[nodiscard]] QueueSnapshot snapshot() const;
     [[nodiscard]] ObserveSnapshot observed() const;
 private:
-    std::optional<TakenJob> take_selected(bool wait, bool short_first, bool cancel_first, bool finite,
+    std::optional<TakenJob> take_selected(bool wait, QueueSelection selection, bool cancel_first, bool finite,
         const std::function<bool(const GenerationJob&)>& eligible = {},
         const std::function<bool(std::chrono::steady_clock::time_point)>& reorder = {},
         const std::function<bool(const GenerationJob&, std::chrono::steady_clock::time_point)>& timed_eligible = {},
@@ -500,6 +538,8 @@ private:
     mutable std::condition_variable ready_;  // mutable: wait_work_until is const
     std::deque<Entry> entries_;
     std::size_t max_queued_;
+    mutable std::once_flag request_levers_once_;
+    mutable std::shared_ptr<const levers::LeverSet> request_levers_;
     bool stopping_ = false;
     bool draining_ = false;
     std::uint64_t external_running_ = 0;

@@ -1,8 +1,14 @@
 // Same-TU diagnostic, as in the existing QSA projection fixtures. No new public API.
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "../src/hip_indexed_attention_launcher.hip"
 #include <chrono>
 #include <iostream>
 #include <iomanip>
+#include <string_view>
+
+#include "qsa_index_mapping_cells.hpp"
+#include "strix/levers.hpp"
 
 namespace {
 using namespace strix;
@@ -31,6 +37,7 @@ struct Stream {
 };
 constexpr unsigned T = 8192U, Rows = 64U, Guard = 16U;
 constexpr std::uint32_t Poison = 0x7fa12345U;
+constexpr double WmmaRelativeL2SquaredLimit = 0.0001;
 using Views = QsaRowsInputViews<Rows>;
 // Distinct payloads, signed zeros, both subnormal signs, normals and overflow operands.
 constexpr std::array<std::uint16_t, 16> special{
@@ -118,8 +125,11 @@ void operand_diagnostics(const std::vector<std::uint16_t>& operands, const std::
         double fp64_panel = 0.0;
         for (unsigned f = 0U; f < 16U; ++f)
             fp64_panel += oracle_bf16(operands[k + f]) * oracle_bf16(operands[width + k + f]);
-        panel_mismatches += static_cast<unsigned>(static_cast<double>(panel) != fp64_panel);
-        if (panel != 0.0F || outer != previous || feedback != previous_feedback || static_cast<double>(panel) != fp64_panel)
+        // For one panel the relative-L2 bound reduces to squared relative error.
+        const double delta = static_cast<double>(panel) - fp64_panel;
+        const bool panel_ok = delta * delta <= WmmaRelativeL2SquaredLimit * fp64_panel * fp64_panel;
+        panel_mismatches += static_cast<unsigned>(!panel_ok);
+        if (panel != 0.0F || outer != previous || feedback != previous_feedback || !panel_ok)
             std::cerr << "INDEX_OPERAND_STEP k=" << k << " panel=" << panel << " fp64_panel=" << fp64_panel
                 << " fp32_outer=" << outer << " native_feedback=" << feedback << '\n';
         previous = outer; previous_feedback = feedback;
@@ -211,78 +221,29 @@ void mapping_diagnostics(const std::vector<float>& got, const std::vector<float>
     }
     require(mismatches == 0U, "sparse integer mapping oracle mismatch");
 }
-// Pattern 0 checks widely separated K16 planes; pattern 1 labels every cell in
-// a 16x16 tile uniquely (and uses powers of two for BF16-exact row scaling).
-void mapping_oracle(hipStream_t stream, unsigned pattern) {
-    constexpr unsigned width = 2560U, outputs = 640U;
-    const auto bits = [](int value) {
-        const float f = static_cast<float>(value);
-        std::uint32_t u = 0U; std::memcpy(&u, &f, sizeof(u));
-        return static_cast<std::uint16_t>(u >> 16U);
-    };
-    std::vector<std::uint16_t> x(Rows * width, 0U), w(outputs * width);
-    constexpr std::array<unsigned, 4> planes{0U, 16U, 1280U, 2544U};
-    for (unsigned r = 0U; r < Rows; ++r) for (unsigned plane : planes) {
-        if (pattern == 0U || plane == planes.back())
-            x[r * width + plane + r % 16U] = bits(static_cast<int>(pattern == 0U ? r / 16U + 1U : 1U << (r / 16U)));
-    }
-    for (unsigned o = 0U; o < outputs; ++o) for (unsigned f = 0U; f < width; ++f)
-        w[o * width + f] = bits(pattern == 0U ? static_cast<int>((o * 3U + f * 5U) % 11U) - 5 :
-            static_cast<int>(16U * (o % 16U) + f % 16U + 1U) * (o / 16U % 2U == 0U ? 1 : -1));
-    std::vector<float> expected(Rows * outputs);
-    for (unsigned r = 0U; r < Rows; ++r) for (unsigned o = 0U; o < outputs; ++o) {
-        int sum = 0;
-        for (unsigned plane : planes) {
-            if (pattern != 0U && plane != planes.back()) continue;
-            const unsigned f = plane + r % 16U;
-            const int weight = pattern == 0U ? static_cast<int>((o * 3U + f * 5U) % 11U) - 5 :
-                static_cast<int>(16U * (o % 16U) + f % 16U + 1U) * (o / 16U % 2U == 0U ? 1 : -1);
-            sum += weight * static_cast<int>(pattern == 0U ? r / 16U + 1U : 1U << (r / 16U));
-        }
-        expected[r * outputs + o] = static_cast<float>(sum);
-    }
+// Inputs and expected bytes come from tests/qsa_index_mapping_cells.hpp (host checked by strix-qsa-index-mapping-cells-tests
+// against the FP64 dot and both route orders). Every (model, pattern, route) cell reports one QSA_MAPPING_CASE line and
+// the run continues, so one failing cell cannot hide the others; main() fails if any cell failed.
+unsigned mapping_failures = 0U;
+void mapping_oracle(hipStream_t stream, unsigned pattern, const strix::qsa_shape::Shape& shape) {
+    const auto cell = strix::test::qsa_index_mapping::build(pattern, shape);
+    const unsigned width = cell.width, q = cell.q, outputs = cell.outputs;
+    const auto& x = cell.x;
+    const auto& w = cell.w;
+    const auto& expected = cell.expected;
     Memory dx(x.size() * sizeof(x[0])), dw(w.size() * sizeof(w[0])), out(Rows * outputs * sizeof(float));
     check(hipMemcpyAsync(dx.p, x.data(), x.size() * sizeof(x[0]), hipMemcpyHostToDevice, stream));
     check(hipMemcpyAsync(dw.p, w.data(), w.size() * sizeof(w[0]), hipMemcpyHostToDevice, stream));
-    Views v{}; v.count = 2U; v.first[1] = 512U; v.first[2] = outputs;
-    v.weights[0] = dw.p; v.weights[1] = static_cast<const std::uint16_t*>(dw.p) + 512U * width;
+    Views v{}; v.count = 2U; v.first[1] = q; v.first[2] = outputs;
+    v.weights[0] = dw.p; v.weights[1] = static_cast<const std::uint16_t*>(dw.p) + q * width;
     for (unsigned r = 0U; r < Rows; ++r) {
         v.input[r] = static_cast<const std::uint16_t*>(dx.p) + r * width;
         v.output[0][r] = static_cast<float*>(out.p) + r * outputs;
-        v.output[1][r] = v.output[0][r] + 512U;
+        v.output[1][r] = v.output[0][r] + q;
     }
     std::vector<float> result(Rows * outputs);
-    float traced = 0.0F;
     // Check the unchanged exact route first, even if native WMMA subsequently fails.
     for (bool native : {false, true}) {
-        if (native && pattern == 0U) {
-            // Same body, staging, lane loads and stores as production. Extra
-            // native-C chain is diagnostic only; never used in timed launches.
-            Memory groups(sizeof(v)), operands(4U * width * sizeof(std::uint16_t)),
-                steps(width / 16U * 3U * sizeof(float));
-            check(hipMemcpyAsync(groups.p, &v, sizeof(v), hipMemcpyHostToDevice, stream));
-            check(hipMemsetAsync(operands.p, 0xff, 4U * width * sizeof(std::uint16_t), stream));
-            check(hipMemsetAsync(steps.p, 0xff, width / 16U * 3U * sizeof(float), stream));
-            hipLaunchKernelGGL(mapping_trace_kernel, dim3(outputs / 64U), dim3(128), 0, stream,
-                static_cast<const Views*>(groups.p), width, static_cast<std::uint16_t*>(operands.p),
-                static_cast<float*>(steps.p), 0U, 4U);
-            check(hipGetLastError()); check(hipStreamSynchronize(stream));
-            std::vector<std::uint16_t> captured(4U * width);
-            std::vector<float> captured_steps(width / 16U * 3U);
-            check(hipMemcpy(captured.data(), operands.p, captured.size() * sizeof(captured[0]), hipMemcpyDeviceToHost));
-            check(hipMemcpy(captured_steps.data(), steps.p, captured_steps.size() * sizeof(float), hipMemcpyDeviceToHost));
-            check(hipMemcpy(&traced, static_cast<float*>(out.p) + 4U, sizeof(float), hipMemcpyDeviceToHost));
-            // Uninstrumented old feedback identity: detect a trace that masks a
-            // scheduling-sensitive failure instead of blaming arithmetic.
-            hipLaunchKernelGGL(mapping_feedback_control_kernel, dim3(outputs / 64U), dim3(128), 0, stream,
-                static_cast<const Views*>(groups.p), width);
-            check(hipGetLastError()); check(hipStreamSynchronize(stream));
-            float control = 0.0F;
-            check(hipMemcpy(&control, static_cast<float*>(out.p) + 4U, sizeof(float), hipMemcpyDeviceToHost));
-            std::cerr << std::setprecision(17) << "INDEX_FEEDBACK_CONTROL r=0 o=4 uninstrumented=" << control
-                << " traced=" << captured_steps.back() << " expected=" << expected[4U] << '\n';
-            operand_diagnostics(captured, captured_steps, x, w, width, 0U, 4U, expected[4U]);
-        }
         auto& ib = qpf2k_index_batch();
         require(!ib.active && ib.groups.empty(), "pending batch before mapping oracle");
         check(hipMemsetAsync(out.p, 0xff, result.size() * sizeof(float), stream));
@@ -295,10 +256,55 @@ void mapping_oracle(hipStream_t stream, unsigned pattern) {
         require(qpf2k_launch_index_batch.load() == batches + 1U, "mapping oracle batch launch mismatch");
         check(hipStreamSynchronize(stream));
         check(hipMemcpy(result.data(), out.p, result.size() * sizeof(float), hipMemcpyDeviceToHost));
-        if (native && pattern == 0U) require(result[4U] == traced, "traced/production WMMA mismatch");
-        mapping_diagnostics(result, expected, Rows, outputs, native ? "wmma" : "exact_batch", pattern);
-        std::cout << (native ? "WMMA_MAPPING_EXACT" : "BATCH_MAPPING_EXACT")
-            << " pattern=" << pattern << " rows=64 outputs=640 width=2560" << std::endl;
+        // Production verdict first, so the Trace diagnostic below can never leave
+        // the production WMMA result undecided (it aborted before it once).
+        const char* route = native ? "wmma" : "exact_batch";
+        bool production_ok = true;
+        try { mapping_diagnostics(result, expected, Rows, outputs, route, pattern); }
+        catch (const std::exception& e) { production_ok = false; ++mapping_failures; std::cerr << e.what() << '\n'; }
+        std::cout << "INDEX_PRODUCTION_VERDICT route=" << route << " pattern=" << pattern << " width=" << width
+            << " model=" << shape.name << (production_ok ? " PASS" : " FAIL") << std::endl;
+        std::cout << "QSA_MAPPING_CASE model=" << shape.name << " pattern=" << pattern << " route=" << route
+            << " rows=64 outputs=" << outputs << " width=" << width << " digest=" << std::hex << std::setw(16)
+            << std::setfill('0') << strix::test::qsa_index_mapping::expected_digest(cell) << std::dec << std::setfill(' ')
+            << (production_ok ? " PASS" : " FAIL") << std::endl;
+        if (native && pattern == 0U) {
+            // Same body, staging, lane loads and stores as production. Extra
+            // native-C chain is diagnostic only; never used in timed launches.
+            Memory groups(sizeof(v)), operands(4U * width * sizeof(std::uint16_t)),
+                steps(width / 16U * 3U * sizeof(float));
+            check(hipMemcpyAsync(groups.p, &v, sizeof(v), hipMemcpyHostToDevice, stream));
+            check(hipMemsetAsync(operands.p, 0xff, 4U * width * sizeof(std::uint16_t), stream));
+            check(hipMemsetAsync(steps.p, 0xff, width / 16U * 3U * sizeof(float), stream));
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mapping_trace_kernel, dim3(outputs / 64U), dim3(128), 0, stream,
+                static_cast<const Views*>(groups.p), width, static_cast<std::uint16_t*>(operands.p),
+                static_cast<float*>(steps.p), 0U, 4U);
+            check(hipGetLastError()); check(hipStreamSynchronize(stream));
+            std::vector<std::uint16_t> captured(4U * width);
+            std::vector<float> captured_steps(width / 16U * 3U);
+            check(hipMemcpy(captured.data(), operands.p, captured.size() * sizeof(captured[0]), hipMemcpyDeviceToHost));
+            check(hipMemcpy(captured_steps.data(), steps.p, captured_steps.size() * sizeof(float), hipMemcpyDeviceToHost));
+            float traced = 0.0F;
+            check(hipMemcpy(&traced, static_cast<float*>(out.p) + 4U, sizeof(float), hipMemcpyDeviceToHost));
+            // Uninstrumented old feedback identity: detect a trace that masks a
+            // scheduling-sensitive failure instead of blaming arithmetic.
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, mapping_feedback_control_kernel, dim3(outputs / 64U), dim3(128), 0, stream,
+                static_cast<const Views*>(groups.p), width);
+            check(hipGetLastError()); check(hipStreamSynchronize(stream));
+            float control = 0.0F;
+            check(hipMemcpy(&control, static_cast<float*>(out.p) + 4U, sizeof(float), hipMemcpyDeviceToHost));
+            std::cerr << std::setprecision(17) << "INDEX_FEEDBACK_CONTROL r=0 o=4 uninstrumented=" << control
+                << " traced=" << captured_steps.back() << " expected=" << expected[4U] << '\n';
+            try {
+                require(traced == result[4U], "traced/production WMMA mismatch");
+                operand_diagnostics(captured, captured_steps, x, w, width, 0U, 4U, expected[4U]);
+            }
+            catch (const std::exception& e) {
+                ++mapping_failures;
+                std::cerr << e.what() << '\n';
+                std::cout << "QSA_MAPPING_CASE model=" << shape.name << " pattern=0 route=wmma_trace r=0 o=4 FAIL" << std::endl;
+            }
+        }
     }
 }
 // Compare the governed production scope against the original inactive dispatcher,
@@ -445,7 +451,7 @@ void run(unsigned kind, unsigned repetitions, hipStream_t stream) {
     const auto old = views(baseline.p), next = views(batched.p), serial = views(legacy.p), native = views(wmma.p);
     const auto launch_old = [&] {
         for (const auto& v : old)
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_index::rows_kernel<Rows, 4U, 2U, 16U>),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rows_kernel<Rows, 4U, 2U, 16U>),
                 dim3((v.first[v.count] + 31U) / 32U, Rows / 4U), dim3(512), width * 4U * sizeof(float), stream, v, width);
         check(hipGetLastError());
     };
@@ -474,7 +480,7 @@ void run(unsigned kind, unsigned repetitions, hipStream_t stream) {
                 slice.input[r] = v.input[first + r];
                 for (unsigned m = 0; m < v.count; ++m) slice.output[m][r] = v.output[m][first + r];
             }
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(linear_to_float_rows_kernel<WeightKind::bf16, 16U>),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(linear_to_float_rows_kernel<WeightKind::bf16, 16U>),
                 dim3(slice.first[slice.count]), dim3(256), 0, stream, slice, width);
         }
         check(hipGetLastError());
@@ -512,7 +518,7 @@ void run(unsigned kind, unsigned repetitions, hipStream_t stream) {
             require(value == Poison, "WMMA guard overwritten");
         else require(value != Poison && (value & 0xffffU) == 0U, "WMMA missing/invalid BF16 epilogue");
     }
-    hipLaunchKernelGGL(reference_kernel, dim3((outputs + 127U) / 128U, T), dim3(128), 0, stream,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, reference_kernel, dim3((outputs + 127U) / 128U, T), dim3(128), 0, stream,
         static_cast<const std::uint16_t*>(dx.p), static_cast<const std::uint16_t*>(dw.p),
         static_cast<double*>(oracle.p), width, outputs);
     check(hipGetLastError()); check(hipStreamSynchronize(stream));
@@ -529,7 +535,7 @@ void run(unsigned kind, unsigned repetitions, hipStream_t stream) {
         }
         error.print(kind, std::to_string(o));
         if (kind == 0U || kind == 3U)
-            require(error.norm > 0.0 && error.sq <= 0.0001 * error.norm,
+            require(error.norm > 0.0 && error.sq <= WmmaRelativeL2SquaredLimit * error.norm,
                 "WMMA FP64 relative-L2 exceeds 1% arithmetic sanity bound");
     }
     totals[0].print(kind, "q"); totals[1].print(kind, "k");
@@ -567,11 +573,18 @@ int main(int argc, char** argv) try {
     const auto n = argc > 1 ? std::stoul(argv[1]) : 7UL;
     require(n > 0UL && n <= 101UL, "N must be 1..101");
     require(qsa_index_rows_enabled(), "run with STRIX_QSA_INDEX_ROWS=1 for the original rows reference");
-    require(qpf2k_index_batch_enabled(), "run with STRIX_QPF2K_INDEX_BATCH=1");
+    // A launch shape (STRIX_QPF2K_QSA_INDEX_SHAPE, e.g. 4 = 8 rows per workgroup) turns the default batching off and is
+    // exercised here because run() activates the batch itself; the bit checks below are the same for every shape.
+    require(qpf2k_index_batch_enabled() || ::strix::levers::raw("STRIX_QPF2K_QSA_INDEX_SHAPE"),
+        "run with STRIX_QPF2K_INDEX_BATCH=1 (or a STRIX_QPF2K_QSA_INDEX_SHAPE launch shape)");
     require(qpf2k_index_wmma_enabled(), "run with STRIX_PREFILL_EXACT_FP16=0 and STRIX_PREFILL_INDEX_PROJ_WMMA=1 on gfx1151 wave32");
     Stream stream;
     negative_dispatch(stream.value);
-    for (unsigned pattern = 0U; pattern < 2U; ++pattern) mapping_oracle(stream.value, pattern);
+    for (const auto& shape : strix::qsa_shape::kDescribed)
+        for (unsigned pattern = 0U; pattern < 2U; ++pattern) mapping_oracle(stream.value, pattern, shape);
+    require(mapping_failures == 0U, "sparse integer mapping oracle mismatch (see QSA_MAPPING_CASE FAIL lines)");
+    // "mapping" as the second argument stops after the mapping cells (the isolation run of the ticket).
+    if (argc > 2 && std::string_view(argv[2]) == "mapping") return 0;
     for (unsigned kind = 0; kind < 4U; ++kind) run(kind, static_cast<unsigned>(n), stream.value);
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

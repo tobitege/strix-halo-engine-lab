@@ -6,11 +6,15 @@
 //   active peak  reusable scratch a slot needs only while it runs.
 // Engines fill these terms and the memory observations; the arithmetic, the limiting term and the report live here.
 // Pure host code: no device types, no engine dependency.
+#include "strix/env_flags.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
 #include <limits>
+#include <memory>
+#include <tuple>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -26,7 +30,27 @@ inline bool slot_should_grow(bool queued, std::size_t active, std::size_t built,
     std::size_t capacity, bool memory_ok, bool spare = false) {
     return (queued || spare) && active == built && built < capacity && memory_ok;
 }
-inline std::uint32_t eager_slots(std::uint32_t capacity, std::uint32_t eager = 4) {
+
+// The builder may drain the device. Grow only at the admission boundary with
+// zero live lanes. When pending work cannot fit, stop topping up the live
+// batch so that it can finish even under sustained arrivals.
+template<class Build>
+bool prepare_admission_slots(std::uint64_t pending, std::size_t active, std::size_t healthy,
+    std::size_t built, std::size_t capacity, bool spare, Build&& build) {
+    if (!pending || built >= capacity) return true;
+    if (active) return pending <= healthy - std::min(active, healthy);
+    const auto available = static_cast<std::uint64_t>(healthy + (capacity - built));
+    auto target = std::min(pending, available);
+    if (spare && target < available) ++target;
+    while (healthy < target && build()) ++healthy;
+    return true;
+}
+
+// Slots built at server start (0: every slot of the resolved capacity, which already fits memory). Building them
+// on demand inside the first wide cohort made every request of that cohort slow (Qwen HIP, 8 slots: first 8-request
+// cohort 23..35 tok/s against 69 with every slot built at start and the start warm-up; same ids).
+inline constexpr std::uint32_t kDefaultEagerSlots = 0;
+inline std::uint32_t eager_slots(std::uint32_t capacity, std::uint32_t eager = kDefaultEagerSlots) {
     return eager ? std::min(capacity, eager) : capacity;
 }
 inline bool slot_memory_fits(std::uint64_t retained, std::uint64_t active_peak,
@@ -72,6 +96,8 @@ inline bool bridge_growth_fits(std::uint64_t retained, const ServingMemory& cost
 struct BridgeGrowthObservation {
     std::optional<std::uint64_t> host, device;
     std::uint64_t cache_resident=0, staging_resident=0;
+    // Optional per-call overrides of the commitments given to the check (contract runs read them live).
+    std::optional<std::uint64_t> cache_cap, staging_cap;
 };
 // Capture the pre-bridge admission terms, but read residency and availability
 // anew at each serving-boundary call. Shared setup peaks have no future charge.
@@ -85,6 +111,83 @@ auto make_bridge_growth_check(std::uint64_t retained, ServingMemory cost,
         return bridge_growth_fits(retained,cost,pressure.host,pressure.device,remaining);
     };
 }
+// Bytes still missing for one more slot (0 = fits); nullopt when an observation is absent.
+inline std::optional<std::uint64_t> bridge_growth_shortfall(std::uint64_t retained, const ServingMemory& cost,
+    std::optional<std::uint64_t> host, std::optional<std::uint64_t> device, std::uint64_t remaining_headroom) {
+    std::uint64_t worst = 0;
+    for (const auto& [peak, bytes] : {std::pair{cost.slot_host, host}, std::pair{cost.slot_device, device}}) {
+        if (!bytes) return std::nullopt;
+        const auto need = remaining_headroom > UINT64_MAX-retained ? UINT64_MAX : remaining_headroom+retained;
+        const auto total = peak > UINT64_MAX-need ? UINT64_MAX : need+peak;
+        if (total > *bytes) worst = std::max(worst, total - *bytes);
+    }
+    return worst;
+}
+struct CacheCapacityReturn { std::uint64_t requested=0, released=0, budget_after=0; };
+// Growth check that returns cache capacity to slots. If one more slot does not fit with the cache's
+// outstanding reservation, first lower the cache quota by the shortfall (the store evicts unleased payload and
+// reports it), re-observe, and if still short disable the cache (quota 0). The slot is refused only when it
+// still does not fit by a fresh observation. shrink(bytes)->CacheCapacityReturn; log(line) prints the receipt.
+template<class Observe, class Shrink, class Log>
+auto make_cache_returning_growth_check(std::uint64_t retained, ServingMemory cost, std::uint64_t fixed_headroom,
+    std::uint64_t cache_cap, std::uint64_t staging_cap, Observe observe, Shrink shrink, Log log) {
+    // Once the store is retired (quota 0) it makes no new reservation, so its FUTURE commitments are 0: no more
+    // payload growth and no more staging. Staging and payload that still exist (leases in flight) are resident and
+    // therefore already inside the host/device observation; they are never subtracted from it.
+    struct State { std::uint64_t limit=UINT64_MAX, returned=0; bool retired=false; };
+    auto state = std::make_shared<State>();
+    return [=] {
+        struct Seen { std::optional<std::uint64_t> missing; std::uint64_t cap=0, staging=0; };
+        const auto shortfall = [&] {
+            const auto pressure = observe();
+            const auto cap = state->retired ? UINT64_C(0) : std::min(pressure.cache_cap.value_or(cache_cap), state->limit);
+            const auto staging = state->retired ? UINT64_C(0) : pressure.staging_cap.value_or(staging_cap);
+            const auto remaining = shared_growth_headroom(fixed_headroom, cap, pressure.cache_resident,
+                staging, pressure.staging_resident);
+            // cap is the quota (a shrink can also evict resident unleased payload); staging counts only its future part.
+            return Seen{bridge_growth_shortfall(retained, cost, pressure.host, pressure.device, remaining),
+                cap, staging - std::min(staging, pressure.staging_resident)};
+        };
+        const auto retire = [&] {
+            const auto r = shrink(UINT64_MAX);
+            state->returned += r.released; state->limit = 0; state->retired = true;
+            log("prefix cache: off (capacity returned to slots: " + std::to_string(state->returned) + " bytes)\n");
+        };
+        auto seen = shortfall();
+        if (!seen.missing) return false;
+        if (!*seen.missing) return true;
+        // Nothing the cache could still claim: the slot does not fit with the cache OFF either.
+        if (state->retired || (!seen.cap && !seen.staging)) return false;
+        if (seen.cap) {
+            const auto r = shrink(*seen.missing);
+            state->limit = r.budget_after; state->returned += r.released;
+            log("prefix cache: quota lowered by " + std::to_string(r.released) + " bytes to " +
+                std::to_string(r.budget_after) + " (slot growth needed " + std::to_string(*seen.missing) + " bytes)\n");
+            if (!r.budget_after) retire(); // the first shrink exhausted the quota: same receipt and OFF terms
+            seen = shortfall();
+            if (seen.missing && !*seen.missing) return true;
+        }
+        // Still short (or only staging was outstanding): retire, then judge by the same terms as OFF.
+        if (!state->retired) { retire(); seen = shortfall(); }
+        return seen.missing && !*seen.missing;
+    };
+}
+// Latch for a declined lazy slot growth. A decline can be transient (a finished or cancelled slot still held
+// leases); every release of cache leases advances the generation, so the next growth attempt after a release
+// re-observes once instead of the decline being permanent. Without a release nothing re-observes (bounded).
+class GrowthDeclineLatch {
+    bool declined_ = false;
+    std::uint64_t at_ = 0, generation_ = 0;
+public:
+    void released() noexcept { ++generation_; }
+    void decline() noexcept { declined_ = true; at_ = generation_; }
+    // True while the decline stands; a release since it was recorded lifts it (the caller re-observes).
+    [[nodiscard]] bool blocked() noexcept {
+        if (declined_ && generation_ != at_) declined_ = false;
+        return declined_;
+    }
+    [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
+};
 struct SlotCapacity {
     std::uint32_t slots = 0;
     std::string limiting = "missing memory observations";
@@ -266,13 +369,13 @@ inline std::string capacity_report_json(const CapacityReport& report) {
 // Unset (default): every charge is unchanged.
 inline bool slot_exact_from(const char* value) { return value && std::string_view(value) == "1"; }
 inline bool slot_exact() {
-    static const bool on = slot_exact_from(std::getenv("STRIX_SERVE_SLOT_EXACT"));
+    static const bool on = slot_exact_from(envcfg::lookup_unrecorded("STRIX_SERVE_SLOT_EXACT"));
     return on;
 }
 // STRIX_SERVE_CENSUS=1: print the memory census lines (before load, after load, at the slot probe).
 inline bool census_enabled_from(const char* value) { return value && std::string_view(value) == "1"; }
 inline bool census_enabled() {
-    static const bool on = census_enabled_from(std::getenv("STRIX_SERVE_CENSUS"));
+    static const bool on = census_enabled_from(envcfg::lookup_unrecorded("STRIX_SERVE_CENSUS"));
     return on;
 }
 

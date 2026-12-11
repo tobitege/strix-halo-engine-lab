@@ -1,4 +1,4 @@
-#include "strix/mtp_payload_geometry.hpp"
+#include "strix/spec/mtp/mtp_payload_geometry.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <iostream>

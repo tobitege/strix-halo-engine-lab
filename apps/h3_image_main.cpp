@@ -1,4 +1,5 @@
 // MiniMax H3 image runner. The transformer, text encoder, attention and sampler are shared with H3 video.
+#include "strix/env_flags.hpp"
 #include "h3/block/image_policy.hpp"
 #include "h3/block/torch_rng.hpp"
 #include "h3/common/png.hpp"
@@ -23,7 +24,7 @@
 #include "h3/te/te_gpu.hpp"
 #include "h3/vae/vae_decoder.hpp"
 #include "h3/vae/enc_gpu.hpp"
-#include "strix/dist/communicator.hpp"
+#include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/gpu_direct.hpp"
 #endif
 namespace b=strix::h3::block;
@@ -97,7 +98,7 @@ Args parse(int argc,char** argv) {
         if(i8 && w4) throw std::invalid_argument("image: multiple checkpoints; select --dit FILE");
         a.dit=i8?base+"int8_convrot.safetensors":w4?base+"w4a8.safetensors":a.model+"/transformer";
     }
-    if(a.tokenizer.empty()) { const auto* env=std::getenv("H3_TOKENIZER_DIR");a.tokenizer=env?env:a.model+"/tokenizer"; }
+    if(a.tokenizer.empty()) { const auto* env=strix::envcfg::lookup_unrecorded("H3_TOKENIZER_DIR");a.tokenizer=env?env:a.model+"/tokenizer"; }
     if(a.pdd.empty() && std::filesystem::exists(a.model+"/pdd_fused_heads.safetensors")) a.pdd=a.model+"/pdd_fused_heads.safetensors";
     if(a.vae.empty()) {
         a.vae=a.model+"/vae/minimax_h3_image_vae_fp16.safetensors";
@@ -350,6 +351,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         b::StreamInputs input;input.T=1;input.H=a.height/16;input.W=a.width/16;input.text=text;input.cond_video=conditions;
         std::cout<<"{\"image_parallel\":\""<<(a.work.sequence?"sequence":"request")<<"\",\"rank\":"<<a.rank
                  <<",\"packed_tokens\":"<<L.seq_len<<",\"local_requests\":"<<a.work.requests.size()<<"}\n";
+        d::ForwardTables tables; // per-sigma tables; the layout-only rope is computed and uploaded once
         for(const auto request:a.work.requests) {
             if(sparse) forward.reset_accel_run();
             const auto output=request_output(a,request);
@@ -364,7 +366,8 @@ int run(const Args& a,const b::ImageConfig& cfg) {
                 const auto plan=b::ForwardPlan::build(L,sigma,tags,b::ImageConfig::plan_policy());
                 const b::PddContext pc{cfg.sigmas,sigma,1,1};b::StreamOutputs out;
                 if(rank) {
-                    auto f=rank->forward(L,plan,input,d::ForwardTables::build(g,L,plan),50,run_options,nullptr,&pc);
+                    tables.update(g,L,plan);
+                    auto f=rank->forward(L,plan,input,tables,50,run_options,nullptr,&pc);
                     if(comm) std::cerr<<"image pair request "<<request<<" step "<<step<<" rank "<<a.rank<<": "<<f.run.comm_stats<<'\n';
                     if(comm && run_options.timing) {
                         double blk=0,loc=0,ex=0,fin=0;

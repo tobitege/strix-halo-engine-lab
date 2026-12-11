@@ -6,9 +6,10 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/hip_ds41_formats.hpp"
 #include "strix/ds41_moe.hpp"
-#include "strix/dist/communicator.hpp"
+#include "strix/dist/communicator_hip.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -797,7 +798,9 @@ struct DeviceBuiltRoutes {
 void test_device_routes() {
     using namespace strix::ds41;
     std::size_t bad = 0, cases = 0;
-    for (const std::uint32_t rows : {1U, 2U, 3U, 6U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U})
+    // Above build_routes_base_rows rows (a wide step: up to 64 rows x top-6 = 384 assignments) only the compact split
+    // builder builds the routes; without it the call must refuse, never build something else.
+    for (const std::uint32_t rows : {1U, 2U, 3U, 6U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U, 17U, 24U, 32U, 40U, 56U, 64U})
         for (const std::uint32_t common : {0U, 3U, 6U})
             for (const std::uint32_t half : {0U, 1U, 2U}) {
                 const auto c = window_case(rows, 6U, 384U, 512U, common, 500U + rows * 7U + common);
@@ -807,6 +810,17 @@ void test_device_routes() {
                 Device<std::uint32_t> ids(c.ids.size());
                 ids.upload(c.ids.data(), c.ids.size());
                 DeviceBuiltRoutes routes(rows, 6U);
+                if (rows > build_routes_base_rows && !build_routes_wide_available(6U, half == 2U ? 384U : end - first)) {
+                    bool refused = false;
+                    try {
+                        routes.build(ids.data, rows, 6U, 192U, half == 2U ? 0U : first, half == 2U ? 384U : end, nullptr);
+                    } catch (const std::invalid_argument&) {
+                        refused = true;
+                    }
+                    bad += refused ? 0U : 1U;
+                    ++cases;
+                    continue;
+                }
                 routes.build(ids.data, rows, 6U, 192U, half == 2U ? 0U : first, half == 2U ? 384U : end, nullptr);
                 check(hipDeviceSynchronize(), "build routes");
                 const auto counts = routes.counts.download();
@@ -865,10 +879,10 @@ struct LayerRun {
     // sums and forms the canonical sum. Nothing is read back. With `overlap` (default; STRIX_DS41_EP_OVERLAP=0
     // turns it off) a rank enqueues its routed experts first, starts the exchange as soon as its half sum
     // is copied out, and computes the shared expert while the half sums travel.
-    bool overlap = [] { const char* v = std::getenv("STRIX_DS41_EP_OVERLAP"); return !(v && v[0] == '0'); }();
+    bool overlap = [] { const char* v = ::strix::levers::raw("STRIX_DS41_EP_OVERLAP"); return !(v && v[0] == '0'); }();
     std::vector<hipEvent_t> marks;
     void mark() {
-        if (!std::getenv("STRIX_DS41_PHASES")) return;
+        if (!::strix::levers::raw("STRIX_DS41_PHASES")) return;
         hipEvent_t e{};
         check(hipEventCreate(&e), "phase event");
         check(hipEventRecord(e, stream), "phase event");
@@ -979,7 +993,7 @@ void check_layer(const Layer& layer, std::uint32_t rows, const std::string& labe
     hipStream_t stream{};
     check(hipStreamCreate(&stream), "stream");
     const auto single = run_layer(layer, x, rows, image_rows, stream, -1, nullptr);
-    if (std::getenv("STRIX_DS41_PHASES")) {
+    if (::strix::levers::raw("STRIX_DS41_PHASES")) {
         Flush flush;
         LayerRun timed(layer, rows, stream);
         for (int pass = 0; pass < 3; ++pass) {
@@ -1246,7 +1260,7 @@ int run_ep_node(const std::string& q2, std::uint32_t rank, std::unique_ptr<strix
             const double t_ep = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
             const auto done_point = std::chrono::steady_clock::now();
             const auto y_ep = ep.result().y;
-            if (std::getenv("STRIX_DS41_EP_TIMELINE")) {
+            if (::strix::levers::raw("STRIX_DS41_EP_TIMELINE")) {
                 // Rank 1 sends its five event times; rank 0 prints both on its own clock (us from its EP start).
                 std::int64_t events[8] = {ns(barrier_start), ns(start_point), ns(comm.stats().last_entry), ns(comm.stats().last_staged),
                                           ns(comm.stats().last_received), ns(done_point), 0, 0};
@@ -1264,7 +1278,7 @@ int run_ep_node(const std::string& q2, std::uint32_t rank, std::unique_ptr<strix
                               << rel(peer[3], true) << ' ' << rel(peer[4], true) << ' ' << rel(peer[5], true) << '\n';
                 }
             }
-            if (std::getenv("STRIX_DS41_EP_VERBOSE"))
+            if (::strix::levers::raw("STRIX_DS41_EP_VERBOSE"))
                 std::cout << "  it " << it << " rows " << rows << " barrier_ms " << t_barrier << " ep_ms " << t_ep << " stage_ms "
                           << (comm.stats().stage - layer_stats.stage) * 1e3 << " wire_ms " << (comm.stats().wire - layer_stats.wire) * 1e3
                           << " overlap_ms " << (comm.stats().overlap - layer_stats.overlap) * 1e3 << " finish_wait_ms "
@@ -1327,13 +1341,13 @@ int run_ep_node(const std::string& q2, std::uint32_t rank, std::unique_ptr<strix
 } // namespace
 
 int main() try {
-    if (const char* rank = std::getenv("STRIX_DS41_EP_RANK"); rank && *rank) {
+    if (const char* rank = ::strix::levers::raw("STRIX_DS41_EP_RANK"); rank && *rank) {
         // Two-node mode: STRIX_DS41_EP_DEVICES=auto (every live USB4 stream, paired by handshake) or
         // STRIX_DS41_EP_DEVICES=/dev/tbstreamA,/dev/tbstreamB (USB4 host path, explicit list) or
         // STRIX_DS41_EP_TCP=host:port (rank 0 listens on port), STRIX_DS41_Q2_GGUF, STRIX_DS41_EP_ITERATIONS.
         const auto r = static_cast<std::uint32_t>(std::stoul(rank));
         std::unique_ptr<strix::dist::Transport> transport;
-        if (const char* devices = std::getenv("STRIX_DS41_EP_DEVICES"); devices && std::string(devices) == "auto") {
+        if (const char* devices = ::strix::levers::raw("STRIX_DS41_EP_DEVICES"); devices && std::string(devices) == "auto") {
             // Every live USB4 stream, paired by handshake.
             strix::dist::Usb4AutoOptions options;
             options.rank = r;
@@ -1351,21 +1365,21 @@ int main() try {
             }
             transport = strix::dist::usb4_host(list);
         } else {
-            const std::string where = std::getenv("STRIX_DS41_EP_TCP") ? std::getenv("STRIX_DS41_EP_TCP") : "127.0.0.1:47600";
+            const std::string where = ::strix::levers::raw("STRIX_DS41_EP_TCP") ? ::strix::levers::raw("STRIX_DS41_EP_TCP") : "127.0.0.1:47600";
             const auto colon = where.rfind(':');
             const auto port = static_cast<std::uint16_t>(std::stoi(where.substr(colon + 1U)));
             transport = r == 0U ? strix::dist::tcp_listen(port, std::chrono::milliseconds(600000))
                                 : strix::dist::tcp_connect(where.substr(0, colon), port, std::chrono::milliseconds(600000));
         }
-        const char* iterations = std::getenv("STRIX_DS41_EP_ITERATIONS");
-        return run_ep_node(std::getenv("STRIX_DS41_Q2_GGUF"), r, std::move(transport), iterations ? static_cast<unsigned>(std::stoul(iterations)) : 20U);
+        const char* iterations = ::strix::levers::raw("STRIX_DS41_EP_ITERATIONS");
+        return run_ep_node(::strix::levers::raw("STRIX_DS41_Q2_GGUF"), r, std::move(transport), iterations ? static_cast<unsigned>(std::stoul(iterations)) : 20U);
     }
     test_scalar_tables();
     test_declared_functions();
     test_synthetic();
-    const char* q2 = std::getenv("STRIX_DS41_Q2_GGUF");
-    const char* dspark = std::getenv("STRIX_DS41_DSPARK_GGUF");
-    if (const char* only = std::getenv("STRIX_DS41_ROUTER_BENCH"); only && *only == '1' && q2 && *q2) {
+    const char* q2 = ::strix::levers::raw("STRIX_DS41_Q2_GGUF");
+    const char* dspark = ::strix::levers::raw("STRIX_DS41_DSPARK_GGUF");
+    if (const char* only = ::strix::levers::raw("STRIX_DS41_ROUTER_BENCH"); only && *only == '1' && q2 && *q2) {
         bench_router(q2);
         return failures == 0 ? 0 : 1;
     }
@@ -1390,7 +1404,7 @@ int main() try {
     test_real_windows(q2 ? q2 : "", dspark ? dspark : "");
     test_held_windows(q2 ? q2 : "");
     test_real_layers(q2 ? q2 : "", dspark ? dspark : "");
-    if (const char* bench = std::getenv("STRIX_DS41_BENCH"); bench && *bench == '1') {
+    if (const char* bench = ::strix::levers::raw("STRIX_DS41_BENCH"); bench && *bench == '1') {
         std::vector<std::uint8_t> storage[3];
         if (q2 && *q2) {
             const DeviceExperts e(file_experts(q2, "blk.20.", storage));

@@ -1,17 +1,25 @@
 #pragma clang fp contract(off)
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip_check.hpp"
+#include "strix/ds41_expert_tp.hpp"
 #include "strix/hip_ds41_formats.hpp"
 #include "strix/hip_ds41_routes_fast.hpp"
 #include "hip_ds41_routes_fast_body.hpp"
+#include "engram/hip/row_kernel.hpp"  // shared Engram row kernel (decode form)
+#include "ops/a8/a8_quant_device.hpp"  // shared A8 group (quantize_a8_kernel)
 #include "strix/ds41_scalar_codecs.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
-#include "moe_core/route.hpp"
+#include "strix/levers.hpp"
+#include "moe_core/compact_route_plan.hpp"
+#include "moe_core/route_block_scores.hpp"
+#include "moe_core/router_logit_projection_kernel.hpp"
 
 #include "strix/ds41_moe.hpp"
-#include "strix/dist/staged_ready.hpp"
+#include "strix/dist/staged_ready_hip.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -21,12 +29,33 @@
 
 #include "strix/lever_cache.hpp"
 
-
+// Run-time cache policy lever STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT: src/hip_ds41_formats_mall_q2_nt.hip compiles this
+// translation unit a second time with STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT and STRIX_DS41_FORMATS_VARIANT=mall_q2_nt, so
+// every Q2_K weight load of that instance is non-temporal. The default instance below is compiled exactly as before and
+// forwards its Q2_K entry points to the variant when the switch is set (off by default).
 namespace strix::ds41 {
+#if defined(STRIX_DS41_FORMATS_VARIANT)
+namespace STRIX_DS41_FORMATS_VARIANT {
+void enqueue_quantize_a8(const float* values, std::uint32_t width, std::uint32_t rows, std::uint32_t pitch, std::int8_t* codes,
+                         float* deltas, std::int32_t* sums, void* stream);
+#else
+namespace mall_q2_nt {
+void enqueue_decode_blocks(WeightFormat format, const void* blocks, std::size_t block_count, float* out, void* stream);
+void enqueue_product(WeightFormat format, const ProductView& view, void* stream);
+void enqueue_routes_product(WeightFormat format, const RoutesProductView& view, void* stream);
+void enqueue_routes_product_groups(WeightFormat format, const RoutesProductView& view, void* stream, bool half_tail);
+}  // namespace mall_q2_nt
+#endif
 namespace {
+#if !defined(STRIX_DS41_FORMATS_VARIANT)
+bool mall_q2_nt_selected(WeightFormat format) {
+    static const bool enabled = strix::envcfg::flag("STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT", false);
+    return format == WeightFormat::q2_k && enabled;
+}
+#endif
 
 __device__ const unsigned long long iq2_grid_device[256] = {
-#include "strix/ds41_iq2_xxs_grid.inc"
+#include "strix/ggml_iq2_xxs_grid.inc"
 };
 
 void check(hipError_t status, const char* what) {
@@ -297,22 +326,22 @@ __device__ __forceinline__ Q2Group decode_raw(const RawGroup<WeightFormat::q2_k>
 }
 __device__ __forceinline__ int signed_dot(const int (&w)[8], const int4 x0, const int4 x1) {
     int dot = 0;
-    dot = __builtin_amdgcn_sudot4(true, w[0], true, x0.x, dot, false);
-    dot = __builtin_amdgcn_sudot4(true, w[1], true, x0.y, dot, false);
-    dot = __builtin_amdgcn_sudot4(true, w[2], true, x0.z, dot, false);
-    dot = __builtin_amdgcn_sudot4(true, w[3], true, x0.w, dot, false);
-    dot = __builtin_amdgcn_sudot4(true, w[4], true, x1.x, dot, false);
-    dot = __builtin_amdgcn_sudot4(true, w[5], true, x1.y, dot, false);
-    dot = __builtin_amdgcn_sudot4(true, w[6], true, x1.z, dot, false);
-    dot = __builtin_amdgcn_sudot4(true, w[7], true, x1.w, dot, false);
+    dot = STRIX_HIP_SUDOT4(true, w[0], true, x0.x, dot, false);
+    dot = STRIX_HIP_SUDOT4(true, w[1], true, x0.y, dot, false);
+    dot = STRIX_HIP_SUDOT4(true, w[2], true, x0.z, dot, false);
+    dot = STRIX_HIP_SUDOT4(true, w[3], true, x0.w, dot, false);
+    dot = STRIX_HIP_SUDOT4(true, w[4], true, x1.x, dot, false);
+    dot = STRIX_HIP_SUDOT4(true, w[5], true, x1.y, dot, false);
+    dot = STRIX_HIP_SUDOT4(true, w[6], true, x1.z, dot, false);
+    dot = STRIX_HIP_SUDOT4(true, w[7], true, x1.w, dot, false);
     return dot;
 }
 __device__ __forceinline__ int unsigned_dot(int w0, int w1, int w2, int w3, int x0, int x1, int x2, int x3) {
     int dot = 0;
-    dot = __builtin_amdgcn_sudot4(false, w0, true, x0, dot, false);
-    dot = __builtin_amdgcn_sudot4(false, w1, true, x1, dot, false);
-    dot = __builtin_amdgcn_sudot4(false, w2, true, x2, dot, false);
-    dot = __builtin_amdgcn_sudot4(false, w3, true, x3, dot, false);
+    dot = STRIX_HIP_SUDOT4(false, w0, true, x0, dot, false);
+    dot = STRIX_HIP_SUDOT4(false, w1, true, x1, dot, false);
+    dot = STRIX_HIP_SUDOT4(false, w2, true, x2, dot, false);
+    dot = STRIX_HIP_SUDOT4(false, w3, true, x3, dot, false);
     return dot;
 }
 
@@ -343,14 +372,7 @@ __global__ __launch_bounds__(256) void decode_kernel(WeightFormat format, const 
     }
 }
 
-__global__ __launch_bounds__(256) void engram_kernel(const unsigned char* __restrict__ rows, unsigned long long row_count,
-                                                     float* __restrict__ out) {
-    const unsigned long long index = static_cast<unsigned long long>(blockIdx.x) * 256U + threadIdx.x;
-    if (index >= row_count * engram_row_elements) return;
-    const auto* row = rows + index / engram_row_elements * engram_row_bytes;
-    const unsigned j = static_cast<unsigned>(index % engram_row_elements);
-    out[index] = e4m3_device(row[j]) * e8m0_device(row[256U + j / 32U]);
-}
+// Engram row decode: shared home src/engram/hip/row_kernel.hpp (RowPrepForm::decode, e8m0_per32 x 256 = this model).
 
 __global__ __launch_bounds__(256) void scalar_tables_kernel(float* out) {
     const unsigned c = threadIdx.x;
@@ -362,23 +384,18 @@ __global__ __launch_bounds__(256) void scalar_tables_kernel(float* out) {
     }
 }
 
-__global__ __launch_bounds__(32) void quantize_a8_kernel(const float* __restrict__ values, unsigned width, signed char* __restrict__ codes,
-                                                         float* __restrict__ deltas, int* __restrict__ sums) {
-    const unsigned lane = threadIdx.x, group = blockIdx.x, row = blockIdx.y, groups = width / 32U;
-    const unsigned long long at = static_cast<unsigned long long>(row) * width + 32U * group + lane;
-    const float x = values[at];
-    float amax = fabsf(x);
-    for (int stride = 16; stride; stride /= 2) amax = fmaxf(amax, __shfl_xor(amax, stride, 32));
-    const bool tiny = amax > 0.0F && amax < 0x1p-119F;
-    const float delta = amax == 0.0F || tiny ? 1.0F : amax / 127.0F;
-    const float rounded = tiny ? 0.0F : rintf(x / delta);
-    const int code = static_cast<int>(fminf(127.0F, fmaxf(-127.0F, rounded)));
-    int sum = code;
-    for (int stride = 16; stride; stride /= 2) sum += __shfl_xor(sum, stride, 32);
-    codes[at] = static_cast<signed char>(code);
+// Output row pitch `pitch` (codes) and pitch / 32 (deltas, sums); pitch == width is the dense layout.
+__global__ __launch_bounds__(32) void quantize_a8_kernel(const float* __restrict__ values, unsigned width, unsigned pitch,
+                                                         signed char* __restrict__ codes, float* __restrict__ deltas,
+                                                         int* __restrict__ sums) {
+    const unsigned lane = threadIdx.x, group = blockIdx.x, row = blockIdx.y, groups = pitch / 32U;
+    const unsigned long long in = static_cast<unsigned long long>(row) * width + 32U * group + lane;
+    const unsigned long long at = static_cast<unsigned long long>(row) * pitch + 32U * group + lane;
+    const auto q = strix::ops::a8::quantize_group(values[in]);  // the shared group (ops/a8/a8_quant_device.hpp)
+    codes[at] = static_cast<signed char>(q.code);
     if (lane == 0U) {
-        deltas[static_cast<unsigned long long>(row) * groups + group] = delta;
-        sums[static_cast<unsigned long long>(row) * groups + group] = sum;
+        deltas[static_cast<unsigned long long>(row) * groups + group] = q.delta;
+        sums[static_cast<unsigned long long>(row) * groups + group] = q.sum;
     }
 }
 
@@ -766,14 +783,14 @@ template <WeightFormat Format> using HeldGroup = typename HeldOf<Format>::type;
 // scalar offset and one vector offset per step shared by the W rows.
 template <unsigned W> struct WaveRows { __amdgpu_buffer_rsrc_t rsrc[2]; int offset[W]; unsigned split; };
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t weight_rsrc(const void* base) {
-    return __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(base), 0, 0x7fffffff, 0x31004000);  // raw, offset-checked
+    return STRIX_HIP_BUFFER_RSRC(const_cast<void*>(base), 0, 0x7fffffff, 0x31004000);  // raw, offset-checked
 }
 template <WeightFormat Format>
 __device__ __forceinline__ HeldGroup<Format> load_held_group(__amdgpu_buffer_rsrc_t rsrc, int row, unsigned g) {
     HeldGroup<Format> raw;
     if constexpr (Format == WeightFormat::iq2_xxs) {
         const unsigned block = g / 8U * static_cast<unsigned>(iq2_xxs_block_bytes);
-        raw.d = __builtin_amdgcn_raw_buffer_load_b32(rsrc, static_cast<int>(block), row, 0);
+        raw.d = STRIX_HIP_RAW_LOAD_B32(rsrc, static_cast<int>(block), row, 0);
         const auto aux = __builtin_amdgcn_raw_buffer_load_b64(rsrc, static_cast<int>(block + 2U + 8U * (g % 8U)), row, 0);
         raw.aux = aux[0] | (static_cast<unsigned long long>(aux[1]) << 32U);
     } else {
@@ -783,12 +800,12 @@ __device__ __forceinline__ HeldGroup<Format> load_held_group(__amdgpu_buffer_rsr
 #else
         constexpr int policy = 0;
 #endif
-        const auto q0 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, static_cast<int>(block + 16U + 32U * half), row, policy);
-        const auto q1 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, static_cast<int>(block + 32U + 32U * half), row, policy);
+        const auto q0 = STRIX_HIP_RAW_LOAD_B128(rsrc, static_cast<int>(block + 16U + 32U * half), row, policy);
+        const auto q1 = STRIX_HIP_RAW_LOAD_B128(rsrc, static_cast<int>(block + 32U + 32U * half), row, policy);
 #pragma unroll
         for (unsigned k = 0; k < 4U; ++k) { raw.q[k] = q0[k]; raw.q[k + 4U] = q1[k]; }
-        raw.scales = __builtin_amdgcn_raw_buffer_load_b32(rsrc, static_cast<int>(block + 8U * half + 2U * (group % 4U)), row, policy);
-        raw.dm = __builtin_amdgcn_raw_buffer_load_b32(rsrc, static_cast<int>(block + 80U), row, policy);
+        raw.scales = STRIX_HIP_RAW_LOAD_B32(rsrc, static_cast<int>(block + 8U * half + 2U * (group % 4U)), row, policy);
+        raw.dm = STRIX_HIP_RAW_LOAD_B32(rsrc, static_cast<int>(block + 80U), row, policy);
     }
     return raw;
 }
@@ -843,7 +860,7 @@ __device__ __forceinline__ Q2Group decode_held(const Q2Held& raw, unsigned shift
 template <unsigned D> __device__ __forceinline__ int lane_xor_bits(int v) {
     if constexpr (D == 16U) {
         const auto u = static_cast<unsigned>(v);
-        return static_cast<int>(__builtin_amdgcn_permlanex16(u, u, 0x76543210U, 0xfedcba98U, false, false));
+        return static_cast<int>(STRIX_HIP_EXCHANGE16(u, u, false, false));
     }
     else return __builtin_amdgcn_update_dpp(v, v, 0x160 + static_cast<int>(D), 0xf, 0xf, false);  // DPP row_xmask
 }
@@ -1131,10 +1148,9 @@ __global__ __launch_bounds__(32U * Waves) void gate_up_rows_kernel(GateUpView vi
                 if (view.gate_out) { view.gate_out[slot * view.inter + at] = g; view.up_out[slot * view.inter + at] = u; }
                 const float act = swiglu_clamped(g, u, view.limit);
                 const float amax = butterfly_max(fabsf(act));
-                const bool tiny = amax > 0.0F && amax < 0x1p-119F;
-                const float delta = amax == 0.0F || tiny ? 1.0F : amax / 127.0F;
-                const float rounded = tiny ? 0.0F : rintf(act / delta);
-                const int code = static_cast<int>(fminf(127.0F, fmaxf(-127.0F, rounded)));
+                const auto scale = strix::ops::a8::group_scale(amax);
+                const float delta = scale.delta;
+                const int code = strix::ops::a8::code_of(act, scale);
                 const int sum = butterfly_isum(code);
                 view.act_codes[slot * view.inter + at] = static_cast<signed char>(code);
                 if (lane == 0U) { view.act_deltas[slot * groups + blockIdx.x] = delta; view.act_sums[slot * groups + blockIdx.x] = sum; }
@@ -1216,6 +1232,13 @@ __device__ __forceinline__ void build_routes_body(const BuildRoutesView& view) {
 
 __global__ __launch_bounds__(64) void build_routes_kernel(BuildRoutesView view) { build_routes_body(view); }
 
+namespace grouped = strix::moe_core::expert_batch_decode;
+
+__host__ __device__ grouped::CompactSplitPlan compact_split_plan(const BuildRoutesView& view) {
+    return {view.ids, view.rows * view.top_k, view.top_k, view.first, view.end, view.base, view.split,
+            view.counts, view.experts, view.begins, view.rows_out, view.slots, view.order, view.low_counts};
+}
+
 __device__ __forceinline__ void combine_body(const float* __restrict__ raw, const float* __restrict__ shared,
                                              const float* __restrict__ weights, const std::uint32_t* __restrict__ order,
                                              const std::uint32_t* __restrict__ low_counts, unsigned top_k, unsigned hidden,
@@ -1243,6 +1266,11 @@ __global__ __launch_bounds__(256) void combine_kernel(CombineView view) {
 // The block (4 waves, 4 experts) stages the window rows of x in LDS a chunk at a time and every lane
 // loads its weights of the chunk ahead of the products; the order of each lane's sum is unchanged.
 constexpr unsigned router_waves = 4U, router_chunk = 512U;
+// The lane chain and butterfly of every router form: the shared unfused projection chain (strix/moe/router_logit_projection.hpp).
+using Ds41RouterDot = strix::moe::RouteLaneDot<strix::moe::RouteAccMulAdd, 32U>;
+struct RouterXor {
+    __device__ __forceinline__ float operator()(float v, int d) const { return __shfl_xor(v, d, 32); }
+};
 // Router weight i of a row: F32, or the BF16 copy widened (exact for BF16-valued routers).
 template <class W> __device__ __forceinline__ float router_weight(const W* w, unsigned i) {
     if constexpr (sizeof(W) == 2) return __uint_as_float(static_cast<unsigned>(w[i]) << 16U);
@@ -1278,7 +1306,7 @@ __device__ __forceinline__ void router_scores_body(const float* __restrict__ x, 
             if (lane + 32U * j < n)
 #pragma unroll
                 for (unsigned r = 0; r < MaxRows; ++r)
-                    if (r < rows) acc[r] = acc[r] + wv[j] * xs[r][lane + 32U * j];
+                    if (r < rows) acc[r] = Ds41RouterDot::step(acc[r], wv[j], xs[r][lane + 32U * j]);
 #pragma unroll
         for (unsigned j = 0; j < per_lane; ++j) wv[j] = next[j];
     }
@@ -1286,8 +1314,7 @@ __device__ __forceinline__ void router_scores_body(const float* __restrict__ x, 
 #pragma unroll
     for (unsigned r = 0; r < MaxRows; ++r)
         if (r < rows) {
-#pragma unroll
-            for (unsigned d = 16U; d; d /= 2U) acc[r] = acc[r] + __shfl_xor(acc[r], static_cast<int>(d), 32);
+            Ds41RouterDot::reduce_into(acc[r], RouterXor{});
             if (lane == 0U) scores[static_cast<unsigned long long>(r) * experts + expert] = router_score(acc[r]);
         }
 }
@@ -1309,97 +1336,32 @@ __global__ __launch_bounds__(256) void router_scores_wave_kernel(RouterView view
         const float wi = view.weight_bf16 ? router_weight(view.weight_bf16 + row, i) : view.weight[row + i];
 #pragma unroll
         for (unsigned r = 0; r < product_max_rows; ++r)
-            if (r < view.rows) acc[r] = acc[r] + wi * view.x[static_cast<unsigned long long>(r) * view.hidden + i];
+            if (r < view.rows) acc[r] = Ds41RouterDot::step(acc[r], wi, view.x[static_cast<unsigned long long>(r) * view.hidden + i]);
     }
 #pragma unroll
     for (unsigned r = 0; r < product_max_rows; ++r)
         if (r < view.rows) {
-#pragma unroll
-            for (unsigned d = 16U; d; d /= 2U) acc[r] = acc[r] + __shfl_xor(acc[r], static_cast<int>(d), 32);
+            Ds41RouterDot::reduce_into(acc[r], RouterXor{});
             if (lane == 0U) view.scores[static_cast<unsigned long long>(r) * view.experts + expert] = router_score(acc[r]);
         }
 }
 
-// Router scores, one wave per (expert, row): rows are independent, so a row's sum is the same chain of products as in
-// the forms above (lane l: elements l, l + 32, ... ascending, acc = acc + w * x), then the same butterfly. The waves
-// of one expert are adjacent (its weight row is read once from DRAM, then from the caches). Each lane keeps the next
-// 16 products' operands in flight; hidden % 512 == 0.
+// Router scores, one wave per (expert, row): the shared F3 projection form (moe_core/router_logit_projection_kernel.hpp) with
+// the unfused chain of the forms above (lane l: elements l, l + 32, ... ascending, acc = acc + w * x), the same
+// butterfly and router_score. Each lane keeps the next 16 products' operands in flight; hidden % 512 == 0.
 constexpr unsigned router_row_waves = 8U, router_row_ahead = 16U;
+struct RouterScore {
+    __device__ static float apply(float z) { return router_score(z); }
+};
 template <class W>
 __device__ __forceinline__ void router_row_body(const float* __restrict__ x, const W* __restrict__ weight, float* __restrict__ scores,
                                                 unsigned rows, unsigned hidden, unsigned experts) {
-    constexpr unsigned U = router_row_ahead, step = 32U * U;
-    const unsigned lane = threadIdx.x % 32U, wave = blockIdx.x * router_row_waves + threadIdx.x / 32U;
-    if (wave >= experts * rows) return;
-    const unsigned expert = wave / rows, r = wave % rows;
-    const W* w = weight + static_cast<unsigned long long>(expert) * hidden + lane;
-    const float* xr = x + static_cast<unsigned long long>(r) * hidden + lane;
-    float wv[U], xv[U];
-#pragma unroll
-    for (unsigned k = 0; k < U; ++k) { wv[k] = router_weight(w, 32U * k); xv[k] = xr[32U * k]; }
-    float acc = 0.0F;
-    for (unsigned c0 = 0; c0 < hidden; c0 += step) {
-        const unsigned c1 = min(c0 + step, hidden - step);  // the last chunk loads itself again (unused)
-        float wn[U], xn[U];
-#pragma unroll
-        for (unsigned k = 0; k < U; ++k) { wn[k] = router_weight(w, c1 + 32U * k); xn[k] = xr[c1 + 32U * k]; }
-#pragma unroll
-        for (unsigned k = 0; k < U; ++k) acc = acc + wv[k] * xv[k];
-#pragma unroll
-        for (unsigned k = 0; k < U; ++k) { wv[k] = wn[k]; xv[k] = xn[k]; }
-    }
-#pragma unroll
-    for (unsigned d = 16U; d; d /= 2U) acc = acc + __shfl_xor(acc, static_cast<int>(d), 32);
-    if (lane == 0U) scores[static_cast<unsigned long long>(r) * experts + expert] = router_score(acc);
+    strix::moe_core::router_logit_projection_row_body<strix::moe::RouteAccMulAdd, RouterScore, router_row_ahead, router_row_waves>(
+        x, weight, scores, rows, hidden, experts);
 }
 __global__ __launch_bounds__(32U * router_row_waves) void router_row_kernel(RouterView view) {
     if (view.weight_bf16) router_row_body(view.x, view.weight_bf16, view.scores, view.rows, view.hidden, view.experts);
     else router_row_body(view.x, view.weight, view.scores, view.rows, view.hidden, view.experts);
-}
-
-// Top-k selection of one row per block: repeated arg-max of score + bias (larger value, then lower
-// id), then the normalized and scaled weights computed by one thread in selection order.
-struct BlockRoutePolicy {
-    static constexpr unsigned threads = 256, max_top_k = 16;
-    const RouterView& view;
-    const float* scores;
-    const float* biased;
-    std::uint32_t* ids;
-    float* weights;
-    __device__ unsigned get_experts() const { return view.experts; }
-    __device__ unsigned get_top_k() const { return view.top_k; }
-    __device__ float score(unsigned e) const { return scores[e]; }
-    __device__ void seed(unsigned t, unsigned k, const unsigned* chosen, float& value, unsigned& out_index) const {
-        float v = 0.0F;
-        unsigned index = view.experts;
-        for (unsigned e = t; e < view.experts; e += 256U) {
-            bool taken = false;
-            for (unsigned j = 0; j < k; ++j) taken = taken || chosen[j] == e;
-            if (taken) continue;
-            if (index == view.experts || biased[e] > v) { v = biased[e]; index = e; }
-        }
-        value = v; out_index = index;
-    }
-    __device__ void write(unsigned r, unsigned k, unsigned id, float denominator) const {
-        const float s = scores[id];
-        ids[r * view.top_k + k] = id;
-        weights[r * view.top_k + k] = (view.top_k > 1U ? s / denominator : s) * view.route_scale;
-    }
-};
-
-__device__ __forceinline__ void router_select_body(const RouterView& view, const float* __restrict__ scores,
-                                                   const float* __restrict__ bias, std::uint32_t* __restrict__ ids,
-                                                   float* __restrict__ weights) {
-    __shared__ float biased[1024];
-    const unsigned r = blockIdx.x, t = threadIdx.x;
-    for (unsigned e = t; e < view.experts; e += 256U) biased[e] = scores[e] + bias[e];
-    __syncthreads();
-    strix::moe_core::route_block_topk(BlockRoutePolicy{view, scores, biased, ids, weights}, r, t);
-}
-__global__ __launch_bounds__(256) void router_select_kernel(RouterView view) {
-    const unsigned r = blockIdx.x;
-    router_select_body(view, view.scores + static_cast<unsigned long long>(r) * view.experts,
-                       view.image_rows && view.image_rows[r] ? view.bias_image : view.bias, view.ids, view.weights);
 }
 
 // ---- STRIX_DS41_ROUTER_FAST=1 (default off): wide scores, then a one-wave selection ----------------------------------
@@ -1410,17 +1372,14 @@ __global__ __launch_bounds__(256) void router_select_kernel(RouterView view) {
 // and router_score. The block stages the rows of x in LDS (whole rows when they fit, else router_fast_x / R elements).
 constexpr unsigned router_fast_depth = 4U, router_fast_x = 6144U;
 
-// The selection of router_select_body done by one wave, the same comparisons in the same tree: lane l stands for the
+// The block-tree selection done by one wave, the same comparisons in the same tree: lane l stands for the
 // block's threads l + 32 i (i = 0..7), virtual thread t scans experts t, t + 256, ... in that order, the reduction
 // pairs t with t + stride for strides 128, 64, 32 (inside the lane) and 16 .. 1 (across lanes), so the chosen ids are
 // the block's for every input (NaN included); the weight sum is taken in selection order as there.
-__device__ __forceinline__ bool router_better(float ov, unsigned oi, float bv, unsigned bi, unsigned experts) {
-    return oi != experts && (bi == experts || ov > bv || (ov == bv && oi < bi));
-}
 __device__ void router_select_wave(const RouterView& view, unsigned r, unsigned lane) {
     const unsigned experts = view.experts, top_k = view.top_k;
     const float* scores = view.scores + static_cast<unsigned long long>(r) * experts;
-    const float* bias = view.image_rows && view.image_rows[r] ? view.bias_image : view.bias;
+    const float* bias = strix::moe::route_row_bias(view.image_rows, r, view.bias_image, view.bias);
     float b[32];  // expert lane + 32 q, biased
 #pragma unroll
     for (unsigned q = 0; q < 32U; ++q) {
@@ -1445,14 +1404,14 @@ __device__ void router_select_wave(const RouterView& view, unsigned r, unsigned 
         for (unsigned s = 4U; s; s /= 2U)  // strides 128, 64, 32
 #pragma unroll
             for (unsigned i = 0; i < s; ++i)
-                if (router_better(v[i + s], index[i + s], v[i], index[i], experts)) { v[i] = v[i + s]; index[i] = index[i + s]; }
+                if (moe_core::route_block_better(v[i + s], index[i + s], v[i], index[i], experts)) { v[i] = v[i + s]; index[i] = index[i + s]; }
         float bv = v[0];
         unsigned bi = index[0];
 #pragma unroll
         for (unsigned d = 16U; d; d /= 2U) {  // strides 16 .. 1
             const float ov = __shfl(bv, static_cast<int>(lane + d), 32);
             const unsigned oi = static_cast<unsigned>(__shfl(static_cast<int>(bi), static_cast<int>(lane + d), 32));
-            if (lane < d && router_better(ov, oi, bv, bi, experts)) { bv = ov; bi = oi; }
+            if (lane < d && moe_core::route_block_better(ov, oi, bv, bi, experts)) { bv = ov; bi = oi; }
         }
         const unsigned c = static_cast<unsigned>(__shfl(static_cast<int>(bi), 0, 32));
         if (lane == c % 32U) taken |= 1U << (c / 32U);
@@ -1471,7 +1430,7 @@ __device__ void router_select_wave(const RouterView& view, unsigned r, unsigned 
 template <unsigned R, unsigned Waves>
 __global__ __launch_bounds__(32U * Waves) void router_fast_kernel(RouterView view) {
     __shared__ float xs[router_fast_x];
-    __shared__ alignas(16) unsigned short tile[Waves][256];
+    alignas(16) __shared__ unsigned short tile[Waves][256];
     __shared__ unsigned last_s;
     const unsigned l = threadIdx.x % 32U, wv = threadIdx.x / 32U, rows = view.rows, hidden = view.hidden, chunks = hidden / 256U;
     const unsigned expert = blockIdx.x * Waves + wv, ec = min(expert, view.experts - 1U);
@@ -1510,7 +1469,7 @@ __global__ __launch_bounds__(32U * Waves) void router_fast_kernel(RouterView vie
                     const float wf = __uint_as_float(static_cast<unsigned>(tile[wv][32U * m + l]) << 16U);
 #pragma unroll
                     for (unsigned r = 0; r < R; ++r)
-                        if (r < rows) acc[r] = acc[r] + wf * xs[r * span + xo + 32U * m + l];
+                        if (r < rows) acc[r] = Ds41RouterDot::step(acc[r], wf, xs[r * span + xo + 32U * m + l]);
                 }
                 __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
                 __builtin_amdgcn_wave_barrier();
@@ -1521,6 +1480,8 @@ __global__ __launch_bounds__(32U * Waves) void router_fast_kernel(RouterView vie
 #pragma unroll
     for (unsigned r = 0; r < R; ++r)
         if (r < rows) {
+            // The butterfly of Ds41RouterDot written out: through the helper this kernel's schedule changes (same
+            // operations, same bits); kept literal so its machine code is unchanged.
 #pragma unroll
             for (unsigned d = 16U; d; d /= 2U) acc[r] = acc[r] + __shfl_xor(acc[r], static_cast<int>(d), 32);
             if (l == 0U && expert < view.experts) view.scores[static_cast<unsigned long long>(r) * view.experts + expert] = router_score(acc[r]);
@@ -1562,26 +1523,27 @@ __global__ __launch_bounds__(32U * product_max_rows) void router_select_waves_ke
 // build_routes_fast_kernel's (the default builder): r1fuse took build_routes_kernel's, whose
 // thread 0 reduces every entry against every entry alone (2,352 serial steps at 8 rows), which made the fused form
 // slower than selection + fast builder at R6/N8.
-__global__ __launch_bounds__(256) void router_select_routes_kernel(RouterView view, BuildRoutesView routes, bool fast) {
+__global__ __launch_bounds__(256) void router_select_routes_kernel(RouterView view, BuildRoutesView routes, bool fast, bool compact) {
     const unsigned r = threadIdx.x / 32U;
     if (r < view.rows) router_select_wave(view, r, threadIdx.x % 32U);
     __syncthreads();
-    if (fast) build_routes_fast_body(routes);
+    if (compact) grouped::build_compact_split<256U>(compact_split_plan(routes));
+    else if (fast) build_routes_fast_body(routes);
     else build_routes_body(routes);
 }
 void launch_router_row_select(const RouterView& v, hipStream_t s) {
-    hipLaunchKernelGGL(router_row_select_kernel, dim3((v.experts * v.rows + router_row_waves - 1U) / router_row_waves),
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_row_select_kernel, dim3((v.experts * v.rows + router_row_waves - 1U) / router_row_waves),
                        dim3(32U * router_row_waves), 0, s, v);
-    if (v.tickets == nullptr) hipLaunchKernelGGL(router_select_waves_kernel, dim3(1), dim3(32U * v.rows), 0, s, v);
+    if (v.tickets == nullptr) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_select_waves_kernel, dim3(1), dim3(32U * v.rows), 0, s, v);
 }
 template <unsigned Waves>
 void launch_router_fast(const RouterView& v, hipStream_t s) {
     const dim3 grid((v.experts + Waves - 1U) / Waves), block(32U * Waves);
-    if (v.rows <= 1U) hipLaunchKernelGGL(HIP_KERNEL_NAME(router_fast_kernel<1, Waves>), grid, block, 0, s, v);
-    else if (v.rows <= 2U) hipLaunchKernelGGL(HIP_KERNEL_NAME(router_fast_kernel<2, Waves>), grid, block, 0, s, v);
-    else if (v.rows <= 4U) hipLaunchKernelGGL(HIP_KERNEL_NAME(router_fast_kernel<4, Waves>), grid, block, 0, s, v);
-    else hipLaunchKernelGGL(HIP_KERNEL_NAME(router_fast_kernel<8, Waves>), grid, block, 0, s, v);
-    if (v.tickets == nullptr) hipLaunchKernelGGL(router_select_waves_kernel, dim3(1), dim3(32U * v.rows), 0, s, v);
+    if (v.rows <= 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_fast_kernel<1, Waves>), grid, block, 0, s, v);
+    else if (v.rows <= 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_fast_kernel<2, Waves>), grid, block, 0, s, v);
+    else if (v.rows <= 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_fast_kernel<4, Waves>), grid, block, 0, s, v);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_fast_kernel<8, Waves>), grid, block, 0, s, v);
+    if (v.tickets == nullptr) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_select_waves_kernel, dim3(1), dim3(32U * v.rows), 0, s, v);
 }
 
 // One half of every row's weighted raw slot vectors, in ascending id from 0 (as in the combine).
@@ -1668,14 +1630,14 @@ void launch_routes_product(const RoutesProductView& view, unsigned blocks_y, uns
     if constexpr (!Early)
         if (view.routes.counts && view.routes.begins) {
             if (const unsigned y = expert_slots_y(view.routes.max_rows, blocks_y); y != 0U) {
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(routes_product_slots_kernel<Format, MaxRows, W, Waves, Tail>),
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(routes_product_slots_kernel<Format, MaxRows, W, Waves, Tail>),
                                    dim3((view.outputs + Waves * W - 1U) / (Waves * W), y), dim3(32U * Waves),
                                    staged_bytes<MaxRows>(view.width), stream, view);
                 return;
             }
         }
     const dim3 grid((view.outputs + Waves * W - 1U) / (Waves * W), blocks_y);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(routes_product_kernel<Format, MaxRows, W, Waves, Early, Tail>), grid, dim3(32U * Waves),
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(routes_product_kernel<Format, MaxRows, W, Waves, Early, Tail>), grid, dim3(32U * Waves),
                        staged_bytes<MaxRows>(view.width), stream, view, dense_rows, dense_experts);
 }
 // Kernel forms (the same bits in each: an entry's result never depends on the other entries, and
@@ -1746,12 +1708,12 @@ void launch_gate_up(const GateUpView& view, hipStream_t stream) {
     if constexpr (!Early)
         if (view.routes.counts) {
             if (const unsigned y = expert_slots_y(view.routes.max_rows, view.routes.expert_count); y != 0U) {
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(gate_up_slots_kernel<Format, MaxRows, Waves>), dim3(view.inter / 32U, y),
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gate_up_slots_kernel<Format, MaxRows, Waves>), dim3(view.inter / 32U, y),
                                    dim3(32U * Waves), staged_bytes<MaxRows>(view.hidden), stream, view);
                 return;
             }
         }
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(gate_up_kernel<Format, MaxRows, Waves, Early>), dim3(view.inter / 32U, view.routes.expert_count),
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gate_up_kernel<Format, MaxRows, Waves, Early>), dim3(view.inter / 32U, view.routes.expert_count),
                        dim3(32U * Waves), staged_bytes<MaxRows>(view.hidden), stream, view);
 }
 // Forms as for the products (form_shape). With 16 waves at 1-2 rows each wave owns 2 + 2 weight rows
@@ -1805,7 +1767,7 @@ unsigned rows_grid_y(const RoutesView& routes) {
 }
 template <unsigned MaxRows, unsigned Waves, unsigned Steps, unsigned Depth, unsigned Signs>
 void launch_gate_up_rows(const GateUpView& view, hipStream_t stream) {
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(gate_up_rows_kernel<WeightFormat::iq2_xxs, MaxRows, Waves, Steps, Depth, Signs>),
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gate_up_rows_kernel<WeightFormat::iq2_xxs, MaxRows, Waves, Steps, Depth, Signs>),
                        dim3(view.inter / 32U, rows_grid_y(view.routes)), dim3(32U * Waves), staged_bytes<MaxRows>(view.hidden), stream, view);
 }
 template <unsigned MaxRows, unsigned Waves, unsigned Steps>
@@ -1844,7 +1806,7 @@ bool gate_up_rows(WeightFormat format, const GateUpView& view, hipStream_t strea
 }
 template <unsigned MaxRows, unsigned Waves, unsigned Steps, unsigned Depth>
 void launch_down_rows(const RoutesProductView& view, hipStream_t stream) {
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(routes_product_rows_kernel<WeightFormat::q2_k, MaxRows, 32U / Waves, Waves, Steps, Depth, 0U>),
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(routes_product_rows_kernel<WeightFormat::q2_k, MaxRows, 32U / Waves, Waves, Steps, Depth, 0U>),
                        dim3((view.outputs + 31U) / 32U, rows_grid_y(view.routes)), dim3(32U * Waves), staged_bytes<MaxRows>(view.width),
                        stream, view);
 }
@@ -1897,15 +1859,15 @@ __device__ __forceinline__ Q2Held load_tp_tail(__amdgpu_buffer_rsrc_t rsrc, int 
     const int half = static_cast<int>(4U * q2_k_block_bytes);
     // Packed: scales [0, 8), codes [8, 40), d and dmin [40, 44); else block 4 (scales [0, 16), codes [16, 80), dm at 80).
     const int codes = Packed ? 8 : 16, dm = Packed ? 40 : 80;
-    const auto q0 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, row + half + codes, 0, 0);
-    const auto q1 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, row + half + codes + 16, 0, 0);
+    const auto q0 = STRIX_HIP_RAW_LOAD_B128(rsrc, row + half + codes, 0, 0);
+    const auto q1 = STRIX_HIP_RAW_LOAD_B128(rsrc, row + half + codes + 16, 0, 0);
 #pragma unroll
     for (unsigned k = 0; k < 4U; ++k) { raw.q[k] = q0[k]; raw.q[k + 4U] = q1[k]; }
-    raw.scales = __builtin_amdgcn_raw_buffer_load_b32(rsrc, row + half + static_cast<int>(2U * group), 0, 0);
-    raw.dm = __builtin_amdgcn_raw_buffer_load_b32(rsrc, row + half + dm, 0, 0);
+    raw.scales = STRIX_HIP_RAW_LOAD_B32(rsrc, row + half + static_cast<int>(2U * group), 0, 0);
+    raw.dm = STRIX_HIP_RAW_LOAD_B32(rsrc, row + half + dm, 0, 0);
     return raw;
 }
-inline constexpr unsigned tp_down_width = 1152U, tp_down_groups = tp_down_width / 32U;
+inline constexpr unsigned tp_down_width = expert_tp::half, tp_down_groups = tp_down_width / 32U;
 template <unsigned MaxRows, unsigned W, unsigned Waves, bool Packed>
 __global__ __launch_bounds__(32U * Waves) void tp_down_kernel(RoutesProductView view) {
     static_assert(W >= 1U && W <= 8U && tp_down_groups == 36U);
@@ -2012,7 +1974,7 @@ TpDownShape tp_down_shape() {
 template <unsigned MaxRows, unsigned W, bool Packed>
 void launch_tp_down(const RoutesProductView& view, hipStream_t stream) {
     constexpr unsigned waves = 32U / W;
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(tp_down_kernel<MaxRows, W, waves, Packed>), dim3((view.outputs + 31U) / 32U, rows_grid_y(view.routes)),
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(tp_down_kernel<MaxRows, W, waves, Packed>), dim3((view.outputs + 31U) / 32U, rows_grid_y(view.routes)),
                        dim3(32U * waves), staged_bytes<MaxRows>(tp_down_width), stream, view);
 }
 template <unsigned MaxRows, bool Packed>
@@ -2040,6 +2002,7 @@ bool tp_down(const RoutesProductView& view, bool packed, hipStream_t stream) {
 
 } // namespace
 
+#if !defined(STRIX_DS41_FORMATS_VARIANT)  // one tuning state, shared by both instances
 MoeKernelTuning& moe_kernel_tuning() {
     static MoeKernelTuning tuning = [] {
         MoeKernelTuning t;
@@ -2060,34 +2023,50 @@ MoeKernelTuning& moe_kernel_tuning() {
     }();
     return tuning;
 }
+#endif
 
 void enqueue_decode_blocks(WeightFormat format, const void* blocks, std::size_t block_count, float* out, void* stream) {
+#if !defined(STRIX_DS41_FORMATS_VARIANT)
+    if (mall_q2_nt_selected(format)) return mall_q2_nt::enqueue_decode_blocks(format, blocks, block_count, out, stream);
+#endif
     const auto groups = static_cast<unsigned long long>(block_count) * block_elements(format) / 32U;
     if (!groups) return;
-    hipLaunchKernelGGL(decode_kernel, dim3(static_cast<unsigned>((groups + 255U) / 256U)), dim3(256), 0,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, decode_kernel, dim3(static_cast<unsigned>((groups + 255U) / 256U)), dim3(256), 0,
                        static_cast<hipStream_t>(stream), format, static_cast<const unsigned char*>(blocks), groups, out);
     check(hipGetLastError(), "decode launch");
 }
 void enqueue_decode_engram_rows(const void* rows, std::size_t row_count, float* out, void* stream) {
-    const auto values = static_cast<unsigned long long>(row_count) * engram_row_elements;
-    if (!values) return;
-    hipLaunchKernelGGL(engram_kernel, dim3(static_cast<unsigned>((values + 255U) / 256U)), dim3(256), 0,
-                       static_cast<hipStream_t>(stream), static_cast<const unsigned char*>(rows),
-                       static_cast<unsigned long long>(row_count), out);
+    static_assert(engram_row_elements == 256U && engram_row_bytes == engram::RowFormat{256U, engram::RowScale::e8m0_per32}.bytes(),
+                  "DS41 Engram rows = RowFormat e8m0_per32 x 256");
+    engram::RowPrepView v;
+    v.form = engram::RowPrepForm::decode;
+    v.fmt = engram::RowFormat{256U, engram::RowScale::e8m0_per32};
+    v.rows = static_cast<const std::uint8_t*>(rows);
+    v.row_count = row_count;
+    v.out = out;
+    engram::hip::enqueue_row_prep<engram::RowPrepForm::decode, engram::RowScale::e8m0_per32, 256U>(v, static_cast<hipStream_t>(stream));
     check(hipGetLastError(), "engram decode launch");
 }
 void enqueue_decode_scalar_tables(float* out, void* stream) {
-    hipLaunchKernelGGL(scalar_tables_kernel, dim3(1), dim3(256), 0, static_cast<hipStream_t>(stream), out);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, scalar_tables_kernel, dim3(1), dim3(256), 0, static_cast<hipStream_t>(stream), out);
     check(hipGetLastError(), "scalar tables launch");
 }
 void enqueue_quantize_a8(const float* values, std::uint32_t width, std::uint32_t rows, std::int8_t* codes, float* deltas,
                          std::int32_t* sums, void* stream) {
-    if (width == 0U || width % 32U != 0U || rows == 0U) throw std::invalid_argument("ds41 A8 quantize geometry");
-    hipLaunchKernelGGL(quantize_a8_kernel, dim3(width / 32U, rows), dim3(32), 0, static_cast<hipStream_t>(stream), values, width,
-                       reinterpret_cast<signed char*>(codes), deltas, sums);
+    enqueue_quantize_a8(values, width, rows, width, codes, deltas, sums, stream);
+}
+void enqueue_quantize_a8(const float* values, std::uint32_t width, std::uint32_t rows, std::uint32_t pitch, std::int8_t* codes,
+                         float* deltas, std::int32_t* sums, void* stream) {
+    if (width == 0U || width % 32U != 0U || rows == 0U || pitch < width || pitch % 32U != 0U)
+        throw std::invalid_argument("ds41 A8 quantize geometry");
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, quantize_a8_kernel, dim3(width / 32U, rows), dim3(32), 0, static_cast<hipStream_t>(stream), values, width,
+                       pitch, reinterpret_cast<signed char*>(codes), deltas, sums);
     check(hipGetLastError(), "A8 quantize launch");
 }
 void enqueue_product(WeightFormat format, const ProductView& view, void* stream) {
+#if !defined(STRIX_DS41_FORMATS_VARIANT)
+    if (mall_q2_nt_selected(format)) return mall_q2_nt::enqueue_product(format, view, stream);
+#endif
     const auto elements = block_elements(format);
     if (!view.weights || !view.experts || !view.codes || !view.deltas || !view.out || view.rows == 0U ||
         view.rows > product_max_rows || view.width == 0U || view.width % elements != 0U || view.outputs == 0U ||
@@ -2104,10 +2083,13 @@ void enqueue_product(WeightFormat format, const ProductView& view, void* stream)
     check(hipGetLastError(), "product launch");
 }
 void enqueue_routes_product(WeightFormat format, const RoutesProductView& view, void* stream) {
+#if !defined(STRIX_DS41_FORMATS_VARIANT)
+    if (mall_q2_nt_selected(format)) return mall_q2_nt::enqueue_routes_product(format, view, stream);
+#endif
     const auto elements = block_elements(format);
     if (!view.weights || !view.routes.experts || !view.routes.begins || !view.routes.inputs || !view.routes.outputs ||
         !view.codes || !view.deltas || !view.out || view.routes.expert_count == 0U || view.routes.max_rows == 0U ||
-        view.routes.max_rows > 16U || view.width == 0U || view.width % elements != 0U || view.outputs == 0U ||
+        view.routes.max_rows > route_entry_max_rows || view.width == 0U || view.width % elements != 0U || view.outputs == 0U ||
         view.row_bytes != view.width / elements * block_bytes(format) || reinterpret_cast<std::uintptr_t>(view.codes) % 16U != 0U)
         throw std::invalid_argument("ds41 routes product view is inconsistent");
     if (down_rows(format, view, static_cast<hipStream_t>(stream))) {
@@ -2123,10 +2105,13 @@ void enqueue_routes_product(WeightFormat format, const RoutesProductView& view, 
     check(hipGetLastError(), "routes product launch");
 }
 void enqueue_routes_product_groups(WeightFormat format, const RoutesProductView& view, void* stream, bool half_tail) {
+#if !defined(STRIX_DS41_FORMATS_VARIANT)
+    if (mall_q2_nt_selected(format)) return mall_q2_nt::enqueue_routes_product_groups(format, view, stream, half_tail);
+#endif
     const std::uint64_t need = half_tail ? view.width / 256U * q2_k_block_bytes + 44U : (view.width + 255U) / 256U * q2_k_block_bytes;
     if (format != WeightFormat::q2_k || (half_tail && view.width % 256U != 128U) || view.row_bytes < need || !view.weights ||
         !view.routes.experts || !view.routes.begins || !view.routes.inputs || !view.routes.outputs || !view.codes || !view.deltas || !view.out || view.routes.expert_count == 0U || view.routes.max_rows == 0U ||
-        view.routes.max_rows > 16U || view.width == 0U || view.width % 32U != 0U || view.outputs == 0U ||
+        view.routes.max_rows > route_entry_max_rows || view.width == 0U || view.width % 32U != 0U || view.outputs == 0U ||
         reinterpret_cast<std::uintptr_t>(view.codes) % 16U != 0U)
         throw std::invalid_argument("ds41 routes product (groups) view is inconsistent");
     int form = moe_kernel_tuning().routed;
@@ -2145,7 +2130,7 @@ void enqueue_gate_up(WeightFormat format, const GateUpView& view, void* stream) 
     if (format == WeightFormat::q2_k || !view.gate || !view.up || !view.routes.experts || !view.routes.begins ||
         !view.routes.inputs || !view.routes.outputs || !view.codes || !view.deltas || !view.act_codes || !view.act_deltas ||
         !view.act_sums || (!view.gate_out) != (!view.up_out) || view.routes.expert_count == 0U || view.routes.max_rows == 0U ||
-        view.routes.max_rows > 16U || view.hidden % elements != 0U || view.inter == 0U || view.inter % 32U != 0U ||
+        view.routes.max_rows > route_entry_max_rows || view.hidden % elements != 0U || view.inter == 0U || view.inter % 32U != 0U ||
         view.row_bytes != view.hidden / elements * block_bytes(format) || reinterpret_cast<std::uintptr_t>(view.codes) % 16U != 0U)
         throw std::invalid_argument("ds41 gate/up view is inconsistent");
     const auto queue = static_cast<hipStream_t>(stream);
@@ -2171,12 +2156,12 @@ void enqueue_combine(const CombineView& view, void* stream) {
     if (!view.raw || !view.shared || !view.weights || !view.order || !view.low_counts || !view.out || view.rows == 0U ||
         view.top_k == 0U || view.hidden == 0U)
         throw std::invalid_argument("ds41 combine view is inconsistent");
-    hipLaunchKernelGGL(combine_kernel, dim3((view.hidden + 255U) / 256U, view.rows), dim3(256), 0, static_cast<hipStream_t>(stream), view);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, combine_kernel, dim3((view.hidden + 255U) / 256U, view.rows), dim3(256), 0, static_cast<hipStream_t>(stream), view);
     check(hipGetLastError(), "combine launch");
 }
 
 static void enqueue_router_impl(const RouterView& view, void* stream, const BuildRoutesView* routes) {
-    if (view.rows > product_max_rows && view.rows <= 16U && view.x && view.scores && view.ids && view.weights) {
+    if (view.rows > product_max_rows && view.rows <= route_entry_max_rows && view.x && view.scores && view.ids && view.weights) {
         for (unsigned first = 0; first < view.rows; first += product_max_rows) {
             RouterView part = view;
             part.rows = std::min(product_max_rows, view.rows - first);
@@ -2201,7 +2186,7 @@ static void enqueue_router_impl(const RouterView& view, void* stream, const Buil
     // STRIX_DS41_ROUTER_FAST=1 (default off; RouterView::fast for tests): the one-wave selection, fused in the scores
     // kernel's last block when RouterView::tickets is set, after the row-wave scores (1) or the wide ones (4 / 8 / 16).
     // Same bits.
-    static strix::lever_cache<unsigned> fast_env{[] { const char* e = std::getenv("STRIX_DS41_ROUTER_FAST"); return e && *e == '1' ? 1U : 0U; }};
+    static strix::lever_cache<unsigned> fast_env{[] { const char* e = ::strix::levers::raw("STRIX_DS41_ROUTER_FAST"); return e && *e == '1' ? 1U : 0U; }};
     const unsigned fast = view.fast ? view.fast : fast_env.get();
     if (fast == 1U && view.hidden % (32U * router_row_ahead) == 0U) {
         launch_router_row_select(view, queue);
@@ -2216,21 +2201,26 @@ static void enqueue_router_impl(const RouterView& view, void* stream, const Buil
         return;
     }
     if ((view.row_waves || rows_env) && view.hidden % (32U * router_row_ahead) == 0U)
-        hipLaunchKernelGGL(router_row_kernel, dim3((view.experts * view.rows + router_row_waves - 1U) / router_row_waves),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_row_kernel, dim3((view.experts * view.rows + router_row_waves - 1U) / router_row_waves),
                            dim3(32U * router_row_waves), 0, queue, view);
-    else if (!view.staged) hipLaunchKernelGGL(router_scores_wave_kernel, dim3((view.experts + 7U) / 8U), dim3(256), 0, queue, view);
-    else if (view.rows <= 1U) hipLaunchKernelGGL(router_scores_kernel<1>, grid, block, 0, queue, view);
-    else if (view.rows <= 2U) hipLaunchKernelGGL(router_scores_kernel<2>, grid, block, 0, queue, view);
-    else if (view.rows <= 4U) hipLaunchKernelGGL(router_scores_kernel<4>, grid, block, 0, queue, view);
-    else hipLaunchKernelGGL(router_scores_kernel<8>, grid, block, 0, queue, view);
-    if (routes) hipLaunchKernelGGL(router_select_routes_kernel, dim3(1), dim3(256), 0, queue, view, *routes, routes_fast_enabled());
-    else hipLaunchKernelGGL(router_select_kernel, dim3(view.rows), dim3(256), 0, queue, view);
+    else if (!view.staged) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_wave_kernel, dim3((view.experts + 7U) / 8U), dim3(256), 0, queue, view);
+    else if (view.rows <= 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<1>, grid, block, 0, queue, view);
+    else if (view.rows <= 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<2>, grid, block, 0, queue, view);
+    else if (view.rows <= 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<4>, grid, block, 0, queue, view);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<8>, grid, block, 0, queue, view);
+    if (routes) {
+        const bool fast_routes = routes_fast_enabled();
+        const bool compact = fast_routes && view.rows > 1U && routes->end - routes->first <= 256U && grouped::selected();
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_select_routes_kernel, dim3(1), dim3(256), 0, queue, view, *routes, fast_routes, compact);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, moe_core::route_block_scores_kernel<RouterView>, dim3(view.rows), dim3(256), 0, queue, view);
+    }
     check(hipGetLastError(), "router launch");
 }
 void enqueue_router(const RouterView& view, void* stream) { enqueue_router_impl(view, stream, nullptr); }
 bool enqueue_router_routes(const RouterView& view, const BuildRoutesView& routes, void* stream) {
     // Fast router modes already fuse selection into a producer. Preserve those launch contracts.
-    const char* fast = std::getenv("STRIX_DS41_ROUTER_FAST");
+    const char* fast = ::strix::levers::raw("STRIX_DS41_ROUTER_FAST");
     if (view.fast || (fast && fast[0] == '1') || !view.rows || view.rows > product_max_rows ||
         view.rows != routes.rows || view.top_k != routes.top_k || view.ids != routes.ids ||
         view.rows * view.top_k > 64U) return false;
@@ -2244,12 +2234,12 @@ void enqueue_half_sum(const HalfSumView& view, void* stream) {
     if (!view.raw || !view.weights || !view.order || !view.low_counts || !view.out || view.rows == 0U || view.top_k == 0U ||
         view.hidden == 0U || view.half > 1U)
         throw std::invalid_argument("ds41 half sum view is inconsistent");
-    hipLaunchKernelGGL(half_sum_kernel, dim3((view.hidden + 255U) / 256U, view.rows), dim3(256), 0, static_cast<hipStream_t>(stream), view);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, half_sum_kernel, dim3((view.hidden + 255U) / 256U, view.rows), dim3(256), 0, static_cast<hipStream_t>(stream), view);
     check(hipGetLastError(), "half sum launch");
 }
 void enqueue_canonical_sum(const float* shared, const float* low, const float* high, std::size_t count, float* out, void* stream) {
     if (!shared || !low || !high || !out || count == 0U) throw std::invalid_argument("ds41 canonical sum view is inconsistent");
-    hipLaunchKernelGGL(canonical_sum_kernel, dim3(static_cast<unsigned>((count + 255U) / 256U)), dim3(256), 0,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, canonical_sum_kernel, dim3(static_cast<unsigned>((count + 255U) / 256U)), dim3(256), 0,
                        static_cast<hipStream_t>(stream), shared, low, high, static_cast<unsigned long long>(count), out);
     check(hipGetLastError(), "canonical sum launch");
 }
@@ -2258,7 +2248,7 @@ void enqueue_half_sum_ready(const HalfSumView& view, dist::ProducerStage stage, 
     if (!view.raw || !view.weights || !view.order || !view.low_counts || view.out != stage.data || !stage.data || !stage.flag ||
         !stage.counter || !stage.token || view.rows == 0U || view.top_k == 0U || view.hidden == 0U || view.half > 1U)
         throw std::invalid_argument("ds41 half sum ready view is inconsistent");
-    hipLaunchKernelGGL(half_sum_ready_kernel, dim3((view.hidden + 255U) / 256U, view.rows), dim3(256), 0, static_cast<hipStream_t>(stream),
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, half_sum_ready_kernel, dim3((view.hidden + 255U) / 256U, view.rows), dim3(256), 0, static_cast<hipStream_t>(stream),
                        view, stage);
     check(hipGetLastError(), "half sum ready launch");
 }
@@ -2266,7 +2256,7 @@ void enqueue_canonical_sum_ready(const float* shared, const float* low, const fl
                                  dist::ConsumerStage peer, void* stream) {
     if (!shared || !low || !high || !out || count == 0U || !peer.data || !peer.flag || !peer.counter || !peer.token)
         throw std::invalid_argument("ds41 canonical sum ready view is inconsistent");
-    hipLaunchKernelGGL(canonical_sum_ready_kernel, dim3(static_cast<unsigned>((count + 255U) / 256U)), dim3(256), 0,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, canonical_sum_ready_kernel, dim3(static_cast<unsigned>((count + 255U) / 256U)), dim3(256), 0,
                        static_cast<hipStream_t>(stream), shared, low, high, static_cast<unsigned long long>(count), out, peer.flag,
                        peer.counter, peer.token);
     check(hipGetLastError(), "canonical sum ready launch");
@@ -2276,7 +2266,7 @@ void enqueue_canonical_sum_split(const float* shared_lo, const float* shared_hi,
                                  std::uint32_t rows, std::uint32_t hidden, float* out, float* shared_out, void* stream) {
     if (!shared_lo || !shared_hi || !low || !high || !out || rows == 0U || hidden == 0U || hidden % 2U != 0U)
         throw std::invalid_argument("ds41 split canonical sum view is inconsistent");
-    hipLaunchKernelGGL(canonical_sum_split_kernel, dim3((hidden + 255U) / 256U, rows), dim3(256), 0, static_cast<hipStream_t>(stream),
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, canonical_sum_split_kernel, dim3((hidden + 255U) / 256U, rows), dim3(256), 0, static_cast<hipStream_t>(stream),
                        shared_lo, shared_hi, low, high, hidden, out, shared_out);
     check(hipGetLastError(), "split canonical sum launch");
 }
@@ -2287,21 +2277,48 @@ void enqueue_assemble_a8_halves(const std::int8_t* first_codes, const float* fir
     if (!first_codes || !first_deltas || !second_codes || !second_deltas || !codes || !deltas || rows == 0U || half == 0U ||
         half % 32U != 0U || !aligned(first_codes) || !aligned(second_codes) || !aligned(codes))
         throw std::invalid_argument("ds41 A8 halves view is inconsistent");
-    hipLaunchKernelGGL(assemble_a8_halves_kernel, dim3((half / 2U + 255U) / 256U, rows), dim3(256), 0, static_cast<hipStream_t>(stream),
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, assemble_a8_halves_kernel, dim3((half / 2U + 255U) / 256U, rows), dim3(256), 0, static_cast<hipStream_t>(stream),
                        reinterpret_cast<const int*>(first_codes), first_deltas, reinterpret_cast<const int*>(second_codes), second_deltas,
                        half, reinterpret_cast<int*>(codes), deltas);
     check(hipGetLastError(), "A8 halves launch");
 }
 
+bool build_routes_wide_available(std::uint32_t top_k, std::uint32_t expert_range) {
+    return routes_fast_enabled() && grouped::selected() && expert_range != 0U && expert_range <= 512U && top_k != 0U && top_k <= 16U;
+}
+
 void enqueue_build_routes(const BuildRoutesView& view, void* stream) {
     if (!view.ids || !view.experts || !view.begins || !view.rows_out || !view.slots || !view.order || !view.low_counts ||
-        !view.counts || view.rows == 0U || view.top_k == 0U || view.rows > 16U || view.top_k > 128U / view.rows || view.first >= view.end ||
+        !view.counts || view.rows == 0U || view.top_k == 0U || view.rows > route_entry_max_rows || view.first >= view.end ||
         view.base > view.first)
         throw std::invalid_argument("ds41 build routes view is inconsistent");
-    if (routes_fast_enabled()) { enqueue_build_routes_fast(view, stream); return; }  // STRIX_DS41_ROUTES_FAST=1, same outputs
+    // More than build_routes_base_rows rows: only the compact split builder (any assignment count, the same CSR and
+    // order); the other builders keep their bound.
+    const bool compact = routes_fast_enabled() && view.rows > 1U && view.end - view.first <= 512U && grouped::selected();
+    if (view.rows > build_routes_base_rows ? !build_routes_wide_available(view.top_k, view.end - view.first) : view.top_k > 128U / view.rows)
+        throw std::invalid_argument(view.rows > build_routes_base_rows
+                                        ? "ds41 build routes: more than 16 rows need the compact split builder (build_routes_wide_available)"
+                                        : "ds41 build routes view is inconsistent");
+    if (routes_fast_enabled()) {
+        const unsigned range = view.end - view.first;
+        if (compact) {
+            strix::hip::arch::require_current_device(strix::hip::arch::LaunchRequirement::Rdna3Layout);
+            const auto queue = static_cast<hipStream_t>(stream);
+            const auto plan = compact_split_plan(view);
+            const auto status = range <= 256U ? grouped::enqueue_compact_split<256U>(plan, queue)
+                                              : grouped::enqueue_compact_split<512U>(plan, queue);
+            check(status, "compact routes launch");
+        } else {
+            enqueue_build_routes_fast(view, stream);
+        }
+        return;
+    }
     if (view.rows * view.top_k > 64U)
         enqueue_build_routes_wide_serial(view, stream);
-    else hipLaunchKernelGGL(build_routes_kernel, dim3(1), dim3(64), 0, static_cast<hipStream_t>(stream), view);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, build_routes_kernel, dim3(1), dim3(64), 0, static_cast<hipStream_t>(stream), view);
     check(hipGetLastError(), "build routes launch");
 }
+#if defined(STRIX_DS41_FORMATS_VARIANT)
+}  // namespace STRIX_DS41_FORMATS_VARIANT
+#endif
 } // namespace strix::ds41

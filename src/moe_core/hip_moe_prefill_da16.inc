@@ -11,10 +11,10 @@
 // base's bytes. Failure paths: a guard-skipped batch (route/prologue failure, batch >= count) neither counts nor converts;
 // the down keeps the base guard (summary[0] != 0 or batch >= count: return), so the image is read only when the base down
 // would have run. The image and the counters are private scratch (not a contract view).
-// MoE header reuse: STRIX_QPF2K_MOE_HDR=1 launches project_prefill_f16x_da16_mg (same bits; unset 0, decoder injects 1).
+// MoE header reuse: STRIX_QPF2K_MOE_HDR=1 launches project_quantized_prefill_f16x_da16_mg (same bits; unset 0, decoder injects 1).
 inline int& prefill_hdr_override(){static int v=-1;return v;}
 inline bool prefill_hdr_reuse(bool gsq) {
-    static const bool env=strix::envcfg::flag("STRIX_QPF2K_MOE_HDR", false, strix::EnvFlagMatch::exact);
+    static const bool env=::strix::qpf2k::flag("STRIX_QPF2K_MOE_HDR", false, strix::EnvFlagMatch::exact);
     const int o=prefill_hdr_override();
     return !qpf2k::suppressed(qpf2k::Item::moe_hdr,gsq)&&(o<0?env:o!=0);
 }
@@ -25,7 +25,7 @@ inline bool prefill_hdr_reuse(bool gsq) {
 inline int& prefill_xor64_override(){static int v=-1;return v;}
 inline constexpr unsigned prefill_xor64_min_rows=3072U;
 inline bool prefill_xor64(bool gsq) {
-    static const bool env=strix::envcfg::flag("STRIX_QPF2K_MOE_XOR64", false, strix::EnvFlagMatch::exact);
+    static const bool env=::strix::qpf2k::flag("STRIX_QPF2K_MOE_XOR64", false, strix::EnvFlagMatch::exact);
     const int o=prefill_xor64_override();
     return !qpf2k::suppressed(qpf2k::Item::moe_xor64,gsq)&&(o<0?env:o!=0);
 }
@@ -45,16 +45,26 @@ inline bool prefill_da16_uniform_issue(unsigned tune) {
 inline int& prefill_da16_override(){static int v=-1;return v;}
 inline bool prefill_da16() {
     if(prefill_moe_gsq_off()&1U)return false;
-    static const bool env=strix::envcfg::flag("STRIX_QPF2K_MOE_DA16", false, strix::EnvFlagMatch::exact);
+    static const bool env=::strix::qpf2k::flag("STRIX_QPF2K_MOE_DA16", false, strix::EnvFlagMatch::exact);
     const int o=prefill_da16_override();
     return o<0?env:o==1;
 }
-// FP16 image of every (row, slot) h in CSR order: prefill_max_rows x max_top_k assignments x max_rows (intermediate) halves.
+// FP16 image of every (row, slot) h in CSR order: prefill_pool_rows x max_top_k assignments x width halves, width =
+// max(max_rows, the widest expert of the reserving caller: reserve_prefill_pools(rows, image_width), e.g. the K-quant
+// envelope's I 1536; a top-16 caller already reserves pool rows = rows x 16 / 10).
+inline unsigned& da16_image_width(){static unsigned v=max_rows;return v;}
+inline std::size_t da16_image_bytes(){return static_cast<std::size_t>(prefill_pool_rows())*max_top_k*da16_image_width()*2U;}
 HipPrefillPool& da16_image_pool(){static HipPrefillPool pool;return pool;}
 inline uint4* da16_image(bool setup = false) {
     auto& pool = da16_image_pool();
-    return static_cast<uint4*>(pool.get(static_cast<std::size_t>(prefill_pool_rows())*max_top_k*max_rows*2U,
-        "DA16 image allocation",setup));
+    return static_cast<uint4*>(pool.get(da16_image_bytes(),"DA16 image allocation",setup));
+}
+// K-quant envelope DA16 (enqueue_prefill_kquant): STRIX_QPF2K_MOE_DA16 = 0 or set_prefill_da16(0) keeps the plain f16x
+// down (FP32 h staged and converted per column tile); unset / 1 converts each batch's h once (same halves, same bits).
+inline bool prefill_da16_kquant() {
+    static const int env=::strix::qpf2k::integer("STRIX_QPF2K_MOE_DA16", -1);
+    const int o=prefill_da16_override();
+    return (o<0?env:o)!=0;
 }
 // Test hook state: the last enqueue_prefill of this thread took the DA16 path.
 inline bool& prefill_da16_flag(){static thread_local bool v=false;return v;}
@@ -66,57 +76,43 @@ inline unsigned* da16_counters(bool setup = false) {
         "DA16 counters",setup,true));
 }
 // Gate/up: the base body (project_f16x_body, the same source the base kernel includes, Core 0) for (blockIdx.y, blockIdx.x),
-// then the arrival count; the last arriving tile of the batch writes the batch's FP16 image.
+// then the arrival count; the last arriving tile of the batch writes the batch's FP16 image (da16_write_batch_image,
+// moe_core/hip_moe_da16_image_writer.inc, shared with the GSQ f16g gate/up).
 // Reuse (MoE header reuse, STRIX_QPF2K_MOE_HDR): the body skips reloading the superblock header / Q5_K qh words that the
 // register stage already holds (hip_moe_f16x_project_body.inc); the base kernel instantiates Reuse = false.
-template<bool Q5K,unsigned Tune,bool Reuse,bool Listed=false,unsigned Tag=0U>
-__device__ __forceinline__ void project_prefill_f16x_da16_entry(const unsigned char* gate,const unsigned char* up,
-    const PrefillRows& view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image,const unsigned* list=nullptr) {
-    using L=F16LdsOf<F16TileX<Tune,0U>>;
+// Clamp (K-quant envelope, clamped routed experts): project_quantized_prefill_f16x_clamped's body (project_f16x_body_clamped, Q4_K).
+template<bool Q5K,unsigned Tune,bool Reuse,bool Listed=false,unsigned Tag=0U,bool Clamp=false,class Tile=F16TileX<Tune,0U>>
+__device__ __forceinline__ void project_quantized_prefill_f16x_da16_entry(const unsigned char* gate,const unsigned char* up,
+    const PrefillRows& view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image,const unsigned* list=nullptr,
+    float swiglu_limit=0.0F) {
+    using L=F16LdsOf<Tile>;
     __shared__ __align__(16) typename L::Stage sb[1];
     __shared__ typename L::Rows rows;
     __shared__ unsigned last;
-    __shared__ float scale_of[F16TileX<Tune,0U>::Batch];
+    __shared__ float scale_of[Tile::Batch];
     if constexpr(Listed)if(blockIdx.y>=list[0])return;
-    const unsigned batch=Listed?list[1U+blockIdx.y]:blockIdx.y,t=threadIdx.x;
-    project_f16x_body<Q5K,Tune,0U,Reuse,Tag>(gate,up,view,hidden,outputs,a16,batch,blockIdx.x,sb,rows);
-    const auto& csr=view.csr;
-    // The body's own guard (bit 8 masked: it may be set by other CTAs meanwhile, the rest is fixed before the launch).
-    if((csr.summary[0]&~projection_nonfinite)||batch>=csr.summary[2])return;
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent"); // this CTA's h stores and max |h| atomics before its arrival
-    __syncthreads();
-    if(t==0U)last=__hip_atomic_fetch_add(arrive+batch,1U,__ATOMIC_ACQ_REL,__HIP_MEMORY_SCOPE_AGENT)==gridDim.x-1U?1U:0U;
-    __syncthreads();
-    if(!last)return; // CTA-uniform (LDS)
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent"); // every tile's h and the final max |h| words
+    const unsigned batch=Listed?list[1U+blockIdx.y]:blockIdx.y;
+    if constexpr(Clamp)project_f16x_body_clamped<Tune,Reuse,Tile>(gate,up,view,hidden,outputs,a16,batch,blockIdx.x,sb,rows,swiglu_limit);
+    else{(void)swiglu_limit;project_f16x_body<Q5K,Tune,0U,Reuse,Tag,Tile>(gate,up,view,hidden,outputs,a16,batch,blockIdx.x,sb,rows);}
     // rows.row / rows.slot: the body's table of this batch (written before its K loop, never overwritten).
-    const unsigned begin=csr.begins[batch],count=csr.begins[batch+1U]-begin,per=outputs/8U,total=count*per;
-    // The down's a_scale of each (row, slot): ldexpf(1, f16_exponent(final max |h|)) (its rows.exponent, then ldexpf).
-    if(t<count)scale_of[t]=ldexpf(1.0F,f16_exponent(__uint_as_float(static_cast<unsigned>(at(view.down_sums,rows.row[t])[rows.slot[t]]))));
-    __syncthreads();
-    // Two words per thread and trip, both loads issued before either store.
-    for(unsigned i=t;i<total;i+=2U*blockDim.x) {
-        const unsigned j=i+blockDim.x;
-        const bool two=j<total;
-        const unsigned a0=i/per,c0=i%per,a1=two?j/per:a0,c1=two?j%per:c0;
-        const float* h0=at(view.output,rows.row[a0])+2ULL*rows.slot[a0]*outputs+8U*c0;
-        const float* h1=at(view.output,rows.row[a1])+2ULL*rows.slot[a1]*outputs+8U*c1;
-        const uint4 lo0=*reinterpret_cast<const uint4*>(h0),hi0=*reinterpret_cast<const uint4*>(h0+4);
-        uint4 lo1{},hi1{};
-        if(two){lo1=*reinterpret_cast<const uint4*>(h1);hi1=*reinterpret_cast<const uint4*>(h1+4);}
-        image[static_cast<std::size_t>(begin+a0)*per+c0]=f16_from_f32(lo0,hi0,scale_of[a0]);
-        if(two)image[static_cast<std::size_t>(begin+a1)*per+c1]=f16_from_f32(lo1,hi1,scale_of[a1]);
-    }
+    da16_write_batch_image<Tile::Batch>(view,batch,rows,outputs,arrive,image,last,scale_of);
 }
 template<bool Q5K,unsigned Tune>
-__global__ __launch_bounds__((F16TileX<Tune,0U>::Threads)) void project_prefill_f16x_da16(const unsigned char* gate,const unsigned char* up,
+__global__ __launch_bounds__((F16TileX<Tune,0U>::Threads)) void project_quantized_prefill_f16x_da16(const unsigned char* gate,const unsigned char* up,
     PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image) {
-    project_prefill_f16x_da16_entry<Q5K,Tune,false>(gate,up,view,hidden,outputs,a16,arrive,image);
+    project_quantized_prefill_f16x_da16_entry<Q5K,Tune,false>(gate,up,view,hidden,outputs,a16,arrive,image);
 }
-template<bool Q5K,unsigned Tune>
-__global__ __launch_bounds__((F16TileX<Tune,0U>::Threads)) void project_prefill_f16x_da16_mg(const unsigned char* gate,const unsigned char* up,
+template<bool Q5K,unsigned Tune,class Tile=F16TileX<Tune,0U>>
+__global__ __launch_bounds__((Tile::Threads)) void project_quantized_prefill_f16x_da16_mg(const unsigned char* gate,const unsigned char* up,
     PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image) {
-    project_prefill_f16x_da16_entry<Q5K,Tune,true>(gate,up,view,hidden,outputs,a16,arrive,image);
+    project_quantized_prefill_f16x_da16_entry<Q5K,Tune,true,false,0U,false,Tile>(gate,up,view,hidden,outputs,a16,arrive,image);
+}
+// K-quant envelope, clamped routed experts: project_quantized_prefill_f16x_clamped (header reuse on, same launch bounds) + the image.
+template<unsigned Tune,class Tile=F16TileX<Tune,0U>>
+__global__ __launch_bounds__((Tile::Threads),prefill_core2_min_waves(Tune,0U)) void project_quantized_prefill_f16x_clamped_da16(
+    const unsigned char* gate,const unsigned char* up,PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,
+    uint4* image,float swiglu_limit) {
+    project_quantized_prefill_f16x_da16_entry<false,Tune,true,false,0U,true,Tile>(gate,up,view,hidden,outputs,a16,arrive,image,nullptr,swiglu_limit);
 }
 // Down: down_prefill_f16x (Core 0, no probe bits) with A staged from the image. B, the K chain and the epilogue are the base's.
 template<bool Q51,unsigned Tune,bool UniformA>

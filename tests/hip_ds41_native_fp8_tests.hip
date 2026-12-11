@@ -84,7 +84,8 @@ void run_case(std::mt19937& rng, const Case& k) {
     const auto t = random_fp8(rng, k.tensor_rows, k.row_width);
     const std::uint32_t groups = k.count / k.per_group, x_stride = groups * k.width;
     Device<std::uint8_t> dw(t);
-    for (const std::uint32_t rows : {1U, 2U, 3U, 4U, 5U, 8U, 9U, 12U, 16U}) {
+    // 17..64 rows: a wide step's rows, launched in parts of site_part_rows (16 + 1, 16 + 8, 16 + 16 + 8, 4 x 16)
+    for (const std::uint32_t rows : {1U, 2U, 3U, 4U, 5U, 8U, 9U, 12U, 16U, 17U, 24U, 40U, 64U}) {
         std::vector<std::int8_t> codes(std::size_t{rows} * x_stride);
         std::vector<float> deltas(codes.size() / 32U);
         for (std::uint32_t r = 0; r < rows; ++r) {

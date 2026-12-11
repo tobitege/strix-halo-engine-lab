@@ -1,10 +1,13 @@
+#include "strix/deferred_moe_status.hpp"
 #include "strix/execution_arena.hpp"
 #include "strix/execution_io.hpp"
 #include "strix/execution_memory.hpp"
 #include "strix/execution_plan.hpp"
 #include "strix/execution_resources.hpp"
 #include "strix/execution_tensor_access.hpp"
+#include "strix/hip_launch_context.hpp"
 #include "strix/hip_moe_experts_launcher.hpp"
+#include "strix/hip_moe_route_launcher.hpp"
 #include "strix/model_contract.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/model_runtime_binding.hpp"
@@ -13,10 +16,12 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -184,14 +189,13 @@ int main() try {
     constexpr std::uint32_t experts = 4;
     constexpr std::uint32_t top_k = 2;
 
-    const auto model =
-        strix::ModelContract::qwen38_flash_next();
+    auto model = strix::ModelContract::qwen38_flash_next();
+    model.num_experts_per_token = top_k;
     const auto plan =
         strix::build_serial_decode_execution_plan(
             model);
     const auto io =
-        strix::build_serial_execution_io_plan(
-            plan);
+        strix::build_serial_execution_io_plan(plan, true);
     const auto& step =
         first_expert_step(plan);
     const auto& step_io =
@@ -201,6 +205,8 @@ int main() try {
     buffer_request.logical_rows = 1;
     buffer_request.activation_element_bytes = 4;
     buffer_request.mlp_intermediate_element_bytes = 4;
+    buffer_request.parallel_moe_router = true;
+    buffer_request.moe_route_validation = true;
     const auto arena =
         strix::build_serial_execution_arena_plan(
             model,
@@ -591,6 +597,110 @@ int main() try {
     expect(
         maximum_error <= 3e-4F,
         "IQ4_NL routed experts match CPU reference");
+
+    // Inject invalid logits into the same selector and consume the resulting
+    // routes with and without the producer handoff at all completion boundaries.
+    std::array<float, experts> poison;
+    poison.fill(std::numeric_limits<float>::quiet_NaN());
+    float* logits = nullptr;
+    void* device_boundary = nullptr;
+    hipStream_t stream = nullptr;
+    check(hipMalloc(&logits, sizeof(poison)), "allocate fixture logits");
+    check(hipMemcpy(logits, poison.data(), sizeof(poison), hipMemcpyHostToDevice), "upload invalid logits");
+    check(hipMalloc(&device_boundary, 32U), "allocate fixture boundary");
+    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create validation stream");
+
+    const auto boundary = reinterpret_cast<std::uintptr_t>(device_boundary);
+    const auto input_layout = strix::graph_input_layout(1U);
+    const strix::ExecutionMemoryBinding graph_inputs{memory.execution_identity, boundary, input_layout.bytes, 1U};
+    const strix::ExecutionMemoryBinding graph_status{memory.execution_identity, boundary + 16U, 4U, 1U};
+    const strix::ExecutionMemoryBinding deferred_status{memory.execution_identity, boundary + 16U, 8U, 1U};
+    const std::string expected_error = "HIP routed experts rejected invalid routes or nonfinite weights";
+    std::vector<float> sentinel(hidden, -7.0F);
+    const auto seed_output = [&] {
+        check(hipMemcpy(reinterpret_cast<void*>(output.address), sentinel.data(),
+            sentinel.size() * sizeof(float), hipMemcpyHostToDevice), "seed routed output");
+    };
+    const auto check_output = [&] {
+        check(hipMemcpy(actual.data(), reinterpret_cast<const void*>(output.address),
+            actual.size() * sizeof(float), hipMemcpyDeviceToHost), "read routed output");
+        expect(actual == sentinel, "rejected or zero-row route preserves the output");
+    };
+    seed_output();
+    context.logical_rows = 0;
+    launcher.function(context, launcher.user_data);
+    check_output();
+    context.logical_rows = 1;
+
+    for (const bool fused : {false, true}) {
+        strix::ExecutionRouteValidation handoff{route_indices.address, route_weights.address, stream, *context.layer};
+        context.route_validation = fused ? &handoff : nullptr;
+        const auto enqueue = [&] {
+            auto* indices = reinterpret_cast<std::uint32_t*>(route_indices.address);
+            auto* local = reinterpret_cast<std::uint32_t*>(route_indices.address + route_indices.bytes - sizeof(std::uint32_t));
+            strix::router_validation_fixture_select(logits, experts, top_k, indices,
+                reinterpret_cast<float*>(route_weights.address), fused ? local : nullptr, strix::hip_graph_status(), stream);
+            launcher.function(context, launcher.user_data);
+        };
+        strix::HipLaunchContext scope;
+        scope.stream = stream;
+        bool rejected = false;
+        try {
+            strix::HipLaunchScope use(scope);
+            enqueue();
+        } catch (const std::invalid_argument& error) {
+            rejected = expected_error == error.what();
+        }
+        expect(rejected, "eager reads the incumbent invalid route diagnostic");
+        check_output();
+
+        config.deferred_moe_status = true;
+        scope.deferred_moe_status = deferred_status;
+        check(hipMemset(device_boundary, 0, 32U), "clear fixture first-error record");
+        {
+            strix::HipLaunchScope use(scope);
+            enqueue();
+        }
+        check(hipStreamSynchronize(stream), "drain deferred validation");
+        strix::DeferredMoeFirstError first{};
+        check(hipMemcpy(&first, reinterpret_cast<const void*>(deferred_status.arena_base), sizeof(first),
+            hipMemcpyDeviceToHost), "read first-error record");
+        expect(first.domain == static_cast<std::uint32_t>(strix::DeferredMoeDomain::legacy) && first.bits == 1U,
+            "deferred eager publishes the original domain and route bit");
+        check_output();
+
+        config.deferred_moe_status = false;
+        scope.deferred_moe_status = {};
+        scope.graph_capture = true;
+        scope.arguments = strix::bind_graph_inputs(input_layout, graph_inputs);
+        scope.status = graph_status;
+        scope.context_tokens = 1;
+        scope.vocabulary_size = 1;
+        hipGraph_t graph = nullptr;
+        hipGraphExec_t executable = nullptr;
+        check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture route and consumer");
+        {
+            strix::HipLaunchScope use(scope);
+            enqueue();
+        }
+        check(hipStreamEndCapture(stream, &graph), "end route consumer capture");
+        check(hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0U), "instantiate route consumer capture");
+        const std::uint32_t earlier = 4U;
+        check(hipMemcpy(reinterpret_cast<void*>(graph_status.arena_base), &earlier, sizeof(earlier),
+            hipMemcpyHostToDevice), "seed graph aggregate");
+        check(hipGraphLaunch(executable, stream), "replay route and consumer");
+        check(hipStreamSynchronize(stream), "drain route consumer replay");
+        std::uint32_t aggregate = 0U;
+        check(hipMemcpy(&aggregate, reinterpret_cast<const void*>(graph_status.arena_base), sizeof(aggregate),
+            hipMemcpyDeviceToHost), "read graph aggregate");
+        expect(aggregate == 20U, "graph adds the invalid route bit and preserves the earlier error");
+        check_output();
+        check(hipGraphExecDestroy(executable), "destroy route consumer executable");
+        check(hipGraphDestroy(graph), "destroy route consumer graph");
+    }
+    check(hipStreamDestroy(stream), "destroy validation stream");
+    check(hipFree(device_boundary), "free fixture boundary");
+    check(hipFree(logits), "free fixture logits");
 
     for (auto* pointer :
          device_weights) {

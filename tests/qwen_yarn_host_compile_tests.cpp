@@ -1,12 +1,14 @@
 #include "../apps/qwen_prefill_plan.hpp"
 #include "../apps/ple_resident_fallback.hpp"
-#include "strix/mtp_forward_golden_file.hpp"
+#include "strix/spec/mtp/mtp_forward_golden_file.hpp"
+#include "strix/spec/mtp/hip_mtp_forward_replay.hpp"
 #include "strix/ctx_exact_memory.hpp"
 #include "../apps/mtp_prompt_phase.hpp"
 #include "strix/launch_dispatch.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/process_environment.hpp"
 #include "strix/qwen_yarn_table.hpp"
+#include "strix/levers.hpp"
 
 #include <fstream>
 #include <cstdio>
@@ -40,7 +42,7 @@ ModelManifest canonical_manifest(const ModelContract& model) {
         manifest.tensors.push_back(std::move(t));
     };
     add({}, "token_embd", TensorRole::embedding, {2560,model.vocab_size});
-    const auto hash = build_ple_hash_contract(model);
+    const auto hash = build_ple_history_hash_contract(model);
     add({}, "per_layer_token_embd", TensorRole::ngram_table, {hash.head_dim,hash.minimum_table_rows},2U);
     for (unsigned l = 0; l < 48U; ++l) {
         if (l+1U==model.ple_layer_1based) {
@@ -457,8 +459,8 @@ void mtp_receipt_admission(const ModelManifest& original) {
                 ple_rolling_prompt_supported(admitted.options), "262K import keeps rolling MTP admission");
             const auto config = prefill_reclaim_config(admitted.options, model, manifest, admitted.environment, memory.ple_reclaim_page);
             require(config && config->prompt_begin == 253952U, "estimator uses restored suffix boundary");
-            const auto plan = ple_reclaim::plan_prompt(*config, build_ple_hash_contract(model), admitted.options.tokens);
-            require(plan.rows.size() == 8192U * build_ple_hash_contract(model).head_count,
+            const auto plan = ple_reclaim::plan_prompt(*config, build_ple_history_hash_contract(model), admitted.options.tokens);
+            require(plan.rows.size() == 8192U * build_ple_history_hash_contract(model).head_count,
                 "262K import plans only 8192 suffix rows");
             auto fresh = admitted.options; fresh.rtx_state_import = false; fresh.rtx_state_import_file.clear();
             fresh.rtx_state_import_position = 0; fresh.tokens.resize(8192U);
@@ -482,7 +484,7 @@ void mtp_receipt_admission(const ModelManifest& original) {
                 fit.environment["STRIX_PLE_ROLLING_CAP_BYTES"]="33554432";
                 fit.environment["STRIX_PREFILL_PIPE"]="0";
                 fit.environment["STRIX_QSA_SCORE_RING_ROWS"]="64";
-                const auto* prior_ring=std::getenv("STRIX_QSA_SCORE_RING_ROWS");
+                const auto* prior_ring=::strix::levers::raw("STRIX_QSA_SCORE_RING_ROWS");
                 const auto saved_ring=prior_ring?std::optional<std::string>{prior_ring}:std::nullopt;
                 (void)process_environment::set("STRIX_QSA_SCORE_RING_ROWS","64",true);
                 const auto residual=resolve(fit,memory);
@@ -540,7 +542,7 @@ void mtp_receipt_admission(const ModelManifest& original) {
                 candidate.environment["STRIX_QSA_SCORE_RING_ROWS"]="256";
                 candidate.environment["STRIX_MTP_DRAFT_Q4_ALL"]="1";
                 candidate.environment.erase("STRIX_PREFILL_PIPE");
-                const auto* pipe=std::getenv("STRIX_PREFILL_PIPE");
+                const auto* pipe=::strix::levers::raw("STRIX_PREFILL_PIPE");
                 const auto saved_pipe=pipe?std::optional<std::string>{pipe}:std::nullopt;
                 (void)process_environment::unset("STRIX_PREFILL_PIPE");(void)process_environment::set("STRIX_QSA_SCORE_RING_ROWS","256",true);
                 auto candidate_memory=memory;

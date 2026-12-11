@@ -18,7 +18,7 @@ The checkpoint ships no modeling code. The reference is SGLang at revision
   -> attention of the 16 query heads of KV head g over the selected blocks. GPU prefill uses `block_size_q = 1`
   (per-token selection).
 - `kernels/ops/attention/minimax_sparse/decode/flash_with_topk_idx.py` (`_decode_score_kernel`,
-  `_topk_index_*`) and `prefill/flash_with_topk_idx.py` (`_topk_index_kernel`): block score = max over the block's
+  `_topk_index_*`) and `prefill/flash_with_topk_idx.py` (causal block ranking): block score = max over the block's
   causal positions of q.k (times 128^-0.5 * log2 e, monotonic), blocks `< init_blocks` (0) pinned to 1e30, the
   newest block (the one holding the query) pinned to 1e29, top-16, FP32 scores. With 16 or fewer causal blocks every
   block is attended (dense attention up to 2048 tokens).

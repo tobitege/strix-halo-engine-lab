@@ -16,6 +16,7 @@ using Bytes = std::span<const std::uint8_t>;
 inline constexpr std::size_t staging_slots = 16;
 using Staging = std::array<std::span<std::uint8_t>, staging_slots>;
 using Sink = std::function<void(Bytes, std::uint64_t)>;
+using Inventory = std::map<std::string, std::uint64_t>;
 // SHA-256, accelerated by OpenSSL when available; identical v1 digests on either backend.
 const char* digest_backend() noexcept;
 std::string digest(Bytes bytes);
@@ -51,7 +52,7 @@ public:
     ~Writer();
     void tensor(const std::string& name, std::uint64_t bytes,
                 const std::function<void(const Sink&)>& produce);
-    void commit();
+    void commit(const std::function<void(const std::filesystem::path&)>& verify = {});
 private:
     std::filesystem::path destination_, temporary_;
     std::string ns_, entries_;
@@ -64,6 +65,8 @@ public:
     // Sixteen 16 MiB read/verify slots; all chunks are verified before consumption; any failure throws. The caller MUST overwrite
     // the entire destination with the legacy loader if a later chunk fails.
     void load(const std::string& name, std::uint64_t expected_bytes, const Sink& consume, LoadStats* stats = nullptr, Staging staging = {}) const;
+    // Offline check of the complete expected inventory and every payload SHA-256.
+    void verify(const Inventory& expected) const;
 private:
     struct Entry { std::uint64_t bytes = 0; std::vector<std::string> hashes; };
     std::filesystem::path directory_;
@@ -73,5 +76,5 @@ private:
 // two output chunks regardless of model size. No HIP/device/communicator required.
 void prepare(const std::filesystem::path& model, const std::filesystem::path& overlay,
              const std::filesystem::path& destination, unsigned rank, unsigned world, bool tp, bool packed,
-             unsigned layers);
+             unsigned layers, bool dry_run = false);
 } // namespace strix::ds41::prepared

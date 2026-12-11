@@ -18,6 +18,7 @@
 #include "strix/hip_session_snapshot_transfer.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -988,7 +989,7 @@ int main() try {
         // step whose selection takes every visible token (here: position 0) never projects the index
         // query, so the eager ON path dispatches one prefetch projection fewer than the graph and the
         // index-query workspace slot keeps its poison. Output, KV and raw-index state stay bit equal.
-        const char* skip_env=std::getenv("STRIX_QSA_SKIP_INDEX_Q");
+        const char* skip_env=::strix::levers::raw("STRIX_QSA_SKIP_INDEX_Q");
         const bool skip_index_q=!skip_env || skip_env[0]!='0';
         const auto workspace_layout=strix::build_indexed_attention_workspace_layout(config.model,256,
             config.qsa_hierarchical_selection,config.qsa_gqa_heads_per_block);

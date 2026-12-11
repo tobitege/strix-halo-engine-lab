@@ -24,7 +24,23 @@ of this repository. They gather, without changing their arithmetic, the ring,
 codebook and reader primitives adopted from the strix-trellis library that were
 previously kept in trellis_device.hpp, trellis_optimized.hpp and
 packed_decoder.hpp here and as copies in src/moe_core/exl3_trellis.hpp and
-src/gemma4/exl3/device.hip (whose notices/ directory is retained). Apache
+src/core/lowprec_hip/exl3_device.hip (see src/gemma4/exl3/notices/). Apache
 License 2.0 applies as above. The EXL3 format is defined by exllamav3 (MIT
 License) and QTIP is described by Tseng et al. (NeurIPS 2024); no code from
 either project is included.
+Expert tile plan and small-M NVFP4 tile table
+
+The expert-tile plan (src/moe_core/expert_tile_plan.hpp,
+src/cuda/core/arch/sm120/expert_tile_plan.cuh) and the small-M NVFP4 expert tile
+table (src/cuda/core/arch/sm120/grouped_w4a4_layout.hpp TilePolicy /
+select_small_m_tile, grouped_w4a4.cuh plan_descriptors / launch_small_m) are
+adapted from vLLM (Apache License 2.0, the vLLM contributors), Inkling2 sm_120
+overlay moe_sm120.py (_expert_gemm and its bmm tile table). The kernel body is
+this repository's m16n8k64 block-scaled projection; no Triton code is included.
+
+Shared MXFP8 expert tile policy
+
+The tile sizes, plan-driven launch grid and activation scale rule in
+src/cuda/core/arch/sm120/grouped_mxfp8.cuh and grouped_mxfp8_layout.hpp are
+adapted from the Inkling2 sm_120 overlay, moe_sm120.py (_mxfp8_gemm and bmm)
+and mxfp8.py (_mxfp8_block), by the vLLM contributors (Apache License 2.0).

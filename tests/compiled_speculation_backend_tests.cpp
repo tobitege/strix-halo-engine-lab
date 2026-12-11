@@ -1,4 +1,4 @@
-#include "strix/compiled_speculation_backend.hpp"
+#include "strix/spec/verify/compiled_speculation_backend.hpp"
 
 #include "strix/execution_binding.hpp"
 

@@ -19,7 +19,7 @@ git clone https://github.com/hyukudan/strix-halo-engine-lab.git
 cd strix-halo-engine-lab
 scripts/pair/ds41-pair init --rank 0 --peer user@node-b --model-dir /path/to/models   # on node B: --rank 1 --peer user@node-a
 scripts/pair/ds41-pair check
-scripts/pair/ds41-pair driver          # builds the modules, then prints the root steps
+scripts/pair/ds41-pair driver          # prints setup steps, reusing an installed stream module if present
 scripts/pair/ds41-pair driver-verify
 scripts/pair/ds41-pair build
 scripts/pair/ds41-pair fetch           # node B can use: fetch --from-peer
@@ -84,6 +84,7 @@ differ.
 
 Read-only preflight of this node, one `PASS`, `WARN`, `FAIL` or `INFO` line per item; the exit status is 1 when
 anything fails. `--no-peer` skips the SSH part.
+`doctor` is an alias for `check`.
 
 | Item | Checks |
 |---|---|
@@ -92,32 +93,35 @@ anything fails. `--no-peer` skips the SSH part.
 | `kernel`, `iommu` | the running kernel; the IOMMU is on and the USB4 controllers are translated (`DMA` / `DMA-FQ`); `iommu=pt` warns, `amd_iommu=off` / `iommu=off` fails. It never suggests disabling the IOMMU |
 | `usb4`, `link` | `thunderbolt_stream` loaded, `thunderbolt_net` not loaded, each cable's speed and lanes from sysfs: Gen3 x2 (20 Gb/s per lane, 40 Gb/s per direction) passes; Gen2 or one lane warns with "re-seat that cable with both nodes on" |
 | `streams` | four `/dev/tbstream*` devices you can read and write, and the stream layout file |
+| `gpu_direct` | exposure and enabled count on existing configfs channels. Missing attributes indicate host USB4 streams and produce an advisory |
 | `disk`, `models` | free space against what `fetch` still has to transfer; the production files by name and size |
 | `rocm`, `tools` | a HIP compiler, CMake 3.24+, Ninja, Git, Python 3.10+, the OpenSSL headers (faster hashing), the kernel build tools for `driver` |
 | `build`, `peer` | the engine binary; the peer is reachable over SSH, has the other rank, and runs the same engine binary (SHA-256) |
 
 ### `driver` and `driver-verify`
 
-The pair uses the [USB4 driver series](https://github.com/hyukudan/strix-halo-usb4-driver): patched `thunderbolt`
-and `thunderbolt_stream` modules for one pinned upstream kernel (Linux 7.3-rc5), plus a boot service that creates two
-streams per cable. `driver` (no root) picks the route for this node:
+The pair needs `thunderbolt_stream` and a boot service that creates two streams per cable. See the
+[kernel support table](pair.md#usb4-kernel-support). `driver` prepares one of these routes before the root steps.
 
-- **The stream module of the pinned series is already loaded** (a kernel built from the series): nothing to build.
+- **Configured streams already expose the pinned series' attributes:** nothing to build.
   It only prints the memory settings below if they are missing.
+- **A stream module is already installed:** reuse it and prepare the host USB4 layout service.
+- **`driver --dkms`:** stage the pinned USB4 sources and print the steps to build and install them with DKMS
+  for the distribution kernel. See [dependencies, verification and rollback](usb4-dkms.md).
 - **The running kernel is the series' version but lacks the module:** it checks out the driver repository and the
   upstream tree at their pinned commits (a shallow Git fetch, once), applies the series, configures the tree with
   the running kernel's configuration plus the driver fragment, builds `thunderbolt`, `thunderbolt_stream` and
   `thunderbolt_net` against the running kernel's `Module.symvers` (linux-headers; without it the whole tree is
   built once, or force that with `--full`), checks each module's version magic and stages them in
   `DEPS_DIR/usb4-modules/<kernel>/` with their SHA-256 sums and the `thunderbolt_stream` srcversion.
-- **Any other kernel, or USB4 built in:** loadable modules cannot match it. `driver` says so and stops;
-  `driver --kernel` then builds the whole patched kernel as a new kernel next to the current one (LOCALVERSION
+- **`driver --kernel`:** build the whole patched kernel next to the current one. Use this when the existing
+  kernel lacks a compatible stream module or USB4 is built in and you need GPU-direct (LOCALVERSION
   under `-strix-gpu-bosgame-`, checked with the driver's `check_kconfig.py`; Debian packages with `bindeb-pkg`
   where `dpkg-deb` exists), about 30-60 min of compiling. `--localversion` sets its suffix.
 
 Then it prints the root steps for this node: install the modules or the kernel package, a udev rule giving your
 group read/write access to `/dev/tbstream*`, a modprobe rule that keeps `thunderbolt_net` off (it would take one ring
-pair per controller from the streams), `usb4stream-describe` and `setup-usb4stream-lab` from the driver repository
+pair per controller from the streams), the driver's `usb4stream-describe` and the pair kit's `setup-usb4stream-lab`
 and the stream service, and, where missing, the two memory settings of the driver's node setup: `options ttm
 pages_limit=30720000` (lets the GPU map 117 GiB of system memory; the pair does not fit the default half of RAM) and
 `kho=off` on the kernel command line. The new modules or kernel take effect at the next boot; nothing is reloaded
@@ -128,8 +132,8 @@ key first (`driver` warns). `--dry-run` shows the route and the plan without com
 `--yes-root` runs those steps with `sudo`, printing each one before it runs and stopping at the first failure.
 `--rebuild` rebuilds the modules; `--jobs N` sets the parallelism.
 
-`driver-verify` (read-only) checks on this node: both modules loaded (the stream module of the pinned series, and the
-staged build when `driver` built one), no `thunderbolt_net`, both cables up at Gen3 x2, and the four streams of the layout file attached and read/write.
+`driver-verify` also reports the `gpu_direct` probe. It checks the loaded modules against any staged build,
+the absence of `thunderbolt_net`, both cables up at Gen3 x2, and the four streams in the layout file.
 `--link-test` also pairs the four streams with the peer the way the engine does and exchanges checked payloads
 (it starts the other side over SSH and uses `strix-dist-host-exchange-bench` from the build). Run it with no engine
 running on either node.
@@ -138,7 +142,7 @@ running on either node.
 
 Checks out the [strix-trellis](https://github.com/hyukudan/strix-trellis) library at a pinned commit, builds it for
 `gfx1151` with the dense R1 TP API, then configures and builds the engine with the production DeepSeek options
-(`STRIX_FAMILY_DEEPSEEK41=ON`, `STRIX_DS41_TRELLIS=ON`, `STRIX_DS41_TRELLIS_API=dense_r1`, the library and its
+(`STRIX_FAMILY_DEEPSEEK41=ON`, `STRIX_DS41_TRELLIS_API=dense_r1`, the library and its
 headers; OpenSSL hashing when the headers are present). The targets are `strix-deepseek41-serve`,
 `strix-deepseek41-rank`, `strix-tokenize`, `strix-ds41-prepare-load` and `strix-dist-host-exchange-bench`.
 It writes `BUILD_DIR/ds41-pair-build.json` with the engine and library commits and every binary's SHA-256.

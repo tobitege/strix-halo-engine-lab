@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 
 // Byte-exactness of the parallel QSA top-k block selection against the original
 // single-thread loop (and a host model of it), for the C1 kernel (eager and
@@ -224,10 +225,10 @@ int main() try {
     int devices = 0;
     if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) { std::cout << "no HIP device\n"; return 77; }
     Fixture f(2U * dists.size() * 8U);
-    if (std::getenv("STRIX_QSA_SELECT_BENCH")) { bench(f); return 0; }
+    if (::strix::levers::raw("STRIX_QSA_SELECT_BENCH")) { bench(f); return 0; }
     unsigned cases = 0;
     std::vector<std::uint32_t> contexts{2048U, 2049U, 2051U, 2052U, 2053U, 2301U, 4096U, 32768U, 131072U, 262144U};
-    if (const char* only = std::getenv("STRIX_QSA_SELECT_CONTEXTS")) { contexts.clear(); contexts.push_back(static_cast<std::uint32_t>(std::atoi(only))); }
+    if (const char* only = ::strix::levers::raw("STRIX_QSA_SELECT_CONTEXTS")) { contexts.clear(); contexts.push_back(static_cast<std::uint32_t>(std::atoi(only))); }
     for (const auto context : contexts)
         for (const std::uint32_t rows : {1U, 2U, 4U, 8U}) {
             cases += family(f, context, rows);

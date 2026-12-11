@@ -1,6 +1,8 @@
 #include <memory>
 #include <atomic>
 #include "strix/model_content_hash.hpp"
+#include "cpu/core/isa.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -9,8 +11,8 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <fstream>
-#include <functional>
 #include <future>
 #include <limits>
 #include <optional>
@@ -31,10 +33,8 @@
 #define STRIX_SHA_NI 1
 #include <immintrin.h>
 #if defined(_MSC_VER) && !defined(__clang__)
-#include <intrin.h>
 #define STRIX_SHA_NI_TARGET
 #else
-#include <cpuid.h>
 #define STRIX_SHA_NI_TARGET __attribute__((target("sha,sse4.1,ssse3")))
 #endif
 #endif
@@ -352,7 +352,9 @@ private:
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context_;
     std::uint64_t total_bytes_ = 0;
 };
-#elif defined(_WIN32)
+#else
+// Every platform without the optional provider hashes files with Sha256Fast: the SHA extensions where the CPU has
+// them (about 1.4 GB/s, against about 0.3 GB/s for the portable code), the portable code otherwise; same digest.
 class FileSha256 {
     Sha256Fast hash_;
 public:
@@ -361,8 +363,6 @@ public:
     }
     ModelContentIdentity finalize(){return hash_.finalize();}
 };
-#else
-using FileSha256 = Sha256;
 #endif
 
 [[maybe_unused]] FileDigest hash_file_stable_uncached(const std::filesystem::path& path, const FileHashProgress& progress={});
@@ -409,7 +409,7 @@ std::optional<HashCacheKey> hash_cache_key(const std::filesystem::path& path, [[
         std::to_string(u64(info.ftCreationTime.dwHighDateTime, info.ftCreationTime.dwLowDateTime));
     return HashCacheKey{dir / name, stamp};
 #else
-    const char* setting = std::getenv("STRIX_HASH_CACHE");
+    const char* setting = ::strix::levers::raw("STRIX_HASH_CACHE");
     if (setting && setting[0] == '0' && setting[1] == '\0') return std::nullopt;
     std::filesystem::path dir;
     if (setting && setting[0]) dir = setting;
@@ -490,7 +490,7 @@ FileDigest hash_file_stable(const std::filesystem::path& path, FileContentHashSt
     if(stats)stats->cache_hit=false;
     const auto start = std::chrono::steady_clock::now();
     const auto report = [&](const char* status) {
-        if (const char* log = std::getenv("STRIX_HASH_LOG"); log && std::string_view(log) == "1")
+        if (const char* log = ::strix::levers::raw("STRIX_HASH_LOG"); log && std::string_view(log) == "1")
             std::fprintf(stderr, "session content_hash=%s ms=%.3f path=%s\n", status,
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(), path.string().c_str());
     };
@@ -664,25 +664,6 @@ ModelContentIdentity sha256_bytes(std::span<const std::byte> bytes) {
 namespace {
 
 #if defined(STRIX_SHA_NI)
-bool cpu_has_sha_ni() noexcept {
-#if defined(_MSC_VER) && !defined(__clang__)
-    int r[4] = {};
-    __cpuid(r, 0);
-    if (r[0] < 7) return false;
-    __cpuid(r, 1);
-    const bool sse41 = (r[2] & (1 << 19)) != 0, ssse3 = (r[2] & (1 << 9)) != 0;
-    __cpuidex(r, 7, 0);
-    return sse41 && ssse3 && (r[1] & (1 << 29)) != 0;
-#else
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    if (__get_cpuid_max(0, nullptr) < 7U) return false;
-    __get_cpuid(1, &a, &b, &c, &d);
-    const bool sse41 = (c & (1U << 19U)) != 0U, ssse3 = (c & (1U << 9U)) != 0U;
-    __get_cpuid_count(7, 0, &a, &b, &c, &d);
-    return sse41 && ssse3 && (b & (1U << 29U)) != 0U;
-#endif
-}
-
 // `blocks` 64-byte blocks into state (the FIPS 180-4 compression, the rounds on SHA256RNDS2 / MSG1 / MSG2).
 STRIX_SHA_NI_TARGET void sha_ni_blocks(std::uint32_t state[8], const std::uint8_t* data, std::size_t blocks) noexcept {
     const __m128i bswap = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
@@ -720,7 +701,7 @@ STRIX_SHA_NI_TARGET void sha_ni_blocks(std::uint32_t state[8], const std::uint8_
     _mm_storeu_si128(reinterpret_cast<__m128i*>(state + 4), s1);
 }
 
-const bool kShaNi = cpu_has_sha_ni();
+const bool kShaNi = cpu::caps().sha_ni;
 #endif
 
 }  // namespace
@@ -841,9 +822,32 @@ ModelContentIdentity build_model_content_identity(
     aggregate.update(
         "STRIX-MODEL-CONTENT-V1");
 
+    // The files are independent reads: hash them concurrently (a cold two-part model of 168 GB is bound by the
+    // hashing, not the disk), at most kHashWorkers at once so a many-shard model does not thrash the disk; the
+    // aggregate below folds the digests in the sorted logical-name order, as before.
+    constexpr std::size_t kHashWorkers = 4;
+    std::vector<std::optional<FileDigest>> digests(ordered.size());
+    {
+        std::atomic<std::size_t> next{0};
+        const auto worker = [&] {
+            try {
+                for (std::size_t i = next.fetch_add(1U); i < ordered.size(); i = next.fetch_add(1U))
+                    digests[i] = hash_file_stable(ordered[i]->path);
+            } catch (...) {next.store(ordered.size());throw;}  // the other workers stop at their next file
+        };
+        std::vector<std::future<void>> workers;
+        const std::size_t count = std::min(kHashWorkers, ordered.size());
+        for (std::size_t w = 1; w < count; ++w) workers.push_back(std::async(std::launch::async, worker));
+        std::exception_ptr failure;
+        try {worker();} catch (...) {failure = std::current_exception();}
+        for (auto& w : workers) {
+            try {w.get();} catch (...) {if (!failure) failure = std::current_exception();}
+        }
+        if (failure) std::rethrow_exception(failure);
+    }
+    std::size_t at = 0;
     for (const auto* file : ordered) {
-        const auto digest =
-            hash_file_stable(file->path);
+        const auto digest = *digests[at++];
         aggregate.update_u64(
             static_cast<std::uint64_t>(
                 file->logical_name.size()));
@@ -878,6 +882,29 @@ SingleModelContentIdentity hash_single_model_content_file(const ModelContentFile
     const auto identity=aggregate.finalize();
     if(!identity.valid() || !digest.digest.valid()) throw std::logic_error("model content SHA-256 identity unexpectedly all zero");
     return {digest.digest,identity,digest.bytes};
+}
+std::vector<ModelContentFile> pack_content_files(const std::filesystem::path& pack) {
+    namespace fs = std::filesystem;
+    std::vector<ModelContentFile> files;
+    if (fs::is_regular_file(pack)) {
+        files.push_back({pack.filename().generic_string(), pack});
+        return files;
+    }
+    if (!fs::is_directory(pack)) throw std::invalid_argument("pack is neither a file nor a directory: " + pack.string());
+    for (auto it = fs::recursive_directory_iterator(pack); it != fs::recursive_directory_iterator(); ++it) {
+        if (it->path().filename().string().starts_with(".")) {
+            if (it->is_directory()) it.disable_recursion_pending();
+            continue;
+        }
+        if (it->is_regular_file()) files.push_back({fs::relative(it->path(), pack).generic_string(), it->path()});
+    }
+    if (files.empty()) throw std::invalid_argument("pack directory holds no file: " + pack.string());
+    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.logical_name < b.logical_name; });
+    return files;
+}
+ModelContentIdentity pack_content_identity(const std::filesystem::path& pack) {
+    const auto files = pack_content_files(pack);
+    return build_model_content_identity(files);
 }
 std::string model_content_identity_hex(
     const ModelContentIdentity& identity) {

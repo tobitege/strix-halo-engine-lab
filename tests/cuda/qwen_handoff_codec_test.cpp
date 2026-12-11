@@ -11,7 +11,8 @@
 // Build (x64 Native Tools): cl /O2 /std:c++20 /EHsc /utf-8 /Iinclude /Isrc\cuda tests\cuda\qwen_handoff_codec_test.cpp
 //   src\cuda\models\qwen\qwen_handoff.cpp src\bp_codec.cpp src\serve\json.cpp src\model_content_hash.cpp ws2_32.lib
 #include "qwen_handoff.hpp"
-#include "qwen_http.hpp"
+#include "strix/serve/http_client.hpp"
+#include "strix/serve/http_wire.hpp"
 #include "strix/bp_codec.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/serve/json.hpp"
@@ -209,8 +210,8 @@ int send(const std::string& url, const std::string& path, const qh::Options& opt
     }
     const auto reply = sender.commit();
     const auto t2 = Clock::now();
-    const auto u = strix::qwen_http::parse_url(url);
-    strix::qwen_http::Client client("http://" + u.host + ":" + u.port, 60);
+    const auto u = strix::serve::parse_http_url(url);
+    strix::serve::HttpKeepAliveClient client("http://" + u.host + ":" + u.port, 60);
     const auto [status, take] = client.get("/take");
     const auto& t = sender.timing();
     std::printf("{\"url\":\"%s\",\"encoding\":\"%s\",\"connections\":%u,\"encode_threads\":%u,\"chunks\":%llu,\"bytes\":%llu,\"wire_bytes\":%llu,"
@@ -228,7 +229,7 @@ int send(const std::string& url, const std::string& path, const qh::Options& opt
 
 int main(int argc, char** argv) {
     try {
-        strix::qwen_http::startup();
+        strix::serve::wire_startup();
         if (argc >= 3 && std::string(argv[1]) == "--sample") return sample(argv[2], argc >= 4 ? static_cast<unsigned>(std::stoul(argv[3])) : 4U);
         if (argc >= 4 && std::string(argv[1]) == "--send") {
             qh::Options o;

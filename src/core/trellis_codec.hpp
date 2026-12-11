@@ -27,6 +27,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include "strix/hip/legacy_intrinsics.hpp"
 #include "trellis_format.hpp"
 
 namespace strix::core::trellis {
@@ -40,9 +41,14 @@ using GlobalU32 = const std::uint32_t __attribute__((address_space(1)));
 using LocalU32 = const std::uint32_t __attribute__((address_space(3)));
 
 // ---------------------------------------------------------------- codebooks
+__host__ __device__ __forceinline__ float half_bits_to_float(std::uint16_t bits) {
+    // Some HIP headers declare __ushort_as_half as device-only.
+    return __half2float(__builtin_bit_cast(__half, bits));
+}
+
 __host__ __device__ __forceinline__ unsigned byte_sum(std::uint32_t product) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    return __builtin_amdgcn_udot4(product, 0x01010101U, 0, false);
+    return STRIX_HIP_UDOT4(product, 0x01010101U, 0, false);
 #else
     return (product & 255U) + ((product >> 8U) & 255U) + ((product >> 16U) & 255U) + (product >> 24U);
 #endif
@@ -75,19 +81,19 @@ struct Mul1 : Mul1Constants {
     // FP32 reference form; returns the FP16 value widened to float.
     static __host__ __device__ __forceinline__ float value(std::uint32_t state) {
         const unsigned sum = byte_sum(state * kMultiplier);
-        return __half2float(__float2half_rn(fmaf(static_cast<float>(1024 + sum), __half2float(__ushort_as_half(kScale)),
-                                                 __half2float(__ushort_as_half(kBias)))));
+        return __half2float(__float2half_rn(fmaf(static_cast<float>(1024 + sum), half_bits_to_float(kScale),
+                                                 half_bits_to_float(kBias))));
     }
     // Same value; the FP32 addend is formed by bit insertion instead of an integer conversion.
     static __device__ __forceinline__ float value_v2(std::uint32_t state) {
         const std::uint32_t product = state * kMultiplier;
-        const unsigned sum = __builtin_amdgcn_udot4(product, 0x01010101U, 0, false);
+        const unsigned sum = STRIX_HIP_UDOT4(product, 0x01010101U, 0, false);
         return __half2float(__float2half_rn(fmaf(__uint_as_float(0x44800000U | (sum << 13)), __half2float(__ushort_as_half(kScale)),
                                                  __half2float(__ushort_as_half(kBias)))));
     }
     // One FP16 FMA per coefficient: 0x6400 + sum is the FP16 encoding of 1024 + sum (sum <= 1020).
     static __device__ __forceinline__ _Float16 half(std::uint32_t state) {
-        const unsigned sum = __builtin_amdgcn_udot4(state * kMultiplier, 0x01010101U, 0x6400U, false);
+        const unsigned sum = STRIX_HIP_UDOT4(state * kMultiplier, 0x01010101U, 0x6400U, false);
         const auto scale = __builtin_bit_cast(_Float16, kScale);
         const auto bias = __builtin_bit_cast(_Float16, kBias);
         return __builtin_elementwise_fma(__builtin_bit_cast(_Float16, static_cast<std::uint16_t>(sum)), scale, bias);
@@ -107,12 +113,12 @@ struct Mul1 : Mul1Constants {
         std::uint32_t lo, hi, product;
         asm("v_mul_u32_u24 %0, %1, 0xdcd12d" : "=v"(lo) : "v"(state));
         asm("v_mul_u32_u24 %0, %1, 0x83" : "=v"(hi) : "v"(state));
-        asm("v_lshl_add_u32 %0, %1, 24, %2" : "=v"(product) : "v"(hi), "v"(lo));
+        STRIX_HIP_RDNA3_ASM(asm("v_lshl_add_u32 %0, %1, 24, %2" : "=v"(product) : "v"(hi), "v"(lo)));
         return product;
     }
     static __device__ __forceinline__ float pipe_value(std::uint32_t state) {
         const auto product = pipe_product(state);
-        const unsigned sum = __builtin_amdgcn_udot4(product, 0x01010101U, 0, false);
+        const unsigned sum = STRIX_HIP_UDOT4(product, 0x01010101U, 0, false);
         return __half2float(__float2half_rn(fmaf(static_cast<float>(sum), 887.0f / 131072.0f, -3.453125f)));
     }
 };
@@ -158,8 +164,8 @@ __host__ __device__ __forceinline__ float codebook_value(std::uint32_t state, in
     if (cb == 2) return Mul1::value(state);
     const std::uint32_t mixed = cb == 1 ? state * 0xcbac1fedU : state * 89226354U + 64248484U;
     const std::uint32_t halves = (mixed & 0x8fff8fffU) ^ 0x3b603b60U;
-    return __half2float(__float2half_rn(__half2float(__ushort_as_half(static_cast<unsigned short>(halves & 65535U))) +
-                                        __half2float(__ushort_as_half(static_cast<unsigned short>(halves >> 16)))));
+    return __half2float(__float2half_rn(half_bits_to_float(static_cast<std::uint16_t>(halves)) +
+                                        half_bits_to_float(static_cast<std::uint16_t>(halves >> 16))));
 }
 
 // Reference coefficient (host and device): FP16 bits of weight (input k, output n) of an I x O matrix.

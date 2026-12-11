@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include "strix/levers.hpp"
 
 namespace strix::attn_core::idx {
 
@@ -16,7 +17,7 @@ namespace strix::attn_core::idx {
 // Read on every call so a process can A/B the paths. Values 1 and 2 equal tile::Operand.
 inline constexpr unsigned kModeOff = 0U, kModeBf16 = 1U, kModeF16 = 2U, kModeBf16x2 = 3U, kModeExact = 4U;
 inline unsigned wmma_mode(unsigned unset_default = kModeOff) {
-    const char* e = std::getenv("STRIX_IDX_WMMA");
+    const char* e = ::strix::levers::raw("STRIX_IDX_WMMA");
     if (e == nullptr || *e == '\0') return unset_default;
     if (std::strcmp(e, "0") == 0) return kModeOff;
     if (std::strcmp(e, "1") == 0 || std::strcmp(e, "bf16") == 0) return kModeBf16;

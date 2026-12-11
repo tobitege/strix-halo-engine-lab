@@ -2,6 +2,7 @@
 // a two-node pair reached over the network. Rates are the published receipts quoted in the design notes; models
 // are stand-ins with the stated seam and state sizes, not engine code.
 #include "strix/deploy/route.hpp"
+#include "strix/deploy/minimax_layercut.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -16,6 +17,17 @@
 
 namespace {
 using namespace strix::deploy;
+
+// Synthetic planning fixtures exercise the cost and placement contracts with both phase gains admitted.
+RoutePlan plan_with_gains(RouteRequest request, const Inventory& inventory, const RouteProvider& provider,
+                          const StageCostTable& costs) {
+    const auto candidates = plan_route(request, inventory, provider, costs);
+    request.multi_device_gain.emplace();
+    for (const auto& option : candidates.options) {
+        request.multi_device_gain->push_back({option.label, {100, 75, 1}, {100, 75, 1}});
+    }
+    return plan_route(request, inventory, provider, costs);
+}
 constexpr std::uint64_t GiB = 1ULL << 30;
 void require(bool ok, const std::string& message) { if (!ok) throw std::runtime_error(message); }
 template<class F> void rejects(F f, const char* what) {
@@ -79,7 +91,7 @@ public:
     Footprint footprint(const Spec&, const Candidate& c, std::uint32_t) const override {
         Footprint f;
         f.weights = c.ranks > 1 && c.topology == "tp2" ? weights_ / 2 : weights_;
-        f.kv_per_token = 4096; f.workspace = 2 * GiB;
+        f.kv_per_token = 4096; f.workspace = 2 * GiB; f.staging = GiB;
         return f;
     }
     std::uint64_t weights_;
@@ -239,7 +251,7 @@ void ds_tests() {
     const auto costs = parse_stage_costs(kDsCosts);
     const auto inv = inventory(kLink1g);
     // 32K: hand-off beats the pair (prediction in the design: ~12.2 s against 19.4-19.9 s FAST).
-    auto p = plan_route(request("ds-like", 32768, {"halo-a", "halo-b"}), inv, model, costs);
+    auto p = plan_with_gains(request("ds-like", 32768, {"halo-a", "halo-b"}), inv, model, costs);
     const auto h = option(p, "handoff:rtx->halo-a+halo-b");
     require(chosen(p) == h.label, "ds 32K chooses the hand-off, got " + chosen(p));
     require(std::abs(h.predicted_ms - 12223) < 20, "ds 32K hand-off ~12.2 s, got " + std::to_string(h.predicted_ms));
@@ -247,30 +259,30 @@ void ds_tests() {
     require(h.transfers.size() == 1 && h.transfers[0].rate == "nominal" && h.transfers[0].edges.size() == 2, "nominal 1 GbE path via host");
     require(option(p, "local:rtx").reason.find("decode is placed on") == 0, "rtx local refused: decode is on the pair");
     // 2K: the pair's short-prompt cost wins (no extension of the long-prompt gain to short prompts).
-    p = plan_route(request("ds-like", 2048, {"halo-a", "halo-b"}), inv, model, costs);
+    p = plan_with_gains(request("ds-like", 2048, {"halo-a", "halo-b"}), inv, model, costs);
     require(chosen(p).rfind("local:halo-a+halo-b", 0) == 0, "ds 2K chooses the pair, got " + chosen(p));
     // Throughput objective: the hand-off's producer bound (2,813 rows/s) beats the pair (1,668).
     auto t = request("ds-like", 32768, {"halo-a", "halo-b"});
     t.objective = Objective::throughput;
-    p = plan_route(t, inv, model, costs);
+    p = plan_with_gains(t, inv, model, costs);
     require(chosen(p).rfind("handoff:", 0) == 0 && std::abs(p.selected()->rows_per_s - 2812.7) < 2, "ds throughput objective");
     // Unmeasured import: predicted, never selected.
     auto m2 = model;
     m2.protocols_[2].import_ms = -1;
-    p = plan_route(request("ds-like", 32768, {"halo-a", "halo-b"}), inv, m2, costs);
+    p = plan_with_gains(request("ds-like", 32768, {"halo-a", "halo-b"}), inv, m2, costs);
     require(chosen(p).rfind("local:halo-a+halo-b", 0) == 0, "unmeasured import never selected");
     require(option(p, "handoff:").predicted && !option(p, "handoff:").selectable, "unmeasured import still predicted");
     // Unknown memory and memory that does not fit, through FootprintProvider + fit_rank.
     auto inv2 = inv;
     inv2.facts.erase("rtx");
-    p = plan_route(request("ds-like", 32768, {"halo-a", "halo-b"}), inv2, model, costs);
+    p = plan_with_gains(request("ds-like", 32768, {"halo-a", "halo-b"}), inv2, model, costs);
     require(option(p, "handoff:").reason.rfind("memory of device rtx is not measured", 0) == 0, "unknown memory refused");
     inv2 = inv;
     inv2.facts["rtx"] = facts(96 * GiB, 60 * GiB);
-    p = plan_route(request("ds-like", 32768, {"halo-a", "halo-b"}), inv2, model, costs);
+    p = plan_with_gains(request("ds-like", 32768, {"halo-a", "halo-b"}), inv2, model, costs);
     require(option(p, "handoff:").reason.find("device rtx: ") == 0 && chosen(p).rfind("local:", 0) == 0, "rtx without room refused");
     // Receipts contrast.
-    p = plan_route(request("ds-like", 32768, {"halo-a", "halo-b"}), inv, model, costs);
+    p = plan_with_gains(request("ds-like", 32768, {"halo-a", "halo-b"}), inv, model, costs);
     const auto x = contrast(p, {{h.label, 12500}, {h.label, 20000}, {"nope", 1}});
     require(x[0].found && x[0].within && !x[0].explain, "receipt within uncertainty: predicted " + std::to_string(x[0].predicted_ms) +
             " +- " + std::to_string(x[0].uncertainty_ms) + " found " + std::to_string(x[0].found));
@@ -279,7 +291,7 @@ void ds_tests() {
     // Pin: an unselectable option is refused with its reason, never silently replaced.
     auto pin = request("ds-like", 32768, {"halo-a", "halo-b"});
     pin.pin = option(p, "local:rtx").label;
-    p = plan_route(pin, inv, model, costs);
+    p = plan_with_gains(pin, inv, model, costs);
     require(p.chosen < 0 && p.reason.find("decode is placed on") != std::string::npos, "pinned unselectable option refused");
 }
 
@@ -290,12 +302,12 @@ void idle_load_tests() {
     auto serve = cli;
     serve.load["rtx"] = {}; serve.load["halo-a"] = {2, 0, false}; // idle prefill, pair decoding two streams
     const auto r = request("ds-like", 32768, {"halo-a", "halo-b"});
-    const auto a = plan_route(r, cli, model, costs), b = plan_route(r, serve, model, costs);
+    const auto a = plan_with_gains(r, cli, model, costs), b = plan_with_gains(r, serve, model, costs);
     require(a.hash() == b.hash() && a.to_json() == b.to_json(), "idle decode load leaves the planner deterministic");
     require(a.to_json().find("\"schema\":\"strix-route-v1\"") == 1 && a.to_json().find("\"route_id\":\"" + a.hash()) != std::string::npos,
             "route JSON schema and id");
     serve.load["rtx"].queued = 1; // the only explained difference: live load
-    const auto c = plan_route(r, serve, model, costs);
+    const auto c = plan_with_gains(r, serve, model, costs);
     require(option(c, "handoff:").reason.rfind("live load: device rtx has 1 queued requests", 0) == 0 && chosen(c).rfind("local:halo", 0) == 0,
             "server load changes the decision and names it");
 }
@@ -305,19 +317,27 @@ void qwen_tests() {
     const auto measured10g = R"(attach = { kind = "remote", link = "10gbe", gbps_measured = 8.8, rtt_us_measured = 100 })";
     const auto measured1g = R"(attach = { kind = "remote", link = "1gbe", gbps_measured = 0.944, rtt_us_measured = 200 })";
     // Layer split not qualified (no CUDA stage adapter yet): predicted, reported, never selected.
-    auto p = plan_route(request("qwen-like", 32768, {"halo-a"}), inventory(measured10g), qwen_model(""), costs);
+    auto p = plan_with_gains(request("qwen-like", 32768, {"halo-a"}), inventory(measured10g), qwen_model(""), costs);
     const auto split = option(p, "layers:rtx[0,");
     require(split.predicted && !split.selectable && split.reason.find("not qualified") == 0, "ungated split reported only");
     require(chosen(p).rfind("handoff:rtx->halo-a", 0) == 0, "qwen 10 GbE without split chooses hand-off, got " + chosen(p));
     require(std::abs(p.selected()->predicted_ms - (7650 + 1097.9e6 / 1.1e6 + 0.105 + 200)) < 5, "qwen hand-off ~8.9-9.0 s at 10 GbE");
     // With a gate the split wins on 10 GbE and loses on 1 GbE: one declaration line decides.
-    p = plan_route(request("qwen-like", 32768, {"halo-a"}), inventory(measured10g), qwen_model("synthetic-gate"), costs);
+    const auto ungated = plan_route(request("qwen-like", 32768, {"halo-a"}), inventory(measured10g),
+                                    qwen_model("synthetic-gate"), costs);
+    require(!ungated.selected(), "no route is selected when the fixture has no qualified single-device option");
+    require(std::any_of(ungated.options.begin(), ungated.options.end(), [](const RouteOption& option) {
+        return option.kind == "handoff" && option.predicted && !option.selectable &&
+               option.reason.find("needs measured prefill and decode") != std::string::npos;
+    }), "automatic offload is predicted and cannot be selected without both comparisons");
+
+    p = plan_with_gains(request("qwen-like", 32768, {"halo-a"}), inventory(measured10g), qwen_model("synthetic-gate"), costs);
     require(chosen(p).rfind("layers:rtx[0,", 0) == 0, "qwen 10 GbE gated split chosen, got " + chosen(p));
     const auto& s = *p.selected();
     require(s.stages.size() == 3 && s.stages[0].end > 20 && s.stages[0].end < 30, "balanced first cut near 57 % of work");
     require(s.predicted_ms < 7650, "split beats RTX alone on 10 GbE");
     const auto cut10 = s.stages[0].end;
-    p = plan_route(request("qwen-like", 32768, {"halo-a"}), inventory(measured1g), qwen_model("synthetic-gate"), costs);
+    p = plan_with_gains(request("qwen-like", 32768, {"halo-a"}), inventory(measured1g), qwen_model("synthetic-gate"), costs);
     // At 1 GbE the RTX stage becomes link-bound: the balance moves almost all work to the nodes, and the 9.3 s raw
     // state transfer keeps the full RTX hand-off out.
     const auto s1 = option(p, "layers:rtx[0,");
@@ -325,14 +345,14 @@ void qwen_tests() {
     require(option(p, "handoff:rtx->halo-a").predicted_ms > 17000, "1 GbE hand-off pays ~9.3 s of raw state");
     require(s1.reason.find("taken from rtx") != std::string::npos, "borrowed layer work is stated");
     // Class-only link: the remote prefill role needs a measured rate (start-gate rule), so the split is refused.
-    p = plan_route(request("qwen-like", 32768, {"halo-a"}), inventory(R"(attach = { kind = "remote", link = "10gbe" })"),
+    p = plan_with_gains(request("qwen-like", 32768, {"halo-a"}), inventory(R"(attach = { kind = "remote", link = "10gbe" })"),
                    qwen_model("synthetic-gate"), costs);
     require(option(p, "layers:rtx[0,").reason.find("needs a measured rate") != std::string::npos, "class-only remote prefill refused");
     require(chosen(p).rfind("handoff:", 0) == 0, "class-only link still admits the hand-off to a decode unit");
     // No per-layer work for a stage and none to borrow: the split cannot be predicted.
     auto bare = costs;
     for (auto& e : bare.entries) e.layers.clear();
-    p = plan_route(request("qwen-like", 32768, {"halo-a"}), inventory(measured10g), qwen_model("synthetic-gate"), bare);
+    p = plan_with_gains(request("qwen-like", 32768, {"halo-a"}), inventory(measured10g), qwen_model("synthetic-gate"), bare);
     require(option(p, "layers:").reason.find("no per-layer work") == 0, "split without layer work refused");
 }
 // Small independent timing oracle: two one-ms/row stages, with no wire or import costs.
@@ -355,7 +375,7 @@ struct Tiny {
             costs.entries.push_back(e);
         }
     }
-    RoutePlan plan() const { return plan_route(req, inv, model, costs); }
+    RoutePlan plan() const { return plan_with_gains(req, inv, model, costs); }
 };
 
 void request_validation_tests() {
@@ -529,6 +549,75 @@ void pinned_cut_tests() {
 }
 } // namespace
 
+void native_placement_tests() {
+    const Footprints footprint("native-fixture", 120 * GiB);
+    const MinimaxLayercutProvider provider(footprint);
+    const auto spec = parse_spec(R"(schema = "strix-deploy-v1"
+context = 2048
+[hardware]
+link = "usb4"
+gbps_measured = 32
+rtt_us_measured = 25
+)");
+    std::vector<DeviceFacts> devices(2, facts(150 * GiB, 100 * GiB));
+    Inventory declared;
+    declared.declaration.links.push_back({"pair", "rank-0", "rank-1", "usb4", 32, 25, {}});
+    for (std::size_t i = 0; i < devices.size(); ++i) {
+        strix::device::Descriptor descriptor;
+        descriptor.id = "rank-" + std::to_string(i);
+        declared.facts.emplace(descriptor.id, devices[i]);
+        declared.declaration.devices.push_back(std::move(descriptor));
+    }
+    RouteRequest request;
+    request.spec = spec;
+    const auto direct = plan_route(request, declared, provider, {});
+    const auto pair = resolve_native_route(spec, devices, provider);
+    require(!pair.refused && pair.chosen.topology == "tp2" && pair.route_json == direct.to_json(),
+            "direct route and provider resolution agree on the same topology and facts");
+    const auto* selected = direct.selected();
+    require(selected && selected->transfers.size() == 2 && selected->bytes == 2048ULL * 24576 * 60 * 2 * 2 &&
+            selected->transfers.front().rate == "measured" &&
+            std::abs(selected->transfers.front().ms - (static_cast<double>(selected->bytes / 2) / 4e6 + 3.0)) < 1e-9 &&
+            !selected->predicted,
+            "pair reports bidirectional payload and calibrated link cost without a workload prediction");
+    require(pair.ranks.size() == 2 && pair.ranks.front().footprint.staging == GiB &&
+            pair.ranks.front().footprint.workspace == 2 * GiB, "pair budget includes staging and temporary memory");
+    request.pin = selected->label;
+    request.multi_device_gain.emplace();
+    auto gated = plan_route(request, declared, provider, {});
+    require(!gated.selected() && gated.deployment->refused && gated.reason.find("unique prefill and decode") != std::string::npos,
+            "strict multi-device route refuses a pin without evidence");
+    auto& gain = request.multi_device_gain->emplace_back(RouteGain{request.pin, {100, 75, 1}, {30, 34, 0}});
+    gated = plan_route(request, declared, provider, {});
+    require(!gated.selected() && gated.reason.find("prefill (single") != std::string::npos &&
+            gated.reason.find("decode (single") != std::string::npos, "good prefill cannot make up for slower decode");
+    gain.decode = {30, 24, 1};
+    gain.prefill.multi_ms = 101;
+    require(!plan_route(request, declared, provider, {}).selected(), "good decode cannot make up for slower prefill");
+    gain.prefill.multi_ms = 75;
+    require(plan_route(request, declared, provider, {}).selected(), "matching gains admit this multi-device option");
+    request.multi_device_gain->push_back(RouteGain{gain});
+    require(!plan_route(request, declared, provider, {}).selected(), "ambiguous evidence refuses the pinned option");
+    request.multi_device_gain.reset();
+    request.pin.clear();
+    declared.load["rank-1"].queued = 1;
+    const auto queued = plan_route(request, declared, provider, {});
+    require(!queued.selected() && queued.options.front().queued_requests == 1 &&
+            queued.reason.find("1 queued requests") != std::string::npos,
+            "live queue state refuses native placement for this prefill");
+
+    devices[1].mem_free_bytes = 140 * GiB;
+    const auto single = resolve_native_route(spec, devices, provider);
+    require(!single.refused && single.chosen.topology == "single" && single.ranks.size() == 1 &&
+            single.ranks.front().node == 1, "full-model fit prefers the fitting single device");
+
+    devices[0].mem_free_bytes = 10 * GiB;
+    devices[1].mem_free_bytes = 10 * GiB;
+    const auto over = resolve_native_route(spec, devices, provider);
+    require(over.refused && over.refusal.find("budgets") != std::string::npos && !over.reasons.empty() &&
+            over.route_json.find("\"chosen\":null") != std::string::npos, "over-budget route refused at startup");
+}
+
 int main(int argc, char** argv) try {
 #ifdef _WIN32
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
@@ -549,6 +638,7 @@ int main(int argc, char** argv) try {
     run("chunk_calibration", chunk_calibration_tests);
     run("decoder_admission", decoder_admission_tests);
     run("pinned_cut", pinned_cut_tests);
+    run("native_placement", native_placement_tests);
     std::cout << "route planner tests passed\n";
     return 0;
 } catch (const std::exception& e) {

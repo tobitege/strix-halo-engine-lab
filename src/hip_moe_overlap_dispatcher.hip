@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <vector>
 #include <limits>
@@ -121,6 +122,8 @@ struct HipMoeSiblingStreams::Impl {
     std::uint64_t position = 0, committed_before = 0;
     std::uint32_t expected = 0, forks = 0, joins = 0, layer = 0;
     bool active = false, verified = false, broken = false;
+    // In-graph token: main is capturing, so fork/join are captured dependency edges and nothing is submitted.
+    bool allow_capture = false, captured = false;
     HipMoeWorkTicket work;
     Impl(hipStream_t borrowed, std::shared_ptr<const void> owner,
          std::shared_ptr<const HipSetupQuiescenceGuard> setup)
@@ -137,8 +140,26 @@ struct HipMoeSiblingStreams::Impl {
             hip_check(hipEventCreateWithFlags(&join, hipEventDisableTiming), "create MoE join event");
         } catch (...) { cleanup(); throw; }
     }
+    // True unless `stream` is known to be outside every capture.
+    [[nodiscard]] static bool inside_capture(hipStream_t stream) noexcept {
+        if (!stream) return false;
+        hipStreamCaptureStatus status{};
+        return hipStreamIsCapturing(stream, &status) != hipSuccess || status != hipStreamCaptureStatusNone;
+    }
     void cleanup() noexcept {
         if (!guard) return;
+        if (inside_capture(main) || inside_capture(side)) {
+            // An in-graph token was aborted (or never released) and this owner is going away before the
+            // owner of the capture ended it on main. Nothing of that token was submitted, a device-wide drain
+            // cannot complete a capture, and destroying a stream or an event a capture still refers to is
+            // undefined, so the drain and the destroys are skipped: the handles stay allocated and the
+            // condition is reported. This is the caller's ordering error, not a reason to stop the process.
+            std::fputs("MoE sibling streams destroyed inside an unfinished graph capture; "
+                       "end the capture on main first (stream and event handles retained)\n", stderr);
+            std::fflush(stderr);
+            join = nullptr; fork = nullptr; side = nullptr;
+            return;
+        }
         guard->recover_or_fail_stop();
         const auto release = [](hipError_t e) { if (e != hipSuccess) std::_Exit(3); };
         if (join) { release(hipEventDestroy(join)); join = nullptr; }
@@ -148,9 +169,12 @@ struct HipMoeSiblingStreams::Impl {
     ~Impl() { cleanup(); }
     void abort() noexcept {
         const bool was_active = active;
-        if (active) guard->recover_or_fail_stop();
+        // A captured token submitted no device work: there is nothing to drain. Side may still be inside
+        // main's capture, unjoined when the abort came between a fork and its join; the owner of the capture
+        // ends it on main (the graph is then invalid and discarded) before it destroys or reuses this object.
+        if (active && !captured) guard->recover_or_fail_stop();
         if (active && counters.aborted_tokens != std::numeric_limits<std::uint64_t>::max()) ++counters.aborted_tokens;
-        active = false; verified = false; broken = true; phase = Phase::idle;
+        active = false; verified = false; broken = true; captured = false; phase = Phase::idle;
         work.state = HipMoeWorkState::failed_drained;
         if (was_active) { work.validated = false; work.committed = false; }
     }
@@ -167,6 +191,7 @@ struct HipMoeSiblingStreams::Impl {
         require(layers <= std::numeric_limits<std::uint64_t>::max() - counters.fork_records &&
                 layers <= std::numeric_limits<std::uint64_t>::max() - counters.join_waits &&
                 layers <= std::numeric_limits<std::uint64_t>::max() - counters.committed_layers &&
+                layers <= std::numeric_limits<std::uint64_t>::max() - counters.captured_layers &&
                 counters.verified_tokens < std::numeric_limits<std::uint64_t>::max() &&
                 counters.committed_tokens < std::numeric_limits<std::uint64_t>::max() &&
                 counters.serial_tokens < std::numeric_limits<std::uint64_t>::max() &&
@@ -175,8 +200,16 @@ struct HipMoeSiblingStreams::Impl {
         hipStreamCaptureStatus main_capture{}, side_capture{};
         hip_check(hipStreamIsCapturing(main, &main_capture), "query MoE main capture");
         hip_check(hipStreamIsCapturing(side, &side_capture), "query MoE side capture");
-        require(main_capture == hipStreamCaptureStatusNone && side_capture == hipStreamCaptureStatusNone,
+        // In-graph token (explicit owner opt-in): main is capturing and side is idle; the fork wait makes side
+        // join main's capture and the join wait merges it back, so the pair is two dependency edges of the
+        // graph and no host stream call orders the branches. Anything else keeps the eager admission.
+        const bool in_graph = allow_capture && schedule == MoeTokenSchedule::fork_join &&
+            main_capture == hipStreamCaptureStatusActive && side_capture == hipStreamCaptureStatusNone;
+        require(in_graph || (main_capture == hipStreamCaptureStatusNone && side_capture == hipStreamCaptureStatusNone),
                 "MoE sibling phase one rejects graph capture");
+        require(!in_graph || counters.captured_tokens < std::numeric_limits<std::uint64_t>::max(),
+                "MoE sibling counters exhausted");
+        captured = in_graph; work.in_graph = in_graph;
         position = p; committed_before = committed; expected = schedule == MoeTokenSchedule::fork_join ? layers : 0U; forks = joins = 0;
         work.schedule = schedule;
         active = true; verified = false;
@@ -205,9 +238,17 @@ void HipMoeSiblingStreams::fork_shared(std::uint32_t layer) {
         hip_check(hipEventRecord(s.fork, s.main), "record shared producer-ready");
         trace_dependency(QueueDependencyKind::event_record,s.main,s.fork,layer);
         ++s.counters.fork_records; // Actual successful fork-event recording, even if a later operation fails.
-        s.work.state = HipMoeWorkState::submitted;
+        // An in-graph token records dependencies and submits nothing: its ticket never reads `submitted`.
+        if (!s.captured) s.work.state = HipMoeWorkState::submitted;
         hip_check(hipStreamWaitEvent(s.side, s.fork, 0), "side waits for shared input producer");
         trace_dependency(QueueDependencyKind::event_wait,s.side,s.fork,layer);
+        if (s.captured) {
+            // The wait on an event recorded in the capturing main must have put side in the same capture;
+            // otherwise the shared branch would be submitted eagerly beside a graph that is not running.
+            hipStreamCaptureStatus side_capture{};
+            hip_check(hipStreamIsCapturing(s.side, &side_capture), "query MoE side capture after fork");
+            require(side_capture == hipStreamCaptureStatusActive, "MoE sibling fork did not join the graph capture");
+        }
     } catch (...) { s.abort(); throw; }
     });
 }
@@ -236,6 +277,20 @@ void HipMoeSiblingStreams::verify_before_commit() {
     auto& s = *impl_; s.protected_call([&] {
     require(s.active && !s.broken && !s.verified && s.phase == Impl::Phase::idle &&
             s.forks == s.expected && s.joins == s.expected, "incomplete MoE sibling token cannot commit");
+    if (s.captured) {
+        // In-graph token: every fork has its join wait on main (checked above), so the captured graph orders
+        // main after the shared branch and its launch completes both. Nothing is submitted yet; the host
+        // synchronizes no stream here, and the graph owner proves completion of each replay.
+        try {
+            hipStreamCaptureStatus main_capture{};
+            hip_check(hipStreamIsCapturing(s.main, &main_capture), "query MoE main capture before graph end");
+            require(main_capture == hipStreamCaptureStatusActive,
+                    "MoE sibling capture ended before its joins were verified");
+        } catch (...) { s.abort(); throw; }
+        s.verified = true; ++s.counters.verified_tokens;
+        s.work.validated = true; s.work.state = HipMoeWorkState::validated;
+        return;
+    }
     try {
         // Collect both results before choosing a deterministic main-then-side
         // completion error. The side branch never races on D1's logical record.
@@ -253,8 +308,8 @@ void HipMoeSiblingStreams::verify_before_commit() {
 }
 void HipMoeSiblingStreams::mark_committed(std::uint64_t next, std::uint64_t committed) {
     auto& s = *impl_; s.protected_call([&] {
-    require(s.active && s.verified && !s.broken && next == s.position + 1U && committed == s.committed_before + 1U,
-            "MoE sibling completion requires actual serial-token commit");
+    require(s.active && s.verified && !s.broken && !s.captured && next == s.position + 1U &&
+            committed == s.committed_before + 1U, "MoE sibling completion requires actual serial-token commit");
     ++s.counters.committed_tokens; s.counters.committed_layers += s.expected;
     if (s.work.schedule == MoeTokenSchedule::serial_expanded) ++s.counters.serial_tokens;
     else ++s.counters.fork_join_tokens;
@@ -262,6 +317,23 @@ void HipMoeSiblingStreams::mark_committed(std::uint64_t next, std::uint64_t comm
     s.active = false; s.verified = false;
     // Completion and validation preceded commit, so this owner may now reuse
     // its persistent events and arena on the next monotonically new ticket.
+    s.work.state = HipMoeWorkState::recyclable;
+    });
+}
+void HipMoeSiblingStreams::allow_graph_capture(bool allow) {
+    require(!impl_->active, "MoE sibling capture admission cannot change inside a token");
+    impl_->allow_capture = allow;
+}
+void HipMoeSiblingStreams::mark_captured() {
+    auto& s = *impl_; s.protected_call([&] {
+    require(s.active && s.verified && !s.broken && s.captured, "MoE sibling capture has no verified in-graph token");
+    // One order: the token is released while main is still capturing, then its owner ends the capture.
+    hipStreamCaptureStatus main_capture{};
+    hip_check(hipStreamIsCapturing(s.main, &main_capture), "query MoE main capture before release");
+    require(main_capture == hipStreamCaptureStatusActive, "MoE sibling capture ended before mark_captured released its token");
+    ++s.counters.captured_tokens; s.counters.captured_layers += s.expected;
+    s.active = false; s.verified = false; s.captured = false;
+    // Nothing was submitted or committed: the events and arena are reusable by the next token or capture.
     s.work.state = HipMoeWorkState::recyclable;
     });
 }
@@ -365,8 +437,8 @@ struct HipMoeOverlapDispatcher::Impl {
         require(resources.scratch == resource_snapshot.scratch && resources.scratch && same_memory(*resources.scratch,scratch) &&
             resources.model_manifest == resource_snapshot.model_manifest && resources.model_weights == resource_snapshot.model_weights &&
             resources.tensor_access == resource_snapshot.tensor_access && resources.session_state_layout == resource_snapshot.session_state_layout &&
-            resources.session_state_memory == resource_snapshot.session_state_memory && resources.ple_lookup == resource_snapshot.ple_lookup &&
-            resources.ple_hash_contract == resource_snapshot.ple_hash_contract && resources.ple_prefetch == resource_snapshot.ple_prefetch &&
+            resources.session_state_memory == resource_snapshot.session_state_memory && resources.ple_embedding_lookup == resource_snapshot.ple_embedding_lookup &&
+            resources.ple_history_hash_contract == resource_snapshot.ple_history_hash_contract && resources.ple_prefetch == resource_snapshot.ple_prefetch &&
             resources.model_manifest->layout_identity == manifest_identity && resources.tensor_access->plan_identity == access_identity &&
             same_state_memory(*resources.session_state_memory,state_memory) && same_layout(*resources.session_state_layout,state_layout) &&
             resources.model_weights->manifest_layout_identity == weights.manifest_layout_identity &&
@@ -397,41 +469,45 @@ struct HipMoeOverlapDispatcher::Impl {
             session_owner->arithmetic_lineage.intervals.size() == entry_intervals,
             "MoE overlap session was moved, modified or published before completion");
     }
+    // Every check of a dispatched step against the retained execution, at plan position at.
+    void validate_step(const ExecutionDispatchContext& c, bool runtime_step, std::size_t at) {
+        require(active, "MoE overlap dispatch has no active token");
+        validate_owner_epoch(false); validate_d1(); validate_unpublished_session();
+        require(active && at < compiled.execution.steps.size() && c.step_id == at &&
+                c.execution_identity == compiled.execution_identity && c.position == position &&
+                c.logical_rows == 1 && c.request_concurrency == 1 && c.arena &&
+                c.arena->alignment == compiled.arena.alignment && c.arena->total_bytes == compiled.arena.total_bytes &&
+                c.arena->allocations.size() == compiled.arena.allocations.size() &&
+                c.resources == &resources && c.memory && resources.scratch &&
+                same_memory(*c.memory, scratch) && same_memory(*resources.scratch, scratch) &&
+                c.session_state_layout == resources.session_state_layout && c.session_state_memory == resources.session_state_memory,
+                "MoE overlap live context differs from retained execution/resources");
+        for (const auto index : accessed_allocations[at]) {
+            // Prepared eager owns an equivalent immutable arena copy. Validate
+            // every accessed mapping, without rejecting its distinct address.
+            const auto& actual = c.arena->allocations[index];
+            const auto& expected = compiled.arena.allocations[index];
+            require(actual.use == expected.use && actual.first_step == expected.first_step && actual.last_step == expected.last_step &&
+                    actual.offset == expected.offset && actual.bytes == expected.bytes, "MoE overlap arena mapping changed");
+        }
+        for (const auto slot : accessed_weights[at])
+            require(same_tensor(resources.model_weights->tensors[slot],weights.tensors[slot]),
+                "MoE overlap step weight allocation or generation changed");
+        const auto& step = compiled.execution.steps[at];
+        const auto& io = compiled.io.steps[at];
+        const auto& binding = compiled.bindings.bindings[at];
+        require(c.op == step.op && c.layer == step.layer && c.reads_state == step.reads_state &&
+                c.writes_state == step.writes_state && binding.host_or_runtime_step == runtime_step &&
+                std::equal(c.reads.begin(),c.reads.end(),io.reads.begin(),io.reads.end()) &&
+                std::equal(c.writes.begin(),c.writes.end(),io.writes.begin(),io.writes.end()) &&
+                std::equal(c.temporaries.begin(),c.temporaries.end(),io.temporaries.begin(),io.temporaries.end()) &&
+                (binding.kernel_id ? (c.kernel_id && *c.kernel_id == *binding.kernel_id) : !c.kernel_id),
+                "MoE overlap step/IO/binding changed");
+        require(!runtime_step || !branch_op(c.op), "MoE overlap branches cannot be runtime dispatches");
+    }
     void dispatch(const ExecutionDispatchContext& c, bool runtime_step) {
         try {
-            require(active, "MoE overlap dispatch has no active token");
-            validate_owner_epoch(false); validate_d1(); validate_unpublished_session();
-            require(active && cursor < compiled.execution.steps.size() && c.step_id == cursor &&
-                    c.execution_identity == compiled.execution_identity && c.position == position &&
-                    c.logical_rows == 1 && c.request_concurrency == 1 && c.arena &&
-                    c.arena->alignment == compiled.arena.alignment && c.arena->total_bytes == compiled.arena.total_bytes &&
-                    c.arena->allocations.size() == compiled.arena.allocations.size() &&
-                    c.resources == &resources && c.memory && resources.scratch &&
-                    same_memory(*c.memory, scratch) && same_memory(*resources.scratch, scratch) &&
-                    c.session_state_layout == resources.session_state_layout && c.session_state_memory == resources.session_state_memory,
-                    "MoE overlap live context differs from retained execution/resources");
-            for (const auto index : accessed_allocations[cursor]) {
-                // Prepared eager owns an equivalent immutable arena copy. Validate
-                // every accessed mapping, without rejecting its distinct address.
-                const auto& actual = c.arena->allocations[index];
-                const auto& expected = compiled.arena.allocations[index];
-                require(actual.use == expected.use && actual.first_step == expected.first_step && actual.last_step == expected.last_step &&
-                        actual.offset == expected.offset && actual.bytes == expected.bytes, "MoE overlap arena mapping changed");
-            }
-            for (const auto slot : accessed_weights[cursor])
-                require(same_tensor(resources.model_weights->tensors[slot],weights.tensors[slot]),
-                    "MoE overlap step weight allocation or generation changed");
-            const auto& step = compiled.execution.steps[cursor];
-            const auto& io = compiled.io.steps[cursor];
-            const auto& binding = compiled.bindings.bindings[cursor];
-            require(c.op == step.op && c.layer == step.layer && c.reads_state == step.reads_state &&
-                    c.writes_state == step.writes_state && binding.host_or_runtime_step == runtime_step &&
-                    std::equal(c.reads.begin(),c.reads.end(),io.reads.begin(),io.reads.end()) &&
-                    std::equal(c.writes.begin(),c.writes.end(),io.writes.begin(),io.writes.end()) &&
-                    std::equal(c.temporaries.begin(),c.temporaries.end(),io.temporaries.begin(),io.temporaries.end()) &&
-                    (binding.kernel_id ? (c.kernel_id && *c.kernel_id == *binding.kernel_id) : !c.kernel_id),
-                    "MoE overlap step/IO/binding changed");
-            require(!runtime_step || !branch_op(c.op), "MoE overlap branches cannot be runtime dispatches");
+            validate_step(c, runtime_step, cursor);
             if (c.op == SerialOp::shared_expert || c.op == SerialOp::moe_experts || c.op == SerialOp::moe_combine) {
                 require(layer_cursor < plan.layers().size(), "unexpected MoE overlap layer");
                 const auto& layer = plan.layers()[layer_cursor];
@@ -445,7 +521,16 @@ struct HipMoeOverlapDispatcher::Impl {
                         streams.fork_shared(layer.layer);
                         {
                             HipSharedExpertSideScope side(streams.main_stream(), streams.side_stream());
-                            direct.dispatch_kernel(c);
+                            if (c.shared_gate && c.shared_gate->gate && c.shared_gate->stream == streams.main_stream()) {
+                                // The fork wait orders the router's gate store before the side stream.
+                                auto handoff = *c.shared_gate;
+                                handoff.stream = streams.side_stream();
+                                auto shared = c;
+                                shared.shared_gate = &handoff;
+                                direct.dispatch_kernel(shared);
+                            } else {
+                                direct.dispatch_kernel(c);
+                            }
                         }
                         streams.record_shared_done(layer.layer);
                     }
@@ -462,6 +547,17 @@ struct HipMoeOverlapDispatcher::Impl {
                 if (runtime_step) direct.dispatch_runtime_step(c); else direct.dispatch_kernel(c);
             }
             ++cursor;
+        } catch (...) { streams.abort(); allocation_lease.release(); active = false; throw; }
+    }
+    // Two adjacent non-branch kernel steps as one pair (strix/step_fold.hpp), validated like two dispatches.
+    bool dispatch_pair(const ExecutionDispatchContext& a, const ExecutionDispatchContext& b) {
+        if (branch_op(a.op) || branch_op(b.op)) return false;
+        try {
+            validate_step(a, false, cursor);
+            validate_step(b, false, cursor + 1U);
+            if (!direct.dispatch_kernel_pair(a, b)) return false;
+            cursor += 2U;
+            return true;
         } catch (...) { streams.abort(); allocation_lease.release(); active = false; throw; }
     }
 };
@@ -507,6 +603,9 @@ void HipMoeOverlapDispatcher::begin_token(const SerialSessionContext& session, M
     } catch (...) { s.streams.abort(); s.allocation_lease.release(); s.active = false; throw; }
 }
 void HipMoeOverlapDispatcher::dispatch_kernel(const ExecutionDispatchContext& c) { impl_->dispatch(c,false); }
+bool HipMoeOverlapDispatcher::dispatch_kernel_pair(const ExecutionDispatchContext& a, const ExecutionDispatchContext& b) {
+    return impl_->dispatch_pair(a, b);
+}
 void HipMoeOverlapDispatcher::dispatch_runtime_step(const ExecutionDispatchContext& c) { impl_->dispatch(c,true); }
 void HipMoeOverlapDispatcher::verify_before_commit(bool terminal_head_omitted) {
     auto& s = *impl_;

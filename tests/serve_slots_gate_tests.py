@@ -44,7 +44,7 @@ def fnv64(ids):
     return "%016x" % h
 
 
-# The C++ witness suffix (include/strix/mtp_shared_execution_witness.hpp mtp_shared_execution_log; the same string
+# The C++ witness suffix (include/strix/spec/mtp/mtp_shared_execution_witness.hpp mtp_shared_execution_log; the same string
 # is asserted by tests/mtp_shared_execution_witness_tests.cpp).
 CXX_WITNESS_SUFFIX = (" shared_windows=1 shared_sessions=2 shared_rows=8 max_members=2 draft_batches=1 draft_batch_sessions=2"
                       " draft_launches=3 draft_shared_launches=2 draft_shared_rows=4 draft_max_rows=2 joint_fallbacks=0"

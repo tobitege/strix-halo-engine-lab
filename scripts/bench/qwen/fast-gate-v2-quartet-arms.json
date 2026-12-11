@@ -1,0 +1,21 @@
+{"arms": {
+ "REF": {"argv": [], "env": {}, "routes": {"out": true}},
+ "NULL": {"argv": [], "env": {"STRIX_MOE_ROUTE_NULL": "0:1"}, "routes": {"in": "REF"}},
+ "NULL2": {"argv": [], "env": {"STRIX_MOE_ROUTE_NULL": "0:2"}, "routes": {"in": "REF"}},
+ "NULL3": {"argv": [], "env": {"STRIX_MOE_ROUTE_NULL": "0:3"}, "routes": {"in": "REF"}},
+ "NULLF": {"argv": [], "env": {"STRIX_MOE_ROUTE_NULL": "0:1"}, "routes": {"out": true}},
+ "NULLF2": {"argv": [], "env": {"STRIX_MOE_ROUTE_NULL": "0:2"}, "routes": {"out": true}},
+ "NULLF3": {"argv": [], "env": {"STRIX_MOE_ROUTE_NULL": "0:3"}, "routes": {"out": true}},
+ "FAST": {"argv": ["--profile", "fast", "--allow-pending"], "env": {}, "routes": {"in": "REF"}},
+ "FASTF": {"argv": ["--profile", "fast", "--allow-pending"], "env": {}, "routes": {"out": true}},
+ "T4": {"argv": ["--profile", "fast", "--allow-pending"], "env": {"STRIX_PREFILL_INDEX_PROJ_WMMA": "1", "STRIX_PREFILL_INDEX_SCORE_WMMA": "1", "STRIX_PREFILL_PLE_ROWS_F16": "1", "STRIX_PREFILL_GDN_GATES_F16": "1"}, "routes": {"in": "REF"}},
+ "T4F": {"argv": ["--profile", "fast", "--allow-pending"], "env": {"STRIX_PREFILL_INDEX_PROJ_WMMA": "1", "STRIX_PREFILL_INDEX_SCORE_WMMA": "1", "STRIX_PREFILL_PLE_ROWS_F16": "1", "STRIX_PREFILL_GDN_GATES_F16": "1"}, "routes": {"out": true}},
+ "IP": {"argv": ["--profile", "fast", "--allow-pending"], "env": {"STRIX_PREFILL_INDEX_PROJ_WMMA": "1"}, "routes": {"in": "REF"}},
+ "IPF": {"argv": ["--profile", "fast", "--allow-pending"], "env": {"STRIX_PREFILL_INDEX_PROJ_WMMA": "1"}, "routes": {"out": true}},
+ "IS": {"argv": ["--profile", "fast", "--allow-pending"], "env": {"STRIX_PREFILL_INDEX_SCORE_WMMA": "1"}, "routes": {"in": "REF"}},
+ "ISF": {"argv": ["--profile", "fast", "--allow-pending"], "env": {"STRIX_PREFILL_INDEX_SCORE_WMMA": "1"}, "routes": {"out": true}},
+ "PL": {"argv": ["--profile", "fast", "--allow-pending"], "env": {"STRIX_PREFILL_PLE_ROWS_F16": "1"}, "routes": {"in": "REF"}},
+ "PLF": {"argv": ["--profile", "fast", "--allow-pending"], "env": {"STRIX_PREFILL_PLE_ROWS_F16": "1"}, "routes": {"out": true}},
+ "GG": {"argv": ["--profile", "fast", "--allow-pending"], "env": {"STRIX_PREFILL_GDN_GATES_F16": "1"}, "routes": {"in": "REF"}},
+ "GGF": {"argv": ["--profile", "fast", "--allow-pending"], "env": {"STRIX_PREFILL_GDN_GATES_F16": "1"}, "routes": {"out": true}}
+}}

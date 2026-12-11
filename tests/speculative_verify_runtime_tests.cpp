@@ -1,4 +1,4 @@
-#include "strix/speculative_verify_runtime.hpp"
+#include "strix/spec/verify/speculative_verify_runtime.hpp"
 
 #include "strix/execution_binding.hpp"
 

@@ -25,7 +25,7 @@ inline std::string prefill_identity_fields(unsigned mask, std::uint32_t qsa_budg
         << prefill_identity_hash(mask, qsa_budget) << "\",\"prefill_options_active\":[";
     bool first = true;
     for (unsigned i = 0; i < kPrefillOptions.size(); ++i) {
-        if (!(mask & (1U << i))) continue;
+        if (!(mask & prefill_option_bit(i))) continue;
         out << (first ? "" : ",") << '"' << kPrefillOptions[i].name << '"';
         first = false;
     }

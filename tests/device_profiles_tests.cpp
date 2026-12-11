@@ -6,13 +6,14 @@
 #include "strix/device/budget.hpp"
 #include "strix/device/declaration.hpp"
 #include "strix/device/gate.hpp"
+#include "strix/device/link_class.hpp"
 #include "strix/device/profiles.hpp"
+#include "strix/model_description.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <set>
-#include <sstream>
 #include <string>
 #include <utility>
 
@@ -64,25 +65,101 @@ void catalogue() {
     for (const char* n : {"rtx-pro-6000-blackwell-96", "rtx-5090-32", "rtx-5080-16", "rtx-4090-24", "strix-halo-128",
                           "dgx-spark-gb10-128", "rx-9070-xt-16", "custom"})
         require(device::find_profile(n) != nullptr, n);
+    require(device::hip_receipt_profile_matches("strix-halo-128", "gfx1151:xnack-|AMD Radeon 8060S Graphics|fixture"),
+            "legacy receipt accepts the recorded architecture and product");
+    require(!device::hip_receipt_profile_matches("strix-halo-128", "gfx1152|AMD Radeon 8060S Graphics|fixture") &&
+                !device::hip_receipt_profile_matches("strix-halo-128", "gfx1151|another product|AMD Radeon 8060S Graphics|fixture") &&
+                !device::hip_receipt_profile_matches("strix-halo-32cu", "gfx1151|AMD Radeon 8060S Graphics|fixture"),
+            "the receipt does not attach to another architecture, field or profile");
     const auto* p5090 = device::find_profile("rtx-5090-32");
     require(p5090->units == 170 && p5090->arch == "sm_120" && p5090->memory_bytes == 32607ULL * 1048576ULL, "5090 entry");
     require(device::find_profile("rtx-pro-6000-blackwell-96")->memory_bytes == kProBytes, "PRO memory is the measured total");
-    for (const auto& p : device::catalogue())
-        if (p.name != "custom") require(p.memory_bytes > 0 && p.memory_gbytes_ps > 0 && p.units > 0, "every known profile is sized");
+    const auto* gorgon = device::find_profile("gorgon-halo-192");
+    require(gorgon && gorgon->unified && gorgon->unmeasured && gorgon->arch.empty() && gorgon->units == 0 &&
+                gorgon->memory_bytes == 192 * GiB && gorgon->memory_source == "specified",
+            "Gorgon Halo has a specified 192 GiB capacity and unmeasured hardware rates");
+    for (const char* n : {"strix-halo-32cu", "gorgon-gfx1152", "gorgon-gfx1153", "amd-gfx942", "amd-gfx950",
+                          "intel-arc-xe2", "apple-silicon", "generic-hip"}) {
+        const auto* profile = device::find_profile(n);
+        require(profile && profile->unmeasured && profile->memory_bytes == 0 && profile->memory_source.empty(), n);
+    }
+    for (const auto& p : device::catalogue()) {
+        if (p.unmeasured) {
+            require(p.memory_bytes == 0 || p.memory_source == "specified", "unmeasured capacity requires a specified source");
+            require(p.measured.empty() && p.memory_gbytes_ps == 0 && p.lowbit_rows.small_rows == 0,
+                    "unmeasured catalogue row has no measurements, bandwidth or schedule");
+            require(p.peaks.fp32 == 0.0 && p.peaks.fp16 == 0.0 && p.peaks.bf16 == 0.0 &&
+                        p.peaks.fp8 == 0.0 && p.peaks.fp4 == 0.0 && p.peaks.int8 == 0.0,
+                    "unmeasured catalogue row cannot carry peak arithmetic rates");
+        } else if (p.name != "custom") {
+            require(p.memory_bytes > 0 && p.memory_gbytes_ps > 0 && p.units > 0, "every sized profile retains its facts");
+        }
+    }
     require(device::find_interconnect("pcie5x16") && !device::find_interconnect("nvlink"), "interconnect classes");
-    // The data file is the printed table.
-    std::ifstream in(std::string(STRIX_SOURCE_ROOT) + "/data/devices/profiles.toml", std::ios::binary);
-    std::ostringstream file;
-    file << in.rdbuf();
-    require(in.good() || in.eof(), "data/devices/profiles.toml is readable");
-    require(file.str() == device::catalogue_toml(), "data/devices/profiles.toml equals catalogue_toml() (regenerate: strix-device-plan --toml)");
+    // The exported TOML keeps the named v1 tables, with all source values in catalogue order.
+    using model_description::Value;
+    const auto source = model_description::load(std::string(STRIX_SOURCE_ROOT) + "/data/devices/profiles.toml",
+                                                model_description::TableSyntax::root_array_tables);
+    const auto output_text = device::catalogue_toml();
+    // Legacy CLI exports quote interconnect keys. The shared model parser accepts bare keys.
+    const auto link_section = output_text.find("\n# Interconnect classes");
+    require(link_section != std::string::npos, "the export includes its interconnect section");
+    const auto output = model_description::parse(std::string_view(output_text).substr(0, link_section));
+    const auto& ordered = std::get<Value::Array>(source.fields.at("profiles").data);
+    const auto& exported = std::get<Value::Table>(output.fields.at("profiles").data);
+    require(source.fields.at("schema") == output.fields.at("schema"), "the export uses the catalogue schema");
+    require(ordered.size() == device::catalogue().size() && ordered.size() == exported.size(),
+            "the catalogue and the export cover every profile");
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+        auto expected = std::get<Value::Table>(ordered[i].data);
+        const auto key = std::get<std::string>(expected.at("name").data);
+        expected.erase("name");
+        // Internal admission metadata does not extend the v1 CLI export schema.
+        expected.erase("unmeasured");
+        expected.erase("legacy_hip_receipt_product");
+        require(device::catalogue().at(i).name == key, "catalogue order follows the data");
+        require(std::get<Value::Table>(exported.at(key).data) == expected, "exported profile matches its data");
+    }
+    const auto& link_data = std::get<Value::Array>(source.fields.at("interconnects").data);
+    require(link_data.size() == device::interconnects().size(), "interconnect catalogue covers the data");
+    for (std::size_t i = 0; i < link_data.size(); ++i) {
+        const auto& link = device::interconnects().at(i);
+        const auto& expected = std::get<Value::Table>(link_data[i].data);
+        require(link.name == std::get<std::string>(expected.at("name").data), "interconnect order follows the data");
+        if (expected.contains("note"))
+            require(link.note == std::get<std::string>(expected.at("note").data), "interconnect note follows the data");
+        const auto* shared = device::find_link_class(link.name);
+        require(shared && shared->gbytes_ps == link.gbytes_ps && shared->rtt_us == link.rtt_us, "rates follow the shared link classes");
+        const auto header = "[interconnects.\"" + std::string(link.name) + "\"]\n";
+        require(output_text.find(header, link_section) != std::string::npos, "the export covers every catalogue interconnect");
+    }
 }
 
 void declaration() {
+    const auto apple = device::parse_declaration(decl("[devices.gpu]\nprofile = \"apple-silicon\"\n"));
+    require(apple.devices.at(0).vendor == device::Vendor::apple && apple.devices.at(0).planned,
+            "Apple profile supplies a vendor for a planning entry");
     const auto d = device::parse_declaration(decl("[devices.main]\nuuid = \"" + std::string(kPro) +
                                                   "\"\nprofile = \"rtx-5090-32\"\nroles = [\"replica\"]\n"));
     require(d.devices.size() == 1 && d.devices[0].vendor == device::Vendor::nvidia, "vendor comes from the profile");
     require(d.devices[0].profile == "rtx-5090-32" && !d.devices[0].planned, "a profile with an identity binds");
+    {
+        // Optional measured low-bit route switch points of one declared GPU (core LowBitRowPlan): both keys > 0.
+        const std::string gpu = "[devices.a]\nvendor = \"amd\"\npci = \"0000:c5:00.0\"\nprofile = \"strix-halo-128\"\n";
+        const auto with = device::parse_declaration(decl(gpu + "lowbit_rows = { small_rows = 64, wide_panels = 32 }\n"));
+        const auto without = device::parse_declaration(decl(gpu));
+        require(with.devices.at(0).lowbit_rows.small_rows == 64U && with.devices.at(0).lowbit_rows.wide_panels == 32U &&
+                    without.devices.at(0).lowbit_rows.small_rows == 0U && without.devices.at(0).lowbit_rows.wide_panels == 0U,
+                "lowbit_rows: declared switch points, absent = none");
+        require(throws([&] { (void)device::parse_declaration(decl(gpu + "lowbit_rows = { small_rows = 64 }\n")); }, "required"),
+                "lowbit_rows: both keys required");
+        require(throws([&] { (void)device::parse_declaration(decl(gpu + "lowbit_rows = { small_rows = 0, wide_panels = 4 }\n")); }, "1 to 65535"),
+                "lowbit_rows: zero refused");
+        require(throws([&] { (void)device::parse_declaration(decl(gpu + "lowbit_rows = { small_rows = 4, wide_panels = 4, x = 1 }\n")); }, "unknown key"),
+                "lowbit_rows: unknown key refused");
+        require(throws([] { (void)device::parse_declaration(decl("[devices.host]\nkind = \"cpu\"\nlowbit_rows = { small_rows = 4, wide_panels = 4 }\n")); }, "only a GPU"),
+                "lowbit_rows: GPU entries only");
+    }
     require(throws([] { (void)device::parse_declaration(decl("[devices.a]\nuuid = \"GPU-11111111-2222-3333-4444-555555555555\"\nprofile = \"rtx-9999\"\n")); }, "unknown profile"),
             "unknown profile refused with the known list");
     require(throws([] { (void)device::parse_declaration(decl("[devices.a]\nvendor = \"amd\"\nuuid = \"GPU-11111111-2222-3333-4444-555555555555\"\nprofile = \"rtx-5090-32\"\n")); }, "contradicts"),
@@ -114,6 +191,13 @@ void budget() {
     require(b.emulated() && b.units == 170 && b.bandwidth_gbytes_ps == 1792, "below the card = emulation");
     g.budget_bytes = 30 * GiB;
     require(device::resolve_budget(g, nullptr, kProBytes).device_bytes == 30 * GiB, "memory_gib wins over the profile");
+    const std::string gorgon_entry = "[devices.gpu]\nprofile = \"gorgon-halo-192\"\n";
+    const auto gorgon_default = device::parse_declaration(decl(gorgon_entry));
+    const auto gorgon_override = device::parse_declaration(decl(gorgon_entry + "memory_gib = 176\n"));
+    require(device::resolve_budget(gorgon_default.devices.at(0), nullptr, 192 * GiB).device_bytes == 192 * GiB,
+            "Gorgon Halo declaration inherits the specified capacity");
+    require(device::resolve_budget(gorgon_override.devices.at(0), nullptr, 176 * GiB).device_bytes == 176 * GiB,
+            "Gorgon Halo declaration can use the device-visible budget");
     device::BudgetOverrides o;
     o.vram_total_gib = 24.0;
     require(device::resolve_budget(g, nullptr, kProBytes, o).device_bytes == 24 * GiB, "the route's flag wins");
@@ -191,6 +275,47 @@ void gate() {
     g.mem_free_bytes = 15 * GiB;
     deploy::apply_budget(g, 32 * GiB);
     require(g.mem_total_bytes == 16 * GiB && g.mem_free_bytes == 15 * GiB, "apply_budget: a budget above the device changes nothing");
+}
+
+void lowbit_profile() {
+    const auto* profile = device::find_profile("strix-halo-128");
+    require(profile && profile->lowbit_rows.small_rows == 64U && profile->lowbit_rows.wide_panels == 64U,
+            "Strix Halo catalogue declares both measured switch points");
+    for (const auto& entry : device::catalogue()) {
+        if (entry.name != "strix-halo-128")
+            require(entry.lowbit_rows.small_rows == 0U && entry.lowbit_rows.wide_panels == 0U,
+                    "other profiles do not inherit Strix Halo switch points");
+    }
+    device::Visible card;
+    card.vendor = device::Vendor::amd;
+    card.arch = "gfx1151";
+    card.pci = "0000:c5:00.0";
+    card.memory_bytes = 128 * GiB;
+    card.integrated = true;
+    device::Request request;
+    request.vendor = device::Vendor::amd;
+    const auto device_entry = "[devices.main]\npci = \"0000:c5:00.0\"\nroles = [\"decode\"]\n";
+    const auto declared = device::parse_declaration(decl(std::string(device_entry) + "profile = \"strix-halo-128\"\n"));
+    const auto overridden = device::parse_declaration(decl(std::string(device_entry) + "profile = \"strix-halo-128\"\n"
+        "lowbit_rows = { small_rows = 32, wide_panels = 8 }\n"));
+    const auto implicit = device::resolve(nullptr, {card}, request).device.lowbit_rows;
+    require(implicit.small_rows == 0U && !implicit.from_profile, "implicit binding without a profile has no plan");
+    const auto inherited = device::resolve(&declared, {card}, request).device.lowbit_rows;
+    require(inherited.small_rows == 64U && inherited.wide_panels == 64U && inherited.from_profile,
+            "bound declaration inherits the selected catalogue plan");
+    const auto explicit_rows = device::resolve(&overridden, {card}, request).device.lowbit_rows;
+    require(explicit_rows.small_rows == 32U && explicit_rows.wide_panels == 8U && !explicit_rows.from_profile,
+            "entry switch points override catalogue data");
+    request.profile = "strix-halo-128";
+    require(device::resolve(nullptr, {card}, request).device.lowbit_rows.from_profile,
+            "profile selection also works on an implicit binding");
+    request.profile = "rx-9070-xt-16";
+    require(device::resolve(&declared, {card}, request).device.lowbit_rows.small_rows == 0U &&
+                device::resolve(&overridden, {card}, request).device.lowbit_rows.small_rows == 32U,
+            "profile replacement replaces the catalogue plan and keeps explicit entry switch points");
+    card.arch = "gfx1201";
+    require(device::resolve(&declared, {card}, {}).device.lowbit_rows.small_rows == 0U,
+            "emulating a profile on another architecture does not import its schedule");
 }
 
 deploy::RouteNeeds moe_route() {
@@ -272,7 +397,7 @@ void plan() {
 
 int main() {
     for (const auto& [name, run] : {std::pair<const char*, void (*)()>{"catalogue", catalogue}, {"declaration", declaration},
-                                    {"budget", budget}, {"gate", gate}, {"plan", plan}}) {
+                                    {"budget", budget}, {"gate", gate}, {"lowbit_profile", lowbit_profile}, {"plan", plan}}) {
         try {
             run();
         } catch (const std::exception& e) {

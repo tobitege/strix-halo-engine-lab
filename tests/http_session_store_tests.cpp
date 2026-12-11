@@ -1,5 +1,7 @@
 #include "../apps/hip_session_store.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/serve/chat_template.hpp"
+#include "strix/serve/message_starts.hpp"
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -13,6 +15,167 @@ void check(bool value,const char* why){if(!value)throw std::runtime_error(why);}
 template<class F>void refused(F f){bool threw=false;try{f();}catch(const std::exception&){threw=true;}check(threw,"expected refusal");}
 strix::PrefixCacheBuffer heap(std::uint64_t n){return {std::shared_ptr<std::byte>(new std::byte[static_cast<std::size_t>(n?n:1)],std::default_delete<std::byte[]>()),n};}
 strix::ModelContentIdentity hash(std::string_view s){return strix::sha256_bytes(std::as_bytes(std::span(s.data(),s.size())));}
+
+// A named chat session with thinking on, turn after turn, as the bridge runs it: lookup, the anchor at the prompt's
+// generation header, the reply-end frontier. The template is the production renderer; the tokenizer is a stand-in
+// with the two properties that matter (control strings are single ids and "\n\n" is one id, so the reply header's
+// "<think>\n" and a re-rendered empty block's "<think>\n\n" part ways one token before the prompt's end).
+namespace thinking {
+using strix::decode_cli::HttpSessionStore;
+using strix::decode_cli::SessionLookup;
+constexpr std::uint32_t im_end = 1001;
+std::vector<std::uint32_t> encode(std::string_view text) {
+    static constexpr std::pair<std::string_view, std::uint32_t> words[] = {
+        {"<|im_start|>", 1000}, {"<|im_end|>", im_end}, {"<think>", 1002}, {"</think>", 1003}, {"\n\n", 300}};
+    std::vector<std::uint32_t> out;
+    while (!text.empty()) {
+        bool word = false;
+        for (const auto& [name, id] : words)
+            if (text.starts_with(name)) { out.push_back(id); text.remove_prefix(name.size()); word = true; break; }
+        if (word) continue;
+        out.push_back(static_cast<unsigned char>(text.front()));
+        text.remove_prefix(1);
+    }
+    return out;
+}
+struct Turn {
+    std::vector<std::uint32_t> prompt;
+    std::uint32_t anchor = 0;
+};
+Turn render(const std::string& messages, std::optional<bool> enable_thinking = {}) {
+    strix::serve::ChatTemplateInput input;
+    input.messages = strix::serve::parse_json(messages);
+    input.enable_thinking = enable_thinking;
+    const auto text = strix::serve::render_chat_template(input);
+    Turn out{encode(text), 0};
+    input.add_generation_prompt = false;
+    const strix::serve::MessageStartIdentity identity{"session-anchor", {}};
+    const auto cut = strix::serve::message_start(text, out.prompt, strix::serve::render_chat_template(input), identity, identity, encode);
+    check(cut.has_value(), "the history without its generation header is not a token prefix of the prompt");
+    out.anchor = *cut;
+    return out;
+}
+strix::PrefixCacheBuffer envelope(const strix::SessionCompatibility& compat, std::span<const std::uint32_t> tokens,
+                                  std::optional<std::uint32_t> pending) {
+    strix::SessionCheckpoint c{compat, {}, {}};
+    c.frontier.tokens.assign(tokens.begin(), tokens.end());
+    c.frontier.consumed = c.frontier.accepted = tokens.size();
+    c.frontier.predictor = tokens.size() - 1U;
+    c.frontier.pending = pending;
+    c.sections.push_back({"mtp.kv", heap(64)});
+    return strix::encode_session_checkpoint(c, heap);
+}
+struct Ran {
+    SessionLookup lookup;
+    std::uint64_t restored = 0;  // prompt tokens the turn did not run again
+};
+// One turn: what the lookup gave, then the anchor (when the store keeps anchors) and the reply-end frontier.
+Ran run(HttpSessionStore& store, const strix::SessionCompatibility& compat, const std::string& id, const Turn& turn,
+        std::string_view reply, bool cancelled = false) {
+    Ran out;
+    out.lookup = store.lookup(id, turn.prompt, true, store.anchors());
+    if (out.lookup.checkpoint) out.restored = out.lookup.checkpoint->frontier.tokens.size();
+    if (store.anchors() && turn.anchor > out.restored)
+        check(store.park_anchor(id, envelope(compat, std::span(turn.prompt).first(turn.anchor), {})), "anchor not stored");
+    auto generated = encode(reply);
+    generated.push_back(im_end);
+    auto full = turn.prompt;
+    full.insert(full.end(), generated.begin(), generated.end() - 1);
+    if (cancelled) store.invalidate_turn(id);
+    else store.park(id, envelope(compat, full, generated.back()));
+    return out;
+}
+std::int64_t stat(HttpSessionStore& store, const char* key, const char* inner = nullptr) {
+    const auto stats = strix::serve::parse_json(store.command("stats", "", ""));
+    const auto* value = stats.find(key);
+    check(value != nullptr, "session stats field missing");
+    if (inner) value = value->find(inner);
+    check(value != nullptr, "session stats inner field missing");
+    return value->as_int();
+}
+void test(const strix::SessionCompatibility& compat) {
+    const std::string system = R"({"role":"system","content":"You add numbers."},)";
+    const std::string q1 = R"({"role":"user","content":"What is 2+2?"})";
+    const std::string q2 = R"({"role":"user","content":"And 3+3?"})";
+    const std::string q3 = R"({"role":"user","content":"And 4+4?"})";
+    const std::string a1 = R"({"role":"assistant","content":"4"},)";
+    const std::string a2 = R"({"role":"assistant","content":"6"},)";
+    const auto t1 = render("[" + system + q1 + "]");
+    const auto t2 = render("[" + system + q1 + "," + a1 + q2 + "]");                 // a client that sends `content` only
+    const auto t3 = render("[" + system + q1 + "," + a1 + q2 + "," + a2 + q3 + "]");
+    const std::string_view r1 = "The user asks a sum.\n</think>\n\n4", r2 = "Six, as before.\n</think>\n\n6";
+    check(t1.anchor < t1.prompt.size() && t1.anchor < t2.anchor && t2.anchor < t3.anchor, "anchors do not deepen with the conversation");
+    check(std::equal(t1.prompt.begin(), t1.prompt.begin() + t1.anchor, t2.prompt.begin()) &&
+          std::equal(t2.prompt.begin(), t2.prompt.begin() + t2.anchor, t3.prompt.begin()), "the next prompt does not repeat the anchor");
+    {
+        // The defect, counted: without anchors every turn after the first is a miss of a stored frontier.
+        HttpSessionStore plain({}, 1U << 20, 4, heap, compat);
+        check(!plain.anchors() && !plain.park_anchor("chat", envelope(compat, std::span(t1.prompt).first(t1.anchor), {})), "a store without an anchor budget kept one");
+        auto ran = run(plain, compat, "chat", t1, r1);
+        check(!ran.lookup.checkpoint && !ran.lookup.diverged, "first turn is a plain miss");
+        ran = run(plain, compat, "chat", t2, r2);
+        check(!ran.lookup.checkpoint && ran.lookup.diverged, "a re-rendered thinking reply must be a diverged miss");
+        // "<think>\n" (the header) against "<think>\n\n</think>" (the empty block): the last prompt token differs.
+        check(ran.lookup.common + 1U == t1.prompt.size() && ran.lookup.frontier > t1.prompt.size(), "divergence point");
+        check(stat(plain, "hits") == 0 && stat(plain, "misses") == 2 && stat(plain, "diverged") == 1, "plain store counters");
+        check(!strix::serve::parse_json(plain.command("stats", "", "")).find("anchors"), "a store without anchors reports none");
+        check(!plain.matching("chat", t3.prompt), "matching() is the reply-end frontier only");
+    }
+    HttpSessionStore store({}, 1U << 20, 4, heap, compat, UINT64_MAX, 1U << 19);
+    check(store.anchors(), "anchor budget");
+    auto ran = run(store, compat, "chat", t1, r1);
+    check(!ran.lookup.checkpoint && ran.restored == 0, "first turn runs its whole prompt");
+    ran = run(store, compat, "chat", t2, r2);
+    check(ran.lookup.checkpoint && ran.lookup.anchor && ran.lookup.diverged, "turn 2 must resume at the anchor of turn 1");
+    // What is left to run is the generation header alone (13 ids in this stand-in: the role name is bytes).
+    check(ran.restored == t1.anchor && ran.restored + encode("<|im_start|>assistant\n<think>\n").size() == t1.prompt.size(),
+          "turn 2 reruns only the reply header and what follows");
+    check(!ran.lookup.checkpoint->frontier.pending, "an anchor has no pending token");
+    ran = run(store, compat, "chat", t3, "8");
+    check(ran.lookup.anchor && ran.restored == t2.anchor && ran.restored > t1.prompt.size(), "turn 3 must resume at the anchor of turn 2");
+    check(stat(store, "hits") == 0 && stat(store, "misses") == 1 && stat(store, "diverged") == 2, "anchored store counters");
+    check(stat(store, "anchors", "hits") == 2 && stat(store, "anchors", "parks") == 3 && stat(store, "anchors", "parked") == 1, "anchor counters");
+    check(stat(store, "anchors", "ram_bytes") > 0 && stat(store, "anchors", "ram_budget") == (1 << 19), "anchor budget is reported");
+    check(store.snapshot().named.hits == 0 && store.snapshot().named.misses == 1, "an anchor hit is neither a hit nor a miss");
+    {
+        // A client that sends the reasoning back exactly as generated extends the reply-end frontier: the deeper one wins.
+        const auto echo = render("[" + system + q1 + R"(,{"role":"assistant","reasoning_content":"The user asks a sum.","content":"4"},)" + q2 + "]");
+        HttpSessionStore both({}, 1U << 20, 4, heap, compat, UINT64_MAX, 1U << 19);
+        (void)run(both, compat, "echo", t1, r1);
+        const auto second = run(both, compat, "echo", echo, r2);
+        check(second.lookup.checkpoint && !second.lookup.anchor && !second.lookup.diverged && second.restored > t1.prompt.size(), "an exact echo must take the reply-end frontier");
+        check(*second.lookup.checkpoint->frontier.pending == im_end && stat(both, "hits") == 1 && stat(both, "anchors", "hits") == 0, "reply-end hit counters");
+        // Whitespace the model generated and the template strips: the frontier is left, the anchor holds.
+        (void)run(both, compat, "space", t1, "The user asks a sum. \n</think>\n\n4");
+        const auto stripped = run(both, compat, "space", echo, r2);
+        check(stripped.lookup.anchor && stripped.lookup.diverged && stripped.restored == t1.anchor, "stripped reasoning must fall back to the anchor");
+        // Thinking off: the reply renders back as generated, the frontier is extended as before.
+        const auto off1 = render("[" + system + q1 + "]", false), off2 = render("[" + system + q1 + "," + a1 + q2 + "]", false);
+        (void)run(both, compat, "off", off1, "4");
+        const auto off = run(both, compat, "off", off2, "6");
+        // the frontier is the prompt and the reply's one token; its stop token is the pending one
+        check(off.lookup.checkpoint && !off.lookup.anchor && !off.lookup.diverged && off.restored == off1.prompt.size() + 1U &&
+              *off.lookup.checkpoint->frontier.pending == im_end, "a thinking-off session extends its frontier");
+    }
+    {
+        // A cancelled turn forgets its frontier and keeps the anchor; delete removes both; another conversation misses.
+        HttpSessionStore keep({}, 1U << 20, 4, heap, compat, UINT64_MAX, 1U << 19);
+        (void)run(keep, compat, "chat", t1, r1, true);
+        auto again = keep.lookup("chat", t1.prompt);
+        check(again.anchor && !again.diverged && again.checkpoint->frontier.tokens.size() == t1.anchor, "a cancelled turn's retry must resume at its anchor");
+        const auto other = render("[" + system + R"({"role":"user","content":"Another question"})" + "]");
+        check(!keep.lookup("chat", other.prompt).checkpoint, "an anchor of other tokens was accepted");
+        check(!keep.lookup("chat", std::span(t1.prompt).first(t1.anchor)).checkpoint, "an anchor must leave a token to run");
+        check(!keep.lookup("chat", t1.prompt, true, false).checkpoint, "anchors off for a lookup");
+        (void)keep.command("delete", "chat", "");
+        check(!keep.lookup("chat", t1.prompt).checkpoint && stat(keep, "anchors", "parked") == 0, "delete left the anchor");
+        // The anchor pool is a part of the budget, never beside it, and an anchor larger than it is not stored.
+        HttpSessionStore tiny({}, 1U << 20, 4, heap, compat, UINT64_MAX, 64);
+        check(!tiny.park_anchor("chat", envelope(compat, std::span(t1.prompt).first(t1.anchor), {})), "an anchor over its budget was stored");
+        check(stat(tiny, "ram_budget") + stat(tiny, "anchors", "ram_budget") == (1 << 20), "anchor budget is carved from the session budget");
+    }
+}
+}  // namespace thinking
 }
 int main(){
     const auto dir=std::filesystem::temp_directory_path()/("strix-http-session-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -212,6 +375,7 @@ int main(){
         HttpSessionStore ram_only({},1U<<20,2,heap,compat);
         ram_only.park("ram",blob);ram_only.invalidate_turn("ram");
         check(serve::parse_json(ram_only.command("stats","","")).find("engine")->find("tombstone_bytes")->as_int()==0,"RAM-only store reserved tombstones");
+        thinking::test(compat);
         std::filesystem::remove_all(dir);std::cout<<"http_session_store_tests PASS\n";return 0;
     }catch(const std::exception& e){std::cerr<<"http_session_store_tests FAIL: "<<e.what()<<'\n';std::error_code ec;std::filesystem::remove_all(dir,ec);return 1;}
 }

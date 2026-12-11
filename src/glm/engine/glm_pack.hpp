@@ -1,6 +1,6 @@
 #pragma once
-// GLM engine: safetensors pack index + O_DIRECT reads through one bounce buffer (copied from the MiniMax engine's
-// mm_common.hpp / mm_pack.cpp, model-agnostic): no file page is ever handed to HIP.
+#include "strix/weight/shard_integrity.hpp"
+// GLM pack inventory and tensor bindings for the shared safetensors reader.
 #include "glm_json.hpp"
 
 #include <cstdint>
@@ -42,7 +42,7 @@ public:
 private:
     // [pos, pos + n) of shard `file`: O_DIRECT through the bounce, or buffered (no readahead) + DONTNEED.
     void read_at(std::uint32_t file, std::uint64_t pos, std::uint64_t n, void* dst);
-    void open_shards(const std::vector<std::string>& files);
+    void open_shards(const std::vector<weight::PackShard>& files);
     std::string dir_;
     std::vector<int> fds_;
     std::vector<int> direct_;  // 1 if opened with O_DIRECT

@@ -1,32 +1,24 @@
 #pragma once
 
-#include "strix/serve/session_runtime.hpp"
+#include "strix/serve/native_control_owner.hpp"
+
+#include <functional>
 
 namespace strix::glm::serve {
 
-// Request ownership only. Physical slots, grouped native work and rank control
-// belong to Lead; logical handles never address native state.
+// Request ownership only, on the shared native control owner. Physical slots, grouped native work and rank
+// control belong to Lead; logical handles never address native state.
 class GlmSessionOwner {
 public:
+    // embed_rows: the native engine takes provided embedding rows, so jobs with virtual ids are admitted.
     GlmSessionOwner(strix::serve::GenerationQueue&, std::uint64_t context, std::uint32_t slots,
                     std::function<void(strix::serve::SessionRuntime&)> turn,
                     std::function<bool()> drained, std::function<bool()> stop,
                     std::function<void()> closing, std::function<void()> stopped,
-                    std::function<void()> failed);
-    strix::serve::SessionRuntime& runtime() noexcept { return runtime_; }
+                    std::function<void()> failed, bool embed_rows = false);
+    strix::serve::SessionRuntime& runtime() noexcept { return owner_.runtime(); }
 private:
-    class ControlEngine final : public session::Engine {
-    public:
-        ControlEngine(std::uint64_t, std::uint32_t);
-        void prefill(std::span<const std::uint32_t>, session::KvHandle&) override;
-        session::StepResult decode(session::KvHandle&, const session::SamplerState&) override;
-        session::Capabilities caps() const override { return caps_; }
-        profile::ExecutionReceipt receipt() const override { return {}; }
-    private:
-        session::Capabilities caps_;
-    } engine_;
-    session::KvStore leases_;
-    strix::serve::SessionRuntime runtime_;
+    strix::serve::NativeControlOwner owner_;
 };
 
 } // namespace strix::glm::serve

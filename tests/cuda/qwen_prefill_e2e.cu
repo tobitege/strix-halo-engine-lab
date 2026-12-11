@@ -9,6 +9,7 @@
 // per component. Block schedule: STRIX_QWEN_BLOCKS (comma list of rows), default the Config default.
 #include "strix/cuda/qwen_prefill.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -54,20 +55,20 @@ static std::vector<std::string> split(const std::string& s, char c) {
 static int run(int argc, char** argv) {
     if (argc < 5) { std::fprintf(stderr, "usage: qwen_prefill_e2e tables rope max_positions job...\n"); return 1; }
     qp::Config c;
-    c.model_gguf = std::getenv("STRIX_QWEN_GGUF") ? std::getenv("STRIX_QWEN_GGUF") : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
-    if (const char* s = std::getenv("STRIX_QWEN_MTP")) c.mtp_sidecar_gguf = s;
+    c.model_gguf = ::strix::levers::raw("STRIX_QWEN_GGUF") ? ::strix::levers::raw("STRIX_QWEN_GGUF") : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
+    if (const char* s = ::strix::levers::raw("STRIX_QWEN_MTP")) c.mtp_sidecar_gguf = s;
     c.tables_dir = argv[1];
     c.rope_table = argv[2];
     c.max_positions = static_cast<std::uint32_t>(std::atoi(argv[3]));
-    if (const char* b = std::getenv("STRIX_QWEN_BLOCKS")) {
+    if (const char* b = ::strix::levers::raw("STRIX_QWEN_BLOCKS")) {
         c.block_schedule.clear();
         for (const auto& x : split(b, ',')) c.block_schedule.push_back(static_cast<std::uint32_t>(std::atoi(x.c_str())));
     }
-    if (const char* v = std::getenv("STRIX_QWEN_TAIL_LARGE")) c.tail_large = v[0] == '1';
-    if (const char* v = std::getenv("STRIX_QWEN_FINAL_BLOCK_ROWS")) c.final_block_rows = static_cast<std::uint32_t>(std::stoul(v));
-    if (const char* v = std::getenv("STRIX_QWEN_BY_LAYER")) c.release_by_layer = v[0] == '1';
+    if (const char* v = ::strix::levers::raw("STRIX_QWEN_TAIL_LARGE")) c.tail_large = v[0] == '1';
+    if (const char* v = ::strix::levers::raw("STRIX_QWEN_FINAL_BLOCK_ROWS")) c.final_block_rows = static_cast<std::uint32_t>(std::stoul(v));
+    if (const char* v = ::strix::levers::raw("STRIX_QWEN_BY_LAYER")) c.release_by_layer = v[0] == '1';
     // STRIX_QWEN_NO_EXPORT=1: the state stays on the device (no pinned staging, no pieces): RTX-only timing of long prompts
-    if (const char* v = std::getenv("STRIX_QWEN_NO_EXPORT")) c.export_state = v[0] != '1';
+    if (const char* v = ::strix::levers::raw("STRIX_QWEN_NO_EXPORT")) c.export_state = v[0] != '1';
     std::printf("loading...\n");
     std::fflush(stdout);
     qp::Prefill p(c);

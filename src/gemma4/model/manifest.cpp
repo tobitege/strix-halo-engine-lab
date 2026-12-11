@@ -121,6 +121,7 @@ float weight_at(const LinearView& v, std::uint32_t row, std::uint32_t col) {
     case WeightFormat::q4_k: return q4_k_value(p + (col / 256U) * 144ULL, col % 256U);
     case WeightFormat::q6_k: return q6_k_value(p + (col / 256U) * 210ULL, col % 256U);
     case WeightFormat::exl3_mul1: throw std::runtime_error("EXL3 coefficients require the transformed linear backend");
+        default: break;
     }
     throw std::runtime_error("invalid weight format");
 }

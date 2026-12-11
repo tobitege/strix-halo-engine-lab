@@ -1,5 +1,5 @@
 #pragma once
-#include "strix/hip_mtp_shared_expert.hpp"
+#include "strix/spec/mtp/hip_mtp_shared_expert.hpp"
 #include <cstddef>
 #include <string>
 #include <vector>

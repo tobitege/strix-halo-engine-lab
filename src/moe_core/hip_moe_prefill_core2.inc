@@ -119,7 +119,7 @@ inline bool& prefill_fused_flag(){static thread_local bool v=false;return v;}
 constexpr bool g3_core_valid(int n){return n>=1025&&n<8192&&(n&1)&&(n&1024)&&(n&~(1|2|4|16|32|1024|2048|4096))==0&&!((n&4)&&(n&16))&&!((n&32)&&(n&6144));}
 constexpr bool prefill_core2_valid(int n){return g3_core_valid(n)||n==257||(n>=1&&n<=1023&&(n&1)&&(n<=7||n==17||n==33||n==49||n==65||n==81||n==97||n==129||n==145||n==321||n==449||n==513||n==641));}
 inline unsigned prefill_core2() {
-    static const unsigned env=[]{const char* v=std::getenv("STRIX_QPF2K_MOE");const int n=v?std::atoi(v):0;
+    static const unsigned env=[]{const char* v=::strix::levers::raw("STRIX_QPF2K_MOE");const int n=v?std::atoi(v):0;
         return prefill_core2_valid(n)&&n<2048?static_cast<unsigned>(n):0U;}();
     const int o=prefill_core2_override();
     return o<0?env:prefill_core2_valid(o)?static_cast<unsigned>(o):0U;

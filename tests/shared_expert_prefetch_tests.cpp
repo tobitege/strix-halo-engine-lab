@@ -1,7 +1,7 @@
 #include "../apps/hip_decode_receipt_json.hpp"
 #include "../apps/shared_prefetch_receipt.hpp"
 #include "strix/compiled_execution.hpp"
-#include "strix/compiled_speculative_verify.hpp"
+#include "strix/spec/verify/compiled_speculative_verify.hpp"
 #include "strix/shared_expert_prefetch.hpp"
 #include <algorithm>
 #include <array>

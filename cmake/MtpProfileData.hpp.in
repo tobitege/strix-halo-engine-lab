@@ -1,0 +1,12 @@
+#pragma once
+#include <string_view>
+
+namespace strix::spec::detail {
+struct MtpModelDeclaration {
+    std::string_view model;
+    std::string_view toml;
+};
+
+inline constexpr MtpModelDeclaration mtp_model_declarations[] = {
+@STRIX_MTP_MODEL_DECLARATIONS@};
+}

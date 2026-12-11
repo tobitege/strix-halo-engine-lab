@@ -18,10 +18,12 @@
 
 #include "strix/cuda/amd_math.cuh"
 #include "strix/recurrent_state_type.hpp"
+#include "strix/cuda/qwen_exp_shape.hpp"
 
 namespace strix::cuda::qwen_gdn {
 
-constexpr std::uint32_t kHidden = 2560, kKeyHeads = 16, kValueHeads = 48, kHeadDim = 128, kConvKernel = 4;
+constexpr std::uint32_t kHidden = ::strix::cuda::qwen_exp::kShape.hidden, kKeyHeads = ::strix::cuda::qwen_exp::kShape.gdn_key_heads, kValueHeads = ::strix::cuda::qwen_exp::kShape.gdn_value_heads,
+                        kHeadDim = ::strix::cuda::qwen_exp::kShape.gdn_head_dim, kConvKernel = ::strix::cuda::qwen_exp::kShape.conv_kernel;
 constexpr std::uint32_t kKeyWidth = kKeyHeads * kHeadDim;                          // 2048
 constexpr std::uint32_t kConvWidth = 2U * kKeyWidth + kValueHeads * kHeadDim;      // 10240
 constexpr std::uint32_t kValueWidth = kValueHeads * kHeadDim;                      // 6144
@@ -106,6 +108,15 @@ void launch_norm(const Rows& rows, std::uint32_t count, const Weights& w, const 
 void launch_core(const std::uint16_t* input, std::uint64_t input_stride, const Rows& rows, std::uint32_t count,
     std::uint16_t* conv_state, float* state, void* scratch, const Weights& w, const amdmath::Tables& t, cudaStream_t stream,
     const A8Out* a8 = nullptr, Tuning tuning = {});
+// launch_core cut by strix/gdn_prefill_overlap.hpp: K5 of segment i on `stream` beside K6 of segment i-1 and K3+K4 of
+// segment i+1 on an auxiliary stream of the calling thread, event-ordered; `stream` waits for the auxiliary work before
+// anything enqueued after the call. Same kernels, same per-row arithmetic, conv history and FP32 state carried segment to
+// segment as block to block: bitwise equal to the serial call. Serial (K3..K6 above) when overlap is false, the state is
+// 16-bit, the stream is capturing or the plan has one segment. launch_core = launch_core_overlap with
+// overlap = STRIX_QRTX_GDN_OVERLAP (default on; 0 = serial).
+void launch_core_overlap(const std::uint16_t* input, std::uint64_t input_stride, const Rows& rows, std::uint32_t count,
+    std::uint16_t* conv_state, float* state, void* scratch, const Weights& w, const amdmath::Tables& t, cudaStream_t stream,
+    const A8Out* a8, Tuning tuning, bool overlap);
 
 // launch_core with the split recurrence; raw_qkv (optional, [count][10240] FP32) receives the conv inputs (the rows'
 // qkv before K4 rewrites them in place) for a later conv-state rollback.

@@ -34,6 +34,8 @@ else()
         "${DS41_OWNER_ROOT}/src/ds41_formats.cpp"
         "${DS41_OWNER_ROOT}/src/gguf_reader.cpp")
 endif()
+# The extracted lead reads the shared DS41 pair defaults (serve prefill group policy).
+target_sources(ds41_session_owner_tests PRIVATE "${DS41_OWNER_ROOT}/src/deepseek41_pair_defaults.cpp")
 target_include_directories(ds41_session_owner_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/extracted")
 target_link_libraries(ds41_session_owner_tests PRIVATE strix_serve strix_session_owner)
 if(NOT DS41_OWNER_ENTRY)

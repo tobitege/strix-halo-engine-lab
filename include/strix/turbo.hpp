@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <stdexcept>
@@ -15,8 +16,8 @@
 #include <vector>
 
 // TURBO product mechanics shared by every engine (host only, header only; strix/engine_profile.hpp includes it).
-// TURBO is a product profile selected by name ('--profile turbo'), never a default: it turns on every speed lever
-// whose measured loss stays inside the relative bar (tools/strix-gate/fast_logit_gate.py compare --mode turbo).
+// FAST is the default product profile. '--profile turbo' automatically selects levers that pass gate v2 with
+// '--tier turbo' and beat FAST in the measured regime.
 // Every family carries a versioned name (qwen-turbo-v1, ds41-turbo-v1, glm-turbo-v1, minimax-turbo-v1) that enters
 // the rank agreement and the cache identity even when every lever of the profile is switched off.
 //
@@ -40,6 +41,40 @@ inline constexpr std::string_view kPackEnv = "STRIX_TURBO_WEIGHTS_PACK";
 inline constexpr std::string_view kWeightsOption = "--turbo-weights";
 inline constexpr std::string_view kBitsOption = "--turbo-weight-bits";
 inline constexpr std::string_view kPackOption = "--turbo-weights-pack";
+// The model's TURBO weight default (preset data, projected by the launcher): a calibrated pack resident beside the
+// model. Not an explicit request: it applies only when nothing names a weight source, width or pack.
+inline constexpr std::string_view kProfilePackOption = "--turbo-weights-profile-pack";
+// The model's TURBO model file (preset data, projected by the launcher): a whole model file beside the given one that
+// holds the TURBO pack, and the pack id its admission must return. A default like the profile pack: the launcher never
+// projects it over an explicit weight source, width or pack, and an absent file keeps the given model (with a note).
+inline constexpr char kPresetModelSwitch[] = "STRIX_TURBO_PROFILE_MODEL";
+inline constexpr std::string_view kProfileModelOption = "--turbo-profile-model";
+inline constexpr std::string_view kProfileModelPackOption = "--turbo-profile-model-pack";
+
+struct ProfileModel {
+    std::string path;  // the model file the run loads
+    std::string note;  // why the preset's file did not apply (empty: applied or not requested)
+    bool applied = false;
+};
+// `name` is a file name beside `model_path` (empty: no preset model file). The given file stays when it already is
+// the preset's file, or when the preset's file is absent.
+inline ProfileModel resolve_profile_model(const std::string& model_path, std::string_view name) {
+    ProfileModel out{model_path, {}, false};
+    if (name.empty()) return out;
+    if (name.find_first_of("/\\") != std::string_view::npos)
+        throw std::invalid_argument(std::string(kProfileModelOption) + " is a file name beside the model");
+    const auto given = std::filesystem::path(model_path);
+    if (given.filename() == std::filesystem::path(name)) return out;
+    const auto candidate = given.parent_path() / std::filesystem::path(name);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(candidate, ec)) {
+        out.note = "profile model absent: " + candidate.string();
+        return out;
+    }
+    out.path = candidate.string();
+    out.applied = true;
+    return out;
+}
 // Cache namespace of the resolved TURBO run, exported by the profile so every cache-key builder of the process
 // (prefix, session, drafter) reads one value; empty or unset outside TURBO (legacy namespaces unchanged).
 inline constexpr std::string_view kCacheNamespaceEnv = "STRIX_TURBO_CACHE_NS";
@@ -63,10 +98,15 @@ struct WeightCaps {
     std::string_view onfly_element = "int";          // element family of the onfly image: int (INT4 ...) | nvfp (E2M1)
     std::string_view onfly_pending = "onfly low-bit load is not implemented in this build";
     std::string_view converted_pending = "converted low-bit pack loader is not implemented in this build";
+    // The model preset's resident pack (kProfilePackOption) is in this engine's converted format. false: the engine
+    // reads only packs named explicitly (its converted format is not the preset's), the preset pack keeps native.
+    bool profile_pack = true;
+    std::string_view converted_element = "int";      // element family of this engine's converted pack images
 };
 
 struct WeightsRequest {  // explicit CLI spellings (take_options fills it)
     std::optional<std::string> source{}, bits{}, pack{};
+    std::optional<std::string> profile_pack{};  // kProfilePackOption: the preset's default pack path (not explicit)
 };
 
 inline bool has_weight_request(const WeightsRequest& request, const Env& env) {
@@ -85,13 +125,15 @@ struct Weights {
     std::string element = "int";                      // onfly element family (WeightCaps::onfly_element)
     std::string origin = "builtin";                   // builtin | profile | env | cli
     std::string reason{};                             // why requested != effective; empty: honoured
+    std::string note{};                               // a profile default that did not apply (honoured, printed)
 
     [[nodiscard]] bool honoured() const { return reason.empty(); }
     // Named identity per source, element and width: "native", "onfly-int4-rtn-g32", "onfly-nvfp4-rtn-g16",
     // "converted-int4".
     [[nodiscard]] std::string identity() const {
         if (effective == Source::native) return "native";
-        const std::string& e = effective == Source::onfly ? element : std::string("int");
+        // element: the caps' onfly_element (onfly) or converted_element (converted); "int" unless the caps declare another.
+        const std::string& e = element;
         std::string out = std::string(source_name(effective)) + "-" + e + std::to_string(effective_bits);
         if (effective == Source::onfly && !method.empty()) out += "-" + method;
         return out;
@@ -103,6 +145,7 @@ struct Weights {
         std::string out = "turbo weights requested " + requested_text() + " (" + origin + ") effective " + identity();
         if (!pack.empty()) out += " pack " + pack;
         if (!reason.empty()) out += " refused: " + reason;
+        if (!note.empty()) out += " (" + note + ")";
         return out + "\n";
     }
     void require_honoured() const {
@@ -120,10 +163,24 @@ inline Weights resolve_weights(bool turbo, const WeightsRequest& cli, const Env&
     };
     Weights w;
     std::string bits_origin = "builtin", pack_origin = "builtin";
-    if (const auto s = pick(cli.source, kWeightsEnv, w.origin)) w.requested = parse_source(*s);
-    else if (turbo) w.origin = "profile";  // the turbo column of the toggle: native
+    const auto source = pick(cli.source, kWeightsEnv, w.origin);
+    if (source) w.requested = parse_source(*source);
+    else if (turbo) w.origin = "profile";  // the turbo column of the toggle: native unless the preset names a pack
     const auto bits = pick(cli.bits, kBitsEnv, bits_origin);
     if (const auto p = pick(cli.pack, kPackEnv, pack_origin)) w.pack = *p;
+    // The preset's resident pack: converted when nothing explicit names a source, width or pack and this build loads
+    // converted packs; an absent file or a build without the loader keeps native and says so (never a refusal).
+    if (turbo && !source && !bits && w.pack.empty() && cli.profile_pack && !cli.profile_pack->empty()) {
+        std::error_code ec;
+        if (!caps.source[static_cast<unsigned>(Source::converted)] || !caps.profile_pack)
+            w.note = "profile pack not loaded by this build: " + *cli.profile_pack;
+        else if (!std::filesystem::is_regular_file(*cli.profile_pack, ec))
+            w.note = "profile pack absent: " + *cli.profile_pack;
+        else {
+            w.requested = Source::converted;
+            w.pack = *cli.profile_pack;
+        }
+    }
     if (w.requested != Source::native) w.requested_bits = bits ? parse_bits(*bits) : 4U;
     else if (bits) w.reason = "a weight width applies to onfly or converted only";
     if (w.requested == Source::native) {
@@ -147,6 +204,8 @@ inline Weights resolve_weights(bool turbo, const WeightsRequest& cli, const Env&
     if (w.effective == Source::onfly) {
         w.method = std::string(caps.onfly_method);
         w.element = std::string(caps.onfly_element);
+    } else if (w.effective == Source::converted) {
+        w.element = std::string(caps.converted_element);
     }
     return w;
 }

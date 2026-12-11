@@ -11,7 +11,8 @@ add_executable(strix-qwen-cuda-graph-host-tests host.cpp "${CMAKE_CURRENT_BINARY
 target_compile_features(strix-qwen-cuda-graph-host-tests PRIVATE cxx_std_20)
 target_include_directories(strix-qwen-cuda-graph-host-tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${PROJECT_SOURCE_DIR}/include")
 if(MSVC)
-    target_compile_options(strix-qwen-cuda-graph-host-tests PRIVATE /W4 /WX /permissive-)
+    # C4127: the extracted production slice runs with the fixture's constant segment bounds (k0 = 0).
+    target_compile_options(strix-qwen-cuda-graph-host-tests PRIVATE /W4 /WX /permissive- /wd4127)
 else()
     target_compile_options(strix-qwen-cuda-graph-host-tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()

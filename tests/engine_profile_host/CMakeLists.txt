@@ -5,6 +5,9 @@ project(strix_profile_host_checks LANGUAGES CXX)
 # The full repository build and original engine gates remain separate requirements.
 include(CTest)
 get_filename_component(STRIX_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+include("${STRIX_ROOT}/cmake/StrixHostFp.cmake")
+cmake_language(DEFER CALL strix_host_reference_fp)
+include("${STRIX_ROOT}/cmake/StrixDevice.cmake")
 
 function(profile_host_test target)
     add_executable(${target} ${ARGN})
@@ -32,7 +35,13 @@ profile_host_test(strix-minimax-route-identity-tests "${STRIX_ROOT}/tests/minima
     "${STRIX_ROOT}/src/minimax/engine/mm_defaults.cpp")
 add_test(NAME strix-minimax-route-source-audit COMMAND strix-minimax-route-identity-tests --audit-sources)
 set_tests_properties(strix-minimax-route-source-audit PROPERTIES LABELS "cpu;profile" TIMEOUT 60)
+add_test(NAME strix-inkling2-cli-grouped-binder
+    COMMAND "${CMAKE_COMMAND}" "-DSTRIX_ROOT=${STRIX_ROOT}" -P "${CMAKE_CURRENT_LIST_DIR}/inkling2_cli_grouped_binder.cmake")
+set_tests_properties(strix-inkling2-cli-grouped-binder PROPERTIES LABELS "cpu;profile" TIMEOUT 60)
 target_compile_definitions(strix-minimax-route-identity-tests PRIVATE STRIX_ROUTE_SOURCE_DIR="${STRIX_ROOT}")
+profile_host_test(strix-minimax-sp4-attn-tests "${STRIX_ROOT}/tests/minimax_sp4_attn_tests.cpp"
+    "${STRIX_ROOT}/src/minimax/engine/mm_defaults.cpp" "${STRIX_ROOT}/src/weight/calib_provenance.cpp"
+    "${STRIX_ROOT}/src/core/sha256.cpp")
 
 profile_host_test(strix-deepseek41-pair-defaults-tests "${STRIX_ROOT}/tests/deepseek41_pair_defaults_tests.cpp"
     "${STRIX_ROOT}/src/deepseek41_pair_defaults.cpp")
@@ -60,7 +69,23 @@ add_test(NAME strix-optimization-table-current COMMAND strix-optimization-table 
 set_tests_properties(strix-optimization-table-current PROPERTIES LABELS "cpu;profile" TIMEOUT 60)
 
 # Exercise the real shared cluster resolvers together without device toolchains.
+set(ARG_TEST_ARGS --expect-family=glm --expect-family=minimax --expect-family=ds41)
 profile_host_test(strix-cluster-serve-cli-parity-tests "${STRIX_ROOT}/tests/serve_cli_parity_tests.cpp"
-    "${STRIX_ROOT}/src/minimax/engine/mm_defaults.cpp" "${STRIX_ROOT}/src/deepseek41_pair_defaults.cpp")
+    "${STRIX_ROOT}/src/minimax/engine/mm_defaults.cpp" "${STRIX_ROOT}/src/deepseek41_pair_defaults.cpp"
+    "${STRIX_ROOT}/src/ds41_prefill.cpp" "${STRIX_ROOT}/src/deepseek41_prefix_cache.cpp")
+unset(ARG_TEST_ARGS)
+# The DeepSeek prefix-cache piece plan lives with the host state cache closure (standalone adopter module).
+include("${STRIX_ROOT}/cmake/StrixStateCache.cmake")
+# The Qwen HIP spec defaults it resolves call the shared context cost switch (spec::set_context_cost).
+include("${STRIX_ROOT}/cmake/StrixSpec.cmake")
+target_link_libraries(strix-cluster-serve-cli-parity-tests PRIVATE strix_state_cache strix_spec strix_device)
+target_link_libraries(strix-deepseek41-pair-defaults-tests PRIVATE strix_device)
+target_link_libraries(strix-optimization-table PRIVATE strix_device)
 target_compile_definitions(strix-cluster-serve-cli-parity-tests PRIVATE
     STRIX_PARITY_GLM=1 STRIX_PARITY_MINIMAX=1 STRIX_PARITY_DS41=1)
+set_tests_properties(strix-cluster-serve-cli-parity-tests PROPERTIES
+    FAIL_REGULAR_EXPRESSION "skipped: (glm|minimax|ds41)")
+
+profile_host_test(strix-job-sampling-tests "${STRIX_ROOT}/tests/job_sampling_tests.cpp"
+    "${STRIX_ROOT}/src/token_sampling.cpp" "${STRIX_ROOT}/src/spec/verify/speculation_rng.cpp")
+set_tests_properties(strix-job-sampling-tests PROPERTIES ENVIRONMENT "STRIX_SAMPLING_REQUEST_IDENTITY=single")

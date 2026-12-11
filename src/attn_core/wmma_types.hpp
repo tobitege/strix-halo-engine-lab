@@ -4,6 +4,8 @@
 // Rounding: RNE everywhere (bf16 keeps NaN quiet; f16 is the _Float16 cast, which saturates to inf).
 #include <hip/hip_runtime.h>
 
+#include "strix/weight/formats/scalar_float.hpp"
+
 #include <cstdint>
 
 namespace strix::attn_core::tile {
@@ -16,9 +18,7 @@ typedef unsigned U2 __attribute__((ext_vector_type(2)));
 enum class Operand : unsigned { bf16 = 1, f16 = 2 };
 
 __device__ __forceinline__ std::uint16_t to_bf16(float x) {  // round to nearest even, NaN stays NaN
-    const std::uint32_t u = __builtin_bit_cast(std::uint32_t, x);
-    if ((u & 0x7fffffffU) > 0x7f800000U) return static_cast<std::uint16_t>((u >> 16U) | 0x40U);
-    return static_cast<std::uint16_t>((u + 0x7fffU + ((u >> 16U) & 1U)) >> 16U);
+    return weight::scalar_float::bf16_encode(x);
 }
 __device__ __forceinline__ std::uint16_t to_f16(float x) { return __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(x)); }
 template <Operand O> __device__ __forceinline__ std::uint16_t to_operand(float x) {
@@ -55,18 +55,12 @@ template <Operand O> __device__ __forceinline__ U4 pack8_lo(float4 lo, float4 hi
     return U4{pack2_lo<O>(lo.x, lo.y), pack2_lo<O>(lo.z, lo.w), pack2_lo<O>(hi.x, hi.y), pack2_lo<O>(hi.z, hi.w)};
 }
 template <Operand O> __device__ __forceinline__ Acc mma(Frag a, Frag b, Acc c) {
-#if defined(__gfx1151__) || defined(__gfx1150__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
     if constexpr (O == Operand::bf16) {
-        return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+        return STRIX_HIP_WMMA_BF16(a, b, c);
     } else {
         typedef _Float16 Half16 __attribute__((ext_vector_type(16)));
-        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(Half16, a), __builtin_bit_cast(Half16, b), c);
+        return STRIX_HIP_WMMA_F16(__builtin_bit_cast(Half16, a), __builtin_bit_cast(Half16, b), c);
     }
-#else
-    (void)a;
-    (void)b;
-    return c;
-#endif
 }
 __device__ __forceinline__ Acc acc_zero() { return Acc{0, 0, 0, 0, 0, 0, 0, 0}; }
 

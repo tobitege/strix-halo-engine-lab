@@ -1,10 +1,15 @@
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
+#include "moe_core/expert_batch_decode_plan.hpp"
 #include "../../moe_core/decode.hpp"
 #include "../../moe_core/route.hpp"
+#include "../../core/exl3_rows_plan.hpp"
 #include "mmx_moe_traits.hpp"
 #include "minimax/engine/route_identity.hpp"
 // minimax-m3 decode MoE and dense EXL3 linears (identity and launch structure: mmx_moe.hpp).
 #include "minimax/moe/mmx_moe.hpp"
 #include "xport/split_frame.hpp"
+#include "strix/levers.hpp"
 
 #include "minimax/moe/mmx_trellis_device.hpp"
 #include "strix/minimax_msa.hpp"
@@ -24,6 +29,8 @@ namespace strix::minimax::moe::opt {
 namespace {
 
 namespace d = dev;
+namespace grouped = strix::moe_core::expert_batch_decode;
+using RouteTable = grouped::CompactStorage<kMaxRows * kTopE>;
 namespace route = strix::minimax::route;
 
 constexpr unsigned kOutBlocks = kHidden / 128;    // 48 down output blocks
@@ -82,6 +89,8 @@ struct Args {
     unsigned dn_half = 0, dn_cg0 = 0, dn_blk0 = 0;
     bool split_out = false;
     PublishTarget pub_head{};
+    bool wide_down_stage = false;
+    bool compact_routes = false;
     __device__ std::size_t split_index(unsigned r, unsigned c) const {
         return xport::SplitLayout{rows, kHidden, kHidden / 2}.index(r, c);
     }
@@ -195,8 +204,8 @@ __device__ void route_tail(const Args& a) {
     // Top-4 and dispatch table, built in LDS by parallel threads (only stores go to global memory: a single thread
     // walking global/private arrays serialized ~100 us of dependent accesses).
     __shared__ float s_ch[kMaxRows][kExperts], s_sc[kMaxRows][kExperts], s_w[kMaxRows][kTopE];
-    __shared__ std::uint32_t s_id[kMaxRows][kTopE], slot_of[kExperts], s_present[kExperts], s_expert[kMaxSlots],
-        s_nrows[kMaxSlots], s_first[kMaxSlots + 1], s_count;
+    __shared__ std::uint32_t s_id[kMaxRows][kTopE];
+    __shared__ RouteTable plan;
     const unsigned t = threadIdx.x, rows = a.rows;
     for (unsigned q = t; q < rows * kExperts; q += NT) {
         s_ch[q / kExperts][q % kExperts] = load_agent(a.choice() + q);
@@ -208,49 +217,25 @@ __device__ void route_tail(const Args& a) {
         strix::moe_core::route_topk(DispatchRoutePolicy{a, s_sc[t], s_ch[t], t, dp, s_id, s_w});
     }
     __syncthreads();
-    if (t < kExperts) {
-        std::uint32_t present = 0;
-        for (unsigned q = 0; q < rows * kTopE; ++q) present |= s_id[q / kTopE][q % kTopE] == t ? 1U : 0U;
-        s_present[t] = present;
-    }
-    __syncthreads();
-    if (t == 0) {  // slots = distinct experts in ascending id
-        unsigned count = 0;
-        for (unsigned x = 0; x < kExperts; ++x) {
-            slot_of[x] = count;
-            if (s_present[x]) s_expert[count++] = x;
-        }
-        s_count = count;
-    }
-    __syncthreads();
-    const unsigned count = s_count;
-    if (t < count) {  // each slot's rows in ascending order
-        const std::uint32_t x = s_expert[t];
-        unsigned n = 0;
-        for (unsigned r = 0; r < rows; ++r)
-            for (unsigned k = 0; k < kTopE; ++k)
-                if (s_id[r][k] == x) dp->row[t][n++] = r;
-        s_nrows[t] = n;
-        dp->expert[t] = x;
+    grouped::build_decode_table<kExperts, NT>(&s_id[0][0], rows, kTopE, plan.view(), a.compact_routes);
+    const unsigned count = plan.count;
+    if (t < count) {
+        const unsigned first = plan.begins[t];
+        const unsigned n = plan.begins[t + 1U] - first;
+        for (unsigned r = 0; r < n; ++r) dp->row[t][r] = plan.rows[first + r];
+        dp->expert[t] = plan.experts[t];
         dp->nrows[t] = n;
+        dp->first[t] = first;
     }
-    __syncthreads();
-    if (t == 0) {  // pairs numbered slot by slot, then the shared expert's rows
-        unsigned pairs = 0;
-        for (unsigned q = 0; q < count; ++q) {
-            s_first[q] = pairs;
-            dp->first[q] = pairs;
-            pairs += s_nrows[q];
-        }
+    if (t == 0) {  // the shared expert's rows follow all routed pairs
         unsigned singles = 0, reuse = 0;
         for (unsigned q = 0; q < count; ++q) {
-            if (s_nrows[q] == 1) dp->single_slot[singles++] = q;
+            if (plan.begins[q + 1U] - plan.begins[q] == 1U) dp->single_slot[singles++] = q;
             else dp->reuse_slot[reuse++] = q;
         }
         dp->single_count = singles;
         dp->reuse_count = reuse;
-        s_first[kMaxSlots] = pairs;
-        dp->first[kSharedSlot] = pairs;
+        dp->first[kSharedSlot] = plan.begins[count];
         dp->nrows[kSharedSlot] = rows;
         dp->count = count;
         dp->rows = rows;
@@ -263,12 +248,8 @@ __device__ void route_tail(const Args& a) {
     if (t < rows * kTopE) {  // per row: its pairs in ascending expert id
         const unsigned r = t / kTopE, k = t % kTopE;
         const std::uint32_t x = s_id[r][k];
-        unsigned rank = 0;  // position of x among the row's (distinct) ids
-        for (unsigned q = 0; q < kTopE; ++q) rank += s_id[r][q] < x ? 1U : 0U;
-        unsigned local = 0;  // rows before r that selected x
-        for (unsigned q = 0; q < r; ++q)
-            for (unsigned kk = 0; kk < kTopE; ++kk) local += s_id[q][kk] == x ? 1U : 0U;
-        dp->row_pair[r][rank] = s_first[slot_of[x]] + local;
+        const unsigned rank = grouped::ascending_slot(s_id[r], kTopE, k);
+        dp->row_pair[r][rank] = plan.inverse[t];
         dp->row_weight[r][rank] = s_w[r][k];
         dp->row_expert[r][rank] = x;
     }
@@ -1070,7 +1051,7 @@ __device__ __forceinline__ void down4_cta(const Args& a, unsigned bx, unsigned b
 template <int MaxR, int Depth, int W, int DepthBig, bool Wide = false, bool Single = false, bool PartialOnly = false,
           bool Split = false>
 __global__ __launch_bounds__(32 * W) void down4_kernel(Args a) {
-    __shared__ _Float16 xs[MaxR * kSplitCh];
+    alignas(16) __shared__ _Float16 xs[MaxR * kSplitCh];
     __shared__ WideV4 rowbuf[Wide ? 4 * 8 * 5 : 1];
     if constexpr (Split) {
         constexpr unsigned groups = Wide ? kHidden / 256U : kHidden / (16U * W);
@@ -1088,7 +1069,7 @@ __global__ __launch_bounds__(32 * W) void down4_kernel(Args a) {
 // slot (epoch of this route) instead of a kernel boundary; partials, counters, finish and combine are unchanged.
 template <int MaxR, int Depth, int W, int DepthBig, bool Wide, bool Single, bool SharedFirst>
 __global__ __launch_bounds__(32 * W) void moe_pipe4_kernel(Args a, unsigned gu_x, unsigned gu_z, unsigned slots, unsigned dn_x) {
-    __shared__ _Float16 xs[MaxR * kSplitCh];
+    alignas(16) __shared__ _Float16 xs[MaxR * kSplitCh];
     __shared__ WideV4 rowbuf[Wide ? 4 * 8 * 5 : 1];
     __shared__ unsigned s_ticket;
     DecodeCore::pipe4<MaxR, Depth, W, DepthBig, Wide, Single, SharedFirst>(a, gu_x, gu_z, slots, dn_x, xs, rowbuf, s_ticket);
@@ -1115,11 +1096,13 @@ Args make_args(const MoeView& v) {
     a.controlled_ids = v.controlled_ids;
     a.controlled_weights = v.controlled_weights;
     a.single_reader_counts = v.single_reader_counts;
-    const char* interleave = std::getenv("STRIX_MMX_MOE_GU_INTERLEAVE");
+    a.wide_down_stage = strix::moe_core::decode_wide_down_stage(v.rows);
+    a.compact_routes = grouped::admit(v.rows, 2U);
+    const char* interleave = ::strix::levers::raw("STRIX_MMX_MOE_GU_INTERLEAVE");
     if (interleave != nullptr && std::string(interleave) != "0" && std::string(interleave) != "1")
         throw std::invalid_argument("STRIX_MMX_MOE_GU_INTERLEAVE must be 0 or 1");
     a.interleave_gu = route::moe_interleave(a.rows, interleave != nullptr && std::string(interleave) == "1");  // default 1 via mm_defaults
-    const char* down = std::getenv("STRIX_MMX_MOE_DOWN_SPLIT");
+    const char* down = ::strix::levers::raw("STRIX_MMX_MOE_DOWN_SPLIT");
     if (down != nullptr && std::string(down) != "0" && std::string(down) != "1" && std::string(down) != "2")
         throw std::invalid_argument("STRIX_MMX_MOE_DOWN_SPLIT must be 0, 1 or 2");
     // default 1 via mm_defaults (measured regime only, see route::moe_down_split); read per call
@@ -1142,7 +1125,7 @@ const Dispatch* moe_dispatch(const MoeWorkspace& ws) { return static_cast<const 
 // STRIX_MMX_ROUTER: 1 = 16 CTAs x 8 experts (also the fused post-exchange form), 2 = one CTA per expert (inputs y).
 int router_version() {
     static const int v = [] {
-        const char* e = std::getenv("STRIX_MMX_ROUTER");
+        const char* e = ::strix::levers::raw("STRIX_MMX_ROUTER");
         const int x = e != nullptr ? std::atoi(e) : 2;  // measurement: v2 0.67 (N1) / 0.80 (N8) of route_row; v1 1.08 / 1.66
         if (x != 1 && x != 2) throw std::invalid_argument("STRIX_MMX_ROUTER must be 1 or 2");
         return x;
@@ -1152,9 +1135,9 @@ int router_version() {
 
 void enqueue_router(const MoeView& v, hipStream_t stream) {
     const Args a = make_args(v);
-    if (a.h != nullptr) hipLaunchKernelGGL(router_kernel<true>, dim3(kRouterCtas), dim3(256), 0, stream, a);
-    else if (router_version() == 2) hipLaunchKernelGGL(router2_kernel, dim3(kExperts), dim3(256), 0, stream, a);
-    else hipLaunchKernelGGL(router_kernel<false>, dim3(kRouterCtas), dim3(256), 0, stream, a);
+    if (a.h != nullptr) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_kernel<true>, dim3(kRouterCtas), dim3(256), 0, stream, a);
+    else if (router_version() == 2) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router2_kernel, dim3(kExperts), dim3(256), 0, stream, a);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_kernel<false>, dim3(kRouterCtas), dim3(256), 0, stream, a);
     launched("router");
 }
 
@@ -1163,30 +1146,30 @@ namespace {
 // activations spills above it) and 0 beyond.
 int moe_depth(unsigned rows) {
     static const int depth = [] {
-        const char* e = std::getenv("STRIX_MMX_MOE_DEPTH");
+        const char* e = ::strix::levers::raw("STRIX_MMX_MOE_DEPTH");
         const int v = e != nullptr ? std::atoi(e) : kDefaultDepth;
         if (v != 0 && v != 4 && v != 8) throw std::invalid_argument("STRIX_MMX_MOE_DEPTH must be 0, 4 or 8");
         return v;
     }();
     static const unsigned maxr = [] {
-        const char* e = std::getenv("STRIX_MMX_MOE_DEPTH_MAXR");
+        const char* e = ::strix::levers::raw("STRIX_MMX_MOE_DEPTH_MAXR");
         return e != nullptr ? static_cast<unsigned>(std::atoi(e)) : 2U;
     }();
     return rows <= maxr ? depth : 0;
 }
 template <int MaxR, int Depth> void launch_experts(const Args& a, hipStream_t stream, hipEvent_t* marks) {
-    hipLaunchKernelGGL((gate_up_kernel<MaxR, Depth>), dim3(kInterBlocks, kMaxSlots + 1), dim3(512), 0, stream, a);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gate_up_kernel<MaxR, Depth>), dim3(kInterBlocks, kMaxSlots + 1), dim3(512), 0, stream, a);
     launched("gate_up");
     if (marks != nullptr) (void)hipEventRecord(marks[1], stream);
-    hipLaunchKernelGGL((down_kernel<MaxR, Depth>), dim3(kOutBlocks, kMaxSlots + 1), dim3(256), 0, stream, a);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down_kernel<MaxR, Depth>), dim3(kOutBlocks, kMaxSlots + 1), dim3(256), 0, stream, a);
     launched("down");
     if (a.down_done != nullptr) (void)hipEventRecord(a.down_done, stream);
 }
 template <int MaxR, int Depth> void launch_experts3(const Args& a, hipStream_t stream, hipEvent_t* marks) {
-    hipLaunchKernelGGL((gate_up3_kernel<MaxR, Depth>), dim3(kInterBlocks, kMaxSlots + 1, 2), dim3(256), 0, stream, a);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gate_up3_kernel<MaxR, Depth>), dim3(kInterBlocks, kMaxSlots + 1, 2), dim3(256), 0, stream, a);
     launched("gate_up3");
     if (marks != nullptr) (void)hipEventRecord(marks[1], stream);
-    hipLaunchKernelGGL((down3_kernel<MaxR, Depth>), dim3(kOutBlocks, kMaxSlots + 1), dim3(256), 0, stream, a);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down3_kernel<MaxR, Depth>), dim3(kOutBlocks, kMaxSlots + 1), dim3(256), 0, stream, a);
     launched("down3");
     if (a.down_done != nullptr) (void)hipEventRecord(a.down_done, stream);
 }
@@ -1199,7 +1182,7 @@ template <int Depth> void launch_experts3_rows(const Args& a, hipStream_t stream
 // STRIX_MMX_MOE_W: waves per v4 CTA, 4 (default: one 64-output column group per split) or 8 (a 128-output block).
 int moe_waves() {
     static const int w = [] {
-        const char* e = std::getenv("STRIX_MMX_MOE_W");
+        const char* e = ::strix::levers::raw("STRIX_MMX_MOE_W");
         const int x = e != nullptr ? std::atoi(e) : 4;
         if (x != 4 && x != 8) throw std::invalid_argument("STRIX_MMX_MOE_W must be 4 or 8");
         return x;
@@ -1213,7 +1196,7 @@ int moe_waves() {
 // Measurement (two-node decode, in-process A/B, logits bitwise): N2 58.9-59.3 -> 57.3-57.7 ms/step, N4 81.8-82.6 ->
 // 80.6-80.8; N1 44.13-44.17 -> 44.24-44.27 ms/token (hence excluded).
 unsigned moe_pipe() {
-    const char* value = std::getenv("STRIX_MMX_MOE_PIPE");
+    const char* value = ::strix::levers::raw("STRIX_MMX_MOE_PIPE");
     if (value == nullptr || *value == 0 || std::string(value) == "0") return 0;
     if (std::string(value) == "1") return 1;
     if (std::string(value) == "2") return 2;
@@ -1226,7 +1209,7 @@ unsigned moe_pipe() {
 // wide/4-column brackets N2 0.941-0.954, N3 0.909-0.926, N4 0.906-0.917.
 int moe_wide() {
     static const int w = [] {
-        const char* e = std::getenv("STRIX_MMX_MOE_WIDE");
+        const char* e = ::strix::levers::raw("STRIX_MMX_MOE_WIDE");
         const int x = e != nullptr ? std::atoi(e) : 2;
         if (x < 0 || x > 2) throw std::invalid_argument("STRIX_MMX_MOE_WIDE must be 0, 1 or 2");
         return x;
@@ -1239,14 +1222,14 @@ bool wide_for(unsigned rows) { return route::wide_for(rows, moe_wide()); }
 // once, so the rows dropped never did work; the kept CTAs have the same block indices, work and bits. At N = 1 this
 // removes 28 of 33 rows (about 10,000 empty CTAs per launch, two launches per MoE layer).
 unsigned moe_grid_slots(unsigned rows) {
-    const char* value = std::getenv("STRIX_MMX_MOE_TIGHT_GRID");
+    const char* value = ::strix::levers::raw("STRIX_MMX_MOE_TIGHT_GRID");
     if (value != nullptr && std::string(value) == "0") return kMaxSlots + 1;
     if (value != nullptr && std::string(value) != "1") throw std::invalid_argument("STRIX_MMX_MOE_TIGHT_GRID must be 0 or 1");
     return std::min(kMaxSlots, kTopE * std::max(rows, 1U)) + 1;
 }
 // Default 1 via mm_defaults (STRIX_MM_BASELINE=1 or =0 switches it off). Read on every call for in-process A/B.
 bool moe_single() {
-    const char* value = std::getenv("STRIX_MMX_MOE_SINGLE");
+    const char* value = ::strix::levers::raw("STRIX_MMX_MOE_SINGLE");
     if (value == nullptr || std::string(value) == "0") return false;
     if (std::string(value) == "1") return true;
     throw std::invalid_argument("STRIX_MMX_MOE_SINGLE must be 0 or 1");
@@ -1268,10 +1251,10 @@ void launch_experts4_grid(const Args& input, hipStream_t stream, hipEvent_t* mar
             const unsigned gu_x = gu_groups * kGateSplits * (a.interleave_gu ? 2U : 1U), gu_z = a.interleave_gu ? 1U : 2U;
             const unsigned dn_x = dn_groups * kDownSplits, grid = gu_x * slots * gu_z + dn_x * slots;
             if (pipe == 2)
-                hipLaunchKernelGGL((moe_pipe4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, true>), dim3(grid), dim3(32 * W), 0, stream, a,
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (moe_pipe4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, true>), dim3(grid), dim3(32 * W), 0, stream, a,
                                    gu_x, gu_z, slots, dn_x);
             else
-                hipLaunchKernelGGL((moe_pipe4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, false>), dim3(grid), dim3(32 * W), 0, stream,
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (moe_pipe4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, false>), dim3(grid), dim3(32 * W), 0, stream,
                                    a, gu_x, gu_z, slots, dn_x);
             launched("routed gate/up + down pipeline");
             if (marks != nullptr) (void)hipEventRecord(marks[1], stream);  // parts: gate/up includes the down
@@ -1281,7 +1264,7 @@ void launch_experts4_grid(const Args& input, hipStream_t stream, hipEvent_t* mar
     }
     const dim3 gu_grid(gu_groups * kGateSplits * (a.interleave_gu ? 2U : 1U), slots,
                        a.interleave_gu ? 1U : 2U);
-    hipLaunchKernelGGL((gate_up4_kernel<MaxR, Depth, W, DepthBig, SkipShared, Wide, Single>),
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gate_up4_kernel<MaxR, Depth, W, DepthBig, SkipShared, Wide, Single>),
                        gu_grid, dim3(32 * W), 0, stream, a);
     launched("gate_up4");
     if (marks != nullptr) (void)hipEventRecord(marks[1], stream);
@@ -1297,13 +1280,13 @@ void launch_experts4_grid(const Args& input, hipStream_t stream, hipEvent_t* mar
                 p.dn_cg0 = part * half;
                 p.dn_blk0 = part * (kOutBlocks / 2);
                 if (partials) {  // same two launches per half as the unsplit down split
-                    hipLaunchKernelGGL((down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, true, true>),
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, true, true>),
                                        dim3(half * kDownSplits, slots), dim3(32 * W), 0, stream, p);
                     launched("down4 partials (split)");
-                    hipLaunchKernelGGL(down4_combine_kernel<true>, dim3(kOutBlocks / 2), dim3(128), 0, stream, p);
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, down4_combine_kernel<true>, dim3(kOutBlocks / 2), dim3(128), 0, stream, p);
                     launched("down4 combine (split)");
                 } else {
-                    hipLaunchKernelGGL((down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, false, true>),
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, false, true>),
                                        dim3(half * kDownSplits, slots), dim3(32 * W), 0, stream, p);
                     launched("down4 (split)");
                 }
@@ -1314,15 +1297,15 @@ void launch_experts4_grid(const Args& input, hipStream_t stream, hipEvent_t* mar
     }
     if (route::moe_down_split(a.down_split, a.rows, Wide, W, Depth)) {
         // Same producers and scratch addresses, without any U-wide arrival counters or finish epilogue.
-        hipLaunchKernelGGL((down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, true>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single, true>),
                            dim3(dn_groups * kDownSplits, slots), dim3(32 * W), 0, stream, a);
         launched("down4 partials");
         if (a.down_done != nullptr) (void)hipEventRecord(a.down_done, stream);
         // Stream ordering makes all partial stores visible; no spin, fences or producer counters needed.
-        hipLaunchKernelGGL(down4_combine_kernel<false>, dim3(kOutBlocks), dim3(128), 0, stream, a);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, down4_combine_kernel<false>, dim3(kOutBlocks), dim3(128), 0, stream, a);
         launched("down4 combine");
     } else {
-        hipLaunchKernelGGL((down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (down4_kernel<MaxR, Depth, W, DepthBig, Wide, Single>),
                            dim3(dn_groups * kDownSplits, slots), dim3(32 * W), 0, stream, a);
         launched("down4");
         if (a.down_done != nullptr) (void)hipEventRecord(a.down_done, stream);
@@ -1350,7 +1333,7 @@ void launch_experts4w(const Args& a, hipStream_t stream, hipEvent_t* marks) {
 // 2 = a shallower ring (lower register pressure for 8 rows; same bits).
 int moe_depth8r() {
     static const int d = [] {
-        const char* e = std::getenv("STRIX_MMX_MOE_DEPTH8R");
+        const char* e = ::strix::levers::raw("STRIX_MMX_MOE_DEPTH8R");
         const int x = e != nullptr ? std::atoi(e) : 0;
         if (x != 0 && x != 2) throw std::invalid_argument("STRIX_MMX_MOE_DEPTH8R must be 0 or 2");
         return x;
@@ -1359,7 +1342,7 @@ int moe_depth8r() {
 }
 int moe_overlap() {
     static const int o = [] {
-        const char* e = std::getenv("STRIX_MMX_MOE_OVERLAP");
+        const char* e = ::strix::levers::raw("STRIX_MMX_MOE_OVERLAP");
         return e != nullptr ? std::atoi(e) : 1;  // measurement: exact, B/A 0.48-0.56 vs 0.51-0.60 without, every N
     }();
     return o;
@@ -1368,10 +1351,10 @@ int moe_overlap() {
 template <int MaxR, int Depth> void launch_overlap4(const Args& a, hipStream_t stream, hipEvent_t* marks) {
     constexpr int DB = MaxR == 8 ? Depth : Depth;
     if (wide_for(a.rows))
-        hipLaunchKernelGGL((router_shared_kernel<MaxR, Depth, DB, true>), dim3(kExperts + 2 * (kInter / 256) * kGateSplits), dim3(128),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (router_shared_kernel<MaxR, Depth, DB, true>), dim3(kExperts + 2 * (kInter / 256) * kGateSplits), dim3(128),
                            0, stream, a);
     else
-        hipLaunchKernelGGL((router_shared_kernel<MaxR, Depth, DB>), dim3(kExperts + 2 * (kInter / 64) * kGateSplits), dim3(128), 0,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (router_shared_kernel<MaxR, Depth, DB>), dim3(kExperts + 2 * (kInter / 64) * kGateSplits), dim3(128), 0,
                            stream, a);
     launched("router + shared");
     if (marks != nullptr) (void)hipEventRecord(marks[0], stream);
@@ -1396,7 +1379,7 @@ template <int Depth> void launch_experts4_rows(const Args& a, hipStream_t stream
 }
 int moe_version() {
     static const int v = [] {
-        const char* e = std::getenv("STRIX_MMX_MOE_V");
+        const char* e = ::strix::levers::raw("STRIX_MMX_MOE_V");
         const int x = e != nullptr ? std::atoi(e) : kDefaultVersion;
         if (x != 1 && x != 3 && x != 4) throw std::invalid_argument("STRIX_MMX_MOE_V must be 1, 3 or 4");
         return x;
@@ -1405,7 +1388,7 @@ int moe_version() {
 }
 int moe_depth3() {
     static const int depth = [] {
-        const char* e = std::getenv("STRIX_MMX_MOE_DEPTH3");
+        const char* e = ::strix::levers::raw("STRIX_MMX_MOE_DEPTH3");
         const int x = e != nullptr ? std::atoi(e) : 4;  // measurement: depth 4 fastest for MoE v4 at N = 1..8
         if (x != 4 && x != 8 && x != 12) throw std::invalid_argument("STRIX_MMX_MOE_DEPTH3 must be 4, 8 or 12");
         return x;
@@ -1467,7 +1450,7 @@ void enqueue_experts(const MoeView& v, hipStream_t stream, hipEvent_t* marks, hi
         }
         return;
     }
-    hipLaunchKernelGGL(prepare_kernel, dim3(kMaxSlots + 1, 2), dim3(256), 0, stream, a);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prepare_kernel, dim3(kMaxSlots + 1, 2), dim3(256), 0, stream, a);
     launched("prepare");
     if (marks != nullptr) (void)hipEventRecord(marks[0], stream);
     switch (moe_depth(a.rows)) {
@@ -1568,10 +1551,10 @@ __global__ __launch_bounds__(64) void topk_rows_kernel(unsigned rows, const floa
 void enqueue_router_rows(unsigned rows, const float* y, const float* router_w, const float* bias, float* scratch,
                          std::uint32_t* ids, float* weights, hipStream_t stream) {
     if (rows == 0) return;
-    hipLaunchKernelGGL(router_rows_kernel, dim3(kRouterCtas, (rows + kRowsTile - 1) / kRowsTile), dim3(256), 0, stream, rows,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_rows_kernel, dim3(kRouterCtas, (rows + kRowsTile - 1) / kRowsTile), dim3(256), 0, stream, rows,
                        y, router_w, bias, scratch);
     launched("router rows");
-    hipLaunchKernelGGL(topk_rows_kernel, dim3((rows + 63) / 64), dim3(64), 0, stream, rows, scratch, ids, weights);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, topk_rows_kernel, dim3((rows + 63) / 64), dim3(64), 0, stream, rows, scratch, ids, weights);
     launched("topk rows");
 }
 
@@ -2306,10 +2289,10 @@ __device__ __forceinline__ void v11_compute(std::uint32_t a_, std::uint32_t b_, 
     const d::Half2 w3 = d::mul1_pair(t.template state<6>(), t.template state<7>());
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-        sums[r][0] = __builtin_amdgcn_fdot2(w0, act[r][0], sums[r][0], false);
-        sums[r][0] = __builtin_amdgcn_fdot2(w1, act[r][1], sums[r][0], false);
-        sums[r][1] = __builtin_amdgcn_fdot2(w2, act[r][0], sums[r][1], false);
-        sums[r][1] = __builtin_amdgcn_fdot2(w3, act[r][1], sums[r][1], false);
+        sums[r][0] = STRIX_HIP_FDOT2(w0, act[r][0], sums[r][0], false);
+        sums[r][0] = STRIX_HIP_FDOT2(w1, act[r][1], sums[r][0], false);
+        sums[r][1] = STRIX_HIP_FDOT2(w2, act[r][0], sums[r][1], false);
+        sums[r][1] = STRIX_HIP_FDOT2(w3, act[r][1], sums[r][1], false);
     }
 }
 template <int Bits, int R, int D, int W>
@@ -2429,63 +2412,49 @@ struct LinPlan {
     unsigned ctas = 0, prep_ctas = 0;
     std::size_t bytes = 0;
 };
+// The job table and workspace layout: the shared F1 EXL3 split-K job-list plan (core/exl3_rows_plan.hpp) with the
+// strix-trellis vector split rule of the decoder.
+struct LinSplitRule {
+    static constexpr unsigned splits(unsigned input, unsigned output) { return d::vector_splits(input, output); }
+};
 LinPlan plan_linears(const LinearJob* jobs, unsigned count, unsigned rows) {
+    namespace er = strix::core::exl3_rows;
+    // Launch shape first: no descriptor is read before the count and rows are known to be in range (a null table with
+    // count 5, or a short table, must throw here and never be dereferenced).
     if (count < 1 || count > kMaxJobs) throw std::invalid_argument("minimax linears: 1..4 jobs");
     if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("minimax linears: rows must be 1..8");
+    er::Matrix m[kMaxJobs];
+    for (unsigned i = 0; i < count; ++i)
+        m[i] = er::Matrix{jobs[i].w.input, jobs[i].w.output, jobs[i].w.bits, jobs[i].col_begin, jobs[i].col_count};
+    const er::Layout<kMaxJobs> l = er::plan<LinSplitRule, kMaxJobs>(m, count, rows, er::Limits{kMaxJobs, kMaxRows, kLinCounters});
     LinPlan p;
-    p.args.count = count;
-    p.args.rows = rows;
-    std::size_t xt = 0, part = 0;
-    unsigned blocks = 0, max_in = 0;
+    p.args.count = l.count;
+    p.args.rows = l.rows;
     for (unsigned i = 0; i < count; ++i) {
-        const Exl3& w = jobs[i].w;
-        if (w.input % 128 || w.output % 128 || w.bits < 3 || w.bits > 8 || w.bits == 7)
-            throw std::invalid_argument("minimax linears: input/output multiples of 128, bits 3, 4, 5, 6 or 8");
         LinJob& j = p.args.job[i];
-        j.w = w;
+        const er::JobLayout& s = l.job[i];
+        j.w = jobs[i].w;
         j.x = jobs[i].x;
         j.y = jobs[i].y;
         j.x_stride = jobs[i].x_stride;
         j.y_stride = jobs[i].y_stride;
-        j.splits = std::min(d::vector_splits(w.input, w.output), w.input / 16);
-        j.cta_begin = p.ctas;
-        j.block_begin = blocks;
-        if (jobs[i].col_count != 0 || jobs[i].col_begin != 0) {  // column range: single job, 128-aligned, inside the output
-            if (count != 1 || jobs[i].col_count == 0 || jobs[i].col_begin % 128 || jobs[i].col_count % 128 ||
-                jobs[i].col_begin + jobs[i].col_count > w.output)
-                throw std::invalid_argument("minimax linears: column range needs one job and 128-aligned columns inside the output");
-            p.args.col_begin = jobs[i].col_begin;
-            p.args.col_count = jobs[i].col_count;
-        }
-        j.xt_off = xt;
-        j.part_off = part;
-        p.ctas += (p.args.col_count != 0 ? p.args.col_count / 64 : w.output / 64) * j.splits;
-        blocks += w.output / 128;
-        xt += (std::size_t{kMaxRows} * w.input + 127) & ~std::size_t{127};
-        part += (std::size_t{j.splits} * kMaxRows * w.output + 63) & ~std::size_t{63};
-        max_in = std::max(max_in, w.input);
-        p.args.xs_stride = std::max(p.args.xs_stride, ((w.input / 16 + j.splits - 1) / j.splits) * 16U);
-        const unsigned kt = w.input / 16;
-        for (unsigned sp = 0; sp < j.splits; ++sp) {
-            const unsigned k0 = kt * sp / j.splits, k1 = kt * (sp + 1) / j.splits;
-            p.args.xs_stride5 = std::max(p.args.xs_stride5, ((k1 + 7) / 8 - k0 / 8) * 128U);
-        }
-        j.prep_begin = p.args.prep_jobs;
-        p.args.prep_jobs += rows * (w.input / 128);
+        j.splits = s.splits;
+        j.cta_begin = s.cta_begin;
+        j.block_begin = s.block_begin;
+        j.xt_off = s.xt_off;
+        j.part_off = s.part_off;
+        j.prep_begin = s.prep_begin;
     }
-    // Counters at a fixed offset (every call of a workspace finds them at 0 and leaves them at 0), then xt (halves),
-    // then partials (floats).
-    if (blocks > kLinCounters - 2) throw std::invalid_argument("minimax linears: too many output blocks");
-    const std::size_t cnt_bytes = align256(std::size_t{kLinCounters} * 4);
-    const std::size_t xt_bytes = align256(xt * 2);
-    for (unsigned i = 0; i < count; ++i) {
-        p.args.job[i].xt_off += cnt_bytes / 2;
-        p.args.job[i].part_off += (cnt_bytes + xt_bytes) / 4;
-    }
-    p.args.counter_off = 0;
-    p.bytes = cnt_bytes + xt_bytes + align256(part * 4);
-    p.prep_ctas = std::max(1U, (rows * (max_in / 128) + 7) / 8);
-    p.args.prep_ctas = std::min(64U, (p.args.prep_jobs + 3) / 4);
+    p.args.xs_stride = l.xs_stride;
+    p.args.xs_stride5 = l.xs_stride5;
+    p.args.prep_jobs = l.prep_jobs;
+    p.args.prep_ctas = l.inline_prep_ctas;
+    p.args.col_begin = l.col_begin;
+    p.args.col_count = l.col_count;
+    p.args.counter_off = l.counter_off;
+    p.ctas = l.ctas;
+    p.prep_ctas = l.prepare_grid;
+    p.bytes = l.bytes;
     return p;
 }
 
@@ -2493,7 +2462,7 @@ LinPlan plan_linears(const LinearJob* jobs, unsigned count, unsigned rows) {
 
 int linear_version() {
     static const int v = [] {
-        const char* e = std::getenv("STRIX_MMX_LINEAR_V");
+        const char* e = ::strix::levers::raw("STRIX_MMX_LINEAR_V");
         const int x = e != nullptr ? std::atoi(e) : 0;  // 0 = the measured schedule (scheduled_linear_version)
         if (x != 0 && x != 1 && (x < 3 || x > 10)) throw std::invalid_argument("STRIX_MMX_LINEAR_V must be 0, 1 or 3..10");
         return x;
@@ -2501,7 +2470,7 @@ int linear_version() {
     return v;
 }
 template <int MaxR, int Depth> void launch_linear3_r(const LinPlan& p, unsigned blocks, hipStream_t stream) {
-    hipLaunchKernelGGL((linear3_kernel<MaxR, Depth>), dim3(blocks), dim3(256), 0, stream, p.args);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (linear3_kernel<MaxR, Depth>), dim3(blocks), dim3(256), 0, stream, p.args);
     launched("linear3");
 }
 template <int Depth> void launch_linear3(const LinPlan& p, unsigned blocks, hipStream_t stream) {
@@ -2524,17 +2493,17 @@ template <int Depth, bool Prime = false, bool Trace = false, bool Cols = false> 
     const unsigned R = p.args.rows == 1 ? 1U : (p.args.rows == 2 ? 2U : (p.args.rows <= 4 ? 4U : 8U));
     const std::size_t lds = std::size_t{R} * p.args.xs_stride * 2;
     const bool exact = p.args.rows == R;
-    if (R == 1) hipLaunchKernelGGL((linear_core4_kernel<1, Depth, true, Prime, Trace, Cols>), dim3(p.ctas), dim3(128), lds, stream, p.args);
-    else if (R == 2) hipLaunchKernelGGL((linear_core4_kernel<2, Depth, true, Prime, Trace, Cols>), dim3(p.ctas), dim3(128), lds, stream, p.args);
-    else if (R == 4 && exact) hipLaunchKernelGGL((linear_core4_kernel<4, Depth, true, Prime, Trace, Cols>), dim3(p.ctas), dim3(128), lds, stream, p.args);
-    else if (R == 4) hipLaunchKernelGGL((linear_core4_kernel<4, Depth, false, Prime, Trace, Cols>), dim3(p.ctas), dim3(128), lds, stream, p.args);
-    else if (exact) hipLaunchKernelGGL((linear_core4_kernel<8, Depth, true, Prime, Trace, Cols>), dim3(p.ctas), dim3(128), lds, stream, p.args);
-    else hipLaunchKernelGGL((linear_core4_kernel<8, Depth, false, Prime, Trace, Cols>), dim3(p.ctas), dim3(128), lds, stream, p.args);
+    if (R == 1) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (linear_core4_kernel<1, Depth, true, Prime, Trace, Cols>), dim3(p.ctas), dim3(128), lds, stream, p.args);
+    else if (R == 2) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (linear_core4_kernel<2, Depth, true, Prime, Trace, Cols>), dim3(p.ctas), dim3(128), lds, stream, p.args);
+    else if (R == 4 && exact) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (linear_core4_kernel<4, Depth, true, Prime, Trace, Cols>), dim3(p.ctas), dim3(128), lds, stream, p.args);
+    else if (R == 4) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (linear_core4_kernel<4, Depth, false, Prime, Trace, Cols>), dim3(p.ctas), dim3(128), lds, stream, p.args);
+    else if (exact) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (linear_core4_kernel<8, Depth, true, Prime, Trace, Cols>), dim3(p.ctas), dim3(128), lds, stream, p.args);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (linear_core4_kernel<8, Depth, false, Prime, Trace, Cols>), dim3(p.ctas), dim3(128), lds, stream, p.args);
     launched("linear core4");
 }
 template <int R, int Depth, bool Static, int V> void launch_lin56_rs(const LinPlan& p, std::size_t lds, unsigned grid, hipStream_t stream) {
-    if constexpr (V == 5) hipLaunchKernelGGL((linear_core5_kernel<R, Depth, Static>), dim3(grid), dim3(128), lds, stream, p.args);
-    else hipLaunchKernelGGL((linear_core6_kernel<R, Depth, Static>), dim3(grid), dim3(128), lds, stream, p.args);
+    if constexpr (V == 5) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (linear_core5_kernel<R, Depth, Static>), dim3(grid), dim3(128), lds, stream, p.args);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (linear_core6_kernel<R, Depth, Static>), dim3(grid), dim3(128), lds, stream, p.args);
 }
 template <int Depth, int V> void launch_linear_core56(const LinPlan& p, hipStream_t stream) {
     const unsigned R = p.args.rows == 1 ? 1U : (p.args.rows == 2 ? 2U : (p.args.rows <= 4 ? 4U : 8U));
@@ -2551,7 +2520,7 @@ template <int Depth, int V> void launch_linear_core56(const LinPlan& p, hipStrea
 }
 int v9_mode() {
     static const int m = [] {
-        const char* e = std::getenv("STRIX_MMX_V9_MODE");
+        const char* e = ::strix::levers::raw("STRIX_MMX_V9_MODE");
         return e != nullptr ? std::atoi(e) : 0;
     }();
     return m;
@@ -2565,7 +2534,7 @@ int v9_mode() {
 namespace {
 bool linear_v11_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_MMX_LINEAR_V11");
+        const char* e = ::strix::levers::raw("STRIX_MMX_LINEAR_V11");
         return e == nullptr || e[0] != '0';
     }();
     return on;
@@ -2578,7 +2547,7 @@ template <int Bits, int D, int W> void launch_v11(const LinPlan& p, unsigned max
         ctas += (q.args.job[i].w.output / (64U * W)) * q.args.job[i].splits;
     }
     const std::size_t lds = std::size_t{7} * q.args.xs_stride * 2 + std::size_t{W} * 128 * max_bits;
-    hipLaunchKernelGGL((linear_core11_kernel<Bits, 7, D, W>), dim3(ctas), dim3(32 * W), lds, stream, q.args);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (linear_core11_kernel<Bits, 7, D, W>), dim3(ctas), dim3(32 * W), lds, stream, q.args);
     launched("linear core11");
 }
 bool try_linear_v11(const LinPlan& p, const LinearJob* jobs, unsigned count, unsigned rows, hipStream_t stream) {
@@ -2618,22 +2587,22 @@ template <int R> void launch_linear_core10_r(const LinPlan& p, hipStream_t strea
         ctas += (q.args.job[i].w.output / 256) * q.args.job[i].splits;
     }
     const std::size_t lds = std::size_t{R} * q.args.xs_stride * 2 + 4 * std::size_t{128} * max_bits;
-    hipLaunchKernelGGL((linear_core10_kernel<R>), dim3(ctas), dim3(128), lds, stream, q.args);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (linear_core10_kernel<R>), dim3(ctas), dim3(128), lds, stream, q.args);
     launched("linear core10");
 }
 template <int R> void launch_linear_core9_r(const LinPlan& p, hipStream_t stream) {
     unsigned max_bits = 0;
     for (unsigned i = 0; i < p.args.count; ++i) max_bits = std::max(max_bits, p.args.job[i].w.bits);
     const std::size_t lds = lin9_lds_bytes<R>(max_bits);
-    if (v9_mode() == 1) hipLaunchKernelGGL((linear_core9_kernel<R, 1>), dim3(p.ctas), dim3(128), lds, stream, p.args);
-    else if (v9_mode() == 2) hipLaunchKernelGGL((linear_core9_kernel<R, 2>), dim3(p.ctas), dim3(128), lds, stream, p.args);
-    else hipLaunchKernelGGL((linear_core9_kernel<R>), dim3(p.ctas), dim3(128), lds, stream, p.args);
+    if (v9_mode() == 1) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (linear_core9_kernel<R, 1>), dim3(p.ctas), dim3(128), lds, stream, p.args);
+    else if (v9_mode() == 2) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (linear_core9_kernel<R, 2>), dim3(p.ctas), dim3(128), lds, stream, p.args);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (linear_core9_kernel<R>), dim3(p.ctas), dim3(128), lds, stream, p.args);
     launched("linear core9");
 }
 // pad (v8): always the static R-row body (padded rows are computed but never stored).
 template <int R, int Depth> void launch_linear_core_r(const LinPlan& p, hipStream_t stream, bool pad) {
-    if (p.args.rows == R || pad) hipLaunchKernelGGL((linear_core_kernel<R, Depth, true>), dim3(p.ctas), dim3(128), 0, stream, p.args);
-    else hipLaunchKernelGGL((linear_core_kernel<R, Depth, false>), dim3(p.ctas), dim3(128), 0, stream, p.args);
+    if (p.args.rows == R || pad) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (linear_core_kernel<R, Depth, true>), dim3(p.ctas), dim3(128), 0, stream, p.args);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (linear_core_kernel<R, Depth, false>), dim3(p.ctas), dim3(128), 0, stream, p.args);
 }
 template <int Depth> void launch_linear_core(const LinPlan& p, hipStream_t stream, bool pad) {
     if (p.args.rows == 1) launch_linear_core_r<1, Depth>(p, stream, pad);
@@ -2709,7 +2678,7 @@ void enqueue_linears_impl(const LinearJob* jobs, unsigned count, unsigned rows, 
         return;
     }
     if (!prepared) {
-        hipLaunchKernelGGL(linear_prepare_kernel, dim3(p.prep_ctas, count), dim3(256), 0, stream, p.args);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, linear_prepare_kernel, dim3(p.prep_ctas, count), dim3(256), 0, stream, p.args);
         launched("linear prepare");
     }
     if (marks != nullptr) (void)hipEventRecord(marks[0], stream);

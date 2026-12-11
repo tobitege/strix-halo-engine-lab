@@ -1,4 +1,6 @@
 #include "strix/serve/http_server.hpp"
+#include "strix/serve/startup_phases.hpp"
+#include "tokenizer_utf8.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -6,6 +8,7 @@
 #include <optional>
 #include <cerrno>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <set>
@@ -453,19 +456,33 @@ struct HttpServer::Impl {
                     // A failed handler may have left a response half written (e.g. an open chunked stream): never
                     // reuse this connection for another request.
                     connection.keep_alive = false;
+                    std::fprintf(stderr, "strix-http-error/v1 status=500 path=%s responded=%u error=%s\n",
+                                 request.path.c_str(), connection.responded() ? 1U : 0U, error.what());
                     if (!connection.responded()) {
                         std::string body = R"({"error":{"message":")";
-                        for (const char c : std::string(error.what())) { if (c == '"' || c == '\\') body.push_back('\\'); body.push_back(c >= 0x20 ? c : ' '); }
+                        // Valid UTF-8 is kept, every invalid sequence becomes U+FFFD (the body stays valid JSON
+                        // text), and control bytes become spaces.
+                        std::string message;
+                        tokenizer_utf8::append_lossy(message, error.what());
+                        for (const char c : message) {
+                            if (c == '"' || c == '\\') body.push_back('\\');
+                            body.push_back(static_cast<unsigned char>(c) >= 0x20U ? c : ' ');
+                        }
                         body += R"(","type":"server_error"}})";
                         connection.send(500, "application/json", body);
                     }
                 } catch (...) {
                     // Any thrown type is a failed request, never a dead server.
                     connection.keep_alive = false;
+                    std::fprintf(stderr, "strix-http-error/v1 status=500 path=%s error=non-standard exception\n",
+                                 request.path.c_str());
                     if (!connection.responded())
                         connection.send(500, "application/json", R"({"error":{"message":"internal error","type":"server_error"}})");
                 }
-                if (!connection.responded()) connection.send(500, "application/json", R"({"error":{"message":"no response","type":"server_error"}})");
+                if (!connection.responded()) {
+                    std::fprintf(stderr, "strix-http-error/v1 status=500 path=%s error=no response\n", request.path.c_str());
+                    connection.send(500, "application/json", R"({"error":{"message":"no response","type":"server_error"}})");
+                }
             }
             if (!connection.keep_alive || connection.client_gone()) break;
         }
@@ -515,6 +532,7 @@ void HttpServer::listen() {
                                                             reinterpret_cast<sockaddr_in*>(&bound)->sin_port);
     if (!nonblocking(fd)) { ::close(fd); throw std::runtime_error("HTTP nonblocking listener failed"); }
     impl_->listen_fd = fd;
+    record_startup_ready();
 }
 
 void HttpServer::serve() {

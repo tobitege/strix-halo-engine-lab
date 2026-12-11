@@ -3,6 +3,9 @@
 #include "strix/serve/request_fields.hpp"
 #include "native_memory.hpp"
 #include "session_engine.hpp"
+#include "cohort_decoder.hpp"
+#include "cohort_slots.hpp"
+#include "strix/serve/cohort_session.hpp"
 #include "gemma4/features/features.hpp"
 #include "strix/env_flags.hpp"
 
@@ -10,8 +13,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
 #include <mutex>
-#include <limits>
+#include <set>
 #include <thread>
 
 namespace strix::gemma4::engine {
@@ -33,9 +37,16 @@ std::size_t env_count(const char* name, std::size_t fallback, std::size_t maximu
 }
 bool serve_batched() { return strix::env_flag_default_on("STRIX_G4_SERVE_BATCH"); }
 }
-std::size_t serve_slots(std::size_t requested) {
+std::size_t serve_slots(std::size_t requested, bool single_pass) {
     if (!serve_batched()) return 1;
-    return std::clamp<std::size_t>(requested != 0 ? requested : env_count("STRIX_G4_SERVE_SLOTS",8,8),1,8);
+    const auto maximum = single_pass ? kDecodePassRows : coordinator_slots();
+    return std::clamp<std::size_t>(
+        requested != 0 ? requested : env_count("STRIX_G4_SERVE_SLOTS", kDecodePassRows, maximum), 1U, maximum);
+}
+std::size_t serve_slots(std::size_t requested, const Backend& backend, bool has_drafts) {
+    // Packed serving and input continuation are limited to one physical pass.
+    const bool single_pass = backend.uses_packed_serve() || (!has_drafts && backend.input_continuation_supported());
+    return serve_slots(requested, single_pass);
 }
 ChatRequest parse_chat_request(const Json& j, DraftMode default_mode, const Request& defaults) {
     if (!j.is_object()) throw std::invalid_argument("chat request must be an object");
@@ -43,8 +54,9 @@ ChatRequest parse_chat_request(const Json& j, DraftMode default_mode, const Requ
         (void)value;
         bool known = false;
         for (const auto* name : {"model","messages","tools","tool_choice","stream","stream_options","max_tokens",
-                "max_completion_tokens","temperature","top_p","top_k","seed","enable_thinking","preserve_thinking",
+                "max_completion_tokens","temperature","top_p","top_k","min_p","seed","enable_thinking","preserve_thinking",
                 "conversational_mode","thinking_budget","chat_template_kwargs","dflash","n"}) known |= key == name;
+        known |= strix::serve::is_presentation_field(key);
         if (!known) throw std::invalid_argument("unsupported field: "+key);
     }
     ChatRequest r;
@@ -86,10 +98,15 @@ ChatRequest parse_chat_request(const Json& j, DraftMode default_mode, const Requ
     if (j.find("max_tokens") && j.find("max_completion_tokens")) throw std::invalid_argument("choose one max token field");
     for (const auto* name : {"max_tokens","max_completion_tokens"}) if (j.find(name)) r.generation.max_tokens = integer(get(j,name),name);
     if (!r.generation.max_tokens) throw std::invalid_argument("max_tokens must be positive");
-    if (j.find("temperature")) r.generation.sampling.temperature = float(get(j,"temperature").as_double());
-    if (j.find("top_p")) r.generation.sampling.top_p = float(get(j,"top_p").as_double());
-    if (j.find("top_k")) r.generation.sampling.top_k = std::uint32_t(integer(get(j,"top_k"),"top_k"));
-    if (j.find("seed")) r.generation.sampling.seed = integer(get(j,"seed"),"seed",INT64_MAX);
+    const auto supplied = [&](const char* key) { return !get(j,key).is_null(); };
+    if (supplied("top_p")) r.generation.sampling.top_p = float(get(j,"top_p").as_double());
+    if (supplied("min_p")) r.generation.sampling.min_p = float(get(j,"min_p").as_double());
+    if (supplied("top_k")) r.generation.sampling.top_k = std::uint32_t(integer(get(j,"top_k"),"top_k"));
+    if (supplied("seed")) r.generation.sampling.seed = integer(get(j,"seed"),"seed",UINT64_MAX);
+    if (supplied("temperature")) r.generation.sampling.temperature = float(get(j,"temperature").as_double());
+    else if (defaults.sampling.temperature == 0.0F && !defaults.sampling.explicit_temperature)
+        r.generation.sampling.temperature = omitted_token_sampling_temperature(
+            r.generation.sampling.top_k,r.generation.sampling.top_p,r.generation.sampling.min_p);
     r.generation.sampling.validate();
     if (j.find("thinking_budget")) r.thinking_budget = std::uint32_t(integer(get(j,"thinking_budget"),"thinking_budget"));
     if (r.thinking_budget && (!r.input.enable_thinking || r.thinking_budget >= r.generation.max_tokens))
@@ -105,6 +122,7 @@ struct Api::Impl {
     struct Task final : strix::serve::GenerationContext {
         ChatRequest request;
         ChatResult result;
+        Result packed_result;
         ChatSink sink;
         std::unique_ptr<ChatJob> chat;
         Request phase;
@@ -145,9 +163,92 @@ struct Api::Impl {
     const bool prefix_cache = batched && strix::env_flag_default_on("STRIX_G4_SERVE_PREFIX");
     const std::size_t prefix_bytes = env_count("STRIX_G4_SERVE_PREFIX_MB",4096,1U << 20U) << 20U;
     std::uint64_t steps=0;
+    // An optional field this server does not know is ignored with one warning per name (the other engines' shared
+    // API layer ignores them); STRIX_G4_SERVE_STRICT_FIELDS=1 restores the refusal. Fields that change sampling or
+    // output (refuse_unexecuted) are refused either way.
+    const bool strict_fields = strix::env_flag_default_off("STRIX_G4_SERVE_STRICT_FIELDS");
+    std::mutex warned_mutex;
+    std::set<std::string> warned_fields;
+    void warn_ignored_field(const std::string& key) {
+        {
+            std::lock_guard lock(warned_mutex);
+            if(!warned_fields.insert(key).second) return;
+        }
+        std::fprintf(stderr,"strix-gemma4-serve: ignoring unknown request field \"%s\" (STRIX_G4_SERVE_STRICT_FIELDS=1 refuses it)\n",key.c_str());
+    }
     std::unique_ptr<SessionEngine> session_engine;
     std::unique_ptr<strix::serve::SessionRuntime> session_runtime;
+    std::unique_ptr<CohortSlots> packed_slots;
+    std::unique_ptr<strix::serve::CohortBackend> packed_backend;
+    std::unique_ptr<strix::serve::CohortSession> packed;
     std::thread worker;
+    strix::serve::SessionRuntime& runtime() { return packed ? packed->runtime() : *session_runtime; }
+
+    void configure_packed() {
+        using namespace strix::serve;
+        if (turn_config.policy.enabled)
+            throw std::invalid_argument("Gemma4 CUDA cohort requires turn-cache off");
+
+        CohortConfig config;
+        if (drafts) {
+            auto decoder = std::make_unique<Gemma4CohortDecoder>(backend, drafts, defaults.draft_k);
+            config = cohort_config(backend, *decoder);
+            packed_backend = std::make_unique<Gemma4Cohort>(std::move(decoder), backend.config().max_positions,
+                Gemma4CohortDecoder::kPassRows, static_cast<std::uint32_t>(slots));
+        } else {
+            packed_slots = std::make_unique<CohortSlots>(backend, &backend_mutex);
+            auto plain = std::make_unique<PackedSlotCohort<CohortSlots>>(*packed_slots,
+                static_cast<std::uint32_t>(slots), CohortSlots::max_rows, backend.config().max_positions);
+            plain->set_prompt_passes({.emits_first = false});
+            packed_backend = std::move(plain);
+            config.prompt_slice = CohortSlots::max_rows;
+            config.context_draft = false;
+            config.max_draft = 0;
+            config.forward_prompts = true;
+        }
+        config.prompt_group = PrefillGroupPolicy::from_env([](const char* name) {
+            const auto* value = strix::envcfg::text(name);
+            return std::string(value ? value : "");
+        });
+        config.burst_admission = config.prompt_group.groups();
+
+        CohortSessionHooks hooks;
+        hooks.validate = [this](const GenerationJob& job) {
+            (void)task(job);
+            const auto vocab = backend.config().vocab;
+            if (job.prompt.empty() || std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
+                throw std::invalid_argument("invalid Gemma4 prompt token IDs");
+        };
+        if (drafts) {
+            hooks.prepare = [](const GenerationJob& job, CohortRequest& request) {
+                request.traits = cohort_traits(job.prompt, job.max_tokens, job.sampling.temperature > 0.0,
+                    task(job)->request.generation.dflash);
+            };
+        }
+        hooks.annotate = [this](const GenerationJob& job, const CohortResult& result, GenerationStats& stats) {
+            if (!result.error.empty()) return;
+            auto t = task(job);
+            auto& phase = t->packed_result;
+            phase.ids = result.ids;
+            phase.status = result.cancelled ? Status::cancelled : stats.finish == "stop" ? Status::stopped : Status::length;
+            (void)t->chat->absorb(phase);
+            auto receipt = Json::object();
+            receipt.set("schedule", packed_slots ? "packed-slot" : "fixed-kv-mtp");
+            receipt.set("steps", std::uint64_t(result.steps));
+            receipt.set("drafted", result.drafted);
+            receipt.set("accepted", result.accepted);
+            (void)t->chat->end_phase(phase, receipt);
+            t->result = t->chat->take();
+            t->output->parsed = gemma4::serve::shared_output(t->result.output);
+            auto ids = Json::array(), phases = Json::array();
+            for (auto id : result.ids) ids.push(std::uint64_t(id));
+            for (const auto& item : t->result.receipts) phases.push(item);
+            t->output->receipt = Json(Json::Object{{"generated_ids", ids}, {"phases", phases},
+                                                  {"budget_continued", false}});
+            if (t->result.finish == "tool_calls") stats.finish = "tool_calls";
+        };
+        packed = std::make_unique<CohortSession>(queue, *packed_backend, config, std::move(hooks));
+    }
     static std::shared_ptr<Task> task(const strix::serve::GenerationJob& j) {
         auto t=std::dynamic_pointer_cast<Task>(j.family_context);
         if(!t || !t->chat) throw std::invalid_argument("Gemma4 requires typed chat context");
@@ -237,10 +338,12 @@ struct Api::Impl {
             if(!t->ended){const auto& r=session_engine->result(v.state);(void)t->chat->absorb(r);
                 (void)t->chat->end_phase(r,phase_receipt(*t));t->result=t->chat->take();t->ended=true;}
             stats.prompt_tokens=t->result.prompt_tokens;stats.generated_tokens=t->result.ids.size();stats.finish=t->result.finish;
+            if (v.job.sampling.temperature > 0) stats.sampling = "sampling-v1";
             t->output->parsed=gemma4::serve::shared_output(t->result.output);
             auto phases=Json::array();for(const auto& phase:t->result.receipts)phases.push(phase);
             auto ids=Json::array();for(const auto id:t->result.ids)ids.push(std::uint64_t(id));
             t->output->receipt=Json(Json::Object{{"phases",phases},{"budget_continued",t->result.budget_continued},{"generated_ids",ids}});
+            if (v.job.sampling.temperature > 0) t->output->receipt.set("sampling",Json(stats.sampling));
             stats.cached_tokens=0;for(const auto& phase:t->result.receipts)
                 if(const auto* cached=phase.find("serve_prefix"))stats.cached_tokens+=std::uint64_t(cached->find("cached_tokens")->as_int());
         };
@@ -260,10 +363,19 @@ struct Api::Impl {
     Impl(Backend& b, std::shared_ptr<const gemma4::serve::Tokenizer> t, DraftFactory d, DraftMode m, std::string name, Request settings,
         strix::serve::DeploymentCallbacks callbacks, Api::Owner owner, TurnCacheConfig cache, std::size_t requested_slots)
         : backend(b), adapter(t), drafts(std::move(d)), mode(m), defaults(std::move(settings)), turn_config(std::move(cache)), model(std::move(name)),
-          deployment(std::move(callbacks)), slots(serve_slots(requested_slots)) {
+          deployment(std::move(callbacks)), slots(serve_slots(requested_slots, backend, bool(drafts))) {
         const auto shared_tokenizer=gemma4::serve::api_tokenizer(t);
         if (!deployment.capacity_provider) deployment.capacity_provider = [this] {
             const auto q = queue.snapshot();return strix::serve::ServeCapacity{slots,q.running,std::nullopt,q.queued};};
+        if (backend.uses_packed_serve()) configure_packed();
+        else configure_legacy();
+        frontend=std::make_unique<strix::serve::ApiService>(api_config(),strix::serve::ApiTokenizerBinding(shared_tokenizer),queue,
+            backend.config().max_positions,packed ? packed_backend->supports_final_logits() : session_engine->supports_sampling());
+        if(owner==Api::Owner::standalone) worker=std::thread([this]{
+            try {runtime().run();} catch(...) {queue.shutdown();}
+        });
+    }
+    void configure_legacy() {
         session_engine=std::make_unique<SessionEngine>(backend,drafts,costs,backend_mutex,slots,prefill_per_step,prefill_rows);
         session::Policy policy;policy.enabled=prefix_cache;policy.max_entries=16;policy.max_bytes=prefix_bytes;
         policy.leave_one_token=true;policy.replace_duplicates=true;policy.retain_one_oversize=true;policy.charge_token_bytes=false;
@@ -275,33 +387,40 @@ struct Api::Impl {
             if(policy.max_entries==UINT64_MAX || !turn_config.request || !turn_headroom()) policy.enabled=false;
         }
         session_runtime=std::make_unique<strix::serve::SessionRuntime>(queue,*session_engine,session_engine->store(),policy,hooks());
-        frontend=std::make_unique<strix::serve::ApiService>(api_config(),strix::serve::ApiTokenizerBinding(shared_tokenizer),queue,backend.config().max_positions,true);
-        if(owner==Api::Owner::standalone) worker=std::thread([this]{
-            try {session_runtime->run();} catch(...) {queue.shutdown();}
-        });
+
     }
     ~Impl() {
-        session_runtime->shutdown();if(worker.joinable())worker.join();
+        runtime().shutdown();if(worker.joinable())worker.join();
     }
     strix::serve::ApiConfig api_config() {
         using namespace strix::serve;
         ApiConfig c;
+        if (packed) packed->configure_api(c);
+        // The serial session runtime runs one request at a time; the status capacity says so (a replica router
+        // treats a worker without slots as unhealthy). Metadata only: no slot response headers.
+        else c.status_slots = 1U;
         c.deployment=deployment;c.model_id=model;c.default_thinking=false;
         c.chat_extension_fields={"dflash","thinking_budget","chat_template_kwargs","enable_thinking","preserve_thinking","conversational_mode"};
         c.default_max_tokens=std::uint32_t(defaults.max_tokens);
-        c.maximum_temperature=std::numeric_limits<float>::max();c.float_sampling_parameters=true;
-        c.default_temperature=defaults.sampling.temperature;c.default_top_p=defaults.sampling.top_p;
-        c.default_top_k=defaults.sampling.top_k;c.default_seed=defaults.sampling.seed;
-        c.strict_context_limit=true;c.strict_request_json=true;c.compact_chat_envelope=true;c.chat_id_prefix="chatcmpl-g4-";
+        c.float_sampling_parameters=true;
+        c.infer_filter_temperature = true;
+        if (defaults.sampling.temperature != 0.0F || defaults.sampling.explicit_temperature)
+            c.default_temperature=defaults.sampling.temperature;
+        c.default_top_p=defaults.sampling.top_p;
+        c.default_top_k=defaults.sampling.top_k;c.default_min_p=defaults.sampling.min_p;c.default_seed=defaults.sampling.seed;
+        c.request_timings=true;c.strict_context_limit=true;c.strict_request_json=true;c.compact_chat_envelope=true;c.chat_id_prefix="chatcmpl-g4-";
         c.sse_keepalive_seconds=0;c.sse_progress_seconds=0;
-        c.capabilities_extra=[this](Json& out) {
+        c.capabilities_extra=[this, cohort = std::move(c.capabilities_extra)](Json& out) {
+            if (cohort) cohort(out);
             out.set("identity",*effective_config(backend,defaults,bool(drafts)).find("decode_identity"));
             out.set("dflash",effective_config(backend,defaults,bool(drafts)));
             out.set("features",backend.identity().find("feature_identity")?*backend.identity().find("feature_identity"):Json());
-            out.set("session_sampling",Json(Json::Object{{"temperature",true},{"top_p",true},{"top_k",true},{"min_p",false},{"seed",true}}));
-            out.set("thinking_budget",true);out.set("thinking_budget_policy","checked-two-phase-continuation");
-            // min-p and shared constrained host-selection policies do not run here.
-            auto sampling=Json(out.find("sampling")->as_object());sampling.set("min_p_supported",false);out.set("sampling",sampling);
+            const auto caps = runtime().capabilities();
+            out.set("session_sampling",Json(Json::Object{{"temperature",caps.temperature},{"top_p",caps.top_p},
+                {"top_k",caps.top_k},{"min_p",caps.min_p},{"seed",caps.seed}}));
+            if (packed) out.set("serve_scheduler", packed_slots ? "packed-slot" : "fixed-kv-mtp");
+            out.set("thinking_budget", !packed);
+            if (!packed) out.set("thinking_budget_policy","checked-two-phase-continuation");
         };
         c.validate_request=[this](const HttpRequest& request,const Json& body) {
             if(body.find("model") && get(body,"model").as_string()!=model)
@@ -310,18 +429,25 @@ struct Api::Impl {
             if(request.path!="/v1/chat/completions" && request.path!="/v1/completions" &&
                 request.path!="/v1/messages" && request.path!="/v1/responses")return;
             refuse_unexecuted(body,false,false);
+            if (packed && body.find("thinking_budget"))
+                throw RequestFieldError("thinking_budget", "two-phase thinking is unavailable in the CUDA cohort");
             for(const auto& [key,value]:body.as_object()) {
                 (void)value;
-                bool known=false;
-                for(const auto* name:{"model","messages","tools","tool_choice","stream","stream_options","max_tokens",
-                    "max_completion_tokens","temperature","top_p","top_k","seed","enable_thinking","preserve_thinking",
-                    "conversational_mode","thinking_budget","chat_template_kwargs","dflash","n","stop","state_cache"})known|=key==name;
-                if(request.path=="/v1/completions")for(const auto* name:{"prompt","echo","best_of","suffix"})known|=key==name;
-                if(request.path=="/v1/messages")for(const auto* name:{"system","thinking","stop_sequences","output_config"})known|=key==name;
-                if(request.path=="/v1/responses")for(const auto* name:{"input","instructions","max_output_tokens","store","background",
-                    "previous_response_id","conversation","include","truncation","max_tool_calls","text"})known|=key==name;
-                if(!known)throw RequestFieldError(key,"unsupported field: "+key);
+                // Shared protocol and presentation fields, then the Gemma family's own chat fields.
+                bool known=is_route_field(request.path,key) || is_presentation_field(key);
+                for(const auto* name:{"enable_thinking","preserve_thinking","conversational_mode","thinking_budget",
+                    "chat_template_kwargs","dflash"})known|=key==name;
+                if(!known && strict_fields)throw RequestFieldError(key,"unsupported field: "+key);
+                if(!known)warn_ignored_field(key);
             }
+            if (const auto* v=body.find("temperature"); v && v->is_number()) {
+                const auto value=finite_number(*v,"temperature",0,100,false,false);
+                if (value>0 && float(value)==0) throw RequestFieldError("temperature","temperature is too small to sample with");
+            }
+            if (const auto* v=body.find("top_p"); v && v->is_number() && float(finite_number(*v,"top_p",0,1,true,false))==0)
+                throw RequestFieldError("top_p","top_p is too small to sample with");
+            if (const auto* v=body.find("min_p"); v && v->is_number() && float(finite_number(*v,"min_p",0,1,false,true))==1)
+                throw RequestFieldError("min_p","min_p is too close to 1 to sample with");
             if(body.find("max_tokens") && body.find("max_completion_tokens"))
                 throw RequestFieldError("max_tokens","choose one max token field");
             for(const auto* name:{"max_tokens","max_completion_tokens","max_output_tokens","n"})if(const auto* v=body.find(name)) {
@@ -372,9 +498,11 @@ struct Api::Impl {
                 prepared=std::move(t->prepared);
             }
             t->request.generation.max_tokens=job.max_tokens;
-            t->request.generation.sampling={float(job.sampling.temperature),float(job.sampling.top_p),job.sampling.top_k,job.sampling.seed,defaults.sampling.draws};
+            t->request.generation.sampling=sampling_from_request(job.sampling,defaults.sampling.draws);
             t->request.generation.sampling.validate();
-            if(t->request.generation.dflash==DraftMode::on && !drafts && dflash::enabled_from_environment() && job.sampling.temperature==0)
+            if (packed_slots && t->request.generation.dflash == DraftMode::on)
+                throw RequestFieldError("dflash", "drafts are unavailable in the CUDA cohort");
+            if(t->request.generation.dflash==DraftMode::on && !drafts && dflash::enabled_from_environment())
                 throw RequestFieldError("dflash","DFlash on requires a drafter");
             t->client_gone=turns?job.client_gone:Cancelled{}; // preserve the opt-in cache probe boundary
             if(turns && chat_context && turn_config.request) {
@@ -388,9 +516,13 @@ struct Api::Impl {
             t->chat=std::make_unique<ChatJob>(adapter,t->request,[output](const gemma4::serve::OutputDelta& delta) {
                 output->publish({delta.content,delta.reasoning,delta.tool_calls.size()?gemma4::serve::shared_calls(delta.tool_calls):Json()});return true;
             },std::move(prepared));
-            output->consume_tokens=[this, context=std::weak_ptr<Task>(t)](std::span<const std::uint32_t>) {
+            output->consume_tokens=[this, context=std::weak_ptr<Task>(t)](std::span<const std::uint32_t> ids) {
                 const auto task=context.lock();
-                return task && task->chat->absorb(session_engine->result(task->handle));
+                if (!task) return false;
+                if (!packed) return task->chat->absorb(session_engine->result(task->handle));
+                auto& result = task->packed_result;
+                result.ids.insert(result.ids.end(), ids.begin(), ids.end());
+                return task->chat->absorb(result);
             };
             t->phase=t->chat->phase_request();job.prompt=t->phase.prompt;job.stop_tokens=t->phase.stop_ids;
             job.family_context=t;job.output=output;
@@ -417,6 +549,6 @@ Api::Api(Backend& b, std::shared_ptr<const gemma4::serve::Tokenizer> t, DraftFac
     strix::serve::DeploymentCallbacks deployment, Owner owner, TurnCacheConfig turn_cache, std::size_t slots)
     : impl_(std::make_unique<Impl>(b,std::move(t),std::move(d),m,std::move(name),std::move(defaults),std::move(deployment),owner,std::move(turn_cache),slots)) {}
 Api::~Api() = default;
-strix::serve::SessionRuntime& Api::runtime(){return *impl_->session_runtime;}
+strix::serve::SessionRuntime& Api::runtime(){return impl_->runtime();}
 void Api::handle(const HttpRequest& r, HttpResponseWriter& w) { impl_->frontend->handle(r,w); }
 } // namespace strix::gemma4::engine

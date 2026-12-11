@@ -1,20 +1,15 @@
 #include "serve_runner.hpp"
+#include "minimax/engine/mm_common.hpp"
+#include "strix/serve/resident_plan.hpp"
+#include "strix/session/state_image.hpp"
 #include <fstream>
 namespace strix::minimax::serve::native {
 using ms::Command;
 using ms::Control;
 using ms::exchange;
+using strix::session::state_image::fnv64;
+using sv::resident::hex64;
 constexpr std::size_t kTokensPerMessage = 16384;
-std::uint64_t fnv(const void* p, std::size_t bytes, std::uint64_t h = 14695981039346656037ULL) {
-    const auto* b = static_cast<const std::uint8_t*>(p);
-    for (std::size_t i = 0; i < bytes; ++i) h = (h ^ b[i]) * 1099511628211ULL;
-    return h;
-}
-std::string hex(std::uint64_t v) {
-    char b[24];
-    std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v));
-    return b;
-}
 // Prompt tokens of a prefill, rank 0 -> rank 1.
 void exchange_tokens(mm::Engine& eng, std::vector<std::uint32_t>& tokens, std::size_t n, bool sender) try {
     if (!sender) tokens.assign(n, 0);
@@ -29,6 +24,23 @@ void exchange_tokens(mm::Engine& eng, std::vector<std::uint32_t>& tokens, std::s
 } catch (...) {
     eng.abort("control channel: protocol failure");
     throw;
+}
+
+void Runner::sample_outputs(std::size_t rows, std::uint32_t mask, std::span<const sv::PairSamplingRow> choices,
+                            std::span<std::uint32_t> out) {
+    sample_cohort_outputs(rows, sv::SamplingRowMask{mask}, choices, out);
+}
+
+void Runner::sample_cohort_outputs(std::size_t rows, const sv::SamplingRowMask& mask,
+                                  std::span<const sv::PairSamplingRow> choices, std::span<std::uint32_t> out) {
+    const std::size_t width = eng.vocab_range().second;
+    const auto local = eng.last_logits(rows);
+    constexpr std::size_t follower_width = mm::detail::kVocab - mm::detail::kVocabPad;
+    sv::sample_pair_rows(mask, eng.rank() == 0, follower_width, sampling_vocab, choices, out,
+        [&](std::size_t row) { return std::span(local).subspan(row * width, width); },
+        [&](std::span<const float> send, std::span<float> receive) {
+            eng.exchange_bytes(send.data(), receive.data(), send.size_bytes());
+        });
 }
 
 void follow(mm::Engine& eng, Runner& run, strix::minimax::session::Runtime* session) try {
@@ -125,7 +137,8 @@ int paired_state_probe(mm::Engine& eng, Runner& run, const mm::Options& options,
             Reference r;r.rows=std::move(rows);r.images.resize(r.rows.size());
             // Allocate all row readback before this native write.
             for(std::size_t i=0;i<r.rows.size();++i)r.images[i].resize(static_cast<std::size_t>((r.rows[i].pos+1)*Endpoint::row_bytes));
-            r.next=eng.step(r.rows);Runner::synchronize();r.logits=eng.last_logits(r.rows.size());
+            r.next = eng.step(r.rows);
+            r.logits = eng.last_logits(r.rows.size());
             for(std::size_t i=0;i<r.rows.size();++i)eng.export_rows(r.rows[i].slot,0,r.rows[i].pos+1,r.images[i].data());
             auto next=r.next;reference.push_back(std::move(r));return next;
         };
@@ -168,7 +181,8 @@ int paired_state_probe(mm::Engine& eng, Runner& run, const mm::Options& options,
             need(image==expected.images[i],"MiniMax rank complete native row images");
         }
         std::printf("rank %u input-witness cycle=%zu physical=%zu logits=%s rows=%s next=",eng.rank(),cursor,rows.size(),
-            hex(fnv(logits.data(),logits.size()*sizeof(float))).c_str(),hex(fnv(image.data(),image.size())).c_str());
+            hex64(fnv64(std::as_bytes(std::span(logits)))).c_str(),
+            hex64(fnv64(std::as_bytes(std::span(image)))).c_str());
         for(auto token:next)std::printf("%u,",token);
         std::printf("\n");
         if(ticket!="input" && !injected && cursor==fault_cursor) {
@@ -324,11 +338,11 @@ int resume_check(mm::Engine& eng, Runner& run, const std::string& files, unsigne
             if (ref.ids[slot].empty()) continue;
             std::printf("rank %u resume-check slot=%u ids=%zu/%zu ids_fnv=%s/%s state=%s/%s out=%s/%s logits=%s/%s\n",
                         eng.rank(), slot, a.ids[slot].size(), ref.ids[slot].size(),
-                        hex(fnv(a.ids[slot].data(), a.ids[slot].size() * 4)).c_str(),
-                        hex(fnv(ref.ids[slot].data(), ref.ids[slot].size() * 4)).c_str(),
-                        hex(a.state[slot]).c_str(), hex(ref.state[slot]).c_str(),
-                        hex(a.out[slot]).c_str(), hex(ref.out[slot]).c_str(),
-                        hex(a.logits[slot]).c_str(), hex(ref.logits[slot]).c_str());
+                        hex64(fnv64(std::as_bytes(std::span(a.ids[slot])))).c_str(),
+                        hex64(fnv64(std::as_bytes(std::span(ref.ids[slot])))).c_str(),
+                        hex64(a.state[slot]).c_str(), hex64(ref.state[slot]).c_str(),
+                        hex64(a.out[slot]).c_str(), hex64(ref.out[slot]).c_str(),
+                        hex64(a.logits[slot]).c_str(), hex64(ref.logits[slot]).c_str());
         }
     };
     eng.set_prefill_check_outputs(true);
@@ -360,7 +374,7 @@ int resume_check(mm::Engine& eng, Runner& run, const std::string& files, unsigne
         auto hash_logits = [&](Result& r, unsigned slot, std::size_t rows, std::size_t row) {
             const auto logits = eng.last_logits(rows);
             const auto width = logits.size() / rows;
-            r.logits[slot] = fnv(logits.data() + row * width, width * sizeof(float),
+            r.logits[slot] = fnv64(std::as_bytes(std::span(logits).subspan(row * width, width)),
                                   r.logits[slot] == 0 ? 14695981039346656037ULL : r.logits[slot]);
         };
         // Capture before another prefill, decode or draft can replace the prompt output/head.

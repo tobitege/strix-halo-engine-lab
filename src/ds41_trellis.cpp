@@ -1,5 +1,6 @@
 #include "strix/model_input.hpp"
 #include "strix/ds41_trellis.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/ds41_native_fp8.hpp"
 
@@ -114,8 +115,8 @@ std::string trellis_mix_class(const std::string& pack_name) {
 }
 
 std::string trellis_env_spec() {
-    const char* mix = std::getenv("STRIX_DS41_TRELLIS_MIX");
-    const char* one = std::getenv("STRIX_DS41_TRELLIS");
+    const char* mix = ::strix::levers::raw("STRIX_DS41_TRELLIS_MIX");
+    const char* one = ::strix::levers::raw("STRIX_DS41_TRELLIS");
     const bool has_one = one != nullptr && *one != 0;
     if (mix == nullptr || *mix == 0) return has_one ? std::string(one) : std::string();
     std::string spec = mix;
@@ -328,12 +329,12 @@ std::vector<std::string> hooked(const std::vector<std::string>& site_classes, bo
 }
 
 bool dense_full_from_env() {
-    const auto* e = std::getenv("STRIX_DS41_TRELLIS_DENSE_FULL");
+    const auto* e = ::strix::levers::raw("STRIX_DS41_TRELLIS_DENSE_FULL");
     return e != nullptr && e[0] == '1';
 }
 
 std::uint64_t fnv1a(const std::string& s, std::uint64_t h = 14695981039346656037ULL) {
-    for (const unsigned char c : s) h = (h ^ c) * 1099511628211ULL;
+    for (const char c : s) h = (h ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
     return h;
 }
 
@@ -435,11 +436,11 @@ std::map<std::string, std::uint32_t> trellis_class_bits(TrellisPack& pack, const
 std::string trellis_weights_namespace() {
     const auto spec = trellis_env_spec();
     if (spec.empty()) return {};
-    const char* sites_env = std::getenv("STRIX_DS41_TRELLIS_SITES");
+    const char* sites_env = ::strix::levers::raw("STRIX_DS41_TRELLIS_SITES");
     const auto classes = parse_trellis_site_classes(sites_env != nullptr ? sites_env : "");
     const auto sites = hooked(classes, dense_full_from_env());
     if (sites.empty()) return {};
-    const char* tp = std::getenv("STRIX_DS41_SHEXP_TP");
+    const char* tp = ::strix::levers::raw("STRIX_DS41_SHEXP_TP");
     TrellisPack pack(spec);
     const auto bits = trellis_class_bits(pack, classes);
     std::string out = "trellis " + trellis_config_identity(bits, classes, tp != nullptr && *tp == '1') + "; packs ";

@@ -1,10 +1,14 @@
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/serve/tokenizer_limits.hpp"
+#include "o200k_pretokenizer.hpp"
+#include "tokenizer_utf8.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -20,7 +24,7 @@ namespace {
 struct UnicodeRange { std::uint32_t first, last; std::uint8_t flags; };
 #include "unicode_tables.inc"
 
-constexpr std::uint8_t kLetter = 1U, kMark = 2U, kNumber = 4U, kPunctuation = 8U, kSymbol = 16U;
+constexpr std::uint8_t kLetter = 1U, kMark = 2U, kNumber = 4U, kPunctuation = 8U, kSymbol = 16U, kDecimal = 32U;
 
 std::uint8_t category(std::uint32_t cp) {
     std::size_t lo = 0, hi = std::size(kUnicodeRanges);
@@ -43,7 +47,7 @@ struct CodePoints {
     std::vector<std::uint32_t> cp;
     std::vector<std::size_t> offset; // size cp.size() + 1
 };
-CodePoints decode_utf8(std::string_view text) {
+CodePoints decode_utf8(std::string_view text, bool opaque_invalid = false) {
     CodePoints out;
     out.cp.reserve(text.size());
     out.offset.reserve(text.size() + 1U);
@@ -68,24 +72,56 @@ CodePoints decode_utf8(std::string_view text) {
                           (length == 4U && (value < 0x10000U || value > 0x10FFFFU)))) valid = false;
             if (valid) cp = value; else length = 1;
         }
-        out.cp.push_back(cp);
+        out.cp.push_back(opaque_invalid && length == 1U && b0 >= 0x80U ? o200k::kInvalidBase + b0 : cp);
         i += length;
     }
     out.offset.push_back(text.size());
     return out;
 }
 
+// A pre-tokenizer is a rule: which splitting scheme runs and the few facts that differ between users of one scheme.
+// Rules are chosen by the tokenizer's `pre` string; no code path below names a model.
+enum class SplitScheme : std::uint8_t {
+    word_runs,         // contractions, one optional lead symbol + word run, digit runs, symbol runs, whitespace runs
+    isolating_splits,  // three isolating splits (digit groups, word/symbol classes, whitespace)
+    right_aligned_decimal, // isolated decimal runs, split into groups of three from the right
+    class_spans,       // Unicode class spans with case-aware words (o200k::split)
+};
+struct PreSplitRule {
+    std::string_view key;          // accepted `pre` string
+    SplitScheme scheme;
+    bool marks_join_words;         // word_runs: a combining mark continues a word
+    std::uint8_t digit_run_max;    // word_runs: digits grouped per piece (1 = one digit)
+    bool whole_added_tokens;       // added tokens match whole in text; a piece that is a vocabulary entry is emitted as is
+    bool retype_added_block;       // GGUF types the trailing added block as normal: retype it user-defined, scan its specials
+    bool opaque_invalid_bytes;     // invalid UTF-8 stays opaque on encode and decode is lossy-repaired
+};
+constexpr PreSplitRule kPreSplitRules[] = {
+    {"qwen35", SplitScheme::word_runs, true, 1U, false, false, false},
+    {"qwen4", SplitScheme::word_runs, true, 1U, false, false, false}, // same alternatives; (?i:) spells the contractions
+    {"joyai-llm", SplitScheme::isolating_splits, true, 1U, false, true, false},
+    {"deepseek-v3", SplitScheme::isolating_splits, true, 1U, false, true, false},
+    {"hy_v4", SplitScheme::isolating_splits, true, 1U, false, true, false},
+    {"glm4", SplitScheme::word_runs, false, 3U, true, false, false},
+    {"decimal-triplets", SplitScheme::right_aligned_decimal, true, 3U, false, false, false},
+    {"o200k", SplitScheme::class_spans, true, 1U, true, false, true},
+};
+const PreSplitRule* find_pre_split_rule(std::string_view pre) {
+    for (const auto& rule : kPreSplitRules) if (rule.key == pre) return &rule;
+    return nullptr;
+}
+
 // The qwen35 pattern:
 //   (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}
 //   | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
 // Alternatives are tried in order at each position, each with its greedy/backtracking meaning.
-// glm = the GLM-4/5 tokenizer.json pattern, the same alternatives with words of \p{L} only (a mark is a symbol) and
+// The GLM-4/5 tokenizer.json pattern is the same alternatives with words of \p{L} only (a mark is a symbol) and
 // numbers of up to three digits:
 //   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-std::vector<std::pair<std::size_t, std::size_t>> pre_split(const CodePoints& text, bool glm = false) {
+std::vector<std::pair<std::size_t, std::size_t>> pre_split(const CodePoints& text, const PreSplitRule& rule) {
     const auto& c = text.cp;
     const auto n = c.size();
-    const std::uint32_t word = glm ? kLetter : (kLetter | kMark);
+    const std::uint32_t word = rule.marks_join_words ? (kLetter | kMark) : kLetter;
     const auto letter_or_mark = [&](std::size_t k) { return k < n && (category(c[k]) & word) != 0U; };
     const auto ws = [&](std::size_t k) { return k < n && white_space(c[k]); };
     const auto crlf = [&](std::size_t k) { return k < n && (c[k] == '\r' || c[k] == '\n'); };
@@ -111,11 +147,10 @@ std::vector<std::pair<std::size_t, std::size_t>> pre_split(const CodePoints& tex
                 while (letter_or_mark(end)) ++end;
             }
         }
-        // 3. \p{N} (glm: \p{N}{1,3})
+        // 3. \p{N}{1,digit_run_max}
         if (!end && (category(c[i]) & kNumber)) {
             end = i + 1U;
-            if (glm)
-                while (end < n && end < i + 3U && (category(c[end]) & kNumber)) ++end;
+            while (end < n && end < i + rule.digit_run_max && (category(c[end]) & kNumber)) ++end;
         }
         // 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
         if (!end) {
@@ -148,14 +183,14 @@ std::vector<std::pair<std::size_t, std::size_t>> pre_split(const CodePoints& tex
     return pieces;
 }
 
-// The DeepSeek V3/V4 pre-tokenizer (GGUF `joyai-llm` / `deepseek-v3`): a sequence of three isolating splits, each
+// The DeepSeek V3/V4 pre-tokenizer (GGUF `joyai-llm` / `deepseek-v3` / `hy_v4`): a sequence of three isolating splits, each
 // applied to every piece the previous one produced (matches and the text between them are both pieces):
 //   1. \p{N}{1,3}
 //   2. [\x{4E00}-\x{9FA5}\x{3040}-\x{309F}\x{30A0}-\x{30FF}]+
 //   3. [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*
 //      |\s*[\r\n]+|\s+(?!\S)|\s+
 // In pattern 3 the alternatives are tried in order at each position; a piece's end is its text's end.
-std::vector<std::pair<std::size_t, std::size_t>> pre_split_deepseek(const CodePoints& text) {
+std::vector<std::pair<std::size_t, std::size_t>> pre_split_isolating(const CodePoints& text, bool right_aligned) {
     const auto& c = text.cp;
     const auto n = c.size();
     using Range = std::pair<std::size_t, std::size_t>;
@@ -178,7 +213,28 @@ std::vector<std::pair<std::size_t, std::size_t>> pre_split_deepseek(const CodePo
     };
     std::vector<Range> pieces;
     if (n != 0U) pieces.emplace_back(0U, n);
-    pieces = isolate(pieces, [](std::uint32_t cp) { return (category(cp) & kNumber) != 0U; }, 3U);
+    if (right_aligned) {
+        const auto decimal = [](std::uint32_t cp) { return (category(cp) & kDecimal) != 0U; };
+        const auto numbers = isolate(pieces, [](std::uint32_t cp) { return (category(cp) & kNumber) != 0U; }, SIZE_MAX);
+        const auto runs = isolate(numbers, decimal, SIZE_MAX);
+        pieces.clear();
+        for (const auto& [a, b] : runs) {
+            if (!decimal(c[a])) {
+                pieces.emplace_back(a, b);
+                continue;
+            }
+            // The serialized pipeline first limits the regex span to 510 digits. Since
+            // 510 is divisible by three, only the leftmost triplet can be partial.
+            auto start = a;
+            if (const auto remainder = (b - a) % 3U; remainder != 0U) {
+                pieces.emplace_back(a, a + remainder);
+                start += remainder;
+            }
+            for (; start < b; start += 3U) pieces.emplace_back(start, start + 3U);
+        }
+    } else {
+        pieces = isolate(pieces, [](std::uint32_t cp) { return (category(cp) & kNumber) != 0U; }, 3U);
+    }
     pieces = isolate(pieces, [](std::uint32_t cp) {
         return (cp >= 0x4E00U && cp <= 0x9FA5U) || (cp >= 0x3040U && cp <= 0x309FU) || (cp >= 0x30A0U && cp <= 0x30FFU);
     }, SIZE_MAX);
@@ -247,23 +303,107 @@ std::vector<std::pair<std::size_t, std::size_t>> pre_split_deepseek(const CodePo
     return out;
 }
 
-enum class PreTokenizer { qwen35, deepseek, glm4 };
-
-std::array<std::string, 256> byte_to_unicode() {
-    std::array<std::string, 256> out{};
-    std::array<bool, 256> direct{};
-    for (int b = '!'; b <= '~'; ++b) direct[static_cast<std::size_t>(b)] = true;
-    for (int b = 0xA1; b <= 0xAC; ++b) direct[static_cast<std::size_t>(b)] = true;
-    for (int b = 0xAE; b <= 0xFF; ++b) direct[static_cast<std::size_t>(b)] = true;
-    std::uint32_t extra = 0;
-    for (std::size_t b = 0; b < 256U; ++b) {
-        const std::uint32_t cp = direct[b] ? static_cast<std::uint32_t>(b) : 256U + extra++;
-        std::string s;
-        if (cp < 0x80U) s.push_back(static_cast<char>(cp));
-        else { s.push_back(static_cast<char>(0xC0U | (cp >> 6U))); s.push_back(static_cast<char>(0x80U | (cp & 0x3FU))); }
-        out[b] = s;
+std::vector<std::pair<std::size_t, std::size_t>> pre_ranges(const CodePoints& text, const PreSplitRule& rule) {
+    if (rule.scheme == SplitScheme::isolating_splits || rule.scheme == SplitScheme::right_aligned_decimal)
+        return pre_split_isolating(text, rule.scheme == SplitScheme::right_aligned_decimal);
+    if (rule.scheme == SplitScheme::class_spans) {
+        auto spans = o200k::split(text.cp);
+        for (auto& [begin, end] : spans) {
+            begin = text.offset[begin];
+            end = text.offset[end];
+        }
+        return spans;
     }
-    return out;
+    return pre_split(text, rule);
+}
+
+bool field_is_string(const Json& object, std::string_view name, std::string_view expected) {
+    const auto* field = object.find(name);
+    return field && field->is_string() && field->as_string() == expected;
+}
+
+bool field_is_bool(const Json& object, std::string_view name, bool expected) {
+    const auto* field = object.find(name);
+    return field && field->is_bool() && field->as_bool() == expected;
+}
+
+bool field_is_unset(const Json& object, std::string_view name) {
+    const auto* field = object.find(name);
+    return !field || field->is_null();
+}
+
+bool plain_hf_byte_bpe_layout(const Json& root, const Json& model, const Json& pre, const Json& split, const Json& bytelevel) {
+    const auto* decoder = root.find("decoder");
+    const auto* processor = root.find("post_processor");
+    return field_is_string(pre, "type", "Sequence") && field_is_string(split, "type", "Split") &&
+           field_is_string(split, "behavior", "Isolated") && field_is_bool(split, "invert", false) &&
+           field_is_bool(bytelevel, "add_prefix_space", false) && field_is_bool(bytelevel, "use_regex", false) &&
+           decoder && field_is_string(*decoder, "type", "ByteLevel") &&
+           (!processor || processor->is_null() || field_is_string(*processor, "type", "ByteLevel")) &&
+           field_is_unset(root, "truncation") && field_is_unset(root, "padding") &&
+           field_is_unset(model, "dropout") && field_is_unset(model, "unk_token") &&
+           field_is_unset(model, "continuing_subword_prefix") && field_is_unset(model, "end_of_word_suffix") &&
+           (!model.find("byte_fallback") || field_is_bool(model, "byte_fallback", false)) &&
+           (!model.find("fuse_unk") || field_is_bool(model, "fuse_unk", false));
+}
+
+
+bool isolated_regex(const Json& split, std::string_view expression) {
+    const auto* pattern = split.find("pattern");
+    return field_is_string(split, "type", "Split") && field_is_string(split, "behavior", "Isolated") &&
+           field_is_bool(split, "invert", false) && pattern && field_is_string(*pattern, "Regex", expression);
+}
+
+bool decimal_triplet_layout(const Json::Array& stages) {
+    constexpr auto cjk = u8"[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+";
+    const std::string_view cjk_pattern(reinterpret_cast<const char*>(cjk));
+    constexpr std::string_view classes =
+        "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+"
+        "|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+"
+        "| ?[\\p{P}\\p{S}]+[\r\n]*"
+        "|\\s*[\r\n]+|\\s+(?!\\S)|\\s+";
+    // Recognize the serialized schema as a unit. These are data signatures for
+    // the shared scanner, which does not evaluate regexes from an asset.
+    return stages.size() == 7U && field_is_string(stages[0], "type", "Digits") &&
+           field_is_bool(stages[0], "individual_digits", false) &&
+           isolated_regex(stages[1], R"(\p{Nd}{1,510}(?=(?>\p{Nd}{510})*(?:\P{Nd}|$))|\G\p{Nd}{510})") &&
+           isolated_regex(stages[2], R"(\A\p{Nd}{1,2}(?=\p{Nd}{3}+\z))") &&
+           isolated_regex(stages[3], R"(\A\p{Nd}{3}|\G\p{Nd}{3})") &&
+           isolated_regex(stages[4], cjk_pattern) &&
+           isolated_regex(stages[5], classes) &&
+           field_is_string(stages[6], "type", "ByteLevel") &&
+           field_is_bool(stages[6], "add_prefix_space", false) && field_is_bool(stages[6], "use_regex", false);
+}
+
+// encode() is the raw BPE API. A supported single-prefix template is validated
+// at load time, but protocol renderers own insertion of framing IDs.
+bool raw_prefix_template(const Json& root, const Json& vocab) {
+    const auto* processor = root.find("post_processor");
+    if (!processor || processor->is_null()) return true;
+    if (!field_is_string(*processor, "type", "TemplateProcessing")) return false;
+    const auto* single = processor->find("single");
+    const auto* pair = processor->find("pair");
+    const auto* specials = processor->find("special_tokens");
+    if (!single || !single->is_array() || single->size() != 2U || !pair || !pair->is_array() ||
+        pair->size() != 4U || !specials || !specials->is_object() || specials->size() != 1U) return false;
+    const auto& [prefix, entry] = specials->as_object().front();
+    const auto* ids = entry.find("ids");
+    const auto* tokens = entry.find("tokens");
+    const auto* vocab_id = vocab.find(prefix);
+    if (!field_is_string(entry, "id", prefix) || !vocab_id || !ids || !ids->is_array() || ids->size() != 1U ||
+        ids->as_array().front().as_int() != vocab_id->as_int() ||
+        !tokens || !tokens->is_array() || tokens->size() != 1U || tokens->as_array().front().as_string() != prefix)
+        return false;
+    const auto matches = [](const Json& item, std::string_view key, std::string_view id, std::int64_t type) {
+        const auto* body = item.find(key);
+        const auto* type_id = body ? body->find("type_id") : nullptr;
+        return body && field_is_string(*body, "id", id) && type_id && type_id->as_int() == type;
+    };
+    const auto& a = single->as_array();
+    const auto& b = pair->as_array();
+    return matches(a[0], "SpecialToken", prefix, 0) && matches(a[1], "Sequence", "A", 0) &&
+           matches(b[0], "SpecialToken", prefix, 0) && matches(b[1], "Sequence", "A", 0) &&
+           matches(b[2], "SpecialToken", prefix, 1) && matches(b[3], "Sequence", "B", 1);
 }
 
 // GGUF header metadata (only the tokenizer keys are kept).
@@ -273,9 +413,20 @@ struct GgufTokenizer {
     std::string model, pre;
     std::uint32_t eos = UINT32_MAX;
 };
+constexpr std::uint64_t kMaxGgufTokenizerEntries = 1'000'000;  // as gguf::Limits::max_metadata_entries
+constexpr std::uint64_t kMaxGgufTokenizerMerges = std::uint64_t{1} << 24U;
 GgufTokenizer read_gguf_tokenizer(const std::string& path) {
     std::ifstream file(path, std::ios::binary);
     if (!file) throw std::runtime_error("tokenizer: cannot open " + path);
+    std::error_code size_error;
+    const auto file_bytes = std::filesystem::file_size(path, size_error);
+    if (size_error) throw std::runtime_error("tokenizer: cannot size " + path);
+    // Bytes after the read position: every array count is checked against it before anything is sized from the count.
+    const auto remaining = [&]() -> std::uint64_t {
+        const auto at = file.tellg();
+        if (at < 0 || static_cast<std::uint64_t>(at) > file_bytes) throw std::runtime_error("tokenizer: GGUF read position is invalid");
+        return file_bytes - static_cast<std::uint64_t>(at);
+    };
     const auto read = [&](void* p, std::size_t n) {
         if (!file.read(static_cast<char*>(p), static_cast<std::streamsize>(n))) throw std::runtime_error("tokenizer: truncated GGUF header");
     };
@@ -295,6 +446,7 @@ GgufTokenizer read_gguf_tokenizer(const std::string& path) {
     if (u32() < 2U) throw std::runtime_error("tokenizer: GGUF version below 2");
     (void)u64();
     const auto entries = u64();
+    if (entries > kMaxGgufTokenizerEntries) throw std::runtime_error("tokenizer: GGUF metadata entry count is out of range");
     GgufTokenizer out;
     for (std::uint64_t e = 0; e < entries; ++e) {
         const auto key = string();
@@ -308,10 +460,19 @@ GgufTokenizer read_gguf_tokenizer(const std::string& path) {
         if (type == 9U) {
             const auto item = u32();
             const auto count = u64();
+            // A string takes at least its 8-byte length; any other element at least one byte.
+            const std::uint64_t element_bytes = item == 8U ? 8U : item < sizes.size() ? sizes[item] : 0U;
+            if (element_bytes != 0U && count > remaining() / element_bytes)
+                throw std::runtime_error("tokenizer: GGUF array count exceeds the file");
             if (item == 8U) {
                 std::vector<std::string>* target = key == "tokenizer.ggml.tokens" ? &out.tokens :
                     key == "tokenizer.ggml.merges" ? &out.merges : nullptr;
-                if (target) target->reserve(static_cast<std::size_t>(count));
+                if (target) {
+                    const auto limit = key == "tokenizer.ggml.tokens" ? static_cast<std::uint64_t>(kMaxTokenizerVocabId) + 1U
+                                                                      : kMaxGgufTokenizerMerges;
+                    if (count > limit) throw std::runtime_error("tokenizer: GGUF array count is out of range");
+                    target->reserve(static_cast<std::size_t>(count));
+                }
                 for (std::uint64_t k = 0; k < count; ++k) {
                     auto value = string();
                     if (target) target->push_back(std::move(value));
@@ -320,11 +481,15 @@ GgufTokenizer read_gguf_tokenizer(const std::string& path) {
             }
             if (item >= sizes.size() || !sizes[item]) throw std::runtime_error("tokenizer: unsupported GGUF array element type");
             if (key == "tokenizer.ggml.token_type" && (item == 5U || item == 4U)) {
+                if (count > static_cast<std::uint64_t>(kMaxTokenizerVocabId) + 1U)
+                    throw std::runtime_error("tokenizer: GGUF array count is out of range");
                 out.types.resize(static_cast<std::size_t>(count));
                 read(out.types.data(), out.types.size() * 4U);
                 continue;
             }
-            file.seekg(static_cast<std::streamoff>(sizes[item] * count), std::ios::cur);
+            // count * element size <= remaining (checked above), so the product fits and is not negative.
+            if (!file.seekg(static_cast<std::streamoff>(sizes[item] * count), std::ios::cur))
+                throw std::runtime_error("tokenizer: GGUF array skip failed");
             continue;
         }
         if (type >= sizes.size() || !sizes[type]) throw std::runtime_error("tokenizer: unsupported GGUF metadata type");
@@ -346,10 +511,10 @@ struct BpeTokenizer::Impl {
     // first bytes at which a special token may start: '<' and '[' (qwen35), every special's first byte (DeepSeek,
     // whose added tokens such as the DSML markers also start inside text)
     std::array<bool, 256> special_start{};
-    std::array<std::string, 256> byte_unicode = byte_to_unicode();
+    std::array<std::string, 256> byte_unicode = tokenizer_utf8::byte_bpe_alphabet();
     std::unordered_map<std::uint32_t, unsigned char> unicode_byte;
     std::string pre;
-    PreTokenizer pre_kind = PreTokenizer::qwen35;
+    const PreSplitRule* rule = &kPreSplitRules[0];
     // tokenizer.json `ignore_merges`: a pre-token piece that is itself a vocabulary entry is emitted as that ID
     bool ignore_merges = false;
     std::uint32_t eos = UINT32_MAX;
@@ -381,9 +546,9 @@ struct BpeTokenizer::Impl {
             }
         }
         // False when the table is full: the caller replaces it.
-        bool insert(std::size_t hash, std::string_view piece, const std::vector<std::uint32_t>& ids) {
+        bool insert(std::size_t hash, std::string_view piece, const std::vector<std::uint32_t>& piece_ids) {
             if (size.load(std::memory_order_relaxed) >= limit) return false;
-            auto entry = std::make_unique<Entry>(Entry{hash, std::string(piece), ids});
+            auto entry = std::make_unique<Entry>(Entry{hash, std::string(piece), piece_ids});
             for (std::size_t i = hash & (slots - 1U);; i = (i + 1U) & (slots - 1U)) {
                 Entry* seen = table[i].load(std::memory_order_acquire);
                 if (!seen && table[i].compare_exchange_strong(seen, entry.get(), std::memory_order_release,
@@ -448,7 +613,13 @@ struct BpeTokenizer::Impl {
         result.reserve(symbols.size());
         for (const auto& symbol : symbols) {
             const auto id = ids.find(symbol);
-            if (id != ids.end()) { result.push_back(id->second); continue; }
+            if (id != ids.end()) {
+                if (rule->scheme == SplitScheme::right_aligned_decimal &&
+                    static_cast<TokenType>(types[id->second]) != TokenType::normal)
+                    throw std::runtime_error("tokenizer: ordinary BPE reached an added token");
+                result.push_back(id->second);
+                continue;
+            }
             throw std::runtime_error("tokenizer: BPE symbol is not in the vocabulary");
         }
         while (!pieces->insert(hash, piece, result)) {
@@ -459,10 +630,9 @@ struct BpeTokenizer::Impl {
         out.insert(out.end(), result.begin(), result.end());
     }
     void encode_plain(std::string_view text, std::vector<std::uint32_t>& out) const {
-        const auto points = decode_utf8(text);
+        const auto points = decode_utf8(text, rule->opaque_invalid_bytes);
         std::shared_ptr<PieceTable> pieces = piece_table();
-        for (const auto& [begin, end] : pre_kind == PreTokenizer::deepseek ? pre_split_deepseek(points)
-                                                                           : pre_split(points, pre_kind == PreTokenizer::glm4))
+        for (const auto& [begin, end] : pre_ranges(points, *rule))
             bpe(text.substr(begin, end - begin), out, pieces);
     }
 };
@@ -472,18 +642,18 @@ BpeTokenizer::~BpeTokenizer() = default;
 
 std::shared_ptr<const BpeTokenizer> BpeTokenizer::from_parts(std::vector<std::string> tokens, std::vector<std::int32_t> types,
     std::span<const std::string> merges, std::string pre) {
-    const bool deepseek = pre == "joyai-llm" || pre == "deepseek-v3", glm = pre == "glm4";
-    if (pre != "qwen35" && !deepseek && !glm)
-        throw std::invalid_argument("tokenizer: only the qwen35, DeepSeek V3/V4 (joyai-llm, deepseek-v3) and glm4 byte-level BPE pre-tokenizers are implemented, not " + pre);
+    const auto* rule = find_pre_split_rule(pre);
+    if (!rule)
+        throw std::invalid_argument("tokenizer: unsupported byte-level BPE pre-tokenizer " + pre);
     if (tokens.empty() || types.size() != tokens.size()) throw std::invalid_argument("tokenizer: token and type tables differ");
     std::shared_ptr<BpeTokenizer> out(new BpeTokenizer());
     auto& impl = *out->impl_;
     impl.pre = std::move(pre);
-    impl.pre_kind = deepseek ? PreTokenizer::deepseek : glm ? PreTokenizer::glm4 : PreTokenizer::qwen35;
-    impl.ignore_merges = glm;
+    impl.rule = rule;
+    impl.ignore_merges = rule->whole_added_tokens;
     impl.tokens = std::move(tokens);
     impl.types = std::move(types);
-    if (deepseek) {
+    if (rule->retype_added_block) {
         // DeepSeek GGUFs type only the special added tokens as control; the others (<｜User｜>, <think>, the DSML
         // markers, ...) are typed normal although the reference tokenizer matches every added token as a whole. The
         // added tokens are the block from the first control token past the byte-level base to the vocabulary's end:
@@ -505,7 +675,7 @@ std::shared_ptr<const BpeTokenizer> BpeTokenizer::from_parts(std::vector<std::st
     impl.ranks.reserve(merges.size());
     for (std::size_t r = 0; r < merges.size(); ++r) impl.ranks.emplace(merges[r], static_cast<std::uint32_t>(r));
     impl.special_start['<'] = impl.special_start['['] = true;
-    if (deepseek || glm)  // GLM's added tokens include /nothink
+    if (rule->retype_added_block || rule->whole_added_tokens)
         for (const auto id : impl.specials)
             if (!impl.tokens[id].empty()) impl.special_start[static_cast<unsigned char>(impl.tokens[id][0])] = true;
     for (std::size_t b = 0; b < 256U; ++b) {
@@ -516,53 +686,138 @@ std::shared_ptr<const BpeTokenizer> BpeTokenizer::from_parts(std::vector<std::st
 }
 
 std::shared_ptr<const BpeTokenizer> BpeTokenizer::load_hf_json(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("tokenizer: cannot open " + path);
-    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    const Json root = parse_json(text);
+    return load_hf(path, {});
+}
+
+std::shared_ptr<const BpeTokenizer> BpeTokenizer::load_hf_byte_bpe(const std::string& path, std::string_view eos) {
+    if (eos.empty()) throw std::invalid_argument("tokenizer: an explicit EOS is required");
+    return load_hf(path, eos);
+}
+
+std::shared_ptr<const BpeTokenizer> BpeTokenizer::load_hf(const std::string& path, std::string_view explicit_eos) {
+    const bool strict = !explicit_eos.empty();
+    const std::string text = read_tokenizer_file(path, "tokenizer");
+    const Json root = strict ? parse_json_unique(text, 64U << 20U, kMaxRequestJsonValues) : parse_json(text);
     const Json* model = root.find("model");
     const Json* pre = root.find("pre_tokenizer");
-    if (!model || !pre || !model->find("vocab") || !model->find("merges"))
+    if (!model || !pre)
         throw std::invalid_argument("tokenizer: " + path + " has no BPE model");
+    const Json* vocab = model->find("vocab");
+    const Json* merge_list = model->find("merges");
+    if (!vocab || !vocab->is_object() || !merge_list || !merge_list->is_array())
+        throw std::invalid_argument("tokenizer: " + path + " requires an object for model.vocab and an array for model.merges");
     if (const Json* type = model->find("type"); !type || type->as_string() != "BPE")
         throw std::invalid_argument("tokenizer: " + path + " is not a BPE model");
-    // Only the GLM-4/5 layout is accepted: Split(GLM pattern, isolated) + ByteLevel(no prefix space, no regex),
-    // ignore_merges, no normalizer.
+    // HF byte-level BPE layouts with a recognized Split, ignore_merges and no normalizer.
     static const std::string glm_pattern =
         "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    constexpr std::string_view qwen_pattern =
+        R"((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
     const Json* seq = pre->find("pretokenizers");
-    const bool layout = seq && seq->is_array() && seq->size() == 2U &&
-        seq->as_array()[0].find("pattern") && seq->as_array()[0].find("pattern")->find("Regex") &&
-        seq->as_array()[0].find("pattern")->find("Regex")->as_string() == glm_pattern &&
-        seq->as_array()[1].find("type") && seq->as_array()[1].find("type")->as_string() == "ByteLevel" &&
-        model->find("ignore_merges") && model->find("ignore_merges")->as_bool() &&
-        (!root.find("normalizer") || root.find("normalizer")->is_null());
-    if (!layout) throw std::invalid_argument("tokenizer: " + path + " is not the GLM-4/5 byte-level BPE layout");
+    const auto* ignore = model->find("ignore_merges");
+    const bool is_decimal = strict && seq && seq->is_array() && field_is_string(*pre, "type", "Sequence") &&
+                            decimal_triplet_layout(seq->as_array());
+    if (!seq || !seq->is_array() || (seq->size() != 2U && !is_decimal) ||
+        (strict ? (ignore && !ignore->is_bool()) : !field_is_bool(*model, "ignore_merges", true)) ||
+        !field_is_unset(root, "normalizer")) {
+        throw std::invalid_argument("tokenizer: " + path + " has an unsupported byte-level BPE layout");
+    }
+    const auto& split = seq->as_array()[0];
+    const auto& bytelevel = seq->as_array().back();
+    const auto* pattern = split.find("pattern");
+    const bool is_glm = pattern && field_is_string(*pattern, "Regex", glm_pattern);
+    const bool plain_layout = plain_hf_byte_bpe_layout(root, *model, *pre, split, bytelevel);
+    const bool is_o200k = pattern && field_is_string(*pattern, "Regex", o200k::kPattern) && plain_layout;
+    const bool is_qwen = strict && pattern && field_is_string(*pattern, "Regex", qwen_pattern);
+    const auto* decoder = root.find("decoder");
+    const auto* unk = model->find("unk_token");
+    const bool decimal_layout = is_decimal && decoder && field_is_string(*decoder, "type", "ByteLevel") &&
+        field_is_unset(root, "padding") && field_is_unset(root, "truncation") &&
+        field_is_unset(*model, "dropout") && field_is_unset(*model, "continuing_subword_prefix") &&
+        field_is_unset(*model, "end_of_word_suffix") &&
+        (!model->find("fuse_unk") || field_is_bool(*model, "fuse_unk", false)) &&
+        (!model->find("byte_fallback") || model->find("byte_fallback")->is_bool()) &&
+        (!unk || unk->is_null() || (unk->is_string() && vocab->find(unk->as_string()))) &&
+        raw_prefix_template(root, *vocab);
+    if ((!is_glm && !is_o200k && !is_qwen && !decimal_layout) ||
+        (strict && !plain_layout && !decimal_layout) || !field_is_string(bytelevel, "type", "ByteLevel")) {
+        throw std::invalid_argument("tokenizer: " + path + " has an unsupported byte-level pre-tokenizer");
+    }
     std::vector<std::string> tokens;
     std::vector<std::int32_t> types;
     const auto put = [&](std::int64_t id, const std::string& t, TokenType type) {
-        if (id < 0 || id > 0x7FFFFFFF) throw std::invalid_argument("tokenizer: token ID out of range");
+        if (id < 0 || id > kMaxTokenizerVocabId || (strict && static_cast<std::uint64_t>(id) >= kMaxRequestJsonValues))
+            throw std::invalid_argument("tokenizer: token ID out of range");
         const auto i = static_cast<std::size_t>(id);
+        if (strict && (t.empty() || (i < tokens.size() && !tokens[i].empty() &&
+            (tokens[i] != t || types[i] != static_cast<std::int32_t>(TokenType::normal)))))
+            throw std::invalid_argument("tokenizer: conflicting token ID or empty token");
         if (i >= tokens.size()) { tokens.resize(i + 1U); types.resize(i + 1U, static_cast<std::int32_t>(TokenType::unused)); }
         tokens[i] = t;
         types[i] = static_cast<std::int32_t>(type);
     };
-    for (const auto& [t, id] : model->find("vocab")->as_object()) put(id.as_int(), t, TokenType::normal);
-    if (const Json* added = root.find("added_tokens"))
+    for (const auto& [t, id] : vocab->as_object()) put(id.as_int(), t, TokenType::normal);
+    if (const Json* added = root.find("added_tokens")) {
         for (const auto& a : added->as_array()) {
+            if (is_o200k || strict) {
+                for (const std::string_view flag : {"single_word", "lstrip", "rstrip", "normalized"}) {
+                    if (a.find(flag) && !field_is_bool(a, flag, false))
+                        throw std::invalid_argument("tokenizer: unsupported added token flags");
+                }
+            }
             const Json* special = a.find("special");
-            put(a.find("id")->as_int(), a.find("content")->as_string(),
+            const auto* id = a.find("id");
+            const auto* content = a.find("content");
+            if (!id || !content) throw std::invalid_argument("tokenizer: added token needs id and content");
+            put(id->as_int(), content->as_string(),
                 special && special->as_bool() ? TokenType::control : TokenType::user_defined);
         }
-    std::vector<std::string> merges;
-    merges.reserve(model->find("merges")->size());
-    for (const auto& m : model->find("merges")->as_array()) {
-        if (m.is_string()) merges.push_back(m.as_string());
-        else merges.push_back(m.as_array().at(0).as_string() + " " + m.as_array().at(1).as_string());
     }
-    auto out = from_parts(std::move(tokens), std::move(types), merges, "glm4");
-    const_cast<BpeTokenizer&>(*out).impl_->eos = out->find("<|endoftext|>");
+    std::vector<std::string> merges;
+    merges.reserve(merge_list->size());
+    for (const auto& m : merge_list->as_array()) {
+        if (m.is_string()) merges.push_back(m.as_string());
+        else {
+            if (strict && (!m.is_array() || m.size() != 2U))
+                throw std::invalid_argument("tokenizer: a merge must have two parts");
+            merges.push_back(m.as_array().at(0).as_string() + " " + m.as_array().at(1).as_string());
+        }
+    }
+    auto out = from_parts(std::move(tokens), std::move(types), merges,
+                          is_decimal ? "decimal-triplets" : is_o200k ? "o200k" : is_qwen ? "qwen35" : "glm4");
+    auto& impl = *const_cast<BpeTokenizer&>(*out).impl_;
+    if (strict) {
+        if (is_decimal) {
+            // Every byte that can occur in UTF-8 needs an ordinary symbol.
+            // C0, C1 and F5 through FF never occur in valid UTF-8 input.
+            // Unknown-token and byte-fallback paths are unreachable there.
+            for (std::size_t byte = 0; byte < impl.byte_unicode.size(); ++byte) {
+                if (byte == 0xc0U || byte == 0xc1U || byte > 0xf4U) continue;
+                const auto id = out->find(impl.byte_unicode[byte]);
+                if (id == UINT32_MAX || out->type(id) != TokenType::normal)
+                    throw std::invalid_argument("tokenizer: decimal-triplet BPE needs every ordinary UTF-8 byte");
+            }
+        }
+        impl.ignore_merges = ignore && ignore->as_bool();
+        for (const auto id : impl.specials)
+            impl.special_start[static_cast<unsigned char>(impl.tokens[id][0])] = true;
+        impl.eos = out->find(explicit_eos);
+        if (impl.eos == UINT32_MAX || out->type(impl.eos) != TokenType::control)
+            throw std::invalid_argument("tokenizer: explicit EOS must be a special added token");
+        return out;
+    }
+    const auto model_end = is_o200k ? out->find("<|content_model_end_sampling|>") : UINT32_MAX;
+    impl.eos = model_end == UINT32_MAX ? out->find("<|endoftext|>") : model_end;
     return out;
+}
+
+std::shared_ptr<const BpeTokenizer> BpeTokenizer::load_hf_json(const std::string& path, const HfIdentity& expected) {
+    auto tokenizer = load_hf_json(path);
+    if (tokenizer->pre() != expected.pre || tokenizer->vocab_size() != expected.vocab_size ||
+        tokenizer->eos_token() != expected.eos || tokenizer->find(expected.sentinel) != expected.sentinel_id) {
+        throw std::invalid_argument("tokenizer: " + path + " does not match the checkpoint tokenizer identity");
+    }
+    return tokenizer;
 }
 
 std::shared_ptr<const BpeTokenizer> BpeTokenizer::load_gguf(const std::string& path) {
@@ -575,6 +830,12 @@ std::shared_ptr<const BpeTokenizer> BpeTokenizer::load_gguf(const std::string& p
 
 std::vector<std::uint32_t> BpeTokenizer::encode(std::string_view text, bool parse_special) const {
     return encode_marks(text, parse_special, nullptr);
+}
+
+std::vector<std::uint32_t> BpeTokenizer::encode_ordinary(std::string_view text) const {
+    std::vector<std::uint32_t> out;
+    if (!text.empty()) impl_->encode_plain(text, out);
+    return out;
 }
 
 std::vector<std::uint32_t> BpeTokenizer::encode_marked(std::string_view text, bool parse_special,
@@ -591,9 +852,9 @@ std::size_t BpeTokenizer::mark_lookahead() const noexcept {
 std::vector<std::uint32_t> BpeTokenizer::encode_marks(std::string_view text, bool parse_special,
                                                       std::vector<EncodeMark>* marks) const {
     std::vector<std::uint32_t> out;
-    // glm4 follows `tokenizers`: with special parsing off, the non-special added tokens (<think>, <tool_call>, ...) still match
-    const bool glm = impl_->pre_kind == PreTokenizer::glm4;
-    if (!parse_special && !glm) { impl_->encode_plain(text, out); return out; }
+    // HF non-special added tokens still match with special parsing off.
+    if (!parse_special && !impl_->rule->whole_added_tokens &&
+        impl_->rule->scheme != SplitScheme::right_aligned_decimal) { impl_->encode_plain(text, out); return out; }
     std::size_t start = 0, i = 0;
     while (i < text.size()) {
         bool matched = false;
@@ -625,8 +886,8 @@ bool BpeTokenizer::encode_some(std::string_view text, bool parse_special, Encode
     if (slice_bytes == 0U) slice_bytes = 1U;
     // The same special-token scan as encode(): positions below `scanned` start no special token, so every position
     // in (encoded, scanned) lies inside one plain segment of the one-shot encoding.
-    const bool glm = impl_->pre_kind == PreTokenizer::glm4;
-    const bool scan_specials = parse_special || glm;
+    const bool scan_specials = parse_special || impl_->rule->whole_added_tokens ||
+                               impl_->rule->scheme == SplitScheme::right_aligned_decimal;
     const auto ascii_letter = [&](std::size_t k) {
         const auto b = static_cast<unsigned char>(text[k]);
         return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z');
@@ -688,8 +949,15 @@ std::string BpeTokenizer::token_bytes(std::uint32_t id) const {
 std::string BpeTokenizer::decode(std::span<const std::uint32_t> ids, bool skip_control) const {
     std::string out;
     for (const auto id : ids) {
+        if (impl_->rule->opaque_invalid_bytes && id >= impl_->tokens.size()) continue;
         if (skip_control && id < impl_->types.size() && static_cast<TokenType>(impl_->types[id]) == TokenType::control) continue;
         out += token_bytes(id);
+    }
+    if (impl_->rule->opaque_invalid_bytes) {
+        std::string valid;
+        valid.reserve(out.size());
+        tokenizer_utf8::append_lossy(valid, out);
+        return valid;
     }
     return out;
 }
@@ -707,22 +975,15 @@ const std::string& BpeTokenizer::pre() const noexcept { return impl_->pre; }
 std::uint32_t BpeTokenizer::eos_token() const noexcept { return impl_->eos; }
 
 std::vector<std::string> BpeTokenizer::pre_tokenize(std::string_view text) {
-    std::vector<std::string> out;
-    const auto points = decode_utf8(text);
-    for (const auto& [begin, end] : pre_split(points)) out.emplace_back(text.substr(begin, end - begin));
-    return out;
+    return pre_tokenize(text, "qwen35");
 }
 
 std::vector<std::string> BpeTokenizer::pre_tokenize(std::string_view text, std::string_view pre) {
-    if (pre == "qwen35") return pre_tokenize(text);
+    const auto* rule = find_pre_split_rule(pre);
+    if (!rule) throw std::invalid_argument("tokenizer: unknown pre-tokenizer");
     std::vector<std::string> out;
-    const auto points = decode_utf8(text);
-    if (pre == "glm4") {
-        for (const auto& [begin, end] : pre_split(points, true)) out.emplace_back(text.substr(begin, end - begin));
-        return out;
-    }
-    if (pre != "joyai-llm" && pre != "deepseek-v3") throw std::invalid_argument("tokenizer: unknown pre-tokenizer");
-    for (const auto& [begin, end] : pre_split_deepseek(points)) out.emplace_back(text.substr(begin, end - begin));
+    const auto points = decode_utf8(text, rule->opaque_invalid_bytes);
+    for (const auto& [begin, end] : pre_ranges(points, *rule)) out.emplace_back(text.substr(begin, end - begin));
     return out;
 }
 

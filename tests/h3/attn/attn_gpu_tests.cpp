@@ -4,6 +4,7 @@
 //   strix-h3-attn-gpu-tests --bench    timing at S = 19 K x 2 blocks and 38 K x 2 blocks (+ 38 K fused)
 #include "h3/attn/attn.hpp"
 #include "h3/attn/attn_ref.hpp"
+#include "strix/levers.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -630,7 +631,7 @@ void bench(const std::string& mode) {
         launch_partials(qf, both, 2, p, 0, nullptr); launch_merge(p, 2, out, nullptr);
     });
     for (unsigned ab : {1U, 2U, 3U, 4U, 7U, 11U}) {
-        if (std::getenv("STRIX_H3_ATTN_BENCH_ABLATE") == nullptr) break;  // opt-in (compiler artefacts)
+        if (::strix::levers::raw("STRIX_H3_ATTN_BENCH_ABLATE") == nullptr) break;  // opt-in (compiler artefacts)
         char name[96];
         std::snprintf(name, sizeof name, "ablation %u (1 softmax 2 loads 4 PV 8 QK), 1-node 2 blocks", ab);
         timed(name, fl(s_full, s_full), [&] { launch_partials_ablate(qf, both, 2, p, ab, nullptr); });
@@ -704,7 +705,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     {   // default resolution with nothing set (setter cleared, STRIX_H3_ATTN_WAVES unset) -> 16 waves; same bits as W8
-        if (std::getenv("STRIX_H3_ATTN_WAVES") != nullptr) {
+        if (::strix::levers::raw("STRIX_H3_ATTN_WAVES") != nullptr) {
             std::printf("SKIP unset-environment resolver check (STRIX_H3_ATTN_WAVES is set)\n");
         } else {
             set_waves_per_wg(0);

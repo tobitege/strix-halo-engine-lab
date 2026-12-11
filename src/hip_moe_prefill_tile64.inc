@@ -17,7 +17,7 @@ __device__ __forceinline__ void moe_tile64_step(const F16Stage<Batch,Columns,Tun
   for(unsigned mi=0;mi<4U;++mi)if(mi<mb) {
    const f16x16 a=f16_pair(s.a+(rbase+16U*mi+i)*P,lo,hi);
 #pragma unroll
-   for(unsigned u=0;u<4U;++u)acc[mi][u]=__builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a,b[u],acc[mi][u]);
+   for(unsigned u=0;u<4U;++u)acc[mi][u]=STRIX_HIP_WMMA_F16(a,b[u],acc[mi][u]);
   }
  }
 }
@@ -29,7 +29,7 @@ __device__ __forceinline__ void moe_tile64_project_body(const unsigned char* gat
 #define STRIX_F16X_BATCH_TILE const unsigned batch=p1_batch,tile=p1_tile;
 #define STRIX_F16X_LDS(S,R) S* const sb=p1_sb; R& rows=p1_rows;
 #define STRIX_F16X_HDR_REUSE Reuse
-// qpf2k/moe: the body of project_prefill_f16x, included verbatim by the kernel (hip_moe_q4k_a8_known_rows.hip, identical tokens: the
+// qpf2k/moe: the body of project_quantized_prefill_f16x, included verbatim by the kernel (hip_moe_q4k_a8_known_rows.hip, identical tokens: the
 // macros below expand to the original lines) and by the P1 fused launch (hip_moe_prefill_p1.inc). STRIX_F16X_BATCH_TILE
 // declares batch / tile, STRIX_F16X_LDS(Stage, Rows) the stage `sb` (indexable) and the rows table `rows`.
     using T=MoeTile64;
@@ -259,7 +259,7 @@ __device__ __forceinline__ void moe_tile64_project_entry(const unsigned char* ga
     }
 }
 
-__global__ __launch_bounds__(256) void project_prefill_da16_tile64(const unsigned char* g,const unsigned char* u,PrefillRows v,unsigned h,unsigned o,const uint4* a,unsigned* c,uint4* image) {
+__global__ __launch_bounds__(256) void project_quantized_prefill_da16_tile64(const unsigned char* g,const unsigned char* u,PrefillRows v,unsigned h,unsigned o,const uint4* a,unsigned* c,uint4* image) {
  if(v.csr.summary[2]<=blockIdx.y||v.csr.begins[blockIdx.y+1U]-v.csr.begins[blockIdx.y]!=128U)return;
  moe_tile64_project_entry<false,82U,true>(g,u,v,h,o,a,c,image);
 }
@@ -300,11 +300,11 @@ __global__ __launch_bounds__(256) void down_prefill_da16_tile64_raw(const unsign
 // Partial CSR batches retain the incumbent tile, including its image publication.
 // Separate filtered launches keep every existing specialization's machine code intact.
 template<bool Reuse>
-__global__ __launch_bounds__(512) void project_prefill_da16_tile64_remainder(
+__global__ __launch_bounds__(512) void project_quantized_prefill_da16_tile64_remainder(
     const unsigned char* g,const unsigned char* u,PrefillRows v,unsigned h,unsigned o,
     const uint4* a,unsigned* c,uint4* image) {
     if(blockIdx.y>=v.csr.summary[2]||v.csr.begins[blockIdx.y+1U]-v.csr.begins[blockIdx.y]==128U)return;
-    project_prefill_f16x_da16_entry<false,82U,Reuse,false,1U>(g,u,v,h,o,a,c,image);
+    project_quantized_prefill_f16x_da16_entry<false,82U,Reuse,false,1U>(g,u,v,h,o,a,c,image);
 }
 template<bool Q51,bool RouteBF16,bool Certificate>
 __global__ __launch_bounds__(512) void down_prefill_da16_tile64_remainder(
@@ -347,18 +347,18 @@ inline unsigned prefill_tile64() {
 inline void launch_tile64_project(const unsigned char* g,const unsigned char* u,PrefillRows v,
     unsigned h,unsigned o,const uint4* a,unsigned* c,uint4* image,unsigned batches,hipStream_t stream,bool reuse) {
     const dim3 grid(o/128U,batches);
-    hipLaunchKernelGGL(project_prefill_da16_tile64,grid,dim3(256),0,stream,g,u,v,h,o,a,c,image);
-    if(reuse)hipLaunchKernelGGL(project_prefill_da16_tile64_remainder<true>,grid,dim3(512),0,stream,g,u,v,h,o,a,c,image);
-    else hipLaunchKernelGGL(project_prefill_da16_tile64_remainder<false>,grid,dim3(512),0,stream,g,u,v,h,o,a,c,image);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, project_quantized_prefill_da16_tile64,grid,dim3(256),0,stream,g,u,v,h,o,a,c,image);
+    if(reuse)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, project_quantized_prefill_da16_tile64_remainder<true>,grid,dim3(512),0,stream,g,u,v,h,o,a,c,image);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, project_quantized_prefill_da16_tile64_remainder<false>,grid,dim3(512),0,stream,g,u,v,h,o,a,c,image);
 }
 template<bool Q51,bool BF16,bool Certificate>
 inline void launch_tile64_down(const unsigned char* w,PrefillRows v,unsigned h,unsigned o,
     const uint4* image,unsigned batches,hipStream_t stream) {
     const dim3 grid(h/256U,batches);
     if constexpr(Certificate)
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(down_prefill_da16_tile64<Q51,BF16>),grid,dim3(256),0,stream,w,v,h,o,image);
-    else hipLaunchKernelGGL(down_prefill_da16_tile64_raw<Q51>,grid,dim3(256),0,stream,w,v,h,o,image);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(down_prefill_da16_tile64_remainder<Q51,BF16,Certificate>),grid,dim3(512),0,stream,w,v,h,o,image);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_da16_tile64<Q51,BF16>),grid,dim3(256),0,stream,w,v,h,o,image);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, down_prefill_da16_tile64_raw<Q51>,grid,dim3(256),0,stream,w,v,h,o,image);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_da16_tile64_remainder<Q51,BF16,Certificate>),grid,dim3(512),0,stream,w,v,h,o,image);
 }
 inline void launch_tile64_down_mode(bool q51,bool certificate,const unsigned char* w,PrefillRows v,
     unsigned h,unsigned o,const uint4* image,unsigned batches,hipStream_t stream) {

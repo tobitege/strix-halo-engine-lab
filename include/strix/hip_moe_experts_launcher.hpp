@@ -28,6 +28,15 @@ struct HipMoeExpertsLauncherConfig {
     bool grouped_exact_q51_down = false;
     bool q51_slot_parallel_down = false;
     bool deferred_moe_status = false;
+    // STRIX_QWEN_LEVER_EXT=moe-wave-rows (default on with the capability set; 0 = off): the serial per-slot routed experts with one wave per output row
+    // instead of one 256-thread block (the same 256 virtual leaves and tree, so bitwise the incumbent); gate and up in
+    // one launch. Kinds outside the wave set keep the incumbent launches.
+    bool wave_rows = false;
+    bool decode_bf16_dot2 = false;  // FAST serial wave rows on gfx1151
+    // STRIX_QWEN_MOE_WAVE_PAIR=1 (default off, read once by parse_options): with wave_rows, each wave owns two output
+    // rows (one activation read per leaf, twice the weight bytes in flight); every row keeps its own chain and tree.
+    bool wave_pair = false;
+    bool h32_stage = false;  // FP32 H32 activation image for the wave-row chain
     std::shared_ptr<const HipSetupQuiescenceGuard> q4k_a8_quiescence;
     std::shared_ptr<moe_q4k_a8::RuntimeDispatchStats> q4k_a8_stats;
     // Explicit experimental arithmetic; defaults retain every original path.
@@ -38,8 +47,61 @@ struct HipMoeExpertsLauncherConfig {
     // WMMA (known_rows::enqueue_prefill form 3). Serial and window rows are unaffected.
     bool prefill_f16wmma = false;
     bool prefill_moe_route_bf16 = false;
+    // kFastPrefillMoeKQuant (FAST opt-in, unqualified): the full-T exact prefill rows step runs the K-quant FP16 WMMA
+    // envelope (known_rows::enqueue_kquant_prompt) on the same rows, admission and status publication.
+    bool prompt_kquant_wmma = false;
+    // The known prefill plan's A8 envelope step scope (CompiledKnownPrefixPrefill::a8_envelope_min_rows, 0 = every
+    // step): an A8 envelope union step of fewer rows runs the serial A8 launcher. The launcher refuses a value that
+    // differs from the process scope (q51_known_rows::a8_envelope_min_rows_requested).
+    std::uint32_t a8_envelope_min_rows = 0;
+    bool prompt_kquant_bf16_code = false;
+    bool prompt_kquant_bf16_activation = false;
+    bool prompt_kquant_wmma_bf16 = false;
+    // kFastPrefillMoeW4a4 (explicit, STRIX_MOE_EXPERT_GEMM=w4a4): on that step the shared expert GEMM table may select the
+    // integer W4A4 g64 body (Body::grouped_iu4a4) for a layer whose image the loader built (ModelRuntimeBinding::moe_w4a4);
+    // a layer without a table row, image or class geometry keeps the K-quant envelope (decline recorded once).
+    bool prompt_moe_w4a4 = false;
+    // kFastPrefillMoeH32Image (TURBO, STRIX_MOE_H32_IMAGE=1): the K-quant prompt envelope of a layer with a load-time H32
+    // IQ4_NL image (ModelRuntimeBinding::moe_h32) runs the shared H32 FP16 WMMA kernels on it; other layers keep theirs.
+    bool prompt_moe_h32 = false;
     // RoutePrune (FAST, default off): the lowest-weight route assignments leave the prefill route plan (moe_route_prune.hpp).
     moe_core::RoutePrune prefill_moe_route_prune{};
+};
+
+// q4mtp-moe / q4pf-moe: the known-window routed rows profile without A8 (moe_experts_known_window_rows_*), bitwise the
+// serial chain of every row. A layer on the moe-wave-rows chain (wave_rows and its kind set) runs EXACT grouped gate/up
+// over the window's (row, slot) pairs plus the per-row moe-wave-rows down; a layer on the block-GEMV chain runs the
+// q4pf-P1 grouped chain (gate/up, activation, down and the slot-ordered merge grouped by expert) in the owner's serial
+// scratch (MoeExactSerialScratch), or its serial launches row by row without one. Selected when no A8 arithmetic is
+// configured; the A8 / Q5_1 union profiles keep their kernels.
+[[nodiscard]] inline bool moe_exact_window_rows_profile(const HipMoeExpertsLauncherConfig& c) noexcept {
+    return !c.q4k_a8g32_gate_up && !c.q5k_a8g32_gate_up && !c.a8_down_q51 && !c.a8_down_q80 && !c.grouped_exact_q51_down &&
+        !c.q51_slot_parallel_down && c.deferred_moe_status && c.activation == HipActivationStorage::bf16;
+}
+// A8 envelope union (CompiledKnownPrefixPrefill::a8_envelope_union), full-T prompt steps only: the A8 decode
+// configuration that the known window's A8 union admits (Q4_K A8 gate/up, grouped Q5_1 slot-parallel down, D1, BF16
+// rows, no A8 down). The K-quant FP16 WMMA envelope reads no A8 operand; a step it declines runs the serial A8 launcher
+// per row (launch_moe_experts, the row loop's function and kernel id).
+[[nodiscard]] inline bool moe_a8_envelope_prefill_profile(const HipMoeExpertsLauncherConfig& c) noexcept {
+    return c.q4k_a8g32_gate_up && !c.q5k_a8g32_gate_up && !c.a8_down_q51 && !c.a8_down_q80 && c.grouped_exact_q51_down &&
+        c.q51_slot_parallel_down && c.deferred_moe_status && c.activation == HipActivationStorage::bf16;
+}
+// A mixed-format checkpoint may select a different serial chain at each layer.
+// A8 gate/up trial with the existing ordered FP32 Q5_1 down. The tier
+// must already have admitted A8 gate/up and the slot-parallel down layout.
+[[nodiscard]] bool moe_experts_known_window_wmma_q51_cohort(const HipMoeExpertsLauncherConfig&, std::size_t rows);
+// A decode cohort union of this float-down profile: the WMMA form above, else the expert-grouped
+// CSR body of the chunk owners (<= 32 rows) when STRIX_MOE_COHORT_UNION_CSR=1 (opt-in).
+[[nodiscard]] bool moe_experts_known_window_q51_cohort(const HipMoeExpertsLauncherConfig&, std::size_t rows);
+[[nodiscard]] bool moe_experts_known_window_wmma_q51_layer(const ExecutionDispatchContext&,
+                                                          const HipMoeExpertsLauncherConfig&);
+[[nodiscard]] bool moe_experts_known_window_exact_cohort_layer(
+    const ExecutionDispatchContext& row, const HipMoeExpertsLauncherConfig& config);
+// Binding of the prefill arena's retained grouped scratch slice.
+struct MoeExactSerialScratch {
+    std::uintptr_t base = 0;
+    std::uint64_t bytes = 0;
+    std::uint32_t chunk_rows = 0;
 };
 
 void register_hip_moe_experts_kernel_variant(
@@ -76,14 +138,24 @@ void enqueue_q4k_a8_serial_tail_for_test(bool fused, const float* rawdots, const
 void moe_experts_known_window_rows_preflight(
     std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config,
-    const q51_known_rows::Workspace& workspace);
+    const q51_known_rows::Workspace& workspace,
+    MoeExactSerialScratch serial = {});
 // active_rows (0 = every row): rows from active_rows on are left out of the expert union and get a zero
 // routed output (their MoE output is the shared expert only); the caller must never accept them.
 void moe_experts_known_window_rows_launch(
     std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config,
     const q51_known_rows::Workspace& workspace,
-    std::uint32_t active_rows = 0);
+    std::uint32_t active_rows = 0,
+    MoeExactSerialScratch serial = {});
+// Known-prompt prefill, exact profile on the block-GEMV chain (q4pf-moe): all T rows (multiple of 8, >= 16) of one
+// routed step through the q4pf-P1 grouped chain in `serial` (moe_exact_serial_chunk_rows rows per launch set), bitwise
+// the serial launches of every row. The window's 8-row union workspace receives the completion Summary of the last
+// 8 rows (the 8-row tile path's record). Same scope, ownership and alias admission as the window rows.
+void moe_experts_known_prefill_exact_rows_preflight(std::span<const ExecutionDispatchContext> rows,
+    const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, MoeExactSerialScratch serial);
+void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispatchContext> rows,
+    const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, MoeExactSerialScratch serial);
 // The routed rows step with the MoE-combine rows step that follows it folded into the commit
 // (STRIX_WINDOW_COMMIT_COMBINE=1): `combine_*` are the combine step's admitted views (shared, routed, output),
 // `before_commit` runs on the host just before the commit is enqueued (the window joins the shared-expert
@@ -99,6 +171,14 @@ bool moe_experts_known_window_rows_launch_combined(std::span<const ExecutionDisp
 // the shared / routed row, 8 a NaN in every accumulation and shared element. Compares every byte of every row view,
 // the CSR header and the D1 record. Returns {words, words differing}.
 std::array<double, 2> known_moe_commit_combine_selftest(std::uint32_t rows, std::uint32_t flavor, std::uint32_t seed);
+// q4pf-P1 EXACT grouped routed experts (non-A8 gate/up/down) against the serial row-loop kernels on generated Qwen4
+// geometry (H 2048, I 512, E 256, top-8, BF16 rows, Q4_K gate/up, down Q4_K (12), Q5_K (13) or Q6_K (14)), the
+// grouped side in chunks of chunk_rows rows (0 = moe_core::exact_grouped_max_chunk_rows, the full-T prompt step's
+// cap; 1..8192 measures another chunk plan on the same inputs). Compares every output byte. Returns {elements,
+// elements differing, serial ms, grouped ms}. tile_mode: -1 = the STRIX_MOE_EXACT_TILE lever, 0 = wave form, 1 = tile trait
+// (pi-exact2; geometry permitting).
+std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32_t down_ggml_type, std::uint32_t seed,
+    std::uint32_t chunk_rows = 0U, int tile_mode = -1);
 // Known-prompt prefill, A8 profile: all T rows (multiple of 8) of one routed step in one
 // call. Every 8-row chunk passes the window admission above (with the window's own
 // 8-row workspace); each per-row view must then be row 0 plus r times one stride.
@@ -137,5 +217,34 @@ public:
 private:
     HipMoeExpertsLauncherConfig config_;
 };
+
+// moe-wave-rows bitwise probe (review P2-2): one random fixture per case on the current device; the wave-row
+// gate+up and down chain are compared byte for byte with the incumbent per-slot block launches
+// (selected_projection_kernel / selected_down_accumulate_kernel from the cleared FP32 accumulation).
+namespace moe_wave_rows_probe {
+struct Case {
+    std::uint32_t gate_up_type = 12;  // ggml type of gate and up (Q4_K 12, Q5_K 13, Q8_0 8)
+    std::uint32_t down_type = 7;      // ggml type of down (Q5_1 7, Q8_0 8, Q5_K 13, Q6_K 14)
+    std::uint32_t hidden = 0;
+    std::uint32_t intermediate = 0;
+    std::uint32_t experts = 0;
+    std::uint32_t top_k = 0;
+    bool bf16_input = false;
+    bool pair = false;  // STRIX_QWEN_MOE_WAVE_PAIR arm: two output rows per wave
+    std::uint32_t window_rows = 0;  // zero selects the narrow window
+    bool stage_h32 = false;  // STRIX_MOE_H32_DECODE_STAGE arm (H32 triplets on K32 widths): staged input and slots
+};
+struct Result {
+    std::uint64_t gate_up_bytes = 0;
+    std::uint64_t gate_up_differing_bytes = 0;
+    std::uint64_t down_bytes = 0;
+    std::uint64_t down_differing_bytes = 0;
+    std::uint64_t window_down_bytes = 0;            // 4-row known window: down grouped by expert vs per-row serial
+    std::uint64_t window_down_differing_bytes = 0;
+    std::uint64_t fused_activation_bytes = 0;
+    std::uint64_t fused_activation_differing_bytes = 0;
+};
+[[nodiscard]] Result run(const Case& c, std::uint64_t seed);
+}  // namespace moe_wave_rows_probe
 
 }  // namespace strix

@@ -28,6 +28,12 @@ struct HipGdnIslandReceipt {
     bool memory_observed = false;
     std::int64_t observed_setup_free_delta_bytes = 0;
     std::uint64_t replays = 0;
+    // IU4 organization (decode_iu4 single-row copies captured as INT4 nodes; STRIX_GDN_ISLAND_IU4=0 disables it): islands
+    // that hold one, its kernel nodes (bounded per organization by max_kernel_nodes like the reference) and the replays
+    // that ran it (the rest replayed the reference: prompt rows under q6p::iu4::SuspendScope, IU4 off or a retired copy).
+    std::uint32_t iu4_islands = 0;
+    std::uint32_t iu4_kernel_nodes = 0;
+    std::uint64_t iu4_replays = 0;
 };
 
 // Fixed R1 GDN islands, constructed before registering the launch plan. Setup

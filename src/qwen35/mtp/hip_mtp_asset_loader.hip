@@ -1,0 +1,175 @@
+#include "strix/qwen35/mtp/hip_mtp_asset_loader.hpp"
+#include "strix/hip_qwen_rotary_table.hpp"
+#include "strix/spec/mtp/hip_mtp_head_spec.hpp"
+#include <algorithm>
+#include <array>
+#include <istream>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <streambuf>
+#include <utility>
+
+namespace strix {
+namespace {
+class HeaderBuffer final:public std::streambuf {
+public:
+    HeaderBuffer(const MappedModelFile& mapped,std::uint64_t budget) {
+        const auto bytes=std::min(mapped.bytes(),budget);
+        if(!bytes || bytes>static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()))
+            throw std::invalid_argument("MTP bounded header view exceeds pointer domain");
+        // streambuf never writes through its get area. The source mapping is
+        // read-only, owned and fstat-checked before/after this metadata parse.
+        auto* base=reinterpret_cast<char*>(mapped.base_address());
+        setg(base,base,base+static_cast<std::ptrdiff_t>(bytes));
+    }
+};
+void require(bool ok,const char* message) {if(!ok)throw std::invalid_argument(message);}
+
+constexpr std::array native_steps{
+    MtpDraftPlanStep::input_fusion,
+    MtpDraftPlanStep::attention_hyper_mix,
+    MtpDraftPlanStep::sparse_index_projection,
+    MtpDraftPlanStep::sparse_attention,
+    MtpDraftPlanStep::attention_combine,
+    MtpDraftPlanStep::mlp_hyper_mix,
+    MtpDraftPlanStep::routed_and_shared_moe,
+    MtpDraftPlanStep::mlp_combine,
+    MtpDraftPlanStep::publish_next_state,
+    MtpDraftPlanStep::output_head_mix,
+    MtpDraftPlanStep::lm_head,
+};
+
+MtpNativeTensorViews bind_tensors(const ModelManifest& sidecar, const ModelRuntimeBinding& sidecar_runtime,
+    const ModelManifest& target, const ModelRuntimeBinding& target_runtime, const MtpSharedTargetBinding& shared) {
+    const auto tensor = [&](std::string_view suffix) -> MtpTensorView {
+        std::optional<std::uint32_t> selected;
+        for (std::uint32_t i=0; i<sidecar.tensors.size(); ++i) {
+            if (!std::string_view(sidecar.tensors[i].name).ends_with(suffix)) continue;
+            require(!selected,"MTP native tensor role is ambiguous");
+            selected=i;
+        }
+        require(selected.has_value(),"MTP native tensor role is missing");
+        const auto* runtime=find_runtime_tensor_binding(sidecar_runtime,*selected);
+        require(runtime!=nullptr,"MTP native tensor has no actual runtime binding");
+        return {&sidecar.tensors[*selected],runtime};
+    };
+    const auto target_tensor = [&](std::uint32_t index) -> MtpTensorView {
+        return {&target.tensors[index],find_runtime_tensor_binding(target_runtime,index)};
+    };
+    return {
+        target_tensor(shared.target_embedding_tensor_index),
+        tensor("nextn.enorm.weight"), tensor("nextn.hnorm.weight"), tensor("nextn.eh_proj.weight"),
+        tensor("hc_attn_norm.weight"), tensor("hc_attn_down.weight"), tensor("hc_attn_up.weight"), tensor("hc_attn_inject.weight"),
+        tensor("attn_q.weight"), tensor("attn_k.weight"), tensor("attn_v.weight"), tensor("attn_output.weight"),
+        tensor("attn_q_norm.weight"), tensor("attn_k_norm.weight"),
+        tensor("indexer.q_proj.weight"), tensor("indexer.k_proj.weight"), tensor("indexer.q_norm.weight"), tensor("indexer.k_norm.weight"),
+        tensor("hc_ffn_norm.weight"), tensor("hc_ffn_down.weight"), tensor("hc_ffn_up.weight"), tensor("hc_ffn_inject.weight"),
+        tensor("ffn_gate_inp.weight"), tensor("ffn_gate_exps.weight"), tensor("ffn_up_exps.weight"), tensor("ffn_down_exps.weight"),
+        tensor("ffn_gate_shexp.weight"), tensor("ffn_up_shexp.weight"), tensor("ffn_down_shexp.weight"), tensor("ffn_gate_inp_shexp.weight"),
+        tensor("nextn.hc_head_norm.weight"), tensor("nextn.hc_head_down.weight"), tensor("nextn.hc_head_up.weight"),
+        target_tensor(shared.target_output_tensor_index),
+    };
+}
+void validate_rotary(const ModelContract& model, bool require_device_payload) {
+    if (require_device_payload) require_qwen_rotary_device_payload(model.rotary_identity(),model.qwen_rotary_table.get());
+    if (model.qwen_rotary_table) validate_qwen_rotary_reader(*model.qwen_rotary_table,nullptr);
+}
+void validate_fast_moe(const ModelContract& model) {
+    require(hip_mtp_draft_forms_for(hip_mtp_draft_shape(model)).moe,"MTP fast draft MoE requires a fast MoE geometry with an equal shared expert");
+}
+void validate_fast_hyper_mix(const ModelContract& model) {
+    require(hip_mtp_draft_forms_for(hip_mtp_draft_shape(model)).hyper,"MTP fast draft HC mix requires the canonical sidecar geometry");
+}
+HipMtpDraftForms draft_forms(const ModelContract& model) {return hip_mtp_draft_forms_for(hip_mtp_draft_shape(model));}
+}
+const HipMtpHeadSpec& hip_mtp_sidecar_head_spec() noexcept {
+    static const HipMtpHeadSpec spec{native_steps,"qwen-mtp-minp",bind_tensors,validate_rotary,
+        validate_fast_moe,validate_fast_hyper_mix,draft_forms};
+    return spec;
+}
+struct HipMtpAssets::Impl {
+    ModelContract model;
+    std::shared_ptr<const MappedModelFile> sidecar_map,target_map;
+    ModelManifest sidecar_manifest,target_manifest;
+    std::shared_ptr<const HipModelResidency> sidecar,target;
+    MtpSidecarSourceContract source;
+    MtpSharedTargetBinding shared;
+    MtpDraftRuntimeBinding draft;
+    CompiledMtpDraftPlan compiled;
+};
+HipMtpAssets::HipMtpAssets():impl_(std::make_unique<Impl>()) {}
+HipMtpAssets::~HipMtpAssets()=default;
+std::shared_ptr<const HipMtpAssets> HipMtpAssets::load(const ModelContract& model,const HipMtpAssetLoadRequest& request,
+    std::shared_ptr<const MappedModelFile> target_map,const ModelManifest& target_manifest,
+    std::shared_ptr<const HipModelResidency> target,AllocationGenerationSource& generations) {
+    require(model.validate().empty() && !request.sidecar_path.empty() && !request.sidecar_logical_name.empty() &&
+        request.expected_sidecar.declared_file_sha256.valid() && request.expected_sidecar.declared_file_bytes &&
+        request.metadata_read_budget_bytes && request.metadata_read_budget_bytes<=32ULL*1024ULL*1024ULL &&
+        request.residency.reservation_limits.retained_bytes && *request.residency.reservation_limits.retained_bytes &&
+        request.residency.reservation_limits.setup_peak_bytes && *request.residency.reservation_limits.setup_peak_bytes,
+        "MTP asset load requires explicit file/header/residency budgets and a valid model");
+    require(target_map && target && request.expected_target_file_sha256.valid() && request.expected_target_content.valid(),
+        "MTP asset load requires the two actual target owners and expected file/content pins");
+    target_map->validate_unchanged();
+    require(target_map->file_sha256()==request.expected_target_file_sha256 && target_map->content_identity()==request.expected_target_content &&
+        target->binding().model_content_identity==request.expected_target_content,
+        "MTP target mapping/residency differs from the expected verified base file");
+    // Strong-create checks the exact actual mapping control block, not just
+    // matching byte values. This inventory snapshot allocates no GPU pool.
+    (void)target->owner_inventory(target,target_map);
+    auto assets=std::shared_ptr<HipMtpAssets>(new HipMtpAssets);
+    auto& s=*assets->impl_;s.model=model;s.target_map=std::move(target_map);s.target=std::move(target);
+    s.target_manifest=target_manifest;
+    s.sidecar_map=std::make_shared<const MappedModelFile>(MappedModelFile::open_read_only(
+        request.sidecar_path,request.sidecar_logical_name,generations));
+    s.sidecar_map->validate_unchanged();
+    require(s.sidecar_map->file_sha256()==request.expected_sidecar.declared_file_sha256 &&
+        s.sidecar_map->bytes()==request.expected_sidecar.declared_file_bytes,
+        "MTP sidecar local full-file digest/size differs from declared asset");
+    auto evidence=request.expected_sidecar;
+    if(evidence.verified_file_sha256) require(*evidence.verified_file_sha256==s.sidecar_map->file_sha256(),
+        "MTP supplied prior file verification differs from the current actual mapping");
+    if(evidence.verified_model_content_identity.valid()) require(evidence.verified_model_content_identity==s.sidecar_map->content_identity(),
+        "MTP supplied prior content identity differs from the current actual mapping");
+    evidence.verified_file_sha256=s.sidecar_map->file_sha256();
+    evidence.verified_model_content_identity=s.sidecar_map->content_identity();
+    HeaderBuffer buffer(*s.sidecar_map,request.metadata_read_budget_bytes);std::istream input(&buffer);
+    const auto info=gguf::read(input,s.sidecar_map->bytes(),mtp_sidecar_header_limits(request.metadata_read_budget_bytes));
+    s.sidecar_map->validate_unchanged();s.target_map->validate_unchanged();
+    s.sidecar_manifest=build_mtp_sidecar_manifest(model,info,evidence);
+    s.source=inspect_mtp_sidecar_source(model,info,evidence);
+    // The existing planner applies explicit limits BEFORE actual HIP resources.
+    // STRIX_MODEL_COPY_ALL (opt-in): the registered sidecar becomes a page-congruent copied arena too (tier all, no
+    // userptr registration), under the same explicit sidecar budgets.
+    auto residency=request.residency;
+    if(hip_model_copy_all_mode() && residency.mode==HipModelResidencyMode::registered_file_mapping &&
+       residency.copy_tier==HipModelCopyTier::none && !residency.promote_file_backed_candidates) {
+        residency.copy_tier=HipModelCopyTier::all;residency.coalesce_gap_bytes=0;
+        residency.copy_payload_bytes=selective_copy_payload_bytes(s.sidecar_manifest,HipModelCopyTier::all);
+    }
+    (void)plan_hip_model_residency_reservation(*s.sidecar_map,s.sidecar_manifest,residency);
+    s.sidecar=std::make_shared<const HipModelResidency>(HipModelResidency::create(
+        s.sidecar_map,s.sidecar_manifest,generations,residency));
+    s.sidecar_map->validate_unchanged();s.target_map->validate_unchanged();
+    s.shared=bind_mtp_shared_target_tensors(model,s.source,s.sidecar_manifest,s.sidecar->binding(),
+        s.target_manifest,s.target->binding(),request.expected_target_content,s.sidecar,s.target);
+    s.draft=build_mtp_draft_runtime_binding(s.sidecar_manifest,s.sidecar->binding());
+    s.compiled=compile_mtp_draft_plan(model,s.sidecar_manifest,s.draft,&s.shared);
+    return assets;
+}
+const ModelManifest& HipMtpAssets::sidecar_manifest()const noexcept{return impl_->sidecar_manifest;}
+const ModelManifest& HipMtpAssets::target_manifest()const noexcept{return impl_->target_manifest;}
+std::shared_ptr<const MappedModelFile> HipMtpAssets::sidecar_mapping()const noexcept{return impl_->sidecar_map;}
+std::shared_ptr<const HipModelResidency> HipMtpAssets::sidecar_residency()const noexcept{return impl_->sidecar;}
+std::shared_ptr<const HipModelResidency> HipMtpAssets::target_residency()const noexcept{return impl_->target;}
+const MtpSidecarSourceContract& HipMtpAssets::source()const noexcept{return impl_->source;}
+const MtpSharedTargetBinding& HipMtpAssets::shared_target()const noexcept{return impl_->shared;}
+const MtpDraftRuntimeBinding& HipMtpAssets::draft_binding()const noexcept{return impl_->draft;}
+const CompiledMtpDraftPlan& HipMtpAssets::compiled()const noexcept{return impl_->compiled;}
+void HipMtpAssets::validate_assets_unchanged()const {
+    impl_->sidecar_map->validate_unchanged();impl_->target_map->validate_unchanged();
+    validate_mtp_shared_target_binding(impl_->model,impl_->sidecar_manifest,impl_->sidecar->binding(),
+        impl_->target_manifest,impl_->target->binding(),impl_->shared.target_model_content_identity,impl_->shared);
+}
+} // namespace strix

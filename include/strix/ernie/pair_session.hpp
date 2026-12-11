@@ -1,0 +1,851 @@
+#pragma once
+// ERNIE 5.5 Flash Preview pair session protocol (host only; no device and no transport dependency).
+// A request header and prompt IDs open a shared layer pipeline prefill, followed by the shared serial decode.
+// The last stage owns the logits. Sampling streams the logits to the lead, which chooses the next input token.
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <memory>
+#include <optional>
+#include <vector>
+
+#include "strix/ernie/draft.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/pair/rank_layout.hpp"
+#include "strix/pair/cohort_layers.hpp"
+#include "strix/pair/layer_pipeline.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
+#include "strix/profiles/ernie.hpp"
+#include "strix/token_sampling.hpp"
+
+namespace strix::ernie::pair {
+
+inline constexpr unsigned kLayers = 43U, kCut = 22U;      // rank 0 = [0, kCut), rank 1 = [kCut, kLayers) + head
+inline constexpr unsigned kMaxRows = 8192U;               // rows of one prompt window (and of one device step)
+inline constexpr unsigned kAttentionPiece = 128U;         // rows of one attention sub-piece (AttentionLayer::kMaxRows)
+inline constexpr unsigned kDefaultWindow = 2048U;         // prompt window rows (--prefill-window)
+inline constexpr unsigned kFlatFloats = 4U * 4096U;       // one row: 4 hyper-connection streams of 4,096 FP32
+inline constexpr std::uint16_t kDefaultPort = 47731;
+// Positions one request may occupy (--ctx): both ranks size their attention caches, rope tables and selection buffers by
+// it at load. kContextLimit is the default, kContextMax the model maximum context. A prompt of this length or more is
+// refused as "context"; a reply is cut at it. The prompt runs as windows of the requested width (a multiple of
+// kAttentionPiece, so every row meets the attention pieces it always met), the head only on the last window.
+inline constexpr unsigned kContextLimit = 16384U;
+inline constexpr unsigned kContextMax = 1048576U;
+inline constexpr unsigned kDefaultMaxTokens = 64U;        // default reply cap of the service (the native rank: --generate)
+inline constexpr std::size_t kLogitFrameFloats = 16384;   // logits move in 64 KiB frames, as the shared pair slices
+
+struct RequestHeader {
+    std::uint32_t protocol;     // the framing used after the shared prompt pipeline
+    std::uint32_t rows;         // prompt length, 0 ends the run
+    std::uint32_t tokens;       // adjusted generation limit, including the pick from prefill
+    std::uint32_t chat;
+    std::uint32_t flags;        // sampling or a speculative request
+    std::uint32_t window;
+};
+inline constexpr std::uint32_t kRequestProtocol = 0x32524345U;
+static_assert(sizeof(RequestHeader) == 24);
+inline constexpr std::uint32_t kSample = 1U, kSpeculate = 2U, kModel = 4U;
+inline constexpr auto kVerifyRows = dspark_declaration.max_k + 1U;
+inline constexpr std::uint32_t kLegacyServeSlots = 16U;
+inline constexpr std::uint32_t kServeSlots = 32U;
+[[nodiscard]] constexpr std::uint32_t serve_verify_rows(std::uint32_t slots) {
+    return std::max(kLegacyServeSlots, slots) + kVerifyRows - 1U;
+}
+static_assert(std::size(draft_data::drafter::policy::verify_prior_ms) == kVerifyRows);
+inline constexpr auto kPoolRows = model::narrow<std::uint32_t>(draft_data::attention::compress_ratios[0]);
+
+// HCA compressor carries rows in a position-modulo ring. Within one pool group a rejected
+// row cannot overwrite the committed rows of that group; crossing a group would need a snapshot.
+[[nodiscard]] inline constexpr std::uint32_t verify_room(std::uint32_t position) {
+    return std::min(kVerifyRows, kPoolRows - position % kPoolRows);
+}
+
+// live: rows = 1 keeps the model drafter fed, rows = 0 retires it for the request (the lead's selector left the arm).
+enum class WindowOp : std::uint32_t { end, verify, commit, propose, live };
+struct WindowCommand {
+    WindowOp op;
+    std::uint32_t rows;
+    std::uint32_t anchor = 0;  // proposal anchor, or 1 to return every scored verify row
+};
+static_assert(sizeof(WindowCommand) == 12);
+
+// The HTTP pair can interleave requests at window/commit boundaries. Both ranks are
+// started together with the same slot plan. The native CLI keeps the original wire.
+enum class CohortOp : std::uint32_t { open = 0x33435245U, window, done, decode_round, verify_round, commit_round };
+struct CohortCommand {
+    CohortOp op;
+    std::uint32_t lane;  // slot ID, or number of slots for decode_round
+};
+static_assert(sizeof(CohortCommand) == 8);
+
+struct ServeGroup {
+    session::SlotRows extent;
+    std::uint32_t scores = 0;
+};
+static_assert(sizeof(ServeGroup) == 12U);
+
+struct ServeReply {
+    std::vector<std::uint32_t> ids;
+    std::vector<std::vector<float>> scores;
+};
+
+struct StepInfo {
+    unsigned chat = 0, position = 0, rows = 0;
+    bool first = false;      // first step of the request (the first prompt window)
+};
+
+// The host rule of score_next_token: the first maximum.
+[[nodiscard]] inline std::uint32_t first_argmax(std::span<const float> logits) {
+    std::size_t best = 0;
+    for (std::size_t i = 1; i < logits.size(); ++i)
+        if (logits[i] > logits[best]) best = i;
+    return static_cast<std::uint32_t>(best);
+}
+
+// ---- one option parser and one resolver (native rank and service) ----------------------------------------------------
+struct Settings {
+    unsigned rank = 2;                       // --rank 0|1 (2 = not given)
+    std::string model;                       // --model DIR: this rank's checkpoint copy (weights, tokenizer.json)
+    std::uint16_t port = kDefaultPort;       // --port P (tcp transport)
+    std::uint32_t context = kContextLimit;   // --ctx N: positions per request (cache size), at most kContextMax
+    bool context_given = false;
+    std::string draft{draft_data::drafter::policy::default_arm};
+    bool draft_given = false;
+    bool no_mtp = false;
+    std::uint32_t draft_depth = kVerifyRows - 1U;
+    bool decoded_tile = false;
+    bool prompt_e4m3_f16 = false;
+    bool expert_grouping = true;
+    bool greedy_id_only = false;
+    bool window_given = false;
+    std::string expert_pack;
+    PrefillIu4 prefill_iu4;                  // STRIX_MOE_EXPERT_GEMM=w4a4 (fast/turbo): routed layers on the grouped W4A4 prefill, by the a4 policy
+    profile::Resolution product;
+
+    [[nodiscard]] bool approximate_prefill() const noexcept { return decoded_tile || prompt_e4m3_f16 || prefill_iu4.any(); }
+    std::uint32_t window = kDefaultWindow;   // --prefill-window N: prompt window rows (the lead's choice, sent to rank 1)
+    // --window-costs R:MS[,R:MS...]: measured half-window (one stage, one window) ms per window width on this deployment;
+    // when given, each prompt takes layers::two_stage_window_rows over them (prompt_window), else `window`.
+    std::vector<::strix::pair::layers::WindowCost> window_costs;
+};
+
+// Profile switches are collected by the shared resolver before parsing the remaining rank or service arguments.
+inline void resolve_profile(std::vector<std::string>& args, Settings& settings, profile::Lookup env = {}) {
+    profile::Inputs inputs;
+    inputs.backend = "hip";
+    inputs.env = std::move(env);
+    profile::take_options(kProfileEngine, args, inputs);
+    if (!inputs.profile) inputs.profile = kDefaultProfile;
+    settings.product = profile::resolve(kProfileEngine, inputs);
+    const auto& window = *settings.product.find("prefill_window");
+    const auto& draft = *settings.product.find("draft");
+    const auto& depth = *settings.product.find("draft_depth");
+    const auto boolean = [&](std::string_view name) {
+        const auto& value = settings.product.find(name)->value;
+        if (value != "0" && value != "1")
+            throw std::invalid_argument(std::string(name) + " expects 0 or 1");
+        return value == "1";
+    };
+    const auto number = [](const profile::Entry& entry) {
+        std::uint32_t n = 0;
+        const auto* end = entry.value.data() + entry.value.size();
+        const auto [ptr, ec] = std::from_chars(entry.value.data(), end, n);
+        if (ec != std::errc{} || ptr != end)
+            throw std::invalid_argument(std::string(entry.lever->option) + " needs a non-negative integer");
+        return n;
+    };
+    settings.window = number(window);
+    if (settings.window == 0U || settings.window > kMaxRows || settings.window % kAttentionPiece != 0U)
+        throw std::invalid_argument("--prefill-window must be a multiple of " + std::to_string(kAttentionPiece) +
+                                    ", at most " + std::to_string(kMaxRows));
+    settings.window_given = window.status == profile::Status::explicit_cli;
+    settings.draft = draft.value;
+    if (settings.draft != "off" && settings.draft != "auto" &&
+        std::ranges::find(draft_data::drafter::arms, settings.draft) == std::end(draft_data::drafter::arms))
+        throw std::invalid_argument("--draft expects off, auto, lookup or dspark");
+    settings.draft_given = draft.status == profile::Status::explicit_cli || draft.status == profile::Status::off;
+    settings.draft_depth = number(depth);
+    if (settings.draft_depth >= kVerifyRows)
+        throw std::invalid_argument("--draft-depth must be 0.." + std::to_string(kVerifyRows - 1U));
+    settings.decoded_tile = boolean("decoded_tile");
+    settings.prompt_e4m3_f16 = boolean("prompt_e4m3_f16");
+    settings.expert_grouping = boolean("expert_grouping");
+    if (settings.decoded_tile && settings.product.profile != profile::Name::fast && !settings.product.is_turbo())
+        throw std::invalid_argument("decoded_tile requires --profile fast or turbo");
+    if (settings.prompt_e4m3_f16 && settings.product.profile != profile::Name::fast && !settings.product.is_turbo())
+        throw std::invalid_argument("prompt_e4m3_f16 requires --profile fast or turbo");
+    settings.greedy_id_only = boolean("greedy_id_only");
+    settings.product.weights.require_honoured();
+    static_assert(kDefaultWindow == 2048U && kVerifyRows == 8U);  // ERNIE profile builtin values
+}
+
+// Call after consuming pair options so inspection and execution validate the same expert storage.
+inline void resolve_prefill_iu4(Settings& settings) {
+    const char* layer = envcfg::text("STRIX_ERNIE_PREFILL_IU4_LAYER");
+    settings.prefill_iu4 = prefill_iu4_layers(settings.product.profile, moe_core::expert_gemm::override_from_env(),
+                                             layer != nullptr ? layer : "");
+    if (settings.prefill_iu4.any() && !settings.expert_pack.empty())
+        throw std::invalid_argument("the W4A4 routed prefill (STRIX_MOE_EXPERT_GEMM=w4a4) requires checkpoint experts without a sidecar");
+}
+
+[[nodiscard]] inline std::string profile_json(const Settings& settings) {
+    auto json = settings.product.json();
+    json.pop_back();
+    if (settings.prefill_iu4.any()) {
+        json += ",\"prefill_iu4_layers\":" + std::to_string(settings.prefill_iu4.gate_up);
+        json += ",\"prefill_iu4_down_layers\":" + std::to_string(settings.prefill_iu4.down);
+    }
+    json += settings.expert_pack.empty() ? R"(,"expert_storage":"checkpoint"})" :
+                                           R"(,"expert_storage":"sp2-explicit","expert_pack_qualification":"pending"})";
+    return json;
+}
+
+// The prompt window of one request: the shared two-stage selector over the measured costs, else the fixed width.
+[[nodiscard]] inline std::uint32_t prompt_window(const Settings& settings, std::size_t prompt) {
+    const auto w = ::strix::pair::layers::two_stage_window_rows(prompt, settings.window_costs);
+    return w != 0U ? w : settings.window;
+}
+
+// Consumes args[i] (and its value) when it is a pair option; returns false for any other argument. Throws
+// std::invalid_argument on a missing or malformed value.
+[[nodiscard]] inline bool take_pair_option(std::span<const std::string> args, std::size_t& i, Settings& settings) {
+    const std::string& a = args[i];
+    const auto value = [&]() -> const std::string& {
+        if (i + 1 >= args.size()) throw std::invalid_argument(a + " needs a value");
+        return args[++i];
+    };
+    const auto number = [&](const std::string& text) -> unsigned long {
+        std::size_t used = 0;
+        unsigned long v = 0;
+        try { v = std::stoul(text, &used); } catch (const std::exception&) { used = 0; }
+        if (text.empty() || used != text.size() || text[0] == '-')
+            throw std::invalid_argument(a + " needs a non-negative integer, got '" + text + "'");
+        return v;
+    };
+    const auto equal = a.find('=');
+    const auto key = std::string_view(a).substr(0, equal);
+    if (std::ranges::any_of(kProfileRows, [key](const auto& row) { return row.option == key; })) {
+        if (equal == std::string::npos) (void)value();
+        return true;
+    }
+    if (a == "--rank") {
+        const auto v = number(value());
+        if (v > 1UL) throw std::invalid_argument("--rank must be 0 or 1");
+        settings.rank = static_cast<unsigned>(v);
+    } else if (a == "--model") settings.model = value();
+    else if (a == "--port") {
+        const auto v = number(value());
+        if (v == 0UL || v > 65535UL) throw std::invalid_argument("--port must be 1..65535");
+        settings.port = static_cast<std::uint16_t>(v);
+    } else if (a == "--ctx") {
+        const auto v = number(value());
+        if (v < 2UL || v > kContextMax)
+            throw std::invalid_argument("--ctx must be 2.." + std::to_string(kContextMax) + " (model maximum context)");
+        settings.context = static_cast<std::uint32_t>(v);
+        settings.context_given = true;
+    } else if (session::speculation_opt_out_argument(a)) settings.no_mtp = true;
+    else if (a == "--expert-pack") {
+        settings.expert_pack = value();
+        if (settings.expert_pack.empty()) throw std::invalid_argument("--expert-pack requires a sidecar path");
+        if (!permits_expert_sidecar(settings.product.profile))
+            throw std::invalid_argument("--expert-pack requires --profile turbo");
+    } else if (a == "--window-costs") {
+        settings.window_costs = ::strix::pair::layers::parse_window_costs(value(), kMaxRows, kAttentionPiece);
+    } else return false;
+    return true;
+}
+
+[[nodiscard]] inline session::SpeculationDecision draft_decision(const Settings& settings, const char* environment) {
+    return session::resolve_speculation_default({"ERNIE", true, true, true},
+        {.cli_opt_out = settings.no_mtp, .environment = environment});
+}
+
+[[nodiscard]] inline std::string_view draft_mode(const Settings& settings,
+        const char* environment = envcfg::lookup_unrecorded(session::speculation_environment)) {
+    return draft_decision(settings, environment).enabled ? std::string_view(settings.draft) : "off";
+}
+
+// The single validation: a rank, its checkpoint copy.
+inline void resolve_settings(const Settings& settings) {
+    if (settings.rank > 1U) throw std::invalid_argument("--rank 0|1 is required");
+    if (settings.model.empty()) throw std::invalid_argument("--model DIR (this rank's checkpoint copy) is required");
+}
+
+using ::strix::pair::RankLayout;
+using ::strix::pair::RankOptions;
+using ::strix::pair::rank_layout_name;
+using ::strix::pair::resolve_rank_layout;
+
+// CLI ranks agree the explicit E4M3 and W4A4 arithmetic in the layout hello. The HTTP layer pair
+// uses the same word in agree_cohort. Legacy decoded_tile admission stays with the layout resolver.
+[[nodiscard]] inline std::uint64_t prompt_program(const Settings& settings) {
+    std::string identity;
+    if (settings.prompt_e4m3_f16) {
+        const auto* entry = settings.product.find("prompt_e4m3_f16");
+        if (entry != nullptr && entry->lever != nullptr)
+            for (const auto& declared : entry->lever->identity)
+                if (declared.value == "1") identity = declared.identity;
+        if (identity.empty()) throw std::logic_error("prompt_e4m3_f16 has no declared identity");
+    }
+    if (settings.prefill_iu4.any())
+        identity += "+w4a4-r128-g32-v1:" + std::to_string(settings.prefill_iu4.gate_up) +
+                    ":" + std::to_string(settings.prefill_iu4.down);
+    return identity.empty() ? 0U : ::strix::pair::prompt_program_word(identity);
+}
+
+template <class Link>
+RankOptions agree_rank_layout(Link& link, unsigned rank, const RankOptions& options) {
+    constexpr std::uint32_t kNativeRankProtocol = 0x45525031U;  // ERNIE rank startup v1
+    return ::strix::pair::agree_rank_layout(link, rank, options, kNativeRankProtocol, kContextMax);
+}
+
+// ---- the request loops ------------------------------------------------------------------------------------------------
+// Both devices: reset(); stage_ops(chat) -> layers::StageOps of the rank for the prompt windows (rank 0 embeds the
+// window's ids, rank 1 runs the head on the last row of the last window); make_staging(bytes) -> the seam staging of the
+// pipe (a null pointer: the frame keeps host bytes).
+// Lead device: lead_rows(ids, info) runs layers [0, kCut) on the embedded ids of a decode step and returns the stream
+// rows [rows][kFlatFloats] on the host (valid until the next call).
+// Follow device: follow_rows(info, seam, logits) runs layers [kCut, kLayers) + head on the step's rows (one decode row, or
+// a verify window in one call) and fills the logits of every row ([rows][vocabulary] floats); head_logits() returns the logits of the last prompt row once the prompt
+// pipeline ran (it waits for the device).
+using SampleFn = std::function<std::uint32_t(std::span<const float> logits, std::uint64_t position)>;
+using PublishFn = std::function<bool(std::span<const std::uint32_t>)>;  // false: the request was cancelled
+
+struct LeadRequest {
+    std::span<const std::uint32_t> prompt;
+    std::uint32_t max_tokens = 0;
+    std::span<const std::uint32_t> stops;
+    unsigned chat = 0;
+    std::uint32_t context = kContextLimit;
+    SampleFn sample;         // empty: greedy EXACT (the follower's id)
+    PublishFn publish;
+    // Prompt window rows: an input of the caller (--prefill-window, or layers::two_stage_window_rows over window costs
+    // measured on the deployment). Rank 1 learns it from the request header.
+    std::uint32_t window = kDefaultWindow;
+    // Speculative verify carries the scores of each window's last row (and of the prompt's last row) to the lead, so a
+    // sampled lane of the served cohort can decide its token (read_slot_logits). Implied by `sample`.
+    bool final_logits = false;
+    TokenSamplingPolicy sampling;
+};
+struct LeadResult {
+    std::uint32_t generated = 0;
+    double ttft_ms = 0, total_ms = 0;
+    std::string finish = "length";   // length | stop | context | cancelled
+    std::uint64_t cycles = 0;
+    std::string speculation{};
+};
+
+using ::strix::pair::layers::receive_value;
+using ::strix::pair::layers::send_value;
+
+// Both peers must allocate the same number of histories, enforce the same
+// context ceiling and run the same prompt program (prompt_program; folded into
+// the protocol word, so a pair at the incumbent program sends the same bytes).
+// Check the plan before either peer accepts a prompt.
+template <class Link>
+void agree_cohort(Link& link, unsigned rank, std::uint32_t slots, std::uint32_t context,
+                  bool grouped = false, bool drafted_rounds = false, std::uint64_t program = 0U) {
+    constexpr auto packed_protocol = 0x34524345U;
+    constexpr auto drafted_protocol = 0x35524345U;
+    const auto protocol = drafted_rounds ? drafted_protocol + (grouped ? 0x01000000U : 0U)
+                                         : grouped ? packed_protocol : kRequestProtocol;
+    const auto program_fold = static_cast<std::uint32_t>(program ^ (program >> 32U));
+    const std::array local{protocol ^ program_fold, slots, context};
+    std::array<std::uint32_t, 3> peer{};
+    if (rank == 0U) {
+        send_value(link, local);
+        receive_value(link, peer);
+    } else {
+        receive_value(link, peer);
+        send_value(link, local);
+    }
+    if (local != peer) throw std::runtime_error("ernie pair: serve protocol, prompt program, slots or context differ between ranks");
+}
+
+inline void check_window(std::uint32_t window) {
+    if (window == 0U || window > kMaxRows || window % kAttentionPiece != 0U)
+        throw std::invalid_argument("ernie pair: the prompt window must be a multiple of " + std::to_string(kAttentionPiece) +
+                                    " rows, at most " + std::to_string(kMaxRows));
+}
+
+// ERNIE's specification data for the shared two-stage pipeline: the cut, the layer count and the identity tag.
+[[nodiscard]] inline ::strix::pair::layers::Placement placement(unsigned rank) { return {{0U, kCut, kLayers}, rank}; }
+[[nodiscard]] inline std::uint64_t prompt_identity(std::span<const std::uint32_t> prompt, std::uint32_t window) {
+    const std::uint32_t cuts[] = {0U, kCut, kLayers};
+    return ::strix::pair::layers::pipeline_identity("ernie55|" + std::to_string(kLayers) + "|" + std::to_string(window),
+                                                    cuts, prompt);
+}
+
+// The prompt on this rank: the shared two-stage prefill over the link (pipe joined on return).
+template <class Device, class Link>
+::strix::pair::layers::PrefillStats prefill_prompt(Device& device, Link& link, unsigned rank,
+                                                    std::span<const std::uint32_t> prompt, std::uint32_t window, unsigned chat) {
+    const auto ops = device.stage_ops(chat);
+    ::strix::pair::PipeOptions options;
+    options.profile_label = "ernie-pair-profile";
+    options.profile = ::strix::env_flag_default_off("STRIX_ERNIE_PAIR_PROFILE");  // per-window transfer ms on stderr
+    auto stats = ::strix::pair::layers::prefill_two_stage(
+        placement(rank), prompt, window, prompt_identity(prompt, window), link, ops, std::move(options),
+        [&] { return device.make_staging(std::size_t{window} * ops.row_bytes); }, "ernie pair prefill stopped");
+    if constexpr (requires { device.observe_prefill(stats); }) device.observe_prefill(stats);  // probes (native rank)
+    return stats;
+}
+
+template <class Link>
+::strix::pair::layers::Link layer_link(Link& link) { return ::strix::pair::layers::link_of(link); }
+
+// The scores of one row to the lead: the width, then the floats in the shared logit frames.
+template <class Link>
+void send_scores(Link& link, std::span<const float> scores) {
+    send_value(link, static_cast<std::uint32_t>(scores.size()));
+    ::strix::pair::layers::send_chunked(layer_link(link), std::as_bytes(scores), kLogitFrameFloats * sizeof(float));
+}
+template <class Link>
+void receive_scores(Link& link, std::vector<float>& scores) {
+    std::uint32_t vocab = 0;
+    receive_value(link, vocab);
+    if (vocab == 0U) throw std::runtime_error("ernie pair: the follower returned no logits");
+    scores.resize(vocab);
+    ::strix::pair::layers::receive_chunked(layer_link(link), std::as_writable_bytes(std::span(scores)),
+                                           kLogitFrameFloats * sizeof(float));
+}
+
+// One request on the lead: per-request position reset (position 0, fresh attention caches on both ranks).
+template <class Device, class Link>
+LeadResult lead_generate(Device& device, Link& link, const LeadRequest& request) {
+    namespace layers = ::strix::pair::layers;
+    using Clock = std::chrono::steady_clock;
+    LeadResult result;
+    const std::size_t context = std::min<std::size_t>(request.context, kContextMax);
+    if (request.prompt.empty() || request.prompt.size() >= context || request.max_tokens == 0U) {
+        result.finish = "context";
+        return result;
+    }
+    const auto length = static_cast<std::uint32_t>(std::min<std::size_t>(request.max_tokens, context - request.prompt.size()));
+    if (length < request.max_tokens) result.finish = "context";
+    check_window(request.window);
+    device.reset();
+    const auto start = Clock::now();
+    const auto elapsed = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); };
+    const auto prompt_rows = static_cast<std::uint32_t>(request.prompt.size());
+    send_value(link, RequestHeader{kRequestProtocol, prompt_rows, length, request.chat,
+                                   request.sample ? kSample : 0U, request.window});
+    link.send(std::as_bytes(request.prompt));
+    (void)prefill_prompt(device, link, 0U, request.prompt, request.window, request.chat);
+
+    const auto channel = layer_link(link);
+    const auto place = placement(0U);
+    std::span<const float> seam;
+    std::vector<float> logits;
+    layers::DecodeOps ops;
+    ops.row_bytes = kFlatFloats * sizeof(float);
+    ops.allow_early_stop = true;
+    ops.forward = [&](std::uint32_t token, bool) {
+        const StepInfo info{request.chat, prompt_rows + result.generated - 1U, 1U, false};
+        seam = device.lead_rows(std::span(&token, 1), info);
+        if (seam.size() != kFlatFloats) throw std::logic_error("ernie pair: wrong seam size");
+    };
+    ops.export_row = [&](std::span<std::byte> bytes) { std::memcpy(bytes.data(), seam.data(), bytes.size()); };
+    ops.visit_token = [&](std::uint32_t& id) {
+        if (request.sample) {
+            receive_scores(link, logits);
+            id = request.sample(logits, std::uint64_t{prompt_rows} + result.generated);
+        }
+        if (result.generated++ == 0U) result.ttft_ms = elapsed();
+        const bool stop = std::ranges::find(request.stops, id) != request.stops.end();
+        if (request.publish && !request.publish(std::span<const std::uint32_t>(&id, 1))) {
+            result.finish = "cancelled";
+            return false;
+        }
+        if (stop) result.finish = "stop";
+        return !stop;
+    };
+    (void)layers::decode(place, 0U, length, nullptr, &channel, ops);
+    result.cycles = result.generated;
+    result.total_ms = elapsed();
+    return result;
+}
+
+template <class Link>
+void lead_done(Link& link) { send_value(link, RequestHeader{kRequestProtocol, 0U, 0U, 0U, 0U, 0U}); }
+
+// TP has the whole prompt on both ranks. Keep the same lead-only prompt contract as the layer pipeline.
+template <class Link>
+void send_tp_prompt(Link& link, unsigned chat, std::span<const std::uint32_t> prompt, unsigned generate) {
+    send_value(link, RequestHeader{kRequestProtocol, static_cast<std::uint32_t>(prompt.size()), generate, chat, 0U, 0U});
+    link.send(std::as_bytes(prompt));
+}
+
+template <class Link>
+bool receive_tp_prompt(Link& link, unsigned chat, unsigned context, std::vector<std::uint32_t>& prompt, unsigned& generate) {
+    RequestHeader h{};
+    receive_value(link, h);
+    if (h.protocol != kRequestProtocol || h.flags != 0U || h.window != 0U)
+        throw std::runtime_error("ERNIE TP: invalid prompt header");
+    if (h.rows == 0U && h.tokens == 0U && h.chat == 0U) return false;
+    if (h.chat != chat || h.rows == 0U || h.rows >= context || h.tokens == 0U ||
+        h.tokens > context - h.rows)
+        throw std::runtime_error("ERNIE TP: invalid prompt extent");
+    prompt.resize(h.rows);
+    link.receive(std::as_writable_bytes(std::span(prompt)));
+    generate = h.tokens;
+    return true;
+}
+
+
+// Target-state hooks for the rank that owns the model drafter.
+struct FollowerDraft {
+    std::function<bool(std::uint32_t)> start;
+    std::function<void(std::uint32_t, std::uint32_t)> keep;
+    std::function<void(std::span<const float>, std::uint32_t, std::uint32_t, std::span<std::uint32_t>)> propose;
+    std::function<void(bool)> live;  // optional: false retires the model drafter for the request (DsparkBinding::set_live)
+};
+
+// A follow device that returns only the greedy ids of a step (follow_ids: same ids as follow_rows + first_argmax, e.g.
+// through an EXACT screened head). Devices without it keep follow_rows + first_argmax.
+template <class Device>
+concept GreedyIdsDevice = requires(Device& d, const StepInfo& info, std::span<const float> seam,
+                                   std::span<std::uint32_t> ids) { d.follow_ids(info, seam, ids); };
+
+struct FollowerWindowState {
+    RequestHeader request;
+    std::uint32_t position;
+    bool model;
+    std::uint32_t staged = 0;
+    bool need_noise = true;
+    bool live = model;
+};
+
+template <class Device, class Link>
+void announce_window(Device& device, Link& link, const FollowerWindowState& state) {
+    const auto scores = device.head_logits();
+    send_value(link, first_argmax(scores));
+    if ((state.request.flags & kModel) != 0U) send_value(link, std::uint32_t{state.model});
+    if ((state.request.flags & kSample) != 0U) send_scores(link, scores);
+}
+
+template <class Device, class Link>
+bool follow_window(Device& device, Link& link, FollowerWindowState& state, const FollowerDraft& draft,
+                   const WindowCommand& command, std::span<float> seam, std::vector<float>& logits) {
+    auto& [request, position, model, staged, need_noise, live] = state;
+    const bool scores = (request.flags & kSample) != 0U;
+    std::array<std::uint32_t, kVerifyRows> ids{};
+    const auto rows = command.rows;
+    switch (command.op) {
+    case WindowOp::end:
+        if (staged || rows != 0U) throw std::runtime_error("ernie pair: invalid verify end");
+        return true;
+    case WindowOp::verify:
+        if (staged || rows == 0U || rows > verify_room(position) || rows > request.rows + request.tokens - 1U - position)
+            throw std::runtime_error("ernie pair: invalid verify window");
+    {
+        if (command.anchor > 1U || (command.anchor != 0U && !scores))
+            throw std::runtime_error("ernie pair: invalid verify score policy");
+        // The window in ONE receive and ONE forward of k rows (the lead's single seam send); greedy picks on the
+        // device (follow_ids), a sampled request can read the entire verify window.
+        const auto window = seam.first(std::size_t{rows} * kFlatFloats);
+        link.receive(std::as_writable_bytes(window));
+        const StepInfo info{request.chat, position, rows, false};
+        if (scores) {
+            device.follow_rows(info, window, logits);
+            const auto vocab = logits.size() / rows;
+            for (std::uint32_t row = 0; row < rows; ++row)
+                ids[row] = first_argmax(std::span<const float>(logits).subspan(std::size_t{row} * vocab, vocab));
+        } else {
+            device.follow_ids(info, window, std::span(ids).first(rows));
+        }
+        link.send(std::as_bytes(std::span(ids).first(rows)));
+        if (scores) {
+            const auto payload = std::span<const float>(logits);
+            send_scores(link, command.anchor != 0U ? payload : payload.last(logits.size() / rows));
+        }
+    }
+        staged = rows;
+        break;
+    case WindowOp::commit:
+        if (!staged || rows > staged) throw std::runtime_error("ernie pair: invalid verify commit");
+        if (rows < staged) device.rewind(position + rows);
+        if (model && live) draft.keep(position, rows);
+        position += rows;
+        staged = 0;
+        break;
+    case WindowOp::propose: {
+        if (staged || !model || !live || rows == 0U || rows > dspark_declaration.max_k ||
+            position + dspark_declaration.block > draft_data::drafter::policy::context_positions)
+            throw std::runtime_error("ernie pair: invalid draft request");
+        const auto hidden = static_cast<std::size_t>(draft_data::dims::hidden);
+        std::vector<float> embedding(hidden * (need_noise ? 2U : 1U));
+        link.receive(std::as_writable_bytes(std::span(embedding)));
+        need_noise = false;
+        draft.propose(embedding, command.anchor, position, std::span(ids).first(rows));
+        link.send(std::as_bytes(std::span(ids).first(rows)));
+        break;
+    }
+    case WindowOp::live:
+        if (staged || rows > 1U || (rows == 1U && !live)) throw std::runtime_error("ernie pair: invalid live command");
+        if (rows == 0U && live) {
+            live = false;
+            if (draft.live) draft.live(false);
+        }
+        break;
+    default:
+        throw std::runtime_error("ernie pair: unknown verify command");
+    }
+    return false;
+}
+
+inline void check_request(const RequestHeader& h) {
+    if (h.protocol != kRequestProtocol) throw std::runtime_error("ernie pair: request protocol mismatch");
+    check_window(h.window);
+    if (h.rows == 0U || h.rows >= kContextMax || h.tokens == 0U || h.tokens > kContextMax - h.rows ||
+        (h.flags != 0U && h.flags != kSample && (h.flags & kSpeculate) == 0U) ||
+        (h.flags & ~(kSample | kSpeculate | kModel)) != 0U ||
+        ((h.flags & kModel) != 0U && (h.flags & kSpeculate) == 0U))
+        throw std::runtime_error("ernie pair: invalid request shape");
+}
+
+template <class Device, class Link>
+std::uint64_t follow_windows(Device& device, Link& link, const RequestHeader& request, const FollowerDraft& draft,
+                             bool model) {
+    FollowerWindowState state{request, request.rows, model};
+    announce_window(device, link, state);
+    std::vector<float> seam(std::size_t{kVerifyRows} * kFlatFloats), logits;
+    for (;;) {
+        WindowCommand command{};
+        receive_value(link, command);
+        if (follow_window(device, link, state, draft, command, seam, logits))
+            return state.position - request.rows + 1U;
+    }
+}
+
+// Each open lane owns its position and target history. Solo/speculative
+// windows retain their wire contract. A decode round advances one row in
+// each listed lane, in one packed forward with independent positions.
+template <class Device, class Link>
+std::uint64_t follow_cohort(Device& device, Link& link, std::uint32_t slots, const FollowerDraft& draft = {},
+                            std::uint32_t context = kContextLimit, bool grouped = false,
+                            bool drafted_rounds = false, std::span<const FollowerDraft> slot_drafts = {}) {
+    const FollowerDraft empty;
+    const auto draft_for = [&](std::uint32_t lane) -> const FollowerDraft& {
+        if (lane < slot_drafts.size()) return slot_drafts[lane];
+        return lane == 0U && slot_drafts.empty() ? draft : empty;
+    };
+    std::vector<std::optional<FollowerWindowState>> lanes(slots);
+    std::vector<float> seam(std::size_t{kVerifyRows} * kFlatFloats), logits;
+    std::vector<std::uint32_t> prompt;
+    std::vector<std::uint32_t> members;
+    std::vector<ServeGroup> groups;
+    std::vector<float> packed;
+    ServeReply reply;
+    ::strix::pair::layers::LayerDecodeRound round(slots, context);
+    session::SlotBook windows;
+    if (drafted_rounds) windows.configure(slots, context, serve_verify_rows(slots));
+    std::vector<session::SlotRows> extents;
+    std::vector<std::uint32_t> keep;
+    const bool verified = [&] {
+        if constexpr (requires { link.verifies_delivery(); }) return link.verifies_delivery();
+        return false;
+    }();
+    ::strix::pair::layers::CohortLayers payload(layer_link(link), verified);
+    std::uint64_t steps = 0;
+    for (;;) {
+        CohortCommand command{};
+        receive_value(link, command);
+        if (!windows.pending().empty()) {
+            if (command.op != CohortOp::commit_round || command.lane != windows.pending().size())
+                throw std::runtime_error("ernie pair: expected commit for grouped verify");
+            keep.resize(command.lane);
+            link.receive(std::as_writable_bytes(std::span(keep)));
+            windows.check_accept(keep);
+            for (std::size_t i = 0; i < keep.size(); ++i) {
+                const auto& group = windows.pending()[i];
+                auto& state = *lanes[group.slot];
+                if (keep[i] < group.rows) {
+                    device.select_slot(group.slot);
+                    device.rewind(group.pos0 + keep[i]);
+                }
+                if (state.live) draft_for(group.slot).keep(group.pos0, keep[i]);
+                state.position += keep[i];
+            }
+            windows.commit(keep);
+            continue;
+        }
+        if (command.op == CohortOp::done) return steps;
+        if (command.op == CohortOp::verify_round) {
+            if (!drafted_rounds || command.lane == 0U || command.lane > slots)
+                throw std::runtime_error("ernie pair: invalid grouped verify width");
+            if constexpr (requires(std::span<const session::SlotBook::Group> plan) {
+                device.follow_group(plan, groups, packed, reply);
+            }) {
+                extents.resize(command.lane);
+                link.receive(std::as_writable_bytes(std::span(extents)));
+                groups.clear();
+                for (const auto& extent : extents) {
+                    if (extent.slot >= slots || !lanes[extent.slot])
+                        throw std::runtime_error("ernie pair: verify for unopened lane");
+                    const auto& state = *lanes[extent.slot];
+                    const auto end = state.request.rows + state.request.tokens - 1U;
+                    if (state.staged || state.position >= end || extent.rows > verify_room(state.position) ||
+                        extent.rows > end - state.position)
+                        throw std::runtime_error("ernie pair: grouped verify exceeds lane frontier");
+                    windows.set_committed(extent.slot, state.position);
+                    groups.push_back({extent, (state.request.flags & kSample) != 0U});
+                }
+                const auto& plan = windows.plan(extents);
+                packed.resize(std::size_t{windows.planned_rows()} * kFlatFloats);
+                payload.receive(std::as_writable_bytes(std::span(packed)));
+                device.follow_group(plan, groups, packed, reply);
+                if (reply.ids.size() != windows.planned_rows())
+                    throw std::logic_error("ernie pair: wrong grouped verify pick count");
+                windows.finish(false);
+                payload.send(std::as_bytes(std::span(reply.ids)));
+                for (std::size_t i = 0; i < groups.size(); ++i)
+                    if (groups[i].scores != 0U) send_scores(link, reply.scores.at(i));
+                continue;
+            }
+            throw std::runtime_error("ernie pair: follower has no grouped verify");
+        }
+        if (command.op == CohortOp::decode_round) {
+            if (!grouped) throw std::runtime_error("ernie pair: grouped decode was not negotiated");
+            if constexpr (requires(std::span<const session::SlotBook::Group> plan) {
+                device.follow_group(plan, groups, packed, reply);
+            }) {
+                if (command.lane < 2U || command.lane > slots)
+                    throw std::runtime_error("ernie pair: invalid decode round width");
+                members.resize(command.lane);
+                link.receive(std::as_writable_bytes(std::span(members)));
+                const auto plan = round.plan(members, [&](std::uint32_t member) {
+                    const auto& state = lanes[member];
+                    if (!state || state->staged || state->position >= state->request.rows + state->request.tokens - 1U)
+                        throw std::runtime_error("ernie pair: decode round exceeds a lane's frontier");
+                    return state->position;
+                });
+                groups.clear();
+                for (const auto lane : members)
+                    groups.push_back({{lane, 1U}, (lanes[lane]->request.flags & kSample) != 0U});
+                packed.resize(members.size() * kFlatFloats);
+                payload.receive(std::as_writable_bytes(std::span(packed)));
+                device.follow_group(plan, groups, packed, reply);
+                if (reply.ids.size() != members.size())
+                    throw std::logic_error("ernie pair: wrong decode round pick count");
+                for (const auto lane : members) {
+                    auto& state = *lanes[lane];
+                    if (state.live) draft_for(lane).keep(state.position, 1U);
+                    ++state.position;
+                }
+                payload.send(std::as_bytes(std::span(reply.ids)));
+                for (std::size_t i = 0; i < groups.size(); ++i)
+                    if (groups[i].scores != 0U) send_scores(link, reply.scores.at(i));
+                continue;
+            }
+            throw std::runtime_error("ernie pair: follower has no grouped decode");
+        }
+        if (command.lane >= lanes.size()) throw std::runtime_error("ernie pair: invalid cohort lane");
+        auto& lane = lanes[command.lane];
+        const auto& lane_draft = draft_for(command.lane);
+        device.select_slot(command.lane);
+        if (command.op == CohortOp::open && !lane) {
+            RequestHeader h{};
+            receive_value(link, h);
+            check_request(h);
+            if (!(h.flags & kSpeculate) || (!drafted_rounds && command.lane != 0U && (h.flags & kModel)))
+                throw std::runtime_error("ernie pair: invalid cohort request");
+            prompt.resize(h.rows);
+            link.receive(std::as_writable_bytes(std::span(prompt)));
+            device.reset();
+            const bool model = (h.flags & kModel) != 0U && lane_draft.start && lane_draft.start(h.rows);
+            (void)prefill_prompt(device, link, 1U, std::span<const std::uint32_t>(prompt), h.window, h.chat);
+            if (model) lane_draft.keep(0U, h.rows);
+            lane.emplace(FollowerWindowState{h, h.rows, model});
+            announce_window(device, link, *lane);
+        } else if (command.op == CohortOp::window && lane) {
+            WindowCommand window{};
+            receive_value(link, window);
+            if (follow_window(device, link, *lane, lane_draft, window, seam, logits)) {
+                steps += lane->position - lane->request.rows + 1U;
+                if (lane->model) (void)lane_draft.start(0U);
+                lane.reset();
+            }
+        } else {
+            throw std::runtime_error("ernie pair: invalid cohort command");
+        }
+    }
+}
+
+// The follower serves whole requests over the same link until the lead marks the run done.
+template <class Device, class Link>
+std::uint64_t follow(Device& device, Link& link, const FollowerDraft& draft = {}) {
+    namespace layers = ::strix::pair::layers;
+    const auto channel = layer_link(link);
+    const auto place = placement(1U);
+    std::vector<float> seam(kFlatFloats), logits;
+    std::vector<std::uint32_t> prompt;
+    std::uint64_t steps = 0;
+    for (;;) {
+        RequestHeader h{};
+        receive_value(link, h);
+        if (h.protocol != kRequestProtocol) throw std::runtime_error("ernie pair: request protocol mismatch");
+        if (h.rows == 0U) break;
+        check_request(h);
+        prompt.resize(h.rows);
+        link.receive(std::as_writable_bytes(std::span(prompt)));
+        device.reset();
+        const bool model = (h.flags & kModel) != 0U && draft.start && draft.start(h.rows);
+        (void)prefill_prompt(device, link, 1U, std::span<const std::uint32_t>(prompt), h.window, h.chat);
+        if ((h.flags & kSpeculate) != 0U) {
+            if (model) draft.keep(0U, h.rows);
+            steps += follow_windows(device, link, h, draft, model);
+            if (model) (void)draft.start(0U);
+            device.reset();
+            continue;
+        }
+        std::span<const float> scores = device.head_logits();
+
+        layers::DecodeOps ops;
+        ops.row_bytes = kFlatFloats * sizeof(float);
+        ops.allow_early_stop = true;
+        unsigned position = h.rows;
+        ops.import_row = [&](std::span<const std::byte> bytes) { std::memcpy(seam.data(), bytes.data(), bytes.size()); };
+        // Greedy requests take only the id of each step (follow_ids); sampled ones the logits.
+        const bool sampled = (h.flags & kSample) != 0U;
+        std::array<std::uint32_t, 1> greedy{first_argmax(scores)};
+        ops.forward = [&](std::uint32_t, bool) {
+            const StepInfo info{h.chat, position++, 1U, false};
+            if constexpr (GreedyIdsDevice<Device>) {
+                if (!sampled) {
+                    device.follow_ids(info, seam, greedy);
+                    return;
+                }
+            }
+            device.follow_rows(info, seam, logits);
+            scores = logits;
+        };
+        ops.top = [&] {
+            if constexpr (GreedyIdsDevice<Device>) {
+                if (!sampled) return greedy[0];
+            }
+            return first_argmax(scores);
+        };
+        if ((h.flags & kSample) != 0U) {
+            ops.visit_token = [&](std::uint32_t&) {
+                send_scores(link, scores);
+                return true;
+            };
+        }
+        steps += layers::decode(place, ops.top(), h.tokens, &channel, nullptr, ops).ids.size();
+        device.reset();
+    }
+    return steps;
+}
+
+}  // namespace strix::ernie::pair

@@ -1,4 +1,5 @@
 #include "strix/rtx_state_import.hpp"
+#include "strix/handoff_transaction.hpp"
 
 #include "strix/model_content_hash.hpp"
 #include "strix/recurrent_state_policy.hpp"
@@ -303,7 +304,8 @@ RtxStateCommitResult RtxStateStaging::commit(const RtxStateCommitRequest& reques
         if (writing_) throw std::logic_error("rtx state import still has chunks being copied");
         if (covered_bytes_ != bytes_ || covered_.size() != 1U || covered_.begin()->first != 0U || covered_.begin()->second != bytes_)
             throw std::invalid_argument("rtx state is incomplete: " + std::to_string(covered_bytes_) + " of " + std::to_string(bytes_) + " bytes written");
-        if (request.chunks != chunk_digests_.size() || request.bytes != chunk_bytes_)
+        if (handoff::ManifestCounts{request.chunks, request.bytes} !=
+            handoff::ManifestCounts{chunk_digests_.size(), chunk_bytes_})
             throw std::invalid_argument("rtx state commit counts differ: received " + std::to_string(chunk_digests_.size()) + " chunks, " +
                 std::to_string(chunk_bytes_) + " bytes");
         if (!chunk_digests_.empty() && (chunk_digests_.begin()->first != 0U || chunk_digests_.rbegin()->first + 1U != chunk_digests_.size()))
@@ -398,9 +400,12 @@ ModelContentIdentity rtx_manifest_digest(std::span<const ModelContentIdentity> c
 
 // ---- registry ----
 
-RtxStateImportRegistry::RtxStateImportRegistry(PrefixCacheAllocator allocate, std::size_t max_in_flight, unsigned decode_threads)
-    : allocate_(std::move(allocate)), max_in_flight_(max_in_flight), decode_threads_(decode_threads) {
-    if (!allocate_ || !max_in_flight_) throw std::invalid_argument("rtx state registry needs an allocator and a positive in-flight limit");
+RtxStateImportRegistry::RtxStateImportRegistry(PrefixCacheAllocator allocate, std::size_t max_in_flight,
+                                               unsigned decode_threads, std::size_t max_parked)
+    : allocate_(std::move(allocate)), max_in_flight_(max_in_flight), max_parked_(max_parked), decode_threads_(decode_threads) {
+    if (!allocate_ || !max_in_flight_ || !max_parked_)
+        throw std::invalid_argument("rtx state registry needs an allocator and positive in-flight and parked limits");
+    parked_.reserve(max_parked_);
 }
 
 void RtxStateImportRegistry::set_layout(RtxStateLayout layout) {
@@ -408,6 +413,12 @@ void RtxStateImportRegistry::set_layout(RtxStateLayout layout) {
     const std::lock_guard lock(mutex_);
     if (layout_) throw std::logic_error("rtx state layout is published once");
     layout_ = std::make_shared<const RtxStateLayout>(std::move(layout));
+}
+
+void RtxStateImportRegistry::require_layout(const RtxStateLayout& layout) const {
+    const std::lock_guard lock(mutex_);
+    if (!layout_ || *layout_ != layout)
+        throw std::invalid_argument("rtx state import: request owner layout differs from the registry");
 }
 
 std::shared_ptr<const RtxStateLayout> RtxStateImportRegistry::layout() const { const std::lock_guard lock(mutex_); return layout_; }
@@ -455,8 +466,16 @@ RtxStateCommitResult RtxStateImportRegistry::commit(std::string_view id, const R
         throw;
     }
     const std::lock_guard lock(mutex_);
-    in_flight_.erase(std::string(id));
-    parked_ = std::move(staging);
+    const auto active = in_flight_.find(id);
+    if (active == in_flight_.end() || active->second != staging)
+        throw std::out_of_range("rtx import was aborted during commit");
+    in_flight_.erase(active);
+    const auto duplicate = std::find_if(parked_.begin(), parked_.end(), [&](const auto& image) {
+        return image->request().tokens == staging->request().tokens;
+    });
+    if (duplicate != parked_.end()) parked_.erase(duplicate);
+    else if (parked_.size() == max_parked_) parked_.erase(parked_.begin());
+    parked_.push_back(std::move(staging));
     ++stats_.committed;
     return result;
 }
@@ -468,24 +487,32 @@ bool RtxStateImportRegistry::abort(std::string_view id) {
         ++stats_.aborted;
         return true;
     }
-    if (parked_ && parked_->id() == id) { parked_.reset(); ++stats_.aborted; return true; }
+    const auto parked = std::find_if(parked_.begin(), parked_.end(), [&](const auto& image) { return image->id() == id; });
+    if (parked != parked_.end()) { parked_.erase(parked); ++stats_.aborted; return true; }
     return false;
 }
 
 std::shared_ptr<const RtxStateStaging> RtxStateImportRegistry::take(std::span<const std::uint32_t> prompt) {
     const std::lock_guard lock(mutex_);
-    if (!parked_) return nullptr;
-    const auto& tokens = parked_->request().tokens;
-    if (prompt.size() < 2U || parked_->position() > prompt.size() - 1U ||
-        !std::equal(tokens.begin(), tokens.end(), prompt.begin())) {
+    if (parked_.empty()) return nullptr;
+    auto best = parked_.end();
+    bool eligible_length = false;
+    for (auto it = parked_.begin(); it != parked_.end(); ++it) {
+        const auto& tokens = (*it)->request().tokens;
+        if (tokens.size() >= prompt.size()) continue;
+        eligible_length = true;
+        if ((best == parked_.end() || (*best)->position() < (*it)->position()) &&
+            std::equal(tokens.begin(), tokens.end(), prompt.begin())) best = it;
+    }
+    if (best == parked_.end()) {
         ++stats_.misses;
-        stats_.last_miss = prompt.size() < parked_->position() + 1U ? "the prompt is not longer than the parked state"
-                                                             : "the prompt does not start with the parked state's tokens";
+        stats_.last_miss = eligible_length ? "the prompt does not start with the parked state's tokens"
+                                           : "the prompt is not longer than the parked state";
         return nullptr;
     }
     ++stats_.taken;
-    std::shared_ptr<const RtxStateStaging> out = parked_;
-    if (!parked_->request().keep) parked_.reset();
+    auto out = *best;
+    if (!out->request().keep) parked_.erase(best);
     return out;
 }
 
@@ -496,7 +523,8 @@ std::vector<RtxStateStatusEntry> RtxStateImportRegistry::status() const {
         if (!staging) continue;
         out.push_back({id, staging->position(), staging->payload_bytes(), staging->covered_bytes(), false, false, staging->request().keep});
     }
-    if (parked_) out.push_back({parked_->id(), parked_->position(), parked_->payload_bytes(), parked_->payload_bytes(), true, true, parked_->request().keep});
+    for (const auto& image : parked_)
+        out.push_back({image->id(), image->position(), image->payload_bytes(), image->payload_bytes(), true, true, image->request().keep});
     return out;
 }
 

@@ -33,7 +33,7 @@ struct PrefillPass {
 [[nodiscard]] std::vector<PrefillPass> plan_prefill_passes(std::uint32_t total, std::uint32_t pass_rows,
                                                         std::uint32_t alignment, std::uint32_t min_final_rows = 0);
 
-struct PrefillRoutes {
+struct PrefillExpertAssignments {
     std::uint32_t rows = 0, top_k = 0, experts = 0, batch_rows = 0;
     std::vector<std::uint32_t> begins;                                 // [experts + 1]
     std::vector<std::uint32_t> entry_rows, entry_slots;                // [rows * top_k]
@@ -48,7 +48,7 @@ struct PrefillRoutes {
 // ids[row * top_k + k] < experts, distinct within a row. batch_rows is 16 or 32. With an expert range
 // [first, end) (end 0: all) only those experts own entries; begins and batch_expert are relative to
 // first; order / low_counts still cover every slot.
-[[nodiscard]] PrefillRoutes build_prefill_routes(std::span<const std::uint32_t> ids, std::uint32_t rows, std::uint32_t top_k,
+[[nodiscard]] PrefillExpertAssignments build_prefill_expert_assignments(std::span<const std::uint32_t> ids, std::uint32_t rows, std::uint32_t top_k,
                                                  std::uint32_t experts, std::uint32_t split, std::uint32_t batch_rows,
                                                  std::uint32_t first = 0, std::uint32_t end = 0);
 
@@ -136,6 +136,10 @@ bool try_grow_moe_scratch(std::unique_ptr<Scratch>& current, std::uint64_t bytes
 // out_begin = kv_begin = max(cached, floor), and a row s of a decoder layer reads the window keys
 // max(kv_begin, s - window + 1) .. s (the key floor; no window key of that layer before the cut). The first decoder
 // layer still projects every row's compressed KV and index keys (the engine's x0 = 0): those keys stay readable.
+// The first window - 1 rows above the cut of every decoder layer attend a truncated window.
+// Its effects accumulate through the decoder. Keep every row from the cut: with FAST,
+// row-set-dependent choices such as Engram's FP16 fallback can change the last head rows
+// when replay is reduced to its dependency cone. Qualification used the full rows.
 // Policy identity: floor = round_down(max(T - R, 0), 256), independent of window_rows.
 // 256 is the largest legal scheduling window (attn::kMaxCallRows); v1 scheduling windows must divide it.
 // draft_rows > R is refused.

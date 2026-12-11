@@ -10,6 +10,7 @@
 #include "strix/hip_ds41_layer.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -55,13 +56,13 @@ std::vector<float> random_vector(std::mt19937& rng, std::size_t n, float scale) 
     return v;
 }
 bool sites_mode() {
-    const char* e = std::getenv("STRIX_BENCH_SITES");
+    const char* e = ::strix::levers::raw("STRIX_BENCH_SITES");
     return e && e[0] == '1';
 }
 
 std::vector<unsigned> tall_forms() {
     std::vector<unsigned> forms;
-    if (const char* e = std::getenv("STRIX_BENCH_TALL"))
+    if (const char* e = ::strix::levers::raw("STRIX_BENCH_TALL"))
         for (const char* q = e; *q != '\0';) {
             char* end = nullptr;
             forms.push_back(static_cast<unsigned>(std::strtoul(q, &end, 10)));
@@ -94,8 +95,8 @@ double time_ms(int iterations, const std::function<void()>& launch) {
 
 struct DeviceRoutes {
     std::vector<std::uint32_t*> owned;
-    PrefillRoutesView view;
-    explicit DeviceRoutes(const PrefillRoutes& r) {
+    PrefillExpertAssignmentsView view;
+    explicit DeviceRoutes(const PrefillExpertAssignments& r) {
         auto up = [&](const std::vector<std::uint32_t>& v) { auto* p = dev(v); owned.push_back(p); return p; };
         view.begins = up(r.begins);
         view.entry_rows = up(r.entry_rows);
@@ -403,11 +404,11 @@ int main(int argc, char** argv) {
     // STRIX_BENCH_SITES=1: the attention sites only, at the production rows of a rank (row split: q_a / kv up to 4096
     // rows of an 8K prompt; q_b / o_a / o_b per chunk of at most chunk_rows = 1024; batch routes of 16 rows as the
     // prefill builds them)
-    if (const char* e = std::getenv("STRIX_BENCH_OB"); e && e[0] == '1') {
+    if (const char* e = ::strix::levers::raw("STRIX_BENCH_OB"); e && e[0] == '1') {
         for (const std::uint32_t T : {512U, 768U, 896U, 1024U}) ob(rng, T, iterations);
         return 0;
     }
-    if (const char* e = std::getenv("STRIX_BENCH_OLOW"); e && e[0] == '1') {
+    if (const char* e = ::strix::levers::raw("STRIX_BENCH_OLOW"); e && e[0] == '1') {
         for (const std::uint32_t groups : {4U, 8U})
             for (const std::uint32_t T : {256U, 512U, 1024U}) olow(rng, T, groups, iterations);
         return 0;

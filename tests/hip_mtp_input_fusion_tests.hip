@@ -1,5 +1,5 @@
 // Native component SOURCE fixture; no checkpoint/upstream equivalence claim.
-#include "strix/hip_mtp_input_fusion.hpp"
+#include "strix/spec/mtp/hip_mtp_input_fusion.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include <hip/hip_runtime.h>
 #include <array>

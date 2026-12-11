@@ -26,11 +26,11 @@ function(configure_projection_target target source wave_size)
 endfunction()
 
 configure_projection_target(
-    strix-q8-projection-w32 q8_projection.hip 32)
+    strix-q8-weight-projection-w32 q8_weight_projection.hip 32)
 configure_projection_target(
-    strix-q8-projection-w64 q8_projection.hip 64)
+    strix-q8-weight-projection-w64 q8_weight_projection.hip 64)
 target_compile_options(
-    strix-q8-projection-w64 PRIVATE
+    strix-q8-weight-projection-w64 PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:-mwavefrontsize64>
 )
 

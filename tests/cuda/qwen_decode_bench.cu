@@ -6,16 +6,19 @@
 #include "strix/cuda/qwen_prefill.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/residency/residency_cli.hpp"
+#include "strix/levers.hpp"
 
 #include <cuda_profiler_api.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -35,21 +38,27 @@ static std::vector<std::uint32_t> tokens_of(const std::string& path) {
 }
 
 static int bench_main(int argc, char** argv) {
-    if (argc < 7) { std::fprintf(stderr, "usage: qwen_decode_bench tables rope max_positions tokens N G [--greedy-only|--prefill-only]\n"); return 1; }
+    if (argc < 7) { std::fprintf(stderr, "usage: qwen_decode_bench tables rope max_positions tokens N G [--greedy-only|--prefill-only] [--last-logits-digest]\n"); return 1; }
     // the scope options and the residency flags share the tail after the six positionals; scope options are taken out
     // here, everything else goes to the residency consumer (which refuses anything it does not know)
-    bool prefill_only = false, greedy_only = false;
+    bool prefill_only = false, greedy_only = false, last_logits_digest = false;
     std::vector<std::string> bench_args(argv, argv + argc);
     for (auto it = bench_args.begin() + 7; it != bench_args.end();) {
         if (*it == "--prefill-only") { prefill_only = true; it = bench_args.erase(it); }
         else if (*it == "--greedy-only") { greedy_only = true; it = bench_args.erase(it); }
+        else if (*it == "--last-logits-digest") { last_logits_digest = true; it = bench_args.erase(it); }
         else ++it;
+    }
+    if (last_logits_digest && !greedy_only) {
+        std::fprintf(stderr, "--last-logits-digest requires --greedy-only\n");
+        return 1;
     }
     if (prefill_only && greedy_only) { std::fprintf(stderr, "--prefill-only and --greedy-only are exclusive\n"); return 1; }
     qp::Config c;
-    c.model_gguf = std::getenv("STRIX_QWEN_GGUF") ? std::getenv("STRIX_QWEN_GGUF") : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
-    if (const char* s = std::getenv("STRIX_QWEN_MTP")) c.mtp_sidecar_gguf = s;
-    if (const char* v = std::getenv("STRIX_QWEN_DRAFT_VOCAB")) c.draft_vocab = v;
+    c.moe_real_rows = strix::lever::select(qp::moe_real_rows_lever, {}).on;  // STRIX_QRTX_MOE_REAL_ROWS (process arms)
+    c.model_gguf = ::strix::levers::raw("STRIX_QWEN_GGUF") ? ::strix::levers::raw("STRIX_QWEN_GGUF") : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
+    if (const char* s = ::strix::levers::raw("STRIX_QWEN_MTP")) c.mtp_sidecar_gguf = s;
+    if (const char* v = ::strix::levers::raw("STRIX_QWEN_DRAFT_VOCAB")) c.draft_vocab = v;
     if (const char* v = strix::envcfg::text("STRIX_QWEN_EXPERT_TRACE")) c.expert_trace = v;  // EXTR01 router trace
     c.tables_dir = argv[1];
     c.rope_table = argv[2];
@@ -65,7 +74,7 @@ static int bench_main(int argc, char** argv) {
     }
     const auto n_arg = static_cast<std::uint64_t>(std::atoll(argv[5]));
     const auto g = static_cast<std::uint32_t>(std::atoi(argv[6]));
-    // optional flags after the six positionals: --expert-residency auto|full|tiered, --vram-budget-gib N, --print-effective-config
+    // Optional residency flags and --print-effective-config follow the six positionals.
     // (the same consumer and environment fold as the server: strix/residency/residency_cli.hpp)
     strix::residency::CliOptions residency_cli;
     try {
@@ -86,7 +95,7 @@ static int bench_main(int argc, char** argv) {
     // STRIX_QWEN_PROFILE_T="8,16": the profiler range covers only those windows' loops (one range each; nsys
     // --capture-range=cudaProfilerApi --capture-range-end=repeat); unset: everything after the prefill
     std::vector<std::uint32_t> prof_t;
-    if (const char* v = std::getenv("STRIX_QWEN_PROFILE_T")) {
+    if (const char* v = ::strix::levers::raw("STRIX_QWEN_PROFILE_T")) {
         std::stringstream ss(v);
         for (std::string x; std::getline(ss, x, ',');) if (!x.empty()) prof_t.push_back(static_cast<std::uint32_t>(std::atoi(x.c_str())));
     }
@@ -94,7 +103,7 @@ static int bench_main(int argc, char** argv) {
     for (const auto& file : files) {
     const auto prompt = tokens_of(file);
     const std::uint64_t n = n_arg == 0 ? prompt.size() : n_arg;
-    if (n < 2 || n > prompt.size() || !strix::cuda::decode_test::benchmark_rows_sufficient(g, tmax)) {
+    if (n < 2 || n > prompt.size() || (last_logits_digest && g < 2) || !strix::cuda::decode_test::benchmark_rows_sufficient(g, tmax)) {
         std::fprintf(stderr, "bad N/G: require valid N and G >= TMAX (%u)\n", tmax); return 1;
     }
     std::printf("prompt %s n=%llu g=%u\n", file.c_str(), static_cast<unsigned long long>(n), g);
@@ -108,10 +117,20 @@ static int bench_main(int argc, char** argv) {
     }
     if (prof_t.empty()) cudaProfilerStart();  // nsys --capture-range=cudaProfilerApi: decode only, not the upload
     std::vector<double> ms;
+    std::uint64_t logits_hash = 1469598103934665603ULL;
     for (std::uint32_t i = 0; i < g; ++i) {
         const auto t0 = Clock::now();
-        const auto r = p.step(&seq[n - 1 + i], 1, n - 1 + i);
-        ms.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        const bool digest_row = last_logits_digest && i == g - 1;
+        const auto r = p.step(&seq[n - 1 + i], 1, n - 1 + i, digest_row);
+        if (digest_row) {
+            if (r.logits.empty()) throw std::runtime_error("Qwen last logits were not returned");
+            for (const auto logit : r.logits) {
+                logits_hash ^= std::bit_cast<std::uint32_t>(logit);
+                logits_hash *= 1099511628211ULL;
+            }
+        } else {
+            ms.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        }
         seq.push_back(r.argmax[0]);
     }
     const auto med = [](const std::vector<double>& v) { const std::size_t k = v.size(); return k % 2 ? v[k / 2] : 0.5 * (v[k / 2 - 1] + v[k / 2]); };
@@ -120,10 +139,13 @@ static int bench_main(int argc, char** argv) {
         for (std::size_t i = n; i < seq.size(); ++i) { h ^= seq[i]; h *= 1099511628211ULL; }
         std::printf("tokens fnv %016llx (%zu)\n", static_cast<unsigned long long>(h), seq.size() - n);
     }
+    if (last_logits_digest)
+        std::printf("last logits fnv %016llx\n", static_cast<unsigned long long>(logits_hash));
     std::sort(ms.begin(), ms.end());
     std::printf("serial T=1: median %.2f ms (%.1f tok/s), min %.2f\n", med(ms), 1000.0 / med(ms), ms[0]);
     if (greedy_only) {
         cudaProfilerStop();
+        std::printf("receipt %s\n", p.residency_receipt_json().c_str());
         std::printf("profile scope: greedy C1 only, %u emitted tokens\n", g);
         return 0;
     }
@@ -143,8 +165,8 @@ static int bench_main(int argc, char** argv) {
         std::sort(w.begin(), w.end());
         std::printf("window T=%u: median %.2f ms\n", t, med(w));
     }
-    if (!c.mtp_sidecar_gguf.empty()) {
-        const float min_p = std::getenv("STRIX_QWEN_MIN_P") ? static_cast<float>(std::atof(std::getenv("STRIX_QWEN_MIN_P"))) : 0.7F;
+    if (p.has_mtp()) {
+        const float min_p = ::strix::levers::raw("STRIX_QWEN_MIN_P") ? static_cast<float>(std::atof(::strix::levers::raw("STRIX_QWEN_MIN_P"))) : 0.7F;
         std::vector<std::uint32_t> pre(seq.begin(), seq.begin() + static_cast<std::ptrdiff_t>(n));
         p.run(pre, n - 1, drop);
         std::uint32_t pending = seq[n - 1], produced = 0, windows = 0;
@@ -173,6 +195,7 @@ static int bench_main(int argc, char** argv) {
                     produced / sec, static_cast<double>(produced) / windows, draft_ms / windows, verify_ms / windows);
     }
     std::printf("receipt %s\n", p.residency_receipt_json().c_str());  // tiered: hit rate, promotions, host time; full: nothing new
+    std::printf("moe_rows %s\n", p.moe_rows_receipt_json().c_str());
     }
     cudaProfilerStop();
     return 0;

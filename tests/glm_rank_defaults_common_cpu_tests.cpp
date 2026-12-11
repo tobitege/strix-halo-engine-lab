@@ -1,5 +1,8 @@
 // Host-only defaults and product-profile checks. The bare --profile retains kernel timing.
 #include "glm_rank_receipt.hpp"
+#include "glm_rank_startup.hpp"
+#include "glm_prefill_turbo.hpp"
+#include "glm/prefill/glm_pf_attn_wmma.hpp"
 #include "glm/engine/glm_kvshard_exchange.hpp"
 #include "glm/engine/glm_mem.hpp"
 
@@ -29,7 +32,7 @@ void test_common_default_rows() {
     static_assert(std::is_same_v<rd::EnvItem, profile::DefaultItem>);
     const Env absent;
     const auto empty = lookup(absent);
-    CHECK(rd::env_items().size() == 42);
+    CHECK(rd::env_items().size() == 46);  // one item per environment selector (+ STRIX_SPEC_ARBITER)
     const auto normal = rd::resolve(rd::scan({}), empty);
     const auto baseline_config = rd::resolve(rd::scan({"--baseline"}), empty);
     CHECK(rd::print(normal).find("effective pf-seqpar=on") != std::string::npos);
@@ -75,7 +78,8 @@ void test_glm_exports_and_precedence() {
             const Env env{{row.env, setting}};
             if (setting.empty() && (std::string(row.env) == "STRIX_GLM_PF_SEQPAR" ||
                                     std::string(row.env) == "STRIX_GLM_PF_SCRATCH" ||
-                                    std::string(row.env) == "STRIX_GLM_PF_ATTN_QWIN")) {
+                                    std::string(row.env) == "STRIX_GLM_PF_ATTN_QWIN" ||
+                                    std::string(row.env) == "STRIX_SPEC_ARBITER")) {
                 bool refused = false;
                 try { (void)rd::resolve(r, lookup(env)); }
                 catch (const std::invalid_argument&) { refused = true; }
@@ -116,14 +120,27 @@ void test_glm_exports_and_precedence() {
     CHECK(rd::print(rd::resolve(timing, lookup(absent))) == rd::print(plain));
 }
 
+Env exports(const rd::Effective& e) {
+    Env result;
+    rd::apply_env(e, [&](const char* key, const char* value) { result[key] = value; });
+    return result;
+}
+
 void test_glm_product_profiles() {
     const Env absent;
     const auto empty = lookup(absent);
-    const auto exports = [&](const rd::Effective& e) {
-        Env result;
-        rd::apply_env(e, [&](const char* key, const char* value) { result[key] = value; });
-        return result;
-    };
+    rd::ModelFacts head{true, true, "complete layer-45 inventory", {"model/mtp.safetensors"}};
+    for (const auto* tier : {"exact", "fast", "turbo"}) {
+        const std::vector<std::string> args{"--profile", tier};
+        const auto cli = rd::resolve(rd::scan({"--profile", tier, "--decode", "64"}), empty, head);
+        const auto server = rd::resolve_serve(args, true, empty, head);
+        CHECK(rd::print(cli).find("effective mtp-decode=verified model/mtp.safetensors\n") != std::string::npos);
+        CHECK(rd::print(cli, false).find("model/mtp.safetensors") == std::string::npos);
+        CHECK(rd::mtp_decode_line(cli) == rd::mtp_decode_line(server));
+        CHECK(rd::print(rd::resolve_serve(args, true, empty, {})).find(
+                  "effective mtp-decode=plain (missing mtp.safetensors)\n") != std::string::npos);
+        CHECK(rd::mtp_decode_line(rd::resolve_serve(args, false, empty, head)) == "effective mtp-decode=plain\n");
+    }
     const auto plain = rd::resolve(rd::scan({"--decode", "64"}), empty);
     CHECK(!plain.product);
     const auto normal_exports = exports(plain);
@@ -135,15 +152,30 @@ void test_glm_product_profiles() {
         CHECK(rd::print(e) == rd::print(plain) + e.product->describe());
         CHECK(e.product->quality_fallback() == (std::string(name) == "quality"));
     }
+    // pf_wmma is qualified for fast (gate v2 8K route replay) but runs only where its band row covers a known pair
+    // execution: with no device or prompt known (startup) the cell is lowered to the exact cores and exports nothing.
     auto fast = rd::resolve(rd::scan({"--profile", "fast", "--decode", "64"}), empty);
-    CHECK(fast.product && fast.product->find("pf_wmma")->status == profile::Status::set);
-    CHECK(fast.product->find("pf_wmma")->value == "1");
-    auto wanted = normal_exports;
-    wanted["STRIX_GLM_PF_WMMA"] = "1";
-    CHECK(exports(fast) == wanted); // FAST adds exactly one switch.
+    CHECK(fast.product && fast.product->find("pf_wmma")->status == profile::Status::pending);
+    CHECK(fast.product->find("pf_wmma")->ladder_lowered);
+    CHECK(fast.product->find("pf_wmma")->value == "0");
+    CHECK(exports(fast) == normal_exports); // the per-prompt scope opens the bundle; nothing is exported at startup.
     CHECK(fast.product->qualification() == "qualified");
-    CHECK(rd::print(fast).find("profile lever pf_wmma 1 (profile, bit-changing, STRIX_GLM_PF_WMMA)") != std::string::npos);
+    CHECK(rd::print(fast).find("profile lever pf_wmma 1") == std::string::npos);
     CHECK(rd::print(fast) == rd::print(plain) + fast.product->describe());
+    const auto turbo = rd::resolve(rd::scan({"--profile", "turbo", "--allow-pending", "--decode", "64"}), empty);
+    // The independent TURBO candidates stay at their builtin without a timing row.
+    CHECK(turbo.product && turbo.product->find("pf_wmma")->value == "0");
+    const auto* stored = turbo.product->find("stored_i4");
+    CHECK(stored && stored->value == "exl3" && stored->lever->runnable[3]);
+    for (const char* lever : {"idxproj_wmma", "router_wmma"})
+        CHECK(turbo.product->find(lever) && turbo.product->find(lever)->value == "0");
+    CHECK(turbo.product->find("idx_scores") && turbo.product->find("idx_scores")->value == "exact");
+    CHECK(exports(turbo).count("STRIX_GLM_MODEL_FORMAT") == 0);
+    CHECK(exports(turbo).count("STRIX_IDX_WMMA") == 0);
+    const Env explicit_i4{{"STRIX_GLM_MODEL_FORMAT", "fast_i4"}, {"STRIX_GLM_PF_WMMA", "1"}};
+    const auto i4 = rd::resolve(rd::scan({"--profile", "turbo"}), lookup(explicit_i4));
+    CHECK(i4.product->find("stored_i4") && i4.product->find("stored_i4")->value == "fast_i4");
+    CHECK(i4.product->find("pf_wmma")->value == "1");
     for (const char* value : {"0", "1", "", "1tail"}) {
         const Env env{{"STRIX_GLM_PF_WMMA", value}};
         const auto e = rd::resolve(rd::scan({"--profile=fast", "--decode", "64"}), lookup(env));
@@ -175,6 +207,190 @@ void test_glm_product_profiles() {
     }
 }
 
+// The MTP default goes through the shared speculation resolver with GLM's precedence kept: --no-mtp / STRIX_MTP=0
+// win over everything, an explicit request beats --baseline, and the model's policy row is the default.
+void test_glm_speculation_default_table() {
+    rd::ModelFacts facts;
+    facts.mtp_complete = true;
+    const auto resolved = [&facts](std::vector<std::string> args, const Env& env) {
+        args.insert(args.begin(), {"--decode", "64"});
+        return rd::resolve(rd::scan(args), lookup(env), facts);
+    };
+    const Env absent, mtp_off{{"STRIX_MTP", "0"}}, mtp_word_off{{"STRIX_MTP", "off"}},
+        spec_on{{"STRIX_GLM_MTP_SPEC", "1"}}, spec_off{{"STRIX_GLM_MTP_SPEC", "0"}};
+    const auto plain = resolved({}, absent);
+    CHECK(plain.mtp_spec_candidate && plain.mtp_spec.value == "1" && plain.mtp_spec.source == "default");
+    CHECK(!resolved({"--no-mtp"}, absent).mtp_spec_candidate);
+    CHECK(resolved({"--no-mtp"}, absent).mtp_spec.source == "explicit");
+    CHECK(!resolved({}, mtp_off).mtp_spec_candidate);
+    CHECK(!resolved({}, mtp_word_off).mtp_spec_candidate);
+    CHECK(!resolved({"--mtp-spec", "1", "--no-mtp"}, absent).mtp_spec_candidate);
+    CHECK(!resolved({"--mtp-spec", "1"}, mtp_off).mtp_spec_candidate);
+    CHECK(!resolved({"--baseline"}, absent).mtp_spec_candidate);
+    CHECK(resolved({"--baseline", "--mtp-spec", "1"}, absent).mtp_spec_candidate);
+    CHECK(resolved({"--baseline"}, spec_on).mtp_spec_candidate);
+    CHECK(!resolved({"--mtp-spec", "0"}, absent).mtp_spec_candidate);
+    CHECK(!resolved({}, spec_off).mtp_spec_candidate);
+    CHECK(resolved({"--mtp-spec", "0"}, absent).mtp_spec.source == "explicit");
+    // The layer-45 asset check still gates an explicit request.
+    facts.mtp_complete = false;
+    const auto missing = resolved({"--mtp-spec", "1"}, absent);
+    CHECK(missing.mtp_spec_candidate && missing.mtp_spec.value == "0" && missing.mtp.value == "0");
+}
+
+void test_glm_idcheck_turbo_fallback() {
+    const auto request = rd::scan({"--world", "2", "--profile", "turbo", "--idcheck", "8"});
+    const Env absent;
+    const auto effective = rd::resolve(request, lookup(absent));
+    CHECK(effective.prefill == "ref");
+    CHECK(!rd::has_config_agreement(request.world, request.xch, request.decode, request.reference_gate, false));
+    for (const auto* lever : {"pf_wmma", "mla_wmma", "kda_wmma", "attn_wmma"})
+        CHECK(effective.product->find(lever)->value == "0");
+    CHECK(!exports(effective).contains("STRIX_GLM_PF_WMMA"));
+
+    const Env forced{{"STRIX_GLM_PF_WMMA", "1"}};
+    const auto explicit_run = rd::resolve(request, lookup(forced));
+    CHECK(explicit_run.product->find("pf_wmma")->value == "1");
+    CHECK(explicit_run.product->find("pf_wmma")->status == profile::Status::explicit_env);
+}
+
+void test_glm_turbo_pair_and_scope() {
+    strix::device::Visible device;
+    device.integrated = true;
+    device.name = "AMD Radeon 8060S Graphics";
+    device.arch = "gfx1151";
+    struct Stream { std::string xdomain; double link_gbps; };
+    std::array<Stream, 4> link{};
+    for (unsigned i = 0; i < 4; ++i) {
+        link[i].xdomain = std::to_string(i % 2U);
+        link[i].link_gbps = 40.0;
+    }
+    CHECK(rd::measured_prefill_pair(device, link, false));
+    CHECK(!rd::measured_prefill_pair(device, link, true));
+    link[3].link_gbps = 20.0;
+    CHECK(!rd::measured_prefill_pair(device, link, false));
+    link[3].link_gbps = 40.0;
+    device.name = "Radeon 8060S Graphics";  // the nodes' default runtime omits the vendor prefix (turn glm_bind-cli)
+    CHECK(rd::measured_prefill_pair(device, link, false));
+    device.name = "AMD Radeon 8060S Graphicsx";
+    CHECK(!rd::measured_prefill_pair(device, link, false));
+    device.name = "unmeasured gfx1151";
+    CHECK(!rd::measured_prefill_pair(device, link, false));
+    device.name = "Radeon 8060S Graphics";
+    // The layout is part of the execution key; the literal-row layout spells the historical settings constants.
+    CHECK(rd::prefill_settings(rd::kMeasuredPrefillLayouts[0], true) == rd::kTurboPrefillSettings);
+    CHECK(rd::prefill_settings(rd::kMeasuredPrefillLayouts[0], false) == rd::kFullScratchPrefillSettings);
+    CHECK(rd::prefill_link(link, false) == "usb4-host-2x2x40");
+    // USB4 layout 2bq: one host stream per cable (data1 is gpu_direct). The host route is a measured layout with its own
+    // execution key (no literal row timed on layout 1 matches it); the GPU-direct route is not measured.
+    std::array<Stream, 2> link2bq{{{"0", 40.0}, {"1", 40.0}}};
+    CHECK(rd::measured_prefill_pair(device, link2bq, false));
+    CHECK(!rd::measured_prefill_pair(device, link2bq, true));
+    CHECK(rd::prefill_link(link2bq, false) == "usb4-host-2x1x40");
+    CHECK(rd::prefill_settings(rd::prefill_link(link2bq, false), true) != rd::kTurboPrefillSettings);
+    CHECK(rd::single_lane_prefill(true, 8192, 8448, 8192, 64, true, rd::prefill_link(link2bq, false)).link == "usb4-host-2x1x40");
+    // The same host route with both cables negotiated at 20 Gb/s: a measured layout with its own key; +direct is not.
+    std::array<Stream, 2> link2bq20{{{"0", 20.0}, {"1", 20.0}}};
+    CHECK(rd::measured_prefill_pair(device, link2bq20, false));
+    CHECK(!rd::measured_prefill_pair(device, link2bq20, true));
+    CHECK(rd::prefill_link(link2bq20, false) == "usb4-host-2x1x20");
+    CHECK(rd::prefill_settings(rd::prefill_link(link2bq20, false), true) != rd::prefill_settings("usb4-host-2x1x40", true));
+    std::array<Stream, 1> one_cable{{{"0", 40.0}}};
+    CHECK(!rd::measured_prefill_pair(device, one_cable, false));
+
+    for (const bool peer_admitted : {false, true}) {
+        bool admitted = true;
+        const auto result = rd::startup_agreement({1, 0, 8192, 64, 36864, 0, 1, 9}, false, true,
+            [&](auto*, unsigned n, auto& ctl) {
+                if (n == 8) {
+                    CHECK(ctl.replay_flag == 1U);
+                    if (peer_admitted) ctl.replay_flag |= 2U;
+                }
+            }, &admitted, 0);
+        CHECK(result.eligible && result.rows == 8192);
+        CHECK(admitted == peer_admitted);
+    }
+
+    namespace pf = strix::glm::pf;
+    const bool base = pf::wmma_x::enabled();
+    const bool mla = pf::mla_wmma::enabled();
+    const bool kda = pf::kda_wmma::enabled();
+    const bool attn = pf::attn_wmma::enabled();
+    {
+        const pf::wmma_x::ProfileScope scope(true);
+        CHECK(pf::wmma_x::enabled() && pf::mla_wmma::enabled() &&
+              pf::kda_wmma::enabled() && pf::attn_wmma::enabled());
+    }
+    CHECK(pf::wmma_x::enabled() == base && pf::mla_wmma::enabled() == mla &&
+          pf::kda_wmma::enabled() == kda && pf::attn_wmma::enabled() == attn);
+}
+
+void test_glm_inherited_wmma() {
+    using profile::Status;
+    const auto turbo = rd::scan({"--profile", "turbo", "--allow-pending"});
+    auto baseline = turbo;
+    baseline.baseline_flag = true;
+    struct Case {
+        const rd::Request& request;
+        const char* umbrella;
+        bool on;
+    };
+    for (const Case& arm : {Case{turbo, nullptr, false}, Case{baseline, nullptr, false},
+                            Case{turbo, "0", false}, Case{turbo, "1", true}, Case{baseline, "1", true},
+                            Case{turbo, "", false}, Case{turbo, "1tail", false}}) {
+        for (const char* value : {static_cast<const char*>(nullptr), "", "0", "1"}) {
+            Env env;
+            if (arm.umbrella) env["STRIX_GLM_PF_WMMA"] = arm.umbrella;
+            if (value) {
+                for (const char* key : {"STRIX_GLM_PF_MLA_WMMA", "STRIX_GLM_PF_KDA_WMMA", "STRIX_GLM_PF_ATTN_WMMA"})
+                    env[key] = value;
+            }
+            const bool inherited = value == nullptr || *value == '\0';
+            const std::string expected = (inherited ? arm.on : *value == '1') ? "1" : "0";
+            const auto effective = rd::resolve(arm.request, lookup(env));
+            const auto exported = exports(effective);
+            const auto printed = rd::print(effective);
+            if (arm.request.baseline_flag) CHECK(printed.find("strix-ladder/v1 pf_wmma ") == std::string::npos);
+            for (const char* key : {"mla_wmma", "kda_wmma", "attn_wmma"}) {
+                const auto* entry = effective.product->find(key);
+                CHECK(entry && entry->value == expected);
+                CHECK(printed.find(std::string("profile lever ") + key + " " + expected + " (") != std::string::npos);
+                if (entry) {
+                    CHECK(!exported.contains(std::string(entry->lever->env)));
+                    if (!inherited) CHECK(entry->status == (expected == "1" ? Status::explicit_env : Status::off));
+                    if (inherited && arm.on) {
+                        CHECK(entry->ladder.empty() && !entry->ladder_lowered);
+                        CHECK(entry->reason == "inherits pf_wmma");
+                    }
+                }
+            }
+        }
+        Env legacy{{"STRIX_GLM_PF_MLA_WMMA", "off"}};
+        if (arm.umbrella) legacy["STRIX_GLM_PF_WMMA"] = arm.umbrella;
+        const auto effective = rd::resolve(arm.request, lookup(legacy));
+        const auto* mla = effective.product->find("mla_wmma");
+        CHECK(mla && mla->value == (arm.on ? "1" : "0"));
+        CHECK(mla && mla->status == (arm.on ? Status::explicit_env : Status::off));
+    }
+}
+
+void test_glm_exact_index_score_routes() {
+    const auto fast = rd::scan({"--profile", "fast"});
+    for (const char* setting : {static_cast<const char*>(nullptr), "", "exact", "0", "f16"}) {
+        Env env;
+        if (setting) env["STRIX_IDX_WMMA"] = setting;
+        const std::string expected = (setting && *setting) ? setting : "exact";
+        const auto effective = rd::resolve(fast, lookup(env));
+        const auto* entry = effective.product->find("idx_scores");
+        CHECK(entry && entry->value == expected);
+        CHECK(rd::print(effective).find("profile lever idx_scores " + expected + " (") != std::string::npos);
+        const bool exact = expected != "f16";
+        CHECK((effective.product->tier_notice().find("runs the exact column") != std::string::npos) == exact);
+        CHECK((effective.product->qualification() == "qualified") == exact);
+        CHECK(!exports(effective).contains("STRIX_IDX_WMMA"));
+    }
+}
+
 void test_common_profile_admission() {
     // Synthetic levers, never applied to the GLM process environment or rank CLI.
     const auto levers = [] {
@@ -189,6 +405,7 @@ void test_common_profile_admission() {
             row.value = {"0", "1", ""};
             row.kind = profile::Kind::bit_changing;
             row.target = "candidate";
+            row.identity = {{{"0", "v1"}, {"1", "v1"}}};
             rows.push_back(row);
         }
         rows[0].ready[1] = true;
@@ -198,10 +415,29 @@ void test_common_profile_admission() {
         rows[4].provisional[1] = true;
         return rows;
     }();
-    const profile::Engine engine{"glm-host-test", "ALLOW_PENDING", levers};
+    // Each row names its reference (every lever in table order: earlier cells at FAST, later ones at their incumbent
+    // FAST value). Both timed cells are timed over the default FAST execution and over the --allow-pending one, where
+    // the benchmark cells pending and provisional run.
+    constexpr std::array timing{
+        profile::LadderRow{"qualified", "1", profile::Name::fast, profile::Phase::prefill, "fixture",
+                           1, 4096, 1, 1, 1.10, 0.02, "fixture/qualified", false, {}, {},
+                           "ladder-arm/v4;fixture-exec;qualified=0{v1},pending=0{v1},unavailable=0{v1},provisional=0{v1},provisional-unavailable=0{v1};candidate=qualified=1{v1};tier=fast"},
+        profile::LadderRow{"provisional", "1", profile::Name::fast, profile::Phase::prefill, "fixture",
+                           1, 4096, 1, 1, 1.10, 0.02, "fixture/provisional", false, {}, {},
+                           "ladder-arm/v4;fixture-exec;qualified=1{v1},pending=0{v1},unavailable=0{v1},provisional=0{v1},provisional-unavailable=0{v1};candidate=provisional=1{v1};tier=fast"},
+        profile::LadderRow{"provisional", "1", profile::Name::fast, profile::Phase::prefill, "fixture",
+                           1, 4096, 1, 1, 1.10, 0.02, "fixture/provisional-with-pending", false, {}, {},
+                           "ladder-arm/v4;fixture-exec;qualified=1{v1},pending=1{v1},unavailable=0{v1},provisional=0{v1},provisional-unavailable=0{v1};candidate=provisional=1{v1};tier=fast"},
+        // Under --allow-pending the later benchmark cells (pending, provisional) run, so the earlier cell extends that
+        // execution and needs its own row there.
+        profile::LadderRow{"qualified", "1", profile::Name::fast, profile::Phase::prefill, "fixture",
+                           1, 4096, 1, 1, 1.10, 0.02, "fixture/qualified-with-pending", false, {}, {},
+                           "ladder-arm/v4;fixture-exec;qualified=0{v1},pending=1{v1},unavailable=0{v1},provisional=1{v1},provisional-unavailable=0{v1};candidate=qualified=1{v1};tier=fast"}};
+    const profile::Engine engine{"glm-host-test", "ALLOW_PENDING", levers, false, {}, {}, {}, timing};
     const Env absent;
     profile::Inputs input;
     input.env = lookup(absent);
+    input.regime = {profile::Phase::prefill, 8, 1, "fixture"};
     const auto standard = profile::resolve(engine, input);
     CHECK(standard.profile == profile::Name::standard);
     CHECK(standard.qualification() == "qualified");
@@ -213,6 +449,10 @@ void test_common_profile_admission() {
         CHECK(entry.value == "0" && entry.status == profile::Status::builtin);
     }
     input.profile = profile::Name::fast;
+    const auto unmeasured = profile::resolve(engine, input);
+    CHECK(unmeasured.find("qualified")->status == profile::Status::pending);
+    CHECK(unmeasured.find("provisional")->status == profile::Status::pending);
+    input.regime = {profile::Phase::prefill, 4096, 1, "fixture", "fixture-exec"};
     auto fast = profile::resolve(engine, input);
     CHECK(fast.find("qualified")->status == profile::Status::set);
     CHECK(fast.find("pending")->status == profile::Status::pending);
@@ -232,6 +472,7 @@ void test_common_profile_admission() {
         CHECK(allowed.allow_pending);
         CHECK(allowed.find("pending")->value == "1");
         CHECK(allowed.find("pending")->status == profile::Status::unqualified);
+        CHECK(allowed.find("pending")->ladder.find("unqualified benchmark opt-in") != std::string::npos);
         CHECK(allowed.find("unavailable")->status == profile::Status::pending);
         CHECK(allowed.find("provisional")->status == profile::Status::provisional);
         CHECK(allowed.find("provisional-unavailable")->status == profile::Status::pending);
@@ -407,6 +648,11 @@ int main() {
     test_glm_exports_and_precedence();
     test_common_profile_admission();
     test_glm_product_profiles();
+    test_glm_inherited_wmma();
+    test_glm_idcheck_turbo_fallback();
+    test_glm_speculation_default_table();
+    test_glm_turbo_pair_and_scope();
+    test_glm_exact_index_score_routes();
     test_partial_receipt();
     std::printf("glm defaults common cpu tests: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

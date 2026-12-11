@@ -16,7 +16,12 @@
 #include "glm/serve/glm_serve_import.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/prefill_interleave.hpp"
+#include "strix/serve/row_budget.hpp"
+#include "strix/spec/selector/arm_selector.hpp"
+#include "strix/spec/selector/drafting.hpp"
 #include "strix/session/prefill_session.hpp"
+#include "strix/session/embed_rows.hpp"
+#include "strix/session/mark_plan.hpp"
 #include "glm/serve/glm_session_owner.hpp"
 #include "strix/serve/glm_chat.hpp"
 
@@ -25,6 +30,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -82,6 +88,13 @@ private:
     std::vector<bool> used_;
 };
 
+// Root row of a prompt of n tokens whose first `stable` tokens are the leading system messages: a multiple of
+// kPrefixRootBlock strictly inside them and at least 2 rows before the end (session::root_mark); 0: no root.
+inline constexpr std::uint32_t kPrefixRootBlock = 1024;
+[[nodiscard]] inline std::uint64_t prefix_root_row(std::uint64_t stable, std::uint64_t n) {
+    return strix::session::root_mark(stable, n, kPrefixRootBlock, 2);
+}
+
 struct LeadConfig {
     std::uint32_t slots = 8;
     std::uint64_t capacity = 8192;
@@ -90,12 +103,21 @@ struct LeadConfig {
     // frontier so the next conversation turn restores there. A decode-produced state is not proven bitwise equal to a
     // prefill-produced one, so with this off every wire byte and every decision is the prompt-end behaviour.
     bool prefix_reply_store = false;
+    // Root store (default on, STRIX_GLM_SERVE_PREFIX_ROOT=0 off): a prompt whose leading system messages
+    // (GenerationJob::stable_prefix) repeat in other conversations also keeps its state at the root row
+    // session::root_mark(stable_prefix, n, kPrefixRootBlock, 2) on its way through the prefill, so a sibling chat (same
+    // system prompt, another user turn) restores there. The KDA state can not be cut from a longer entry, so the
+    // prefill call ends at the root row and the entry is a prompt-prefill state at a prompt row frontier (the
+    // prompt-end class). The rows every call computes are unchanged.
+    bool prefix_root = true;
     // MemAvailable probe for the pressure rule (kept entries go before a request is starved); empty: /proc/meminfo.
+    // host_floor: the RAM margin of the store rule (the serve sets the margin it resolved from the environment).
     std::function<std::optional<std::uint64_t>()> host_available;
-    std::uint64_t host_floor = kPrefixMemoryFloor;
+    std::uint64_t host_floor = kPrefixMemoryMargin;
     bool batch = true;               // false: serial admission (one request at a time)
     bool short_first = true;         // admit the shortest waiting prompt first (bounded overtakes); false: FIFO
     double heartbeat_seconds = 1.0;  // idle: one heartbeat round per interval keeps rank 1 and the link alive
+    bool quiesce_idle_transport = false;  // live GPU-direct path may have a receive posted after work
     std::vector<std::uint32_t> stops = default_stop_ids();
     // C1 MTP self-speculation: with exactly one request in flight (and none waiting in batched mode) it decodes through
     // the engine's single-slot verify loop, `mtp_cycles` verify cycles per control round; prompts are prefilled with
@@ -115,11 +137,18 @@ struct LeadConfig {
     // base/whole-prompt calls can exceed it and the engine must split them internally.
     strix::serve::PrefillInterleave interleave;
     unsigned prefill_chunk_cap = 0;
+    // Request-fixed dense core (strix::glm::pf::dense_policy::pin_*; empty: off): the end of a chunk of a prompt is moved to
+    // one that keeps every row on the core the rank CLI gives it (traffic only decides when the chunk runs), and a root
+    // store whose cut would change a row's core is skipped. Arguments: prompt tokens, rows done, proposed tokens/end.
+    std::function<std::size_t(std::size_t, std::size_t, std::size_t)> pin_chunk;
+    std::function<bool(std::size_t, std::size_t, std::size_t)> pin_admits;  // a chunk [done, end) keeps every row's core
+    std::function<bool(std::size_t, std::size_t, std::size_t)> pin_root;    // the same, and a root cut reusable by any prompt
     // Prefill units (STRIX_GLM_SERVE_PREFILL_UNITS=1; 0 rows = token chunks): an MTP prompt chunked beside decoding
     // requests runs as one engine session paused at layer boundaries of its pieces of `prefill_units_rows` rows (the
     // engine's max_rows), `prefill_units_layers` units per piece (strix/session/prefill_session.hpp LayerUnits).
     std::uint32_t prefill_units_rows = 0;
     std::uint32_t prefill_units_layers = 45;
+    bool prefill_units_even = false;  // the engine cuts even pieces (sequence-parallel prefill): LayerUnits::even
     // Engine admission for all pieces of the remaining prompt; absent means token chunks.
     std::function<bool(std::uint64_t)> prefill_units_admit;
     // 1: one `prefill-timeline` line per chunked prompt on stderr.
@@ -132,6 +161,8 @@ struct LeadConfig {
     // out without any draft, the cycle is a plain step (no drafter calls); the drafters are re-seeded (one anchor-only
     // window cycle with catch-ups) when the slot count changes or after `g2_retry` plain steps.
     bool g2 = false;
+    bool g2_sparse = false;   // allow drafts for a subset of the active slots when rows are tight
+    bool spec_lookup = false;  // shared lookup and arm selection per greedy batch lane
     unsigned kmax = 3;
     unsigned g2_retry = 16;
     // RTX prefill route (off when unset): a prompt of >= import_min_tokens is announced to both ranks (import_expect)
@@ -148,7 +179,23 @@ struct LeadConfig {
     // 'DSA once' hand-off (Begin.version 2; both ranks' receivers set alike): import_state relays rank 0's DSA components
     // to rank 1 over the pair link before the restore.
     bool import_dsa_once = false;
+    bool sampling = false;
+    // Sampled requests (temperature > 0) decode through MTP at one request (C1): the lead's sampler decides every verify
+    // row with the resolved acceptance (strix::serve::decide_pair_window); coupled keeps the tokens of plain sampling of
+    // the same seed when verify rows equal plain-step rows bit for bit (gate SP1a). Never in batched verify (G2). Off:
+    // plain steps. Set only from the resolved row serve_sampled_mtp (rank_defaults::resolve_sampled_mtp).
+    bool sampled_mtp = false;
+    // The entry point's sampler options (strix::validate_sampling_startup_environment with the acceptance rule the row
+    // resolved: coupled or rejection with sampled MTP on; off: the shared default, which plain steps ignore).
+    TokenSamplerOptions sampler_options{};
 };
+
+// The sampled-MTP flags of a request's sampler: drafts are drawn from the drafter rows unless coupled acceptance draws
+// them as the drafter's argmax (below its temperature gate), which the engine's merged argmax already is.
+inline std::uint32_t sampled_run_flags(const strix::TokenSampler& sampler) {
+    const bool argmax_drafts = sampler.coupled() && sampler.draft_policy().top_k == 1U;
+    return kRunSample | (argmax_drafts ? 0U : kRunSampleDrafts) | (sampler.coupled() ? 0U : kRunRejection);
+}
 
 
 // Self-test trace (Lead::set_trace): what happened when, per request (key = its ticket). first: the request's prefill
@@ -169,11 +216,13 @@ struct LeadStats {
     std::uint64_t prefix_hits = 0, prefix_misses = 0, prefix_stores = 0, prefix_evictions = 0, prefix_bytes = 0;
     std::uint64_t prefix_pressure_evictions = 0, prefix_refused = 0, prefix_hit_tokens_prompt = 0, prefix_hit_tokens_reply = 0;
     std::uint64_t prefix_hits_reply = 0, prefix_stores_reply = 0, prefix_reply_skipped = 0;
+    std::uint64_t prefix_root_stores = 0, prefix_root_refused = 0;  // LeadConfig::prefix_root stores (in prefix_stores too)
     std::uint64_t finished = 0, active = 0;
     std::uint64_t rows_hist[kMaxRows + 1]{};  // steps by row count
     double step_seconds = 0, prefill_seconds = 0;
     std::uint64_t mtp_rounds = 0, mtp_tokens = 0, mtp_enters = 0, mtp_leaves = 0, mtp_bootstraps = 0;
     double mtp_seconds = 0;
+    std::uint64_t g2_lookup_drafts = 0, g2_lookup_accepted = 0;
     std::uint64_t g2_cycles = 0, g2_rows = 0, g2_windows = 0, g2_drafts = 0, g2_accepted = 0, g2_tokens = 0, g2_draft_calls = 0;
     std::uint64_t g2_plain = 0, g2_reseeds = 0;  // plain steps chosen by the G2 policy (handover), re-seeding cycles
     double g2_seconds = 0;
@@ -184,8 +233,9 @@ struct LeadStats {
 
 // The follower (rank 1): hello, then pure replay until shutdown.
 template<class Eng>
-void follow(Eng& eng, Channel& ch, const Hello& hello, std::uint32_t slots, std::uint64_t capacity) {
-    ch.hello(hello);
+void follow(Eng& eng, Channel& ch, const Hello& hello, std::uint32_t slots, std::uint64_t capacity,
+            bool sampling = false, bool* turbo_prefill = nullptr) {
+    ch.hello(hello, sampling, turbo_prefill);
     std::optional<PrefixCache> cache;
     if (hello.prefix_cache_bytes) cache.emplace(hello.prefix_cache_bytes);
     for (;;) {
@@ -200,7 +250,9 @@ void follow(Eng& eng, Channel& ch, const Hello& hello, std::uint32_t slots, std:
         const Control c = ch.exchange(reply);
         if (static_cast<Cmd>(c.cmd) == Cmd::shutdown) return;
         std::vector<std::uint32_t> prompt;
-        (void)replay(eng, ch, c, prompt, false, slots, capacity, cache ? &*cache : nullptr);
+        ch.with_failure_notice([&] {
+            (void)replay(eng, ch, c, prompt, false, slots, capacity, cache ? &*cache : nullptr);
+        });
     }
 }
 
@@ -213,7 +265,7 @@ public:
           mtp_on_(cfg_.mtp), chunk_(cfg_.prefill_chunk), g2_on_(cfg_.g2 && cfg_.mtp), calib_(cfg_.slots),
           owner_(queue_, cfg_.capacity, cfg_.slots,
               [this](strix::serve::SessionRuntime&) {
-                  try { control_turn(); }
+                  try { ch_.with_failure_notice([this] { control_turn(); }); }
                   catch (const std::exception& e) { failure_ = std::string("engine failure: ") + e.what(); throw; }
                   catch (...) { failure_ = "engine failure"; throw; }
               }, [this] { return drained_; }, [this] { return stop_.load(); },
@@ -229,7 +281,9 @@ public:
                   bye.cmd = static_cast<std::uint32_t>(Cmd::shutdown);
                   (void)ch_.exchange(bye);
                   count_round();
-              }, [this] { failing_ = true; }) {
+              }, [this] { failing_ = true; },
+              // image prompts are admitted only on an engine that takes their rows
+              requires(Eng& e, std::shared_ptr<const strix::session::EmbedTable> t) { e.bind_embeds(t); }) {
         if (cfg_.prefix_cache_bytes) prefix_cache_.emplace(cfg_.prefix_cache_bytes);
         for (unsigned n = 0; n <= kMaxRows; ++n)
             for (unsigned r = 0; r <= kMaxRows; ++r) cost_[n][r] = 30.0 + 11.0 * r + 2.5 * n;  // ms, measured EMA from here
@@ -238,8 +292,18 @@ public:
     // Runs until `stop` (then cancels what runs) or the queue shuts down with nothing running; sends shutdown last.
     // On an engine / protocol failure every running request finishes with the error, then it rethrows (no shutdown
     // round: the peer's state is unknown).
-    void loop() { last_round_ = Clock::now(); owner_.runtime().run(); }
+    void loop() {
+        begin_serving();
+        owner_.runtime().run();
+    }
+    // Round clock and idle-transport quiesce for a loop started by the shared serve lifecycle (runtime().run()).
+    void begin_serving() {
+        last_round_ = Clock::now();
+        quiesce_due_ = cfg_.quiesce_idle_transport;
+    }
     strix::serve::SessionRuntime& runtime() noexcept { return owner_.runtime(); }
+    // True once the runtime reported a failed loop (set before it unwinds).
+    [[nodiscard]] bool failing() const noexcept { return failing_; }
 
     [[nodiscard]] LeadStats stats() const {
         std::lock_guard<std::mutex> l(m_);
@@ -254,6 +318,7 @@ public:
     // Runtime switch of the C1 MTP path (LeadConfig::mtp; any thread). Prompts admitted while it is off are prefilled
     // plainly and never take the path (the engine refuses a drafter on them).
     void set_mtp(bool on) { mtp_on_.store(on && cfg_.mtp); }
+    [[nodiscard]] bool supports_sampling() const noexcept { return cfg_.sampling; }
     // Batched self-speculation on/off (LeadConfig::g2; any thread; takes effect at the next cycle).
     void set_g2(bool on) { g2_on_.store(on && cfg_.g2 && cfg_.mtp); }
     // Selftest driver: clear on the engine thread before admitting its next request.
@@ -263,6 +328,8 @@ public:
         prefix_clear_.store(true);
         while (prefix_clear_.load() && !stop_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    // This rank's keep (nullptr without a grant). Engine thread only, or after loop() returned (tests compare ledgers).
+    [[nodiscard]] const PrefixCache* prefix_cache() const noexcept { return prefix_cache_ ? &*prefix_cache_ : nullptr; }
     // RTX route for prompts admitted from now on (any thread; the gate's own-prefill arm turns it off).
     void set_route(bool on) { route_on_.store(on); }
     // Import gate digests (LeadConfig::state_digest): per request (key = its ticket), rank 0's then rank 1's words.
@@ -289,6 +356,18 @@ public:
     }
 
 private:
+    struct LaneDrafts {
+        explicit LaneDrafts(std::span<const std::uint32_t> prompt) {
+            context.commit(prompt);
+            selector.add("mtp");
+            copy_arm = selector.add("lookup", 0.0, [this](std::uint64_t, std::uint32_t) { return !copy.tokens.empty(); });
+        }
+        strix::spec::ContextProposer context;
+        strix::spec::ArmSelector selector;
+        strix::spec::Proposal copy;
+        spec::Calibration confidence;
+        std::size_t copy_arm = strix::spec::ArmSelector::kNone;
+    };
     struct Active {
         session::KvHandle state;
         strix::serve::GenerationJob* request = nullptr; // borrowed until Runtime completion
@@ -302,6 +381,8 @@ private:
         std::vector<std::uint32_t> emitted;  // reply tokens (only with prefix_reply_store)
         std::optional<double> first_token_ms;
         bool mtp_ok = false;  // prefilled with the MTP bootstrap
+        std::unique_ptr<LaneDrafts> batch_drafts;
+        std::optional<strix::TokenSampler> sampler;
         std::uint64_t imported = 0;  // prompt tokens restored from the RTX state (GenerationStats::imported_tokens)
         std::string route;           // RTX route receipt (JSON object; empty: the route was not tried)
     };
@@ -310,6 +391,9 @@ private:
         std::uint32_t slot = 0;
         std::size_t done = 0;
         unsigned chunk = 0;  // fixed at admission
+        bool turbo = false;  // only a whole, fresh prefill with its own numerical identity
+        bool prefill_route_resolved = false;
+        std::uint64_t root = 0;  // root row still to store (LeadConfig::prefix_root); 0: none
         Active a;
         // RTX route: the import this prompt waits for (0: none, or fallen back to the chunked prefill)
         std::uint32_t import_id = 0;
@@ -368,15 +452,21 @@ private:
             if (table_.live() != 0) return;
             if (queue_.has_queued_work()) return;
             if (queue_.stopping()) { drained_ = true; return; }
-            if (std::chrono::duration<double>(Clock::now() - last_round_).count() >= cfg_.heartbeat_seconds) {
+            if (quiesce_due_ || std::chrono::duration<double>(Clock::now() - last_round_).count() >= cfg_.heartbeat_seconds) {
                 Control hb;
                 hb.cmd = static_cast<std::uint32_t>(Cmd::heartbeat);
-                note_peer(ch_.exchange(hb));
+                if (quiesce_due_) {
+                    hb.pflags = kHeartbeatQuiesce;
+                    (void)control_round(hb);
+                    quiesce_due_ = false;
+                } else {
+                    note_peer(ch_.exchange(hb));
+                    count_round();
+                }
                 {
                     std::lock_guard<std::mutex> l(m_);
                     ++stats_.heartbeats;
                 }
-                count_round();
                 last_round_ = Clock::now();
             }
             // Idle: wake on a submit at once (was a 2 ms poll). The 20 ms cap bounds how late stop_ and the
@@ -442,11 +532,27 @@ private:
     }
 
     void admit() {
-        const std::size_t n = runtime().reservation()->job.prompt.size();
+        const auto& job = runtime().reservation()->job;
+        const std::size_t n = job.prompt.size();
+        if (job.sampling.temperature != 0.0) {
+            if (!supports_sampling()) return reject(400, "invalid_request", "temperature: sampling is unavailable");
+            if (!job.session.empty() || !job.session_id.empty())
+                return reject(400, "invalid_request", "temperature: sessions require greedy selection");
+        }
         if (n == 0) return reject(400, "invalid_request", "empty prompt");
+        // An image prompt (virtual ids, GenerationJob::embeds) is prefilled by the pair itself and never enters the
+        // prefix cache: handles are process-local, so a key of virtual ids means nothing on the other rank.
+        const bool image = job.embeds != nullptr;
+        if (image) {
+            if (!job.session.empty() || !job.session_id.empty())
+                return reject(400, "invalid_request", "image input does not take sessions");
+        }
         if (n >= cfg_.capacity)
             return reject(400, "context_length_exceeded",
                           "prompt of " + std::to_string(n) + " tokens does not fit the context of " + std::to_string(cfg_.capacity) + " positions");
+        std::optional<strix::TokenSampler> sampler;
+        try { sampler = strix::serve::make_pair_sampler(job, cfg_.sampler_options); }
+        catch (const std::invalid_argument& error) { return reject(400, "invalid_request", error.what()); }
         auto lease = runtime().activate(0, true); // retain original queue take timestamp
         const auto slot = table_.alloc();
         if (!slot) throw std::logic_error("admit without a free slot");
@@ -461,12 +567,18 @@ private:
         for (const auto t : request(p.a).stop_tokens)
             if (std::find(p.a.stops.begin(), p.a.stops.end(), t) == p.a.stops.end()) p.a.stops.push_back(t);
         p.a.t_admit = Clock::now();
-        p.a.mtp_ok = mtp_on_.load();
+        p.a.sampler = std::move(sampler);
+        // MTP prefill and verify produce greedy choices; a sampled request decodes through MTP only with sampled_mtp
+        // (its verify rows are then decided by its sampler), otherwise by plain forwards throughout.
+        p.a.mtp_ok = (!p.a.sampler || cfg_.sampled_mtp) && mtp_on_.load();
         p.chunk = p.a.mtp_ok && !cfg_.prefill_chunk_mtp ? 0U : chunk_.load();
         runtime().publish_progress(p.a.state, {strix::serve::GenerationPhase::prefill, 0, 0, n});
         // Preserve the optional FAST import route's identity selection; native snapshots never replace an eligible import.
-        const bool import_route = cfg_.rtx_prefill && route_on_.load() && !imp_ && n >= 2 && n >= cfg_.import_min_tokens;
-        if (cfg_.prefix_cache_bytes) {
+        const bool import_route = !image && !p.a.sampler && cfg_.rtx_prefill && route_on_.load() && !imp_ &&
+                                  n >= 2 && n >= cfg_.import_min_tokens;
+        // A restore that reaches the root leaves nothing to store (prefill_chunk compares it with `done`).
+        p.root = cfg_.prefix_cache_bytes && cfg_.prefix_root && !import_route && !image ? prefix_root_row(request(p.a).stable_prefix, n) : 0;
+        if (cfg_.prefix_cache_bytes && !image) {
             const auto* e = import_route ? nullptr : prefix_cache_->lookup(request(p.a).prompt, p.a.mtp_ok, cfg_.prefix_identity);
             const std::uint64_t held = e ? e->id : 0;
             if (held) (void)prefix_cache_->acquire(held);  // the entry being restored cannot be a pressure victim
@@ -539,6 +651,7 @@ private:
         strix::serve::GenerationStats st;
         st.finish = "cancelled";
         st.prompt_tokens = request(p->a).prompt.size();
+        strix::serve::record_job_sampling(st, p->a.sampler ? &*p->a.sampler : nullptr);
         runtime().complete_native(p->a.state, std::move(st));
         table_.release(p->slot);
         p.reset();
@@ -566,16 +679,18 @@ private:
         // Each call runs the base chunk's work in layer units of the current piece (LayerUnits::base_units) through
         // the same pacer; grouping is capped at one base-equivalent: a layer unit has no per-call pass to amortize.
         // A prompt that fits one base chunk keeps the token call (one call either way).
-        if (p.units || (cfg_.prefill_units_rows != 0 && p.a.mtp_ok && p.chunk != 0 && lanes != 0 && n - p.done > p.chunk &&
-                        cfg_.prefill_units_admit && cfg_.prefill_units_admit(n - p.done))) {
+        // A root still to store keeps the token calls up to it (a units session runs to the end of the prompt).
+        if (p.units || (p.root <= p.done && cfg_.prefill_units_rows != 0 && p.a.mtp_ok && p.chunk != 0 && lanes != 0 && n - p.done > p.chunk &&
+                        cfg_.prefill_units_admit && cfg_.prefill_units_admit(n - p.done) &&
+                        (!cfg_.pin_admits || cfg_.pin_admits(n, p.done, n)))) {  // the session's max_rows pieces must be admitted calls
             const bool start = !p.units;
             if (start) {
-                const strix::session::LayerUnits lu{n - p.done, cfg_.prefill_units_rows, cfg_.prefill_units_layers};
+                const strix::session::LayerUnits lu{n - p.done, cfg_.prefill_units_rows, cfg_.prefill_units_layers, cfg_.prefill_units_even};
                 p.units = true;
                 p.units_done = 0;
                 p.units_total = lu.total();
             }
-            const strix::session::LayerUnits lu{n - p.done, cfg_.prefill_units_rows, cfg_.prefill_units_layers};
+            const strix::session::LayerUnits lu{n - p.done, cfg_.prefill_units_rows, cfg_.prefill_units_layers, cfg_.prefill_units_even};
             const std::uint64_t base = lu.base_units(p.chunk, p.units_done);
             const auto plan = cfg_.interleave.plan(base, p.units_total - p.units_done, lanes, base, p.ms_per_unit);
             u = plan.tokens;
@@ -588,7 +703,13 @@ private:
             c.pflags = kPrefillMtp | kPrefillUnits | (start ? kPrefillStart : 0U) | (last ? kPrefillLast : 0U);
             if (start) chunk.assign(prompt.begin() + static_cast<std::ptrdiff_t>(p.done), prompt.end());
         } else {
-            const auto plan = cfg_.interleave.plan(p.chunk, n - p.done, lanes, cfg_.prefill_chunk_cap, p.ms_per_token);
+            auto plan = cfg_.interleave.plan(p.chunk, n - p.done, lanes, cfg_.prefill_chunk_cap, p.ms_per_token);
+            if (cfg_.pin_chunk) plan.tokens = cfg_.pin_chunk(n, p.done, plan.tokens);
+            if (p.root > p.done) {
+                const auto to_root = static_cast<std::size_t>(p.root - p.done);
+                // The root store needs a cut at the root: taken only when that cut keeps every row's core.
+                if (plan.tokens >= to_root && (!cfg_.pin_root || cfg_.pin_root(n, p.done, p.done + to_root))) plan.tokens = to_root;
+            }
             m = plan.tokens;
             decode_debt_.charge(plan);
             last = p.done + m == n;
@@ -597,11 +718,35 @@ private:
             c.pflags = (p.a.mtp_ok ? kPrefillMtp : 0U) | (last ? kPrefillLast : 0U);
             chunk.assign(prompt.begin() + static_cast<std::ptrdiff_t>(p.done), prompt.begin() + static_cast<std::ptrdiff_t>(p.done + m));
         }
+        // Cached roots/suffixes, interleaving and sampled or image prompts keep the existing route.
+        if constexpr (requires { eng_.select_turbo_prefill(n, request(p.a).max_tokens, false); }) {
+            if (!p.prefill_route_resolved) {
+                p.prefill_route_resolved = true;
+                const bool fresh = !p.units && p.done == 0 && last && lanes == 0 && p.a.mtp_ok &&
+                    !p.a.sampler && !request(p.a).embeds && p.import_id == 0;
+                p.turbo = eng_.select_turbo_prefill(n, request(p.a).max_tokens, fresh);
+                if (p.turbo) c.pflags |= kPrefillTurbo;
+            }
+        }
+        // Image rows: the engine of this rank resolves the chunk's virtual ids against the request's table; the
+        // follower gets the rows of the chunk's spans in the embed frame after the tokens (once per image).
+        if (request(p.a).embeds) {
+            if constexpr (requires { eng_.bind_embeds(request(p.a).embeds); }) eng_.bind_embeds(request(p.a).embeds);
+            else throw std::logic_error("image prompt on an engine without embedding rows");
+            if (std::any_of(chunk.begin(), chunk.end(), [](std::uint32_t id) { return strix::session::is_embed_id(id); }))
+                c.pflags |= kPrefillEmbeds;
+        }
         const bool timeline = cfg_.prefill_timeline != 0 && (p.done != 0 || !last || p.units);  // chunked prompts only
         strix::serve::PrefillTimeline::Chunk tc;
         control_ms_ = 0;
         const auto t0 = Clock::now();
-        const auto out = engine_round(c, &chunk);
+        strix::serve::PairSamplingRow choice;
+        if (last && p.a.sampler && request(p.a).max_tokens != 0) {
+            c.pflags |= kPrefillSample;
+            choice = {&*p.a.sampler, n};
+        }
+        const auto out = engine_round(c, &chunk, choice.sampler ? std::span(&choice, 1) :
+                                      std::span<strix::serve::PairSamplingRow>{});
         const auto t1 = Clock::now();
         const double chunk_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         if (p.units) {
@@ -649,10 +794,12 @@ private:
             }
         }
         if (!last) {
+            if (p.root != 0 && p.done == p.root) store_root(p);
             runtime().publish_progress(p.a.state, {strix::serve::GenerationPhase::prefill, p.done, 0, n});
             return;
         }
-        if (cfg_.prefix_cache_bytes) store_prefix(p, out.at(0));
+        // Native FAST snapshots must never restore WMMA state on an unmatched request.
+        if (cfg_.prefix_cache_bytes && !request(p.a).embeds && !p.turbo) store_prefix(p);
         const auto ready = cfg_.prefix_cache_bytes ? Clock::now() : t1;
         const std::uint32_t slot = p.slot;
         Active a = std::move(p.a);
@@ -666,9 +813,13 @@ private:
         active_[slot] = std::move(a);
         if (cfg_.state_digest) digest_state(slot, n);
         if (request(*active_[slot]).max_tokens == 0) return finish(slot, "length");
+        const bool sampled = active_[slot]->sampler.has_value();
         emit(slot, out.at(0));
         trace(key, TraceEvent::first);  // after its first token: the steady window counts decode tokens only
-        if (mtp_ok) seed_slot_ = static_cast<int>(slot);
+        // A sampled first token differs from the greedy one the MTP prefill seeded its drafter with: the decoder opens
+        // from mtp_enter on the prompt's last row (it produced the sampled token) instead of that seed.
+        if (mtp_ok && !sampled) seed_slot_ = static_cast<int>(slot);
+        else if (mtp_ok && active_[slot]) last_rows_ = {WireRow{slot, out.at(0), n - 1}};
     }
 
     void sync_prefix_stats() {
@@ -691,26 +842,30 @@ private:
         (void)control_round(ev);
     }
 
-    // Live requests win over kept prefixes: when this rank's MemAvailable is below the floor the store rule needs,
-    // kept entries go (LRU, never a leased one) instead of the request or its snapshot being refused.
+    // Live requests win over kept prefixes. Reclaim the larger rank's shortfall using the same unleased LRU entries.
     void relieve_pressure() {
         if (!prefix_cache_ || prefix_cache_->size() == 0) return;
         std::uint64_t shortfall = 0;
         if (cfg_.host_available) {
-            const auto avail = cfg_.host_available();
-            if (avail && *avail < cfg_.host_floor) shortfall = cfg_.host_floor - *avail;
-        } else if constexpr (requires { eng_.prefix_store_allowed(); }) {
-            if (!eng_.prefix_store_allowed()) shortfall = 1;
-        } else if (const auto avail = prefix_memory_bytes(); avail && *avail < cfg_.host_floor) {
-            shortfall = cfg_.host_floor - *avail;
+            shortfall = prefix_pressure_shortfall(cfg_.host_available(), cfg_.host_floor);
+        } else if constexpr (requires { eng_.prefix_store_allowed(std::uint64_t{0}); }) {
+            if (!eng_.prefix_store_allowed(std::uint64_t{0})) shortfall = 1;
+        } else {
+            shortfall = prefix_pressure_shortfall(prefix_memory_bytes(), cfg_.host_floor);
+        }
+        if (ch_.paired()) {
+            Control probe;
+            probe.cmd = static_cast<std::uint32_t>(Cmd::prefix_pressure);
+            probe.prefix_bytes = shortfall;
+            (void)control_round(probe, nullptr, {}, &shortfall);
         }
         if (!shortfall) return;
         for (const auto id : prefix_cache_->reclaim_plan(shortfall)) evict_kept(id, true);
         sync_prefix_stats();
     }
 
-    // Two-phase paired store (prompt-end at the end of prefill, reply-end at the end of a reply). `key` has `rows`
-    // restore rows (+ the MTP pending token). Returns true when both ranks admitted it.
+    // Two-phase paired store (prompt-end at the end of prefill, reply-end at the end of a reply). `key` is exactly the
+    // `rows` restored ids. Returns true when both ranks admitted it.
     bool store_snapshot(std::uint32_t slot, bool mtp, std::uint64_t rows, bool reply, std::vector<std::uint32_t>& key) {
         Control c;
         c.cmd = static_cast<std::uint32_t>(Cmd::prefix_prepare);
@@ -720,6 +875,17 @@ private:
         c.prefix_identity = cfg_.prefix_identity;
         c.pflags = (mtp ? kPrefillMtp : 0U) | (reply ? kPrefixReply : 0U);
         c.plen = static_cast<std::uint32_t>(key.size());
+        // Both ranks release the same entries before staging. Erasure is final even when the subsequent
+        // store is refused at either rank's RAM floor, snapshot copy or layout vote.
+        if constexpr (requires { eng_.prefix_state_bound(rows); eng_.state_bytes_upto(slot, rows); }) {
+            std::vector<std::uint64_t> room;
+            try {
+                room = prefix_cache_->room_plan(eng_.prefix_state_bound(rows), PrefixCache::key_of(mtp, c.prefix_identity), key);
+            } catch (...) {
+                // Use the ordinary prepare/refusal path if the optional room plan could not be built.
+            }
+            for (const auto id : room) evict_kept(id, false);
+        }
         const auto vote = control_round(c, &key);
         bool ok = vote.at(0) != 0;
         if (ok) {
@@ -735,10 +901,26 @@ private:
         return ok;
     }
 
-    void store_prefix(Prefilling& p, std::uint32_t y0) {
+    // Prompt-end store: the key is the prompt, with or without MTP. The trunk rows [0, n) are exact for any
+    // continuation; the MTP row n - 1 pairs the last hidden with y0 instead of the follow-up's token n, a drafter-only
+    // difference that every chunk boundary of the chunked MTP prefill already makes (drafts are always verified).
+    // Keying on prompt + y0 missed every chat follow-up: the generation prompt ends inside "<think>" and the next
+    // request renders that turn as "<think></think>...", so its token n is "</think>", not y0.
+    void store_prefix(Prefilling& p) {
         auto key = request(p.a).prompt;
-        if (p.a.mtp_ok) key.push_back(y0);  // key length differs from the restore frontier
-        (void)store_snapshot(p.slot, p.a.mtp_ok, request(p.a).prompt.size(), false, key);
+        (void)store_snapshot(p.slot, p.a.mtp_ok, key.size(), false, key);
+    }
+
+    // Root store (LeadConfig::prefix_root): the prefill call just ended at the root row, so the slot holds exactly the
+    // prompt rows [0, root) (the chunk boundary every chunked prefill has; with MTP the drafter row root - 1 is the
+    // chunk-boundary case of store_prefix). Key = those ids. Refusal is counted, never an error.
+    void store_root(Prefilling& p) {
+        const auto& prompt = request(p.a).prompt;
+        std::vector<std::uint32_t> key(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(p.root));
+        const bool ok = store_snapshot(p.slot, p.a.mtp_ok, p.root, false, key);
+        p.root = 0;
+        std::lock_guard<std::mutex> l(m_);
+        ++(ok ? stats_.prefix_root_stores : stats_.prefix_root_refused);
     }
 
     // Reply-end store (opt-in). The slot holds rows [0, pos): the prompt, then every emitted token except the last
@@ -755,6 +937,7 @@ private:
         const std::string w = why;
         if (w != "stop" && w != "length") return;  // cancelled / context / failed: not a committed reply
         const auto& prompt = request(a).prompt;
+        if (request(a).embeds) return;  // an image prompt has no cache key (admit)
         const bool exact = !a.mtp_ok && a.imported == 0 && a.generated >= 2 && a.emitted.size() == a.generated &&
                            a.pos == prompt.size() + a.emitted.size() - 1 && a.pos < cfg_.capacity;
         if (!exact) {
@@ -790,14 +973,23 @@ private:
     void step_all() {
         if (mtp_slot_ >= 0) leave();
         std::vector<WireRow> rows;
-        for (std::uint32_t s = 0; s < cfg_.slots; ++s)
-            if (active_[s]) rows.push_back({s, active_[s]->last, active_[s]->pos});
         Control c;
         c.cmd = static_cast<std::uint32_t>(Cmd::step);
-        c.nrows = static_cast<std::uint32_t>(rows.size());
-        std::copy(rows.begin(), rows.end(), c.row);
+        std::array<strix::serve::PairSamplingRow, kMaxRows> choices{};
+        for (std::uint32_t s = 0; s < cfg_.slots; ++s) {
+            if (!active_[s]) continue;
+            auto& a = *active_[s];
+            const auto r = c.nrows++;
+            c.row[r] = {s, a.last, a.pos};
+            rows.push_back(c.row[r]);
+            if (a.sampler) {
+                c.pflags |= 1U << r;
+                choices[r] = {&*a.sampler, a.pos + 1};
+            }
+        }
+        if (c.pflags) c.pflags |= kStepSample;
         const auto t0 = Clock::now();
-        const auto out = engine_round(c);
+        const auto out = engine_round(c, nullptr, choices);
         last_rows_ = rows;
         {
             std::lock_guard<std::mutex> l(m_);
@@ -826,6 +1018,10 @@ private:
             a.first_token_ms = std::chrono::duration<double, std::milli>(Clock::now() - runtime().inspect(a.state).submitted).count();
         trace(ticket_key(a), TraceEvent::token);
         const std::uint32_t one[1] = {t};
+        if (cfg_.g2 && cfg_.spec_lookup && cfg_.kmax != 0 && a.mtp_ok && !a.sampler) {
+            if (!a.batch_drafts) a.batch_drafts = std::make_unique<LaneDrafts>(request(a).prompt);
+            a.batch_drafts->context.commit(one);
+        }
         const bool open = runtime().publish(a.state, std::span<const std::uint32_t>(one, 1), true, true);
         const Next n = decide(t, a.generated, request(a).max_tokens, a.pos, cfg_.capacity, a.stops);
         if (n != Next::decode) return finish(s, finish_name(n));
@@ -844,6 +1040,7 @@ private:
         st.finish = why;
         st.prompt_tokens = request(a).prompt.size();
         st.generated_tokens = a.generated;
+        strix::serve::record_job_sampling(st, a.sampler ? &*a.sampler : nullptr);  // sampling-v1 and its receipt
         st.prefill_ms = a.prefill_ms;
         st.decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - a.t_first).count();
         st.first_token_ms = a.first_token_ms;
@@ -865,19 +1062,24 @@ private:
 
     // One engine command: the control round, then the same engine calls as the follower. Every engine command ends
     // the validity of a prefill seed and of the last step's rows (the drafter reads the engine's last hidden rows).
-    std::vector<std::uint32_t> engine_round(Control& c, std::vector<std::uint32_t>* prompt = nullptr) {
+    std::vector<std::uint32_t> engine_round(Control& c, std::vector<std::uint32_t>* prompt = nullptr,
+                                            std::span<const strix::serve::PairSamplingRow> choices = {}) {
         seed_slot_ = -1;
         last_rows_.clear();
-        return control_round(c, prompt);
+        quiesce_due_ = cfg_.quiesce_idle_transport;
+        return control_round(c, prompt, choices);
     }
     // A control round without an engine command (import_expect, heartbeat): seeds and last rows stay valid.
-    std::vector<std::uint32_t> control_round(Control& c, std::vector<std::uint32_t>* prompt = nullptr) {
+    std::vector<std::uint32_t> control_round(Control& c, std::vector<std::uint32_t>* prompt = nullptr,
+                                             std::span<const strix::serve::PairSamplingRow> choices = {},
+                                             std::uint64_t* paired_pressure = nullptr) {
         const auto before = ch_.round();
         const auto x0 = Clock::now();
         note_peer(ch_.exchange(c));
         control_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - x0).count();
         std::vector<std::uint32_t> none;
-        auto out = replay(eng_, ch_, c, prompt ? *prompt : none, true, cfg_.slots, cfg_.capacity, prefix_cache_ ? &*prefix_cache_ : nullptr);
+        auto out = replay(eng_, ch_, c, prompt ? *prompt : none, true, cfg_.slots, cfg_.capacity,
+                          prefix_cache_ ? &*prefix_cache_ : nullptr, choices, paired_pressure);
         { std::lock_guard<std::mutex> l(m_); stats_.rounds += ch_.round() - before; }
         return out;
     }
@@ -1051,7 +1253,7 @@ private:
         if (!a.mtp_ok) return false;
         if (mtp_slot_ != static_cast<int>(s)) {
             const SlotSpec& st = eng_.spec_state(s);
-            if (seed_slot_ != static_cast<int>(s) && st.seeded && !st.disabled && st.drafts.size() == 1 && st.p == a.pos) {
+            if (!a.sampler && seed_slot_ != static_cast<int>(s) && st.seeded && !st.disabled && st.drafts.size() == 1 && st.p == a.pos) {
                 // from batched self-speculation: the slot's drafter seed of its last window
                 Control e;
                 e.cmd = static_cast<std::uint32_t>(Cmd::mtp_enter);
@@ -1069,8 +1271,15 @@ private:
                 Control e;
                 e.cmd = static_cast<std::uint32_t>(Cmd::mtp_enter);
                 e.pslot = static_cast<std::uint32_t>(r);
+                // sampled drafts: the seed draft is drawn from the drafter row too (the lead's sampler)
+                strix::serve::PairSamplingRow enter_choice;
+                if (a.sampler && (sampled_run_flags(*a.sampler) & kRunSampleDrafts) != 0) {
+                    e.pflags = sampled_run_flags(*a.sampler);
+                    enter_choice.sampler = &*a.sampler;
+                }
                 e.row[0] = {s, a.last, a.pos - 1};  // the step row that produced a.last
-                (void)engine_round(e);
+                (void)engine_round(e, nullptr, enter_choice.sampler ? std::span(&enter_choice, 1) :
+                                   std::span<strix::serve::PairSamplingRow>{});
                 seed_slot_ = static_cast<int>(s);
                 std::lock_guard<std::mutex> l(m_);
                 ++stats_.mtp_enters;
@@ -1084,8 +1293,15 @@ private:
         c.pslot = s;
         c.budget = mtp_budget_;
         c.cycles = std::clamp(cfg_.mtp_cycles, 1U, kMaxMtpCycles);
+        strix::serve::PairSamplingRow choice;
+        if (a.sampler) {
+            c.pflags = sampled_run_flags(*a.sampler);
+            choice.sampler = &*a.sampler;
+            choice.stops = a.stops;  // the window ends at a stop id: no row past it is decided or committed
+        }
         const auto t0 = Clock::now();
-        const auto out = engine_round(c);
+        const auto out = engine_round(c, nullptr, choice.sampler ? std::span(&choice, 1) :
+                                      std::span<strix::serve::PairSamplingRow>{});
         {
             std::lock_guard<std::mutex> l(m_);
             ++stats_.mtp_rounds;
@@ -1107,7 +1323,7 @@ private:
         if (!g2_on_.load() || !mtp_on_.load()) return false;
         unsigned n = 0;
         for (const auto& a : active_) {
-            if (a && !a->mtp_ok) return false;
+            if (a && (!a->mtp_ok || a->sampler)) return false;  // batched verify decides greedily
             n += a ? 1U : 0U;
         }
         return n > 0;
@@ -1139,12 +1355,21 @@ private:
     // not yet proposed costs one drafter step), then ONE spec_verify; tokens emitted per slot.
     void g2_cycle() {
         if (mtp_slot_ >= 0) leave();
+        const auto n = decoding_count();
+        if (strix::serve::cohort_draft_rows(n, kMaxRows, !cfg_.g2_sparse) == 0) {
+            g2_last_n_ = n;
+            return g2_plain_step();
+        }
+        const auto pass_start = Clock::now();
         struct Win {
             std::uint32_t s = 0;
             unsigned k = 0, kcap = 0;
             float surv = 1;
             std::uint32_t remaining = 0;
             std::vector<float> conf;
+            LaneDrafts* lane = nullptr;
+            std::size_t arm = strix::spec::ArmSelector::kNone;
+            bool copy() const { return lane && arm == lane->copy_arm; }
         };
         std::vector<Win> w;
         for (std::uint32_t s = 0; s < cfg_.slots; ++s) {
@@ -1155,13 +1380,15 @@ private:
             x.remaining = static_cast<std::uint32_t>(std::min<std::uint64_t>(request(a).max_tokens - a.generated, cfg_.capacity - a.pos));
             const SlotSpec& st = eng_.spec_state(s);
             const bool usable = st.seeded && !st.disabled && st.p == a.pos && !st.drafts.empty();
-            x.kcap = usable ? std::min(spec::draft_limit(cfg_.kmax, x.remaining, a.pos, cfg_.capacity), kMaxRows - 1U) : 0U;
+            const unsigned room = std::min(spec::draft_limit(cfg_.kmax, x.remaining, a.pos, cfg_.capacity), kMaxRows - 1U);
+            x.kcap = usable ? room : 0U;
+            x.lane = a.batch_drafts.get();
+            if (x.lane && room > 0) {
+                x.lane->context.propose(x.lane->copy, {}, room);
+                x.arm = x.lane->selector.begin_pass(a.pos, room + 1U);
+                if (x.copy()) x.kcap = static_cast<unsigned>(x.lane->copy.tokens.size());
+            }
             w.push_back(std::move(x));
-        }
-        const auto n = static_cast<unsigned>(w.size());
-        if (n * 2 > kMaxRows) {  // no room for a draft per window: plain steps until the slot count drops
-            g2_last_n_ = n;
-            return g2_plain_step();
         }
         bool any_usable = false;
         for (const auto& x : w) any_usable = any_usable || x.kcap > 0;
@@ -1180,8 +1407,10 @@ private:
             for (std::size_t i = 0; i < w.size(); ++i) {
                 if (w[i].k >= w[i].kcap) continue;
                 const SlotSpec& st = eng_.spec_state(w[i].s);
-                const float c = w[i].k < st.conf.size() ? st.conf[w[i].k] : st.conf.back();
-                const float g = w[i].surv * calib_[w[i].s].probability(w[i].k + 1, c);
+                const bool copy = w[i].copy();
+                const float c = copy ? 1.0F : w[i].k < st.conf.size() ? st.conf[w[i].k] : st.conf.back();
+                const auto& calibration = copy ? w[i].lane->confidence : calib_[w[i].s];
+                const float g = w[i].surv * calibration.probability(w[i].k + 1, c);
                 if (g > bg) {
                     bg = g;
                     best = static_cast<int>(i);
@@ -1189,7 +1418,7 @@ private:
             }
             if (best < 0) break;
             Win& x = w[static_cast<std::size_t>(best)];
-            const bool need = x.k >= eng_.spec_state(x.s).drafts.size();
+            const bool need = !x.copy() && x.k >= eng_.spec_state(x.s).drafts.size();
             const double extra = cost_ms(n, rows + 1) - cost_ms(n, rows) + (need ? draft_ms_ : 0.0);
             if ((n + gain + bg) / (cost + extra) <= (n + gain) / cost) break;
             if (need) {
@@ -1203,13 +1432,24 @@ private:
                 bg = x.surv * calib_[x.s].probability(x.k + 1, st.conf[x.k]);
             }
             cost += cost_ms(n, rows + 1) - cost_ms(n, rows);
-            x.conf.push_back(eng_.spec_state(x.s).conf[x.k]);
+            x.conf.push_back(x.copy() ? 1.0F : eng_.spec_state(x.s).conf[x.k]);
             ++x.k;
             ++rows;
             x.surv = bg;
             gain += bg;
         }
-        if (!reseed && rows == n) return g2_plain_step();  // the cost model gives no draft: skip the drafter entirely
+        if (!reseed && rows == n) {
+            // A selected copy can buy zero rows. Price that result so its probe
+            // cannot strand the lane in a regime where the copy pays nothing.
+            g2_plain_step();
+            const double wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - pass_start).count();
+            for (const auto& x : w) {
+                if (x.arm == strix::spec::ArmSelector::kNone || !active_[x.s]) continue;
+                const std::uint32_t token = active_[x.s]->last;
+                x.lane->selector.end_pass(x.arm, std::span<const std::uint32_t>(&token, 1), wall_ms);
+            }
+            return;
+        }
         g2_plain_streak_ = 0;
         if (reseed) {
             std::lock_guard<std::mutex> l(m_);
@@ -1220,26 +1460,35 @@ private:
         for (std::size_t i = 0; i < w.size(); ++i) {
             const Active& a = *active_[w[i].s];
             c.row[c.nrows++] = {w[i].s, a.last, a.pos};
-            const SlotSpec& st = eng_.spec_state(w[i].s);
-            for (unsigned j = 0; j < w[i].k; ++j) c.row[c.nrows++] = {w[i].s, st.drafts[j], a.pos + 1 + j};
+            const auto& drafts = w[i].copy() ? w[i].lane->copy.tokens : eng_.spec_state(w[i].s).drafts;
+            for (unsigned j = 0; j < w[i].k; ++j) c.row[c.nrows++] = {w[i].s, drafts[j], a.pos + 1 + j};
             c.sbudget[i] = w[i].remaining;
         }
         const auto t0 = Clock::now();
         const auto out = engine_round(c);
-        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        const auto finished = Clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(finished - t0).count();
+        const double wall_ms = std::chrono::duration<double, std::milli>(finished - pass_start).count();
         cost_[std::min(n, kMaxRows)][c.nrows] = 0.8 * cost_[std::min(n, kMaxRows)][c.nrows] + 0.2 * ms;
         std::size_t at = 0;
-        std::uint64_t drafts = 0, accepted = 0, emitted = 0;
+        std::uint64_t drafts = 0, accepted = 0, emitted = 0, lookup_drafts = 0, lookup_accepted = 0;
         for (std::size_t i = 0; i < w.size(); ++i) {
             if (at >= out.size()) throw std::logic_error("spec_verify: short output");
             const std::uint32_t cnt = out[at++];
             if (cnt == 0 || at + cnt > out.size()) throw std::logic_error("spec_verify: bad window output");
             const Win& x = w[i];
             const unsigned m = cnt - 1;  // accepted drafts when the window ended with a bonus
+            auto& calibration = x.copy() ? x.lane->confidence : calib_[x.s];
             if (cnt < x.remaining && m <= x.k)  // not terminal: a bonus ended it
-                for (unsigned d = 1; d <= x.k && d <= m + 1; ++d) calib_[x.s].observe(d, x.conf[d - 1], d <= m);
+                for (unsigned d = 1; d <= x.k && d <= m + 1; ++d) calibration.observe(d, x.conf[d - 1], d <= m);
+            if (x.arm != strix::spec::ArmSelector::kNone)
+                x.lane->selector.end_pass(x.arm, std::span<const std::uint32_t>(out).subspan(at, cnt), wall_ms);
             drafts += x.k;
             accepted += std::min<unsigned>(m, x.k);
+            if (x.copy()) {
+                lookup_drafts += x.k;
+                lookup_accepted += std::min<unsigned>(m, x.k);
+            }
             emitted += cnt;
             for (std::uint32_t j = 0; j < cnt; ++j) {
                 const std::uint32_t t = out[at++];
@@ -1254,6 +1503,8 @@ private:
         stats_.g2_windows += n;
         stats_.g2_drafts += drafts;
         stats_.g2_accepted += accepted;
+        stats_.g2_lookup_drafts += lookup_drafts;
+        stats_.g2_lookup_accepted += lookup_accepted;
         stats_.g2_tokens += emitted;
         stats_.g2_seconds += ms / 1000.0;
         ++stats_.rows_hist[c.nrows];
@@ -1273,6 +1524,7 @@ private:
             if (*p) {
                 strix::serve::GenerationStats st;
                 st.prompt_tokens = request((*p)->a).prompt.size();
+                strix::serve::record_job_sampling(st, (*p)->a.sampler ? &*(*p)->a.sampler : nullptr);
                 runtime().complete_native((*p)->a.state, std::move(st), error);
                 table_.release((*p)->slot);
                 p->reset();
@@ -1314,6 +1566,7 @@ private:
     static constexpr std::uint64_t kNoBudget = ~0ULL;
     std::atomic<std::uint64_t> prefix_budget_request_{kNoBudget};
     Clock::time_point last_round_ = Clock::now();
+    bool quiesce_due_ = false;
     double control_ms_ = 0;  // control exchanges since the last prefill chunk started (timeline)
     bool drained_ = false;
     std::string failure_;

@@ -1,5 +1,6 @@
 // Shared row layout policy (src/core/row_layout.hpp): the pure stride rule, and the known-rows arenas that take
 // every row stride from it. Host only.
+#include "../src/core/hc_recompute.hpp"
 #include "../src/core/row_layout.hpp"
 #include "strix/execution_arena.hpp"
 
@@ -80,6 +81,28 @@ int main() try {
     for (std::size_t i = 0; i < window.physical.allocations.size(); ++i)
         expect(window.row_stride[i] == strix::find_arena_allocation(serial, window.physical.allocations[i].use)->bytes,
             "closed windows of two, four or eight rows keep the tight stride");
+
+    // Qwen4 4-stream BF16 HC buffer (16,384 B = 4 pages): default prefill arena (+256B -> 16,640 B) and
+    // +128B non-4K pitch (16,512 B) both avoid recompute_page_pitch so HC recompute keeps mirror=false.
+    {
+        strix::ExecutionArenaPlan q4_serial;
+        q4_serial.alignment = 256;
+        strix::ExecutionArenaAllocation q4_stream;
+        q4_stream.use.buffer.buffer_class = strix::ExecutionBufferClass::expanded_hidden;
+        q4_stream.bytes = 16384;
+        q4_serial.allocations = {q4_stream};
+        q4_serial.total_bytes = q4_serial.naive_nonaliased_bytes = 16384;
+        const auto q4_arena = strix::build_known_prefill_arena(q4_serial, 256, 64);
+        if (policy.dealias_bytes) {
+            expect(q4_arena.row_stride[0] == 16640 &&
+                   !strix::core::hc::recompute_page_pitch(q4_arena.row_stride[0]),
+                   "Qwen4 16384B HC stream arena avoids 4K page pitch so mirror=false");
+        }
+        const auto stride128 = physical_row_stride(RowLayoutPolicy{4096, 128, 2, 16}, 16384, 64, 128);
+        expect(stride128 == 16512 && stride128 == strix::core::hc::recompute_non_page_pitch(16384, 128) &&
+               !strix::core::hc::recompute_page_pitch(stride128),
+               "128B-padded 16384B HC stream stride avoids 4K page pitch so mirror=false");
+    }
 
     // The arena contract permits page alignment and arbitrary nonzero serial multiples.
     for (const std::uint64_t alignment : {1U, 64U, 192U, 4096U, 8192U}) {

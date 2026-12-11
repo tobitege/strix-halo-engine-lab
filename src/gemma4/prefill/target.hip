@@ -1,11 +1,14 @@
 #include "device.hpp"
 #include "a8_linear.hpp"
+#include "low_bit_hip.hpp"
 #include "gemma4/kernels/a8_ops.hpp"
 #include "validation.hpp"
 #include "gemma4/kernels/rows_linear.hpp"
 #include "gemma4/kernels/capture_guard.hpp"
 #include "gemma4/exl3/device.hpp"
 #include "pair.hpp"
+#include "strix/prefill_row_liveness.hpp"
+#include "strix/env_flags.hpp"
 #include <hip/hip_runtime.h>
 #include <cstdlib>
 #include <string_view>
@@ -17,6 +20,7 @@
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::gpu {
 struct FlashPrefillPack {
@@ -36,15 +40,15 @@ namespace {
 // with the context grows by doubling, so a pass issues no null-stream work, synchronous copy or frequent
 // reallocation beside another thread's decode pass. Off: the previous synchronous buffer calls.
 bool queue_io_enabled() {
-    const auto* p = std::getenv("STRIX_G4_PREFILL_QUEUE_IO");
+    const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_QUEUE_IO");
     return !p || std::string_view(p) != "0";
 }
 bool pack_reuse_enabled() {
-    static const bool enabled = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_PACK_REUSE"); return !p || std::string_view(p) != "0"; }();
+    static const bool enabled = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_PACK_REUSE"); return !p || std::string_view(p) != "0"; }();
     return enabled;
 }
 bool qkv_share_enabled() {
-    static const bool enabled = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_QKV_SHARE"); return !p || std::string_view(p) != "0"; }();
+    static const bool enabled = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_QKV_SHARE"); return !p || std::string_view(p) != "0"; }();
     return enabled;
 }
 using gpu::Buffer;
@@ -108,10 +112,17 @@ struct DevicePrefill::Impl {
     std::map<const std::uint8_t*, std::unique_ptr<PreparedLinear>> prepared;
     std::map<const std::uint8_t*, std::unique_ptr<A8Prepared>> a8_prepared;
     Buffer a8_scratch;
+    LowBitWeights low_bit_weights;
+    LowBitWeights::Scratch low_bit_scratch, side_low_bit_scratch;
+    LowBit low_bit = LowBit::off;
+    bool packed_ple = false;
+    bool low_bit_engaged = false;
     Buffer sliding, global, residual, x, q, k, v, att, out, gate, up, ple, logits, taps;
     Buffer tokens, positions, reads, writes, scores, maxima, partials, failure, halves, maximum, attention_halves, global_halves, pair_halves, last_row;
     Buffer canonical_scores, canonical_denominators, canonical_packed, exl3_scratch, flash_workspace;
     unsigned table_positions = 0, stride = 0;
+    bool keep_last_row = true; // a pass without logits keeps its last row for last_logits()
+    bool last_row_dropped = false; // LAST_KV: the last pass ended at the caches, no final-norm row for last_logits()
     // QUEUE_IO: pinned staging for one pass's uploads (reused once the pass has synchronized).
     void* staging = nullptr;
     std::size_t staging_bytes = 0, staged = 0;
@@ -179,19 +190,24 @@ struct DevicePrefill::Impl {
         if (side_halves.size() < halves.size()) side_halves.resize(halves.size());
         if (side_exl3.size() < exl3_scratch.size()) side_exl3.resize(exl3_scratch.size());
         if (side_a8.size() < a8_scratch.size()) side_a8.resize(a8_scratch.size());
+        low_bit_weights.reserve(side_low_bit_scratch, rows_capacity);
     }
     // body runs on the side queue after the queue's last fork() mark; done marks its end.
     void fork() { checked(hipEventRecord(forked, queue)); }
     template <class F> void on_side(hipEvent_t done, F body) {
         checked(hipStreamWaitEvent(side_queue, forked, 0));
-        const auto swap = [&] { std::swap(queue, side_queue); std::swap(halves, side_halves); std::swap(exl3_scratch, side_exl3); std::swap(a8_scratch, side_a8); };
+        const auto swap = [&] {
+            std::swap(queue, side_queue); std::swap(halves, side_halves);
+            std::swap(exl3_scratch, side_exl3); std::swap(a8_scratch, side_a8);
+            std::swap(low_bit_scratch, side_low_bit_scratch);
+        };
         swap();
         try { body(); } catch (...) { swap(); throw; }
         swap();
         checked(hipEventRecord(done, side_queue));
     }
     bool split_panels = false;  // a hilo policy: conversion scratch holds high and low panels
-    unsigned rows_capacity = 0; // rows every row-sized buffer holds (chunk_rows)
+    unsigned rows_capacity = 0; // rows every row-sized buffer holds (max_chunk_rows on WMMA linears, else chunk_rows)
     void size_rows(unsigned rows) {
         const auto& c = w.config;
         const std::size_t hbytes = rows * std::size_t(c.hidden) * sizeof(float), abytes = rows * std::size_t(c.heads) * 512 * sizeof(float);
@@ -209,6 +225,7 @@ struct DevicePrefill::Impl {
         const std::size_t panels = split_panels ? 2 : 1;
         halves.resize(panels * rows * std::size_t((std::max({c.hidden, c.inter, c.heads * 512, c.ple_dim}) + 15U) / 16U) * 16 * sizeof(std::uint16_t));
         if (fuse_ffn) pair_halves.resize(panels * rows * std::size_t((c.hidden + 15U) / 16U) * 16 * sizeof(std::uint16_t));
+        low_bit_weights.reserve(low_bit_scratch, rows);
         rows_capacity = rows;
     }
     ~Impl() {
@@ -283,8 +300,10 @@ struct DevicePrefill::Impl {
         if (it == precisions.end()) it = precisions.emplace(op, policy.lookup(op)).first;
         return it->second;
     }
-    bool fused(const std::string& name, LinearView wg, LinearView wu, LinearView down) {
+    bool fused(const std::string& name, LinearView wg, LinearView wu, LinearView down, unsigned rows) {
         if (!fuse_ffn || stats.direct < 3 || down.format == WeightFormat::exl3_mul1) return false;
+        for (const auto matrix : {wg, wu, down})
+            if (low_bit_weights.uses(matrix, rows)) return false;
         // A corrected down still fuses: the pair kernel emits its low panel.
         const auto pg = precision_of(name + "gate");
         if (pg == LinearPrecision::exact || precision_of(name + "up") != pg ||
@@ -354,8 +373,9 @@ struct DevicePrefill::Impl {
         }
     }
     // The second of two consecutive a8 dots over the same input reuses its codes.
-    bool a8_same(LinearView first, LinearView second) const {
-        return stats.linears == Linears::a8 && a8::quantized(first.format) && a8::quantized(second.format) && first.inputs == second.inputs;
+    bool a8_same(LinearView first, LinearView second, unsigned rows) const {
+        return stats.linears == Linears::a8 && a8::quantized(first.format) && a8::quantized(second.format) &&
+            first.inputs == second.inputs && !low_bit_weights.uses(first, rows) && !low_bit_weights.uses(second, rows);
     }
     std::map<const std::uint8_t*, std::unique_ptr<A8Prepared>>::iterator prepare_a8(LinearView matrix) {
         auto p = std::make_unique<A8Prepared>(matrix, queue);
@@ -398,10 +418,24 @@ struct DevicePrefill::Impl {
         (linear ? stats.linear_ms : stats.other_ms) += elapsed;
         if (profile) { auto& p = stats.kernels[name]; ++p.calls; p.ms += elapsed; p.matrix_ms += linear ? elapsed : 0.0; p.flops += flops; }
     }
-    void dot(const std::string& name, LinearView matrix, const float* input, float* output, unsigned rows, bool preconverted = false) {
+    void dot(const std::string& name, LinearView matrix, const float* input, float* output, unsigned rows,
+             bool preconverted = false, bool pack_ple = false) {
         const auto index = unsigned(ranges.size());
         ranges.push_back({name, 0.0F});
         const auto before = stats.linear_ms;
+        if (name != "head" && low_bit_weights.uses(matrix, rows)) {
+            if (preconverted) throw std::logic_error("Gemma4 low-bit projection received pre-converted input");
+            timing(stats.linear_ms, [&] {
+                low_bit_weights.project(matrix, input, output, rows, low_bit_scratch, queue, failure.as<unsigned>());
+            });
+            if (profile) {
+                auto& p = stats.kernels[name];
+                ++p.calls; p.ms += stats.linear_ms - before; p.matrix_ms += stats.linear_ms - before;
+                p.flops += 2.0 * rows * matrix.inputs * matrix.outputs;
+            }
+            low_bit_engaged = true;
+            return;
+        }
         if (stats.linears == Linears::a8 && a8::quantized(matrix.format)) {
             timing(stats.linear_ms, [&] { a8_dot(matrix, input, rows, output, preconverted); });
             if (profile) {
@@ -422,11 +456,12 @@ struct DevicePrefill::Impl {
             }
             return;
         }
+        const bool packed = pack_ple && packed_ple && packed_f16_supported(matrix);
         timing(stats.linear_ms, [&] {
             const auto it = prepared.find(matrix.data);
             prefill::linear(matrix, input, rows, output, halves.data(), failure.as<unsigned>(), maximum.as<unsigned>() + index, queue,
-                            true, (rows > 8 || stats.direct >= 3) && it != prepared.end() ? it->second.get() : nullptr, converted, preconverted,
-                            precision);
+                            true, !packed && (rows > 8 || stats.direct >= 3) && it != prepared.end() ? it->second.get() : nullptr,
+                            converted, preconverted, precision, packed);
         });
         if (profile) {
             auto& p = stats.kernels[name]; ++p.calls; p.ms += stats.linear_ms - before;
@@ -436,18 +471,20 @@ struct DevicePrefill::Impl {
             p.flops += 2.0 * rows * matrix.inputs * matrix.outputs;
             // Algorithmic minimum traffic, not a hardware bandwidth counter.
             p.bytes += double(rows) * (matrix.inputs + matrix.outputs) * sizeof(float) +
-                       (stats.prepared && (rows > 8 || stats.direct >= 3) ? 2.0 * matrix.inputs * matrix.outputs : double(matrix.row_bytes) * matrix.outputs);
+                       (!packed && stats.prepared && (rows > 8 || stats.direct >= 3) ?
+                        2.0 * matrix.inputs * matrix.outputs : double(matrix.row_bytes) * matrix.outputs);
         }
     }
     // q, k and v read the same normalized input: k and v may reuse the panels
     // q's conversion left in halves (same FP16 operands, same bytes) when all
     // three run panel GEMMs of one precision on non-EXL3 packs.
-    bool share_qkv_panels(const std::string& name, LinearView wq, LinearView wk, LinearView wv) {
+    bool share_qkv_panels(const std::string& name, LinearView wq, LinearView wk, LinearView wv, unsigned rows) {
         if (stats.linears != Linears::wmma || stats.direct < 3 || !qkv_share_enabled()) return false;
         const auto mode = precision_of(name + "q");
         if (mode == LinearPrecision::exact || precision_of(name + "k") != mode || precision_of(name + "v") != mode) return false;
         for (const auto& m : {wq, wk, wv})
-            if (m.format == WeightFormat::exl3_mul1 || m.inputs != wq.inputs || !prepared.contains(m.data)) return false;
+            if (m.format == WeightFormat::exl3_mul1 || m.inputs != wq.inputs || !prepared.contains(m.data) ||
+                low_bit_weights.uses(m, rows)) return false;
         return true;
     }
     void norm(const Buffer& input, LinearView weight, Buffer& output, unsigned vectors, unsigned width) {
@@ -479,7 +516,7 @@ struct DevicePrefill::Impl {
     }
 };
 DevicePrefill::DevicePrefill(HostWeights weights, RopeTables t, Residency residency, bool profile, AttentionMode attention,
-                             Linears linears) : impl_(std::make_unique<Impl>()) {
+                             Linears linears, LowBit low_bit, bool packed_ple) : impl_(std::make_unique<Impl>()) {
     detail::validate_weights(weights);
     gpu::require_device();
     if (std::fegetround() != FE_TONEAREST) throw std::invalid_argument("prefill requires RNE");
@@ -490,7 +527,11 @@ DevicePrefill::DevicePrefill(HostWeights weights, RopeTables t, Residency reside
     b.stats.attention_packed = attention == AttentionMode::flash || (attention == AttentionMode::wmma && attention_pack_enabled());
     b.stats.canonical_kernel = attention == AttentionMode::canonical && canonical_kernel_enabled();
     b.stats.linears = linears;
+    b.low_bit = low_bit;
     b.stats.tiled = linears == Linears::wmma && tiled_enabled();
+    b.packed_ple = packed_ple;
+    if (packed_ple && (!b.stats.tiled || low_bit != LowBit::off))
+        throw std::invalid_argument("packed PLE requires tiled v1 FP16 with low-bit overrides off");
     b.stats.prepared = prepared_enabled() && b.stats.tiled;
     b.stats.direct = b.stats.prepared ? direct_mode() : 0;
     if (profile) { checked(hipEventCreate(&b.start)); checked(hipEventCreate(&b.stop)); checked(hipEventCreate(&b.converted)); }
@@ -507,43 +548,48 @@ DevicePrefill::DevicePrefill(HostWeights weights, RopeTables t, Residency reside
     b.sliding.resize(t.sliding.size_bytes()); b.sliding.upload(t.sliding.data(), b.sliding.size());
     b.global.resize(t.global.size_bytes()); b.global.upload(t.global.data(), b.global.size());
     checked(hipStreamCreateWithFlags(&b.queue, hipStreamNonBlocking));
-    if (b.stats.prepared) {
-        const auto prepare = [&](LinearView matrix) {
-            if (matrix.data && !b.prepared.contains(matrix.data)) {
-                auto p = std::make_unique<PreparedLinear>(matrix, b.queue);
-                b.stats.prepared_bytes += p->panels().size();
-                b.prepared.emplace(matrix.data, std::move(p));
-            }
-        };
-        prepare(b.w.head.data ? b.w.head : b.w.embedding); prepare(b.w.ple_model);
-        for (const auto& y : b.w.layer)
-            for (auto matrix : {y.q, y.k, y.v, y.o, y.gate, y.up, y.down, y.ple_gate, y.ple_projection}) prepare(matrix);
+    b.low_bit_weights.prepare(low_bit, b.w, b.queue);
+    b.stats.low_bit_matrices = b.low_bit_weights.count();
+    b.stats.prepared_bytes += b.low_bit_weights.bytes();
+    const auto prepare = [&](LinearView matrix, bool ple = false) {
+        if (ple && packed_ple && packed_f16_supported(matrix)) {
+            ++b.stats.packed_ple_matrices;
+            return;
+        }
+        if (b.stats.prepared && matrix.data && !b.prepared.contains(matrix.data)) {
+            auto p = std::make_unique<PreparedLinear>(matrix, b.queue);
+            b.stats.prepared_bytes += p->panels().size();
+            b.prepared.emplace(matrix.data, std::move(p));
+        }
+    };
+    prepare(b.w.head.data ? b.w.head : b.w.embedding); prepare(b.w.ple_model, true);
+    for (const auto& y : b.w.layer) {
+        for (auto matrix : {y.q, y.k, y.v, y.o, y.gate, y.up, y.down}) prepare(matrix);
+        prepare(y.ple_gate, true); prepare(y.ple_projection, true);
     }
+    if (packed_ple && b.stats.packed_ple_matrices == 0U)
+        throw std::invalid_argument("packed PLE found no supported Q4_K or Q6_K PLE matrices");
     if (linears == Linears::a8)
         for (const auto& y : b.w.layer)
             for (auto matrix : {y.q, y.k, y.v, y.o, y.gate, y.up, y.down, y.ple_gate, y.ple_projection})
                 if (a8_prefill_supported(matrix) && !b.a8_prepared.contains(matrix.data)) b.prepare_a8(matrix);
     const auto& c = b.w.config;
-    const std::size_t hbytes = chunk_rows * std::size_t(c.hidden) * sizeof(float), abytes = chunk_rows * std::size_t(c.heads) * 512 * sizeof(float);
-    for (auto* p : {&b.residual, &b.x, &b.out}) p->resize(hbytes);
-    for (auto* p : {&b.q, &b.att}) p->resize(abytes);
-    for (auto* p : {&b.k, &b.v}) p->resize(chunk_rows * std::size_t(c.kv_heads) * 512 * sizeof(float));
-    b.gate.resize(chunk_rows * std::size_t(std::max(c.inter, c.ple_dim)) * sizeof(float)); b.up.resize(b.gate.size());
-    b.ple.resize(chunk_rows * std::size_t(c.layers) * c.ple_dim * sizeof(float));
-    b.logits.resize(std::size_t(c.vocab) * sizeof(float)); b.taps.resize(5 * hbytes);
-    b.tokens.resize(chunk_rows * sizeof(unsigned)); b.positions.resize(chunk_rows * sizeof(std::uint64_t));
-    // Every layer's descriptors of a full chunk: the per-pass upload never reallocates.
-    b.reads.resize(std::size_t(c.layers) * chunk_rows * sizeof(gpu::KvRead));
-    b.writes.resize(std::size_t(c.layers) * chunk_rows * sizeof(gpu::KvWrite));
+    // Rows of one pass: WMMA linears admit max_chunk_rows (CHUNK1024, chosen by the engine backend), every other route
+    // the identity chunk. Attention scratch stays per chunk_rows piece.
+    const unsigned capacity = linears == Linears::wmma ? max_chunk_rows : chunk_rows;
+    b.logits.resize(std::size_t(c.vocab) * sizeof(float));
+    // Every layer's descriptors of a full pass: the per-pass upload never reallocates.
+    b.reads.resize(std::size_t(c.layers) * capacity * sizeof(gpu::KvRead));
+    b.writes.resize(std::size_t(c.layers) * capacity * sizeof(gpu::KvWrite));
+    b.fuse_ffn = linears == Linears::wmma && fused_ffn_enabled();
+    b.size_rows(capacity);
     b.staging_bytes = b.tokens.size() + b.positions.size() + b.reads.size() + b.writes.size() + 4 * 256;
     checked(hipHostMalloc(&b.staging, b.staging_bytes, hipHostMallocDefault));
     b.failure.resize(sizeof(unsigned)); b.maximum.resize((2 + 11 * c.layers) * sizeof(unsigned));
     b.last_row.resize(std::size_t(c.hidden) * sizeof(float));
-    b.fuse_ffn = linears == Linears::wmma && fused_ffn_enabled();
-    b.size_rows(chunk_rows);
     // Engine-visible selector until the profile row lands: the LinearPolicy
     // spec of the WMMA linears (e.g. 'ple_model=fp16;.*=hilo').
-    if (const auto* p = std::getenv("STRIX_G4_PREFILL_LINEAR_POLICY"); p && *p && linears == Linears::wmma)
+    if (const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_LINEAR_POLICY"); p && *p && linears == Linears::wmma)
         set_linear_policy(LinearPolicy::parse(p));
 }
 DevicePrefill::~DevicePrefill() = default;
@@ -558,15 +604,16 @@ void DevicePrefill::set_profile(bool enabled) {
 void DevicePrefill::use_canonical_kernel(bool enabled) {
     impl_->stats.canonical_kernel = impl_->stats.attention == AttentionMode::canonical && enabled;
 }
-ChunkResult DevicePrefill::forward(KvTxn& transaction, std::span<const unsigned> input, bool all_logits, bool logits, bool hidden,
+void DevicePrefill::keep_last_row(bool keep) { impl_->keep_last_row = keep; }
+ChunkResult DevicePrefill::forward(KvTxn& transaction, std::span<const unsigned> input, bool all_logits, bool logits, HiddenDemand hidden,
                                    bool taps, bool views) {
     const PrefillSegment one{&transaction, input};
     return std::move(pass({&one, 1}, all_logits, logits, hidden, taps, views).front());
 }
-std::vector<ChunkResult> DevicePrefill::forward_batch(std::span<const PrefillSegment> segments, bool hidden, bool taps, bool views) {
+std::vector<ChunkResult> DevicePrefill::forward_batch(std::span<const PrefillSegment> segments, HiddenDemand hidden, bool taps, bool views) {
     return pass(segments, false, false, hidden, taps, views);
 }
-std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> segments, bool all_logits, bool logits, bool hidden,
+std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> segments, bool all_logits, bool logits, HiddenDemand demand,
                                              bool taps, bool views) {
     using Clock = std::chrono::steady_clock;
     const auto entered = Clock::now();
@@ -583,7 +630,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
         const auto rows = unsigned(s.tokens.size());
         if (!tx || tx->published || tx->failed || tx->evaluated || tx->rows || tx->stream->poisoned || !gpu::same_config(tx->stream->config, c))
             throw std::invalid_argument("invalid prefill transaction");
-        if (!rows || s.tokens.size() > chunk_rows || tx->start > tx->stream->admitted || s.tokens.size() > tx->stream->admitted - tx->start ||
+        if (!rows || s.tokens.size() > b.rows_capacity || tx->start > tx->stream->admitted || s.tokens.size() > tx->stream->admitted - tx->start ||
             tx->start > b.table_positions || s.tokens.size() > b.table_positions - tx->start)
             throw std::invalid_argument("prefill row or position bounds");
         for (const auto t : s.tokens) if (t >= c.vocab) throw std::invalid_argument("prefill token out of range");
@@ -592,12 +639,19 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
         input.insert(input.end(), s.tokens.begin(), s.tokens.end());
         n += rows;
     }
-    if (n > chunk_rows) throw std::invalid_argument("prefill row or position bounds");
+    if (n > b.rows_capacity) throw std::invalid_argument("prefill row or position bounds");
+    // Hidden rows exported: every row (all_rows), or each segment's last row alone (last_committed: one per segment).
+    // Only a single-segment last_committed pass narrows (the plan keeps the pass's last row, not each segment's).
+    const bool hidden = demand != HiddenDemand::none, hidden_every = demand == HiddenDemand::all_rows,
+               hidden_last = demand == HiddenDemand::last_committed;
+    const auto hidden_floats = std::size_t(hidden_every ? n : unsigned(parts.size())) * c.hidden;
     // Announced before any device work: no graph capture starts on another thread until this pass returns.
     const gpu::PrefillInFlight in_flight;
     // KV_QUEUE: the commit publishes this pass's rows on the queue that wrote them.
     for (const auto& p : parts) if (p.tx->stream->writer_queue) p.tx->stream->queue = b.queue;
+    b.low_bit_engaged = false;
     ChunkResult result; result.rows = n; result.vocab = c.vocab; result.tap_width = 5 * c.hidden;
+    if (n > chunk_rows) result.levers |= lever_chunk_1024;
     // PAIR (prefill/pair.hpp): stage A runs layers [0, cut) and ships the seam; stage B receives it and runs
     // [cut, layers). Off (no pipe): every layer, no seam work.
     auto& ps = pair_stage;
@@ -605,7 +659,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
     if ((stage_a || stage_b) && (parts.size() != 1 || all_logits || (stage_a && logits) || ps.cut == 0 || ps.cut >= c.layers))
         throw std::invalid_argument("pair prefill runs one stream per pass, stage A without logits, 0 < cut < layers");
     const unsigned first_layer = stage_b ? ps.cut : 0, end_layer = stage_a ? ps.cut : c.layers;
-    static const bool pair_breakdown = [] { const auto* v = std::getenv("STRIX_G4_PAIR_BREAKDOWN"); return v && std::string_view(v) == "1"; }();
+    static const bool pair_breakdown = [] { const auto* v = ::strix::levers::raw("STRIX_G4_PAIR_BREAKDOWN"); return v && std::string_view(v) == "1"; }();
     if ((stage_a || stage_b) && pair_breakdown && !impl_->profile) set_profile(true);
     const double waited_before = ps.wait_ms;
     // PINNED_TAPS: unconsumed taps are never copied; consumed taps and hidden
@@ -619,6 +673,40 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
     // failure fence, replaces the consumer's host scan of the same values.
     const bool device_finite = lever_enabled(lever_device_finite);
     bool taps_checked = false;
+    // LAST_KV (shared row-liveness rule, strix/prefill_row_liveness.hpp): every row runs up to the last layer that owns
+    // K/V (or the deepest consumed tap); above it only the pass's last row runs, and only when it is read (logits now,
+    // or kept for last_logits()). The last owner itself writes its K/V for every row and runs the rest of the layer for
+    // the read row alone. Kept rows run the same kernels on the same inputs: the many-row linears and canonical
+    // attention give a row the same bytes whatever rows share the call (README); the packed / flash attention routes
+    // and the WMMA / a8 linears are not declared row-invariant, so with them a read last row keeps the full stack. Off: STRIX_G4_PREFILL_LAST_KV=0.
+    // DRAFT_TAIL: a last row read only as the drafter's hidden (last_committed, no logits, not kept) is a tolerant
+    // reader: the one-row tail runs on any linears and the canonical / flash attention (the flash tail is given the
+    // row's own position below). Ids and K/V are unchanged; only the drafter's input row is computed in a one-row call.
+    // Off: STRIX_G4_PREFILL_DRAFT_TAIL=0 (a drafter-read row keeps the full stack, as before).
+    // PAIR: stage A ships every row through the seam (pair.hpp): not narrowed. Stage B applies the same plan as one
+    // node over its layers [cut, layers): the rows and kernels each layer runs are those of the single-node pass.
+    namespace lv = strix::prefill_liveness;
+    static const bool draft_tail = strix::env_flag_default_on("STRIX_G4_PREFILL_DRAFT_TAIL");
+    const auto liveness = !stage_a && lever_enabled(lever_last_kv)
+        ? lv::plan(c.layers, [&](unsigned l) { return c.layer[l].producer == l; },
+                   {.taps = want_taps ? std::span<const std::uint32_t>(tap_layers) : std::span<const std::uint32_t>{},
+                    .every_row = all_logits || hidden_every || (hidden_last && parts.size() > 1),
+                    .head_row = logits || b.keep_last_row || hidden_last,
+                    .tail_row_invariant = b.stats.attention == AttentionMode::canonical && b.stats.linears == Linears::exact &&
+                                           b.low_bit == LowBit::off,
+                    .head_row_tolerant = draft_tail && hidden_last && !logits && !b.keep_last_row &&
+                                         b.stats.attention != AttentionMode::wmma})
+        : lv::Plan{c.layers, c.layers, false, false};
+    if (liveness.narrows()) result.levers |= lever_last_kv;
+    // Rows the layers run: n, then 1 (the pass's last row, moved to row 0) once the plan narrows.
+    unsigned live = n, read_base = 0;
+    Part tail_part{};
+    std::span<const Part> live_parts(parts);
+    // b.x row holding segment s's last row after the final norm: row live - 1 for one segment (row 0 once narrowed),
+    // the segment's own last row otherwise (a multi-segment pass keeps every row).
+    const auto hidden_row = [&](std::size_t s) {
+        return parts.size() == 1 ? std::size_t(live - 1) : std::size_t(parts[s].first) + parts[s].rows - 1;
+    };
     try {
         b.queue_io = queue_io_enabled(); b.staged = 0;
         for (const auto& p : parts) {
@@ -693,8 +781,8 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
         const bool side = !b.profile && !stage_b && lever_enabled(lever_side_stream);
         if (side) { b.reserve_exl3(n); b.side_ready(); result.levers |= lever_side_stream; }
         const auto pn = n * c.layers * c.ple_dim;
-        const auto ple_stage = [&] {
-            b.dot("ple_model", w.ple_model, b.residual.as<float>(), b.ple.as<float>(), n);
+        const auto ple_prepared_rows = [&] {
+            b.dot("ple_model", w.ple_model, b.residual.as<float>(), b.ple.as<float>(), n, false, true);
             hipLaunchKernelGGL(scale_ple, dim3((pn + 255U) / 256U), dim3(256), 0, b.queue, b.ple.as<float>(), pn);
             launched();
             gpu::norm(b.ple.as<float>(), w.ple_model_norm, b.ple.as<float>(), n * c.layers, c.ple_dim, b.queue, b.failure.as<unsigned>());
@@ -704,7 +792,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             if (!b.fuse) b.finite(b.ple, pn);
         };
         bool ple_pending = side, ple_queued = !side;
-        if (!side) ple_stage();
+        if (!side) ple_prepared_rows();
         // Descriptors are immutable for the chunk: upload every layer's reads
         // and the producers' writes once instead of draining the queue before a
         // synchronous upload in each layer. The canonical kernel also reads the
@@ -728,7 +816,12 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
         // reads its producer's KV (layers >= 24) reuses that producer's pack.
         unsigned packed_producer[2] = {~0U, ~0U};
         bool x_ready = false; // FUSE_EPILOGUE: x already holds this layer's input norm
-        // The seam's pieces in order: residual, x, taps, then K and V of each producer layer below the cut.
+        // The seam's pieces in order: residual, x, taps (only when stage B's requests read them: a drafter is
+        // attached; otherwise stage B's tap rows are never consumed), then K and V of each producer layer below the
+        // cut from pair_kv_first_row on (prefill/pair.hpp).
+        const bool seam_taps = ps.taps;
+        if (stage_b && taps && !seam_taps) throw std::logic_error("pair prefill: stage B reads taps the seam does not carry");
+        const auto seam_bytes = [&] { return pair_seam_bytes(c, ps.cut, n, parts.front().tx->start, ps.prompt_rows, seam_taps); };
         const auto seam = [&](strix::pair::PipeFrame& frame, bool save) {
             std::size_t offset = 0;
             const auto piece = [&](void* device, std::size_t bytes, bool wanted = true) {
@@ -737,11 +830,13 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             };
             const auto rows_bytes = std::size_t(n) * c.hidden * sizeof(float);
             piece(b.residual.data(), rows_bytes); piece(b.x.data(), rows_bytes);
-            piece(b.taps.data(), 5 * rows_bytes, save || want_taps);
+            if (seam_taps) piece(b.taps.data(), 5 * rows_bytes, save || want_taps);
             auto* tx = parts.front().tx;
             for (unsigned l = 0; l < ps.cut; ++l) if (c.layer[l].producer == l) {
-                const auto kv_bytes = std::size_t(n) * tx->stream->cache[l].width * sizeof(float);
-                piece(tx->overlay[l].k.data(), kv_bytes); piece(tx->overlay[l].v.data(), kv_bytes);
+                const auto row_bytes = std::size_t(tx->stream->cache[l].width) * sizeof(float);
+                const auto first = pair_kv_first_row(c, ps.cut, l, tx->start, n, ps.prompt_rows);
+                const auto at = [&](auto& buffer) { return static_cast<void*>(static_cast<char*>(static_cast<void*>(buffer.data())) + first * row_bytes); };
+                piece(at(tx->overlay[l].k), (n - first) * row_bytes); piece(at(tx->overlay[l].v), (n - first) * row_bytes);
             }
             return offset;
         };
@@ -757,45 +852,82 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             ps.wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - waited).count();
             const auto& h = frame.header;
             if (h[PairWord::start] != parts.front().tx->start || h[PairWord::rows] != n || h[PairWord::tokens] != chunk_hash() ||
-                h[PairWord::bytes] != pair_seam_bytes(c, ps.cut, n))
+                h[PairWord::bytes] != seam_bytes())
                 throw std::runtime_error("pair prefill seam chunk does not match this stage's chunk (position, rows, tokens)");
             (void)seam(frame, false);
             x_ready = h[PairWord::x_ready] != 0;
         }
+        // LAST_KV: the pass's last row (row n - 1 of the last segment) moves to row 0 of the buffers the remaining work
+        // reads (residual, the layer input x, q when already projected, its PLE rows, its position); its K/V reads stay at n - 1.
+        const auto narrow = [&](std::size_t q_width) {
+            // The PLE rows are moved: their stage must have finished on this queue.
+            if (ple_pending) { checked(hipStreamWaitEvent(b.queue, b.ple_done, 0)); ple_pending = false; }
+            if (n > 1) {
+                const auto row = std::size_t(n - 1);
+                const auto move = [&](auto& buffer, std::size_t width) {
+                    checked(hipMemcpyAsync(buffer.template as<float>(), buffer.template as<float>() + row * width, width * sizeof(float),
+                                           hipMemcpyDeviceToDevice, b.queue));
+                };
+                move(b.residual, c.hidden); move(b.x, c.hidden); move(b.ple, std::size_t(c.layers) * c.ple_dim);
+                if (q_width) move(b.q, q_width);
+                // The q rotation of the remaining layers reads the row's position.
+                checked(hipMemcpyAsync(b.positions.as<std::uint64_t>(), b.positions.as<std::uint64_t>() + row, sizeof(std::uint64_t),
+                                       hipMemcpyDeviceToDevice, b.queue));
+            }
+            live = 1; read_base = n - 1;
+            tail_part = {parts.back().tx, 0, 1, parts.back().stride};
+            live_parts = {&tail_part, 1};
+        };
         for (unsigned l = first_layer; l < end_layer; ++l) {
+            if (liveness.cut() && l == liveness.full_layers && live == n) {
+                if (!liveness.tail) break; // nothing reads a row past the caches below
+                narrow(0);
+            }
             const auto& y = w.layer[l]; const auto& a = c.layer[l]; const auto d = a.head_dim;
             auto* layer_reads = b.reads.as<gpu::KvRead>() + std::size_t(l) * n;
             const bool global = a.attention == AttentionKind::global;
             const auto name = "layer." + std::to_string(l) + ".";
-            if (!x_ready) b.norm(b.residual, y.input_norm, b.x, n, c.hidden);
+            if (!x_ready) b.norm(b.residual, y.input_norm, b.x, live, c.hidden);
             x_ready = false;
             // Without the side queue, k and v read q's converted panels.
-            const bool share = !side && a.producer == l && b.share_qkv_panels(name, y.q, y.k, y.v);
+            const bool share = !side && a.producer == l && b.share_qkv_panels(name, y.q, y.k, y.v, live);
             const auto q_slot = unsigned(b.ranges.size());
             const auto kv = [&] {
                 if (share) { b.range_aliases.push_back({q_slot + 1, q_slot}); b.range_aliases.push_back({q_slot + 2, q_slot}); }
-                b.dot(name + "k", y.k, b.x.as<float>(), b.k.as<float>(), n, share); b.dot(name + "v", y.v, b.x.as<float>(), b.v.as<float>(), n, share || b.a8_same(y.k, y.v));
-                b.head(b.k, y.k_norm, n, c.kv_heads, d, global);
-                gpu::norm(b.v.as<float>(), {}, b.v.as<float>(), n * c.kv_heads, d, b.queue, b.failure.as<unsigned>());
-                gpu::store_overlay(b.k.as<float>(), b.v.as<float>(), b.writes.as<gpu::KvWrite>() + std::size_t(l) * n, n, c.kv_heads * d, b.queue);
+                b.dot(name + "k", y.k, b.x.as<float>(), b.k.as<float>(), live, share); b.dot(name + "v", y.v, b.x.as<float>(), b.v.as<float>(), live, share || b.a8_same(y.k, y.v, live));
+                b.head(b.k, y.k_norm, live, c.kv_heads, d, global);
+                gpu::norm(b.v.as<float>(), {}, b.v.as<float>(), live * c.kv_heads, d, b.queue, b.failure.as<unsigned>());
+                gpu::store_overlay(b.k.as<float>(), b.v.as<float>(), b.writes.as<gpu::KvWrite>() + std::size_t(l) * n, live, c.kv_heads * d, b.queue);
             };
             // The side queue forks after the input norm; ranges keep the order q, k, v.
             if (side && a.producer == l) b.fork();
-            b.dot(name + "q", y.q, b.x.as<float>(), b.q.as<float>(), n); b.head(b.q, y.q_norm, n, c.heads, d, global);
+            b.dot(name + "q", y.q, b.x.as<float>(), b.q.as<float>(), live); b.head(b.q, y.q_norm, live, c.heads, d, global);
             if (a.producer == l) {
                 if (side) {
                     b.on_side(b.joined, kv); checked(hipStreamWaitEvent(b.queue, b.joined, 0));
-                    if (!ple_queued) { b.on_side(b.ple_done, ple_stage); ple_queued = true; }
+                    if (!ple_queued) { b.on_side(b.ple_done, ple_prepared_rows); ple_queued = true; }
                 }
                 else kv();
             }
+            // LAST_KV at the last owner: its K/V rows are written for every row; the rest of the layer is read only
+            // through the last row (or not at all).
+            if (liveness.cache_only_last && l + 1 == liveness.full_layers && live == n) {
+                if (!liveness.tail) break;
+                narrow(std::size_t(c.heads) * d);
+            }
             b.timing(b.stats.attention_ms, [&] {
-            // One attention call per segment, with that segment's rows, KV reads and stride (as forward() alone).
-            for (const auto& p : parts) {
+            // One attention call per segment piece: a piece never spans a multiple of chunk_rows, so a longer pass
+            // (CHUNK1024) gives every call the rows, KV reads, end position and stride of the chunk_rows pass (as
+            // forward() alone, same bytes). The narrowed tail row keeps its segment's call.
+            const bool narrowed = live_parts.data() == &tail_part;
+            std::size_t calls = 0;
+            for (const auto& seg : live_parts) calls += narrowed ? 1U : attention_piece_count(seg.tx->start, seg.rows);
+            const bool many = parts.size() > 1 || calls > live_parts.size();
+            const auto attend = [&](const Part& p, std::uint64_t start, bool continued) {
             const auto rows = p.rows;
             auto* q = b.q.as<float>() + std::size_t(p.first) * c.heads * d;
             auto* att = b.att.as<float>() + std::size_t(p.first) * c.heads * d;
-            const auto* reads = layer_reads + p.first;
+            const auto* reads = layer_reads + read_base + p.first;
             if (b.stats.attention == AttentionMode::flash && global) {
                 // Stream-owned pack of the producer: rows [0, packed) are converted committed rows; this pass adds
                 // [min(packed, start), start + rows) once, at the producer layer (sharing layers read it as is).
@@ -811,29 +943,30 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
                     fp.capacity = capacity; fp.packed = fp.pending = 0;
                 }
                 const bool pack = a.producer == l;
-                const auto from = std::min<std::uint64_t>(fp.packed, p.tx->start);
-                if (pack) fp.pending = p.tx->start + rows;
+                // A continued piece packs from its own start: the previous piece of the pass packed the rows before it.
+                const auto from = continued ? start : std::min<std::uint64_t>(fp.packed, start);
+                if (pack) fp.pending = start + rows;
                 b.grow(b.flash_workspace, flash_workspace_bytes(chunk_rows, c.heads, 512));
                 prefill::attention_flash(q, reads, rows, c.heads, d, att, b.failure.as<unsigned>(), b.queue, fp.buffer.data(),
-                                         capacity, unsigned(p.tx->start + rows - from / 16U * 16U), pack, from,
-                                         unsigned(p.tx->start + rows), b.flash_workspace.data(), b.flash_workspace.size());
+                                         capacity, unsigned(start + rows - from / 16U * 16U), pack, from,
+                                         unsigned(start + rows), b.flash_workspace.data(), b.flash_workspace.size());
             } else if (b.stats.attention == AttentionMode::flash) {
                 // Sliding layers: the window's keys, repacked per pass into the shared buffer (cheap).
                 auto& owner = packed_producer[0];
-                const bool pack = owner != a.producer || !pack_reuse_enabled() || parts.size() > 1;
+                const bool pack = owner != a.producer || !pack_reuse_enabled() || many;
                 owner = a.producer;
                 prefill::attention_flash(q, reads, rows, c.heads, d, att, b.failure.as<unsigned>(), b.queue,
                                          b.attention_halves.data(), p.stride, std::min(p.stride, c.window + rows - 1), pack);
             } else if (b.stats.attention == AttentionMode::wmma) {
                 // Packs are reused across layers only within a one-segment pass: segments share the pack buffers.
                 auto& owner = packed_producer[global ? 1 : 0];
-                const bool pack = !b.stats.attention_packed || owner != a.producer || !pack_reuse_enabled() || parts.size() > 1;
+                const bool pack = !b.stats.attention_packed || owner != a.producer || !pack_reuse_enabled() || many;
                 owner = a.producer;
                 prefill::attention(q, reads, rows, c.heads, d, att, b.failure.as<unsigned>(), b.queue,
                                     b.stats.attention_packed ? (global ? b.global_halves : b.attention_halves).data() : nullptr,
                                     p.stride, global ? p.stride : std::min(p.stride, c.window + rows - 1), pack);
             } else if (!b.stats.canonical_kernel ||
-                       !canonical_attention(q, std::span<const gpu::KvRead>(all_reads).subspan(std::size_t(l) * n + p.first, rows), c.heads, d, att, b.failure.as<unsigned>(), b.queue,
+                       !canonical_attention(q, std::span<const gpu::KvRead>(all_reads).subspan(std::size_t(l) * n + read_base + p.first, rows), c.heads, d, att, b.failure.as<unsigned>(), b.queue,
                                             {b.canonical_scores.as<float>(), b.canonical_scores.size() / sizeof(float),
                                              b.canonical_denominators.as<float>(), b.canonical_packed.as<float>(),
                                              b.canonical_packed.size() / sizeof(float)})) {
@@ -844,58 +977,69 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
                                att + std::size_t(r) * c.heads * d, b.failure.as<unsigned>(), b.queue);
             }
             }
+            };
+            for (const auto& seg : live_parts) {
+                // The narrowed tail is the pass's last row: its own position (the flash route packs and attends up to it;
+                // the canonical / row-loop routes read positions from the descriptors and ignore `start`).
+                if (narrowed) { attend(seg, seg.tx->start + seg.tx->rows - 1U, false); continue; }
+                for_each_attention_piece(seg.tx->start, seg.rows, [&](const AttentionPiece& piece) {
+                    attend(Part{seg.tx, seg.first + piece.offset, piece.rows, unsigned((piece.start + piece.rows + 63U) / 64U * 64U)},
+                           piece.start, piece.offset != 0);
+                });
             }
             });
-            b.dot(name + "o", y.o, b.att.as<float>(), b.out.as<float>(), n);
-            if (!ple_queued) { b.fork(); b.on_side(b.ple_done, ple_stage); ple_queued = true; }
+            b.dot(name + "o", y.o, b.att.as<float>(), b.out.as<float>(), live);
+            if (!ple_queued) { b.fork(); b.on_side(b.ple_done, ple_prepared_rows); ple_queued = true; }
             if (ple_pending) { checked(hipStreamWaitEvent(b.queue, b.ple_done, 0)); ple_pending = false; }
-            if (!b.add(b.out, y.post_attention_norm, n, {}, y.pre_ffn_norm)) b.norm(b.residual, y.pre_ffn_norm, b.x, n, c.hidden);
-            if (b.stats.linears == Linears::exact && b.exl3_ffn(name, y.gate, y.up, y.down, n)) {
+            if (!b.add(b.out, y.post_attention_norm, live, {}, y.pre_ffn_norm)) b.norm(b.residual, y.pre_ffn_norm, b.x, live, c.hidden);
+            if (b.stats.linears == Linears::exact && b.exl3_ffn(name, y.gate, y.up, y.down, live)) {
                 // EXL3 many-row FFN, down included.
             } else if (b.stats.linears != Linears::wmma) {
                 // The decode target's gate_up: gelu_tanh(gate) * up stored per element.
                 bool down_done = false;
-                if (y.gate.format == WeightFormat::exl3_mul1 || y.up.format == WeightFormat::exl3_mul1 || b.stats.linears == Linears::a8) {
-                    // EXL3 packs: separate linears (each profiled), then the decode target's gelu product.
-                    b.dot(name + "gate", y.gate, b.x.as<float>(), b.gate.as<float>(), n);
-                    b.dot(name + "up", y.up, b.x.as<float>(), b.up.as<float>(), n, b.a8_same(y.gate, y.up));
-                    if (b.stats.linears == Linears::a8 && n > 8 && a8_prefill_supported(y.down)) {
-                        b.a8_down(name + "down", y.down, n);
+                if (y.gate.format == WeightFormat::exl3_mul1 || y.up.format == WeightFormat::exl3_mul1 || b.stats.linears == Linears::a8 ||
+                    b.low_bit_weights.uses(y.gate, live) || b.low_bit_weights.uses(y.up, live)) {
+                    // Split gate and up so each projection can use its own weight format.
+                    b.dot(name + "gate", y.gate, b.x.as<float>(), b.gate.as<float>(), live);
+                    b.dot(name + "up", y.up, b.x.as<float>(), b.up.as<float>(), live, b.a8_same(y.gate, y.up, live));
+                    if (b.stats.linears == Linears::a8 && live > 8 && a8_prefill_supported(y.down) && !b.low_bit_weights.uses(y.down, live)) {
+                        b.a8_down(name + "down", y.down, live);
                         down_done = true;
                     } else
-                        b.record(name + "gelu_product", [&] { gpu::gelu_product(b.gate.as<float>(), b.up.as<float>(), n * c.inter, b.queue); });
+                        b.record(name + "gelu_product", [&] { gpu::gelu_product(b.gate.as<float>(), b.up.as<float>(), live * c.inter, b.queue); });
                 } else {
                     b.ranges.push_back({name + "gate", 0.0F}); b.ranges.push_back({name + "up", 0.0F});
                     b.record(name + "gate_up", [&] {
-                        gpu::gate_up_rows(y.gate, y.up, b.x.as<float>(), n, b.gate.as<float>(), b.queue, b.failure.as<unsigned>(),
+                        gpu::gate_up_rows(y.gate, y.up, b.x.as<float>(), live, b.gate.as<float>(), b.queue, b.failure.as<unsigned>(),
                                           gpu::rows_linear_enabled(), -1, b.up.as<float>(), -1, b.fuse);
-                    }, 4.0 * n * y.gate.inputs * y.gate.outputs, true);
+                    }, 4.0 * live * y.gate.inputs * y.gate.outputs, true);
                 }
-                if (!down_done) b.dot(name + "down", y.down, b.gate.as<float>(), b.out.as<float>(), n);
-            } else if (b.exl3_pair(name, y.gate, y.up, y.down, n)) {
-                b.dot(name + "down", y.down, b.gate.as<float>(), b.out.as<float>(), n, true);
-            } else if (b.fused(name, y.gate, y.up, y.down)) {
-                b.gelu_pair(name, y.gate, y.up, n);
-                b.dot(name + "down", y.down, b.gate.as<float>(), b.out.as<float>(), n, true);
+                if (!down_done) b.dot(name + "down", y.down, b.gate.as<float>(), b.out.as<float>(), live);
+            } else if (b.exl3_pair(name, y.gate, y.up, y.down, live)) {
+                b.dot(name + "down", y.down, b.gate.as<float>(), b.out.as<float>(), live, true);
+            } else if (b.fused(name, y.gate, y.up, y.down, live)) {
+                b.gelu_pair(name, y.gate, y.up, live);
+                b.dot(name + "down", y.down, b.gate.as<float>(), b.out.as<float>(), live, true);
             } else {
-                b.dot(name + "gate", y.gate, b.x.as<float>(), b.gate.as<float>(), n); b.dot(name + "up", y.up, b.x.as<float>(), b.up.as<float>(), n);
-                if (b.fuse) gpu::gelu_product_finite(b.gate.as<float>(), b.up.as<float>(), n * c.inter, b.failure.as<unsigned>(), b.queue);
-                else { gpu::gelu_product(b.gate.as<float>(), b.up.as<float>(), n * c.inter, b.queue); b.finite(b.gate, std::size_t(n) * c.inter); }
-                b.dot(name + "down", y.down, b.gate.as<float>(), b.out.as<float>(), n);
+                b.dot(name + "gate", y.gate, b.x.as<float>(), b.gate.as<float>(), live); b.dot(name + "up", y.up, b.x.as<float>(), b.up.as<float>(), live);
+                if (b.fuse) gpu::gelu_product_finite(b.gate.as<float>(), b.up.as<float>(), live * c.inter, b.failure.as<unsigned>(), b.queue);
+                else { gpu::gelu_product(b.gate.as<float>(), b.up.as<float>(), live * c.inter, b.queue); b.finite(b.gate, std::size_t(live) * c.inter); }
+                b.dot(name + "down", y.down, b.gate.as<float>(), b.out.as<float>(), live);
             }
-            b.add(b.out, y.post_ffn_norm, n);
-            b.dot(name + "ple_gate", y.ple_gate, b.residual.as<float>(), b.gate.as<float>(), n);
-            hipLaunchKernelGGL(ple_product, dim3((n * c.ple_dim + 255U) / 256U), dim3(256), 0, b.queue, b.gate.as<float>(),
-                               b.ple.as<float>(), n * c.ple_dim, c.ple_dim, c.layers, l, b.fused_flag());
+            b.add(b.out, y.post_ffn_norm, live);
+            b.dot(name + "ple_gate", y.ple_gate, b.residual.as<float>(), b.gate.as<float>(), live, false, true);
+            hipLaunchKernelGGL(ple_product, dim3((live * c.ple_dim + 255U) / 256U), dim3(256), 0, b.queue, b.gate.as<float>(),
+                               b.ple.as<float>(), live * c.ple_dim, c.ple_dim, c.layers, l, b.fused_flag());
             launched();
-            if (!b.fuse) b.finite(b.gate, std::size_t(n) * c.ple_dim);
-            b.dot(name + "ple_projection", y.ple_projection, b.gate.as<float>(), b.out.as<float>(), n); x_ready = b.add(b.out, y.post_ple_norm, n, y.scalar, l + 1 < c.layers ? w.layer[l + 1].input_norm : w.final_norm);
+            if (!b.fuse) b.finite(b.gate, std::size_t(live) * c.ple_dim);
+            b.dot(name + "ple_projection", y.ple_projection, b.gate.as<float>(), b.out.as<float>(), live, false, true);
+            x_ready = b.add(b.out, y.post_ple_norm, live, y.scalar, l + 1 < c.layers ? w.layer[l + 1].input_norm : w.final_norm);
             if (want_taps) for (unsigned t = 0; t < 5; ++t) if (tap_layers[t] == l)
                 checked(hipMemcpy2DAsync(b.taps.as<float>() + t * c.hidden, 5ULL * c.hidden * sizeof(float), b.residual.data(),
-                                        std::size_t(c.hidden) * sizeof(float), std::size_t(c.hidden) * sizeof(float), n, hipMemcpyDeviceToDevice, b.queue));
-            if (want_taps && device_finite && l == last_tap) { b.finite(b.taps, std::size_t(n) * result.tap_width); taps_checked = true; }
+                                        std::size_t(c.hidden) * sizeof(float), std::size_t(c.hidden) * sizeof(float), live, hipMemcpyDeviceToDevice, b.queue));
+            if (want_taps && device_finite && l == last_tap) { b.finite(b.taps, std::size_t(live) * result.tap_width); taps_checked = true; }
             // The copy queue drains the taps while the remaining layers run.
-            if (pinned && want_taps && l == last_tap) { b.drain_taps(n, result.tap_width); taps_issued = true; }
+            if (pinned && want_taps && l == last_tap) { b.drain_taps(live, result.tap_width); taps_issued = true; }
         }
         if (want_taps && device_finite && !taps_checked && !stage_a) { b.finite(b.taps, std::size_t(n) * result.tap_width); taps_checked = true; }
         if (pinned && want_taps && !taps_issued && !stage_a) { b.drain_taps(n, result.tap_width); taps_issued = true; }
@@ -911,14 +1055,16 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             h[PairWord::magic] = pair_seam_magic; h[1] = ps.sequence; h[PairWord::start] = parts.front().tx->start;
             h[PairWord::rows] = n; h[PairWord::cut] = ps.cut; h[PairWord::identity] = ps.identity;
             h[PairWord::tokens] = chunk_hash(); h[PairWord::x_ready] = x_ready ? 1U : 0U;
-            h[PairWord::bytes] = pair_seam_bytes(c, ps.cut, n); h[41] = ps.pipe->count();
+            h[PairWord::bytes] = seam_bytes(); h[41] = ps.pipe->count();
             frame.resize(std::size_t(h[PairWord::bytes]));
             if (seam(frame, true) != h[PairWord::bytes]) throw std::logic_error("pair prefill seam layout");
             frame.staging->seal(std::size_t(h[PairWord::bytes]));
             ps.pipe->release(ps.sequence);
             ps.seal_ms += std::chrono::duration<double, std::milli>(Clock::now() - sealing).count();
         }
-        if (!x_ready && !stage_a) b.norm(b.residual, w.final_norm, b.x, n, c.hidden);
+        const bool ended = liveness.ends_at_state();
+        b.last_row_dropped = ended;
+        if (!x_ready && !stage_a && !ended) b.norm(b.residual, w.final_norm, b.x, live, c.hidden);
         // Last-row-only head uses the same WMMA tile and K order. Qualification
         // can request every row without changing any already computed state.
         const unsigned head_rows = all_logits ? n : 1;
@@ -926,14 +1072,19 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
         if (head) {
             if (b.queue_io) b.grow(b.logits, std::size_t(head_rows) * c.vocab * sizeof(float));
             else b.logits.resize(std::size_t(head_rows) * c.vocab * sizeof(float));
-            b.dot("head", w.head.data ? w.head : w.embedding, b.x.as<float>() + (all_logits ? 0 : std::size_t(n - 1) * c.hidden), b.logits.as<float>(), head_rows);
+            b.dot("head", w.head.data ? w.head : w.embedding, b.x.as<float>() + (all_logits ? 0 : std::size_t(live - 1) * c.hidden), b.logits.as<float>(), head_rows);
             gpu::cap_logits(b.logits.as<float>(), head_rows * c.vocab, b.queue); b.finite(b.logits, std::size_t(head_rows) * c.vocab);
-        } else if (!stage_a) {
-            checked(hipMemcpyAsync(b.last_row.data(), b.x.as<float>() + std::size_t(n - 1) * c.hidden, std::size_t(c.hidden) * sizeof(float),
+        } else if (!stage_a && !ended) {
+            checked(hipMemcpyAsync(b.last_row.data(), b.x.as<float>() + std::size_t(live - 1) * c.hidden, std::size_t(c.hidden) * sizeof(float),
                                    hipMemcpyDeviceToDevice, b.queue));
         }
-        if (pinned && hidden)
-            checked(hipMemcpyAsync(b.pinned_hidden, b.x.data(), std::size_t(n) * c.hidden * sizeof(float), hipMemcpyDeviceToHost, b.queue));
+        // last_committed: row live - 1 of each segment's end (live = 1 once narrowed: the pass's last row is row 0).
+        if (pinned && hidden_every)
+            checked(hipMemcpyAsync(b.pinned_hidden, b.x.data(), hidden_floats * sizeof(float), hipMemcpyDeviceToHost, b.queue));
+        else if (pinned && hidden_last)
+            for (std::size_t s = 0; s < parts.size(); ++s)
+                checked(hipMemcpyAsync(b.pinned_hidden + s * c.hidden, b.x.as<float>() + hidden_row(s) * c.hidden,
+                                       std::size_t(c.hidden) * sizeof(float), hipMemcpyDeviceToHost, b.queue));
         gpu::synchronize(b.queue);
         if (taps_issued) checked(hipEventSynchronize(b.copied));
         // Stage B consumed the seam frame (its copies finished above): the slot may take the next chunk.
@@ -966,8 +1117,13 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
         }
         if (taps_checked) result.levers |= lever_device_finite;
         if (all_logits) { result.all_logits.resize(std::size_t(n) * c.vocab); b.get(result.all_logits.data(), b.logits, result.all_logits.size() * sizeof(float)); }
-        if (hidden && pinned) result.pinned_hidden = {b.pinned_hidden, std::size_t(n) * c.hidden};
-        else if (hidden) { result.hidden.resize(std::size_t(n) * c.hidden); b.get(result.hidden.data(), b.x, result.hidden.size() * sizeof(float)); }
+        if (hidden && pinned) result.pinned_hidden = {b.pinned_hidden, hidden_floats};
+        else if (hidden_every) { result.hidden.resize(hidden_floats); b.get(result.hidden.data(), b.x, result.hidden.size() * sizeof(float)); }
+        else if (hidden_last) {
+            result.hidden.resize(hidden_floats);
+            for (std::size_t s = 0; s < parts.size(); ++s)
+                b.get(result.hidden.data() + s * c.hidden, b.x, std::size_t(c.hidden) * sizeof(float), hidden_row(s) * c.hidden * sizeof(float));
+        }
         for (const auto& p : parts) p.tx->evaluated = true;
         // The pass completed with a zero failure word: its flash pack rows are valid (as fp16_mirror_confirm).
         for (const auto& p : parts)
@@ -982,6 +1138,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
         for (const auto& p : parts) p.tx->failed = true;
         throw;
     }
+    if (b.low_bit_engaged) result.levers |= b.low_bit == LowBit::q8_a8 ? lever_q8_a8 : lever_iu4a4;
     if (parts.size() == 1) return {std::move(result)};
     // Each segment gets its own rows of the pass (taps, hidden; views stay views). Host time is the pass's.
     std::vector<ChunkResult> out(parts.size());
@@ -990,7 +1147,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
         auto& r = out[s];
         r.rows = p.rows; r.vocab = result.vocab; r.tap_width = result.tap_width; r.levers = result.levers; r.host_ms = result.host_ms;
         const auto t0 = std::size_t(p.first) * result.tap_width, tn = std::size_t(p.rows) * result.tap_width;
-        const auto h0 = std::size_t(p.first) * c.hidden, hn = std::size_t(p.rows) * c.hidden;
+        const auto h0 = (hidden_last ? s : std::size_t(p.first)) * c.hidden, hn = (hidden_last ? 1U : std::size_t(p.rows)) * c.hidden;
         if (!result.pinned_taps.empty()) r.pinned_taps = result.pinned_taps.subspan(t0, tn);
         if (!result.taps.empty()) r.taps.assign(result.taps.begin() + std::ptrdiff_t(t0), result.taps.begin() + std::ptrdiff_t(t0 + tn));
         if (!result.pinned_hidden.empty()) r.pinned_hidden = result.pinned_hidden.subspan(h0, hn);
@@ -1000,7 +1157,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
 }
 namespace {
 bool defer_head_enabled() {
-    static const bool enabled = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_DEFER_HEAD"); return !p || std::string_view(p) != "0"; }();
+    static const bool enabled = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_DEFER_HEAD"); return !p || std::string_view(p) != "0"; }();
     return enabled;
 }
 } // namespace
@@ -1030,6 +1187,8 @@ LinearPrecision LinearPolicy::lookup(const std::string& op) const {
 }
 void DevicePrefill::set_linear_policy(const LinearPolicy& policy) {
     auto& b = *impl_;
+    if (b.packed_ple && !policy.empty())
+        throw std::invalid_argument("packed PLE requires the v1 FP16 linear policy");
     bool split = false;
     for (const auto& r : policy.rules) split |= r.mode == LinearPrecision::hilo || r.mode == LinearPrecision::hilo_k128;
     if (split && !b.stats.prepared) throw std::invalid_argument("hilo linear precision needs prepared WMMA panels");
@@ -1045,6 +1204,7 @@ void DevicePrefill::set_linear_policy(const LinearPolicy& policy) {
 }
 std::vector<float> DevicePrefill::last_logits() {
     auto& b = *impl_; const auto& w = b.w; const auto& c = w.config;
+    if (b.last_row_dropped) throw std::logic_error("prefill pass kept no last row (keep_last_row(false))");
     // Same head instruction sequence on the saved final-norm row; its range is
     // recorded after the deferring chunk's ranges, whose maxima slots are free.
     const auto index = b.ranges.size();

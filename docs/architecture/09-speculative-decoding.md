@@ -6,6 +6,56 @@ Speculative decoding is an execution optimization, not a semantic mode.
 
 For a fixed engine configuration, accepted speculative output MUST match the corresponding serial decoding contract.
 
+## Per-regime drafter selector
+
+`ArmSelector` schedules the drafters an engine binds for one greedy decode. An arm owns its
+proposal policy and can price serial, lookup, learned drafts and combinations of lookup and
+learned drafts. Lookup proposes continuations that already occur in the prompt or emitted
+text. Each target verification pass decides the committed tokens under the active profile.
+Idle arms follow those tokens so the selector can switch without restarting the sequence.
+
+Startup resolves the tier, backend, execution route and admitted assets. The first arm starts
+as incumbent. During decode the selector probes available alternatives and compares decayed
+verified tokens per elapsed pass time, including draft and verification work. Losing probes
+back off and an incumbent rate drop can trigger a new probe. An arm can require enough
+accepted tokens or context room before it is eligible. `wins_ties` lets a challenger take over
+when an extended probe leaves it close to the incumbent. An unavailable arm falls back to an
+available one.
+
+## Default drafting by route
+
+Each generation route binds the model's declared drafter by default, including CLI,
+serving and pair bindings. The target tier, draft assets, context, state, lane count
+and verification cost decide which proposals are available for each request. The
+target owns every emitted token. It can take a one-row step when it has no eligible
+or profitable proposal. Explicit draft-off controls select target-only decoding.
+
+| Model | Default on supported routes |
+| --- | --- |
+| Qwen3.8-Flash-Next | Automatic MTP bundle discovery on CLI and serving routes that bind it, including RTX serving. Context lookup is available as a proposal where the route binds it. |
+| Qwen3.8-27B | HIP CLI and TP pair discover compatible MTP weights. The RTX CLI and cohort can use in-model MTP with context drafts. The dense HIP cohort uses context drafts. |
+| DeepSeek V4.1 Flash | Pair serving admits DSpark when the draft and required assets are available. RTX discovers the sidecar and applies its memory and expert-residency policy before loading it. |
+| GLM-5.3 Flash | The HIP pair uses bundled MTP and eligible context lookup for CLI and greedy serving. Eligible RTX decode sessions also bind MTP and lookup. |
+| MiniMax M3.1 Flash | Pair serving offers DSpark under its asset and inflight admission rules. Prompt lookup can run with or without DSpark. |
+| Hy4-flash | Whole-model HIP CLI and server discover bundled MTP and the block drafter. TP binds learned proposals on rank 0. The layer-split decode route can use prompt copy proposals. |
+| Inkling 2 Mini | HIP and RTX resident CLI and served lanes discover the MTP sidecar and eligible block drafter. The RTX auto selector leads with the block arm when admitted. Context lookup and draft width are bounded by route and live lanes. |
+| Nemotron 3.5 Bolt E4B | The supported HIP CLI and server offer the MTP assistant and context lookup, subject to asset and lane admission. |
+| ERNIE 5.5 Flash Preview | HIP generation and serving offer lookup and the checkpoint's DSpark assets where admitted. The pair's drafter rank must have the draft tensors. |
+
+Use the model's documented controls to force an arm or request target-only decode.
+In Inkling receipts, `dspark` identifies the MTP sidecar arm and `dflash2` identifies
+the block arm.
+
+| Route | Startup | After decode | Force an arm |
+|---|---|---|---|
+| Inkling CLI | `strix-speculation-drafter/v1` lines for `resident` and `resident-block` show asset discovery, explicit selection, or absence | `strix-speculation-selector/v1` lists arms, passes, tokens, wall time, probes and the final active arm | `--dflash off` keeps MTP. `--dflash DIR --dspark off` selects the block. `--speculation lookup` selects lookup, and `--speculation off` disables drafting |
+| Hy4 CLI | `drafter dfly source=… arm=…` reports the resolved block shard and mode | `spec selector` reports arm counts, switches and fallbacks | `--dfly-arm sel` selects both, `--dfly-arm only` selects the block, and `--dfly off` keeps MTP. `--no-mtp` disables speculation |
+
+See [Inkling 2 Mini](../models/inkling2-mini/README.md#tier-defaults) and
+[Hy4-flash](../models/hy4-flash/README.md#tier-defaults) for asset and route constraints.
+See [serving integration](../engine/serving/serving.md#drafter-selection-in-serving)
+for per-lane selection and verification.
+
 ## Required state
 
 A speculative step may affect:

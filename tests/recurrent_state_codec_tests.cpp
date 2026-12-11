@@ -96,6 +96,41 @@ void codec_tests() {
 #endif
 }
 
+// The GDN chunk scan (src/hip_gdn_fp16_chunk.inc) rounds every block in registers with stored_value (= load(store(x))) and then
+// stores the final block once more: the stored bits equal a single store only while the round trip is idempotent,
+// store(load(store(x))) == store(x), NaN payloads and both signs included.
+template <RecurrentStateType Type> void idempotence(std::uint32_t bits, const char* what) {
+    using C = Codec<Type>;
+    const float x = f32_from_bits(bits);
+    expect(C::store(C::load(C::store(x))) == C::store(x), what, bits);
+    // The scan's in-register rounding: stored_value is load(store(x)) bit for bit (canonical NaN of the sign).
+    expect(f32_bits(stored_value<Type>(x)) == f32_bits(C::load(C::store(x))), "stored_value == load(store)", bits);
+    // Its final store: store_select is Codec::store, also of an already stored value.
+    expect(store_select<Type>(x) == C::store(x), "store_select == store", bits);
+    expect(store_select<Type>(stored_value<Type>(x)) == C::store(x), "store_select(stored_value) == store", bits);
+}
+void idempotence_tests() {
+    // A zero-row call stores the loaded matrix: store_select(load(e)) == store(load(e)) for every encoding.
+    for (std::uint32_t h = 0; h < 0x10000U; ++h) {
+        const auto e = static_cast<std::uint16_t>(h);
+        expect(store_select<RecurrentStateType::bf16>(Codec<RecurrentStateType::bf16>::load(e)) ==
+            Codec<RecurrentStateType::bf16>::store(Codec<RecurrentStateType::bf16>::load(e)), "bf16 store_select(load)", h);
+        expect(store_select<RecurrentStateType::f16>(Codec<RecurrentStateType::f16>::load(e)) ==
+            Codec<RecurrentStateType::f16>::store(Codec<RecurrentStateType::f16>::load(e)), "f16 store_select(load)", h);
+    }
+    std::uint32_t bits = 0U;
+    for (std::uint32_t i = 0; i < 2000000U; ++i, bits += 2147U) {
+        idempotence<RecurrentStateType::bf16>(bits, "bf16 idempotent store");
+        idempotence<RecurrentStateType::f16>(bits, "f16 idempotent store");
+    }
+    for (const std::uint32_t s : {0U, 0x80000000U})
+        for (const std::uint32_t m : {0x7f800000U, 0x7f800001U, 0x7fc00000U, 0x7fffffffU, 0x7f7fffffU, 0x7f7f8000U, 0x477ff000U,
+                 0x477fefffU, 0x33000000U, 0x00000001U, 0x00800000U}) {
+            idempotence<RecurrentStateType::bf16>(s | m, "bf16 idempotent store (special)");
+            idempotence<RecurrentStateType::f16>(s | m, "f16 idempotent store (special)");
+        }
+}
+
 void policy_tests() {
     expect(recurrent_state_policy_from(nullptr).type == RecurrentStateType::f32, "default f32", 0U);
     expect(!recurrent_state_policy_from("").fast, "empty f32", 0U);
@@ -121,6 +156,7 @@ int main() {
     _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
 #endif
     codec_tests();
+    idempotence_tests();
     policy_tests();
     if (failures) { std::printf("%d failures\n", failures); return 1; }
     std::printf("recurrent state codec: all passed\n");

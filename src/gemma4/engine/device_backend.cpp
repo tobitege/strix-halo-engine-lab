@@ -1,4 +1,7 @@
+#include "strix/env_flags.hpp"
+#include "strix/serve/prefill_group.hpp"
 #include "runtime.hpp"
+#include "pair.hpp"
 #include "gemma4/kernels/device.hpp"
 #include "gemma4/dflash/device.hpp"
 #include "gemma4/prefill/device.hpp"
@@ -15,17 +18,29 @@
 namespace strix::gemma4::engine {
 namespace {
 bool enabled(const char* name) {
-    const auto* value = std::getenv(name);
+    const auto* value = strix::envcfg::lookup_unrecorded(name);
     return !value || std::string(value) != "0";
 }
 class DeviceState final : public StreamState {
 public:
-    DeviceState(const ModelConfig& config, std::uint32_t admitted, bool accounted)
-        : owned_(std::make_unique<gpu::DeviceStream>(config,admitted)), state_(*owned_), accounted_(accounted) {}
-    DeviceState(std::unique_ptr<gpu::DeviceStream> stream, bool accounted)
-        : owned_(std::move(stream)), state_(*owned_), accounted_(accounted) {}
+    DeviceState(const ModelConfig& config, std::uint32_t admitted, bool accounted,
+                std::shared_ptr<const DecodeAttentionBands> bands = {})
+        : owned_(std::make_unique<gpu::DeviceStream>(config,admitted)), state_(*owned_), accounted_(accounted),
+          admitted_(admitted), bands_(std::move(bands)) {}
+    DeviceState(std::unique_ptr<gpu::DeviceStream> stream, bool accounted, std::uint32_t admitted,
+                std::shared_ptr<const DecodeAttentionBands> bands = {})
+        : owned_(std::move(stream)), state_(*owned_), accounted_(accounted), admitted_(admitted), bands_(std::move(bands)) {}
     std::unique_ptr<StreamState> fork(std::uint32_t admitted) const override {
-        return std::make_unique<DeviceState>(state_.fork(admitted),accounted_);
+        return std::make_unique<DeviceState>(state_.fork(admitted),accounted_,admitted,bands_);
+    }
+    void bind_request(std::uint32_t prompt_tokens, std::uint32_t lanes) override {
+        if (bands_ && *bands_) state_.bind_decode_attention((*bands_)(prompt_tokens,admitted_,lanes));
+    }
+    std::string decode_attention() const override {
+        if (!bands_ || !*bands_ || state_.decode_attention() < 0) return {};
+        const auto form = state_.decode_attention();
+        return gpu::fast_decode_attention_name(form == 2 ? gpu::MirrorFormat::kv8 : form == 1 ? gpu::MirrorFormat::f16
+                                                                                              : gpu::MirrorFormat::none);
     }
     std::unique_ptr<KvTxn> begin() override { return state_.begin(); }
     std::uint64_t frontier() const override { return state_.frontier(); }
@@ -48,11 +63,15 @@ private:
     std::unique_ptr<gpu::DeviceStream> owned_;
     gpu::DeviceStream& state_;
     bool accounted_ = false;
+    std::uint32_t admitted_ = 0;
+    std::shared_ptr<const DecodeAttentionBands> bands_;
 };
 class DeviceBackend final : public Backend {
 public:
-    DeviceBackend(const ModelManifest& model, RopeTables tables, bool inspect, NativeInputContinuation continuation)
-        : config_(model.config), host_embedding_(bind_host_weights(model).embedding), host_head_(bind_host_weights(model).head), metadata_(strix::serve::Json::object()) {
+    DeviceBackend(const ModelManifest& model, RopeTables tables, bool inspect, NativeInputContinuation continuation,
+                  DecodeAttentionBands bands, prefill::LowBit low_bit, bool packed_ple)
+        : bands_(bands ? std::make_shared<const DecodeAttentionBands>(std::move(bands)) : nullptr),
+          config_(model.config), host_embedding_(bind_host_weights(model).embedding), host_head_(bind_host_weights(model).head), metadata_(strix::serve::Json::object()) {
         metadata_.set("backend","gfx1151-device"); metadata_.set("identity",model.identity);
         metadata_.set("model_hash",model.model_hash); metadata_.set("rope_hash",tables.hash);
         metadata_.set("cache_dtype",model.cache_dtype);
@@ -64,20 +83,28 @@ public:
                 "STRIX_G4_EXL3_OUTPUT_TILE","STRIX_G4_EXL3_COLUMN_CACHE",
                 "STRIX_G4_PREFILL_EXACT_MANYROW","STRIX_G4_ATTN_KV_SHARED","STRIX_G4_EXL3_FFN_FUSE",
                 "STRIX_G4_EXL3_COOP_SADDR","STRIX_G4_EXL3_INPUT_PRELOAD","STRIX_G4_EXL3_HASH16"}) switches.set(name,enabled(name));
-        const auto* tiling = std::getenv("STRIX_G4_OUTPUT_TILE");
+        const auto* tiling = strix::envcfg::lookup_unrecorded("STRIX_G4_OUTPUT_TILE");
         switches.set("STRIX_G4_OUTPUT_TILE",enabled("STRIX_G4_CHUNK_DECODE") && tiling && std::string(tiling) == "1");
         switches.set("STRIX_G4_HOST_PARALLEL","not used by device target or device drafter");
-        const auto* depth = std::getenv("STRIX_G4_EXL3_COOP_DEPTH");
+        const auto* depth = strix::envcfg::lookup_unrecorded("STRIX_G4_EXL3_COOP_DEPTH");
         switches.set("STRIX_G4_EXL3_COOP_DEPTH",std::string(depth && *depth ? depth : "auto"));
+        switches.set("STRIX_G4_KV_COMPACT_CHECKPOINT",gpu::compact_checkpoint_enabled());
         metadata_.set("off_switches",switches);
         // Prompt prefill: exact or a8 many-row chunks match their decode linears;
         // EXL3 packs keep their identity's core order.
         // STRIX_G4_PREFILL_EXACT_MANYROW=0 keeps the passes.
         const bool many_row = enabled("STRIX_G4_PREFILL_EXACT_MANYROW");
+        const bool low_bit_requested = low_bit != prefill::LowBit::off;
+        if (low_bit_requested && !many_row)
+            throw std::invalid_argument("Gemma4 low-bit prefill requires many-row prefill");
+        if (low_bit_requested) {
+            metadata_.set("prefill_low_bit",std::string(prefill::low_bit_identity(low_bit)));
+            if (inspect) metadata_.set("prefill_low_bit_admission","pending-device");
+        }
         // EXL3 packs: STRIX_G4_EXL3_PREFILL=wmma selects the pack's qualified held-out
         // prefill identity g4-exl3-wmma-pf-v1 (FP16 panels decoded once, WMMA
         // GEMMs, canonical attention); bit-changing against the exact route.
-        const auto* exl3_route = std::getenv("STRIX_G4_EXL3_PREFILL");
+        const auto* exl3_route = strix::envcfg::lookup_unrecorded("STRIX_G4_EXL3_PREFILL");
         if (exl3_route && *exl3_route && std::string(exl3_route) != "exact" && std::string(exl3_route) != "wmma")
             throw std::invalid_argument("STRIX_G4_EXL3_PREFILL must be exact or wmma");
         const bool exl3_wmma = many_row && exl3_route && std::string(exl3_route) == "wmma" &&
@@ -86,12 +113,14 @@ public:
         // attention: g4-wmma-pf-v1 (FP16 operands) or g4-wmma-pf-v2 (the declared hilo policy); "fast"
         // (the fast profile's value) runs v1 on Q4_K_M packs, the pack its qualification covers, and
         // prefill-exact on others; exact (or unset) keeps prefill-exact. A8 requires g4-a8-v1 decode.
-        const auto* selected = std::getenv("STRIX_G4_IDENTITY");
+        const auto* selected = strix::envcfg::lookup_unrecorded("STRIX_G4_IDENTITY");
         const std::string decode_identity{selected && *selected ? selected : arithmetic_id};
         // A FAST decode attention (STRIX_G4_DECODE_ATTN) changes decode rows: no prefill route equals them then
         // (the a8 route still runs; prefill_matches_decode is false).
-        const std::string decode_attention{gpu::fast_decode_attention_name(gpu::fast_decode_attention_format())};
-        const auto* identity = std::getenv("STRIX_G4_PREFILL_IDENTITY");
+        // Per-request bands: some requests run g4-dattn-f2, so the decode attention is not "exact" for the process.
+        const std::string decode_attention{bands_ && gpu::fast_decode_attention_format() == gpu::MirrorFormat::none ?
+            std::string("per-request") : std::string(gpu::fast_decode_attention_name(gpu::fast_decode_attention_format()))};
+        const auto* identity = strix::envcfg::lookup_unrecorded("STRIX_G4_PREFILL_IDENTITY");
         const auto choice = profile::prefill_route_for_decode(profile::prefill_route(identity ? identity : "",model.gguf_file_type,
             bind_host_weights(model).layer.front().gate.format == WeightFormat::exl3_mul1),decode_identity);
         if (!choice.notice.empty()) std::cerr << choice.notice << '\n';
@@ -99,17 +128,25 @@ public:
         const bool a8_route = many_row && route == "a8";
         const bool wmma_route = many_row && !exl3_wmma && (route == "v1" || route == "v2");
         const bool v2 = wmma_route && route == "v2";
+        if (packed_ple && (!wmma_route || v2 || pair_enabled()))
+            throw std::invalid_argument("Gemma4 packed PLE requires single-device v1 WMMA prefill");
         // WMMA prefill routes only: STRIX_G4_PREFILL_ATTN=canonical|wmma|flash picks the prompt attention (the fast
         // profile exports flash: g4-flash-attn-v1, the shared dense flash core). Exact, a8 and EXL3 routes keep canonical attention
         // whatever the switch says, so the default and quality profiles stay byte-identical.
-        const auto* attention_switch = std::getenv("STRIX_G4_PREFILL_ATTN");
+        const auto* attention_switch = strix::envcfg::lookup_unrecorded("STRIX_G4_PREFILL_ATTN");
         const auto attention = wmma_route ? prefill::resolve_attention(attention_switch ? attention_switch : "")
                                           : prefill::AttentionMode::canonical;
+        defer_prefill_draft_hidden_ = wmma_route && !v2 && attention == prefill::AttentionMode::flash &&
+            !pair_enabled() && prefill::lever_enabled(prefill::lever_last_kv) &&
+            strix::env_flag_default_on("STRIX_G4_PREFILL_DEFER_DRAFT_HIDDEN");
+        metadata_.set("prefill_defer_draft_hidden",defer_prefill_draft_hidden_);
         if (wmma_route) metadata_.set("prefill_attention",prefill::attention_name(attention));
         metadata_.set("prefill_route",exl3_wmma ? exl3::prefill_identity : v2 ? prefill::v2_identity : wmma_route ? prefill::identity
                                        : a8_route ? "a8-many-row" : many_row ? "many-row" : "rows8");
-        metadata_.set("prefill_identity",exl3_wmma ? exl3::prefill_identity : v2 ? prefill::v2_identity : wmma_route ? prefill::identity
+        metadata_.set("prefill_identity",packed_ple ? profile::packed_ple_identity :
+                                          exl3_wmma ? exl3::prefill_identity : v2 ? prefill::v2_identity : wmma_route ? prefill::identity
                                           : a8_route ? "prefill-a8" : "prefill-exact");
+        if (packed_ple && inspect) metadata_.set("prefill_packed_ple_admission","pending-device");
         if (a8_route) std::cerr << "gemma4 prefill route a8-many-row (g4-a8-v1 linears, 512-row chunks)\n";
         // Exact and a8 linears match their decode identity; WMMA routes never do.
         const auto linears = exl3_wmma || wmma_route ? prefill::Linears::wmma : a8_route ? prefill::Linears::a8 : prefill::Linears::exact;
@@ -118,7 +155,7 @@ public:
         const bool exl3_pack = bind_host_weights(model).layer.front().gate.format == WeightFormat::exl3_mul1;
         const bool eligible = continuation == NativeInputContinuation::off ||
             (model.identity == arithmetic_id && decode_identity == arithmetic_id &&
-            decode_attention == "exact" && linears == prefill::Linears::exact && !exl3_pack &&
+            decode_attention == "exact" && linears == prefill::Linears::exact && !exl3_pack && !low_bit_requested &&
             std::none_of(model.tensors.begin(),model.tensors.end(),[](const auto& tensor) {
                 return tensor.view.format == WeightFormat::exl3_mul1;
             }) && model.cache_dtype == "F32");
@@ -128,19 +165,29 @@ public:
         // Read-only inspection must never initialize HIP or upload weights.
         if (!inspect) {
             gpu::DeviceOptions options; options.identity = selected && *selected ? selected : arithmetic_id;
+            options.decode_attention_bands = bool(bands_);
             target_ = std::make_unique<gpu::DeviceTarget>(bind_host_weights(model),tables,options);
             if (a8_route && target_->stats().identity != a8::arithmetic_id)
                 throw std::logic_error("a8 prefill requires g4-a8-v1 decode");
-            if (many_row)
+            if (many_row) {
                 prefill_ = std::make_unique<prefill::DevicePrefill>(target_->borrow_device_weights(),tables,
-                    prefill::Residency::device,false,attention,linears);
+                    prefill::Residency::device,false,attention,linears,low_bit,packed_ple);
+                if (low_bit_requested) metadata_.set("prefill_low_bit_matrices",std::uint64_t(prefill_->stats().low_bit_matrices));
+                if (packed_ple) {
+                    metadata_.set("prefill_packed_ple_matrices",std::uint64_t(prefill_->stats().packed_ple_matrices));
+                    metadata_.set("prefill_prepared_bytes",std::uint64_t(prefill_->stats().prepared_bytes));
+                }
+                // The decode tail evaluates the prompt's last rows (prefill_rows never asks for a head): a pass's rows
+                // stop at the last K/V-owning or tapped layer (LAST_KV, off: STRIX_G4_PREFILL_LAST_KV=0).
+                prefill_->keep_last_row(false);
+            }
             // v1: no policy (every WMMA linear on FP16 operands), also over a STRIX_G4_PREFILL_LINEAR_POLICY.
             if (wmma_route) prefill_->set_linear_policy(v2 ? prefill::LinearPolicy::parse(prefill::v2_policy) : prefill::LinearPolicy{});
         }
         // Report the identity the device resolved (STRIX_G4_IDENTITY may select g4-a8-v1), not the static model one.
         if (target_) metadata_.set("identity",target_->stats().identity);
         else metadata_.set("identity",decode_identity);
-        prefill_matches_decode_ = decode_attention == "exact" &&
+        prefill_matches_decode_ = !low_bit_requested && decode_attention == "exact" &&
                                   ((linears == prefill::Linears::exact && decode_identity != a8::arithmetic_id) ||
                                    (linears == prefill::Linears::a8 && decode_identity == a8::arithmetic_id));
         if (prefill_ && prefill_->stats().linears != linears)
@@ -148,8 +195,17 @@ public:
         metadata_.set("prefill_matches_decode",prefill_matches_decode_);
         // Batched passes have byte records on three routes only: prefill-exact on non-EXL3 packs, g4-wmma-pf-v1 and
         // g4-wmma-pf-v2. Every other route (a8, EXL3 wmma or exact core order, any later identity) keeps one call per stream.
-        prefill_batch_ = prefill_ && !exl3_pack && !exl3_wmma &&
+        prefill_batch_ = prefill_ && !exl3_pack && !exl3_wmma && !low_bit_requested &&
                          (wmma_route ? route == "v1" || route == "v2" : linears == prefill::Linears::exact);
+        // Experimental grouping for the canonical a8 and EXL3 exact-core paths. A group keeps each
+        // segment on its own attention geometry and every grouped linear on its many-row form.
+        const bool groups = strix::serve::prefill_group_auto_requested();
+        const bool wide_candidate = (a8_route && !exl3_pack) || (exl3_pack && linears == prefill::Linears::exact);
+        wide_prefill_batch_ = prefill_ && wide_candidate && !low_bit_requested && groups;
+        if (groups && !inspect && !prefill_batch_supported())
+            strix::serve::report_prefill_group_opt_in_refusal(!prefill_ ? "no-many-row-prefill" :
+                low_bit_requested ? "row-dependent-lowbit-prefill" : "unqualified-prefill-arithmetic",
+                strix::profile::DeclineOrigin::backend);
         // Verify the executor's actual resolved arithmetic before exposing support.
         input_continuation_ = continuation == NativeInputContinuation::exact_g4_v1 && target_ &&
             target_->stats().identity == arithmetic_id && !target_->stats().a8 && prefill_matches_decode_;
@@ -160,8 +216,8 @@ public:
             policy.set("reason",inspect ? "inspection-only; executor not created" : "exact route; eager rollback copies");
             metadata_.set("native_input_continuation",policy);
         }
-        metadata_.set("prefill_batch",prefill_batch_);
-        if (prefill_ && !prefill_batch_) std::cerr << "gemma4 prefill batching off on this route (one call per stream)\n";
+        metadata_.set("prefill_batch",prefill_batch_supported());
+        if (prefill_ && !prefill_batch_supported()) std::cerr << "gemma4 prefill batching off on this route (one call per stream)\n";
     }
     bool input_continuation_supported() const override { return input_continuation_; }
     std::optional<memory::Payload> native_buffer_payload() const override {
@@ -177,13 +233,19 @@ public:
         if(!input_continuation_ || !target_ || prefill_) return {};
         const auto target=target_->cache_work_bound();
         const auto stream=gpu::DeviceStream::allocation_bound(config_,config_.max_positions);
-        if(!target || !stream) return {};
+        // A FAST decode attention gives each stream a shadow of its global rows (0 bytes when it is off).
+        // (With per-request bands every stream may hold the kv8 shadow of the largest context.)
+        const auto shadow=memory::shadow_stream_bytes(config_,config_.max_positions,
+            gpu::fast_decode_attention_format() == gpu::MirrorFormat::none && bands_ ? gpu::MirrorFormat::kv8 :
+            gpu::fast_decode_attention_format());
+        if(!target || !stream || !shadow) return {};
         try {
             auto n=target->additional.total();
             // Restore installation may allocate the NEW request's full admitted
             // capacity, larger than the stored prefix. Old active slot and a
             // failed-install replacement can coexist. Never size these from F.
             memory::add(n,stream->additional.total(),2);
+            memory::add(n,*shadow,2);
             memory::add(n,sizeof(DeviceState),2);
             // Canonical digest stages one complete producer at a time; the
             // full stream device payload safely covers its K/V/tag vectors.
@@ -197,24 +259,42 @@ public:
             return n;
         } catch(const std::overflow_error&) {return {};}
     }
-    bool prefill_batch_supported() const override { return prefill_batch_; }
+    bool prefill_batch_supported() const override { return prefill_batch_ || wide_prefill_batch_; }
+    std::uint32_t prefill_batch_class(std::size_t rows, HiddenDemand hidden) const override {
+        if (wide_prefill_batch_) {
+            // A lone last-committed read may narrow the draft tail and use the one-row linears.
+            // Keep the identical hidden bytes by leaving such a chunk on its own pass.
+            return rows > 8U && hidden == HiddenDemand::none ? 1U : 0U;
+        }
+        return Backend::prefill_batch_class(rows, hidden);
+    }
     // STRIX_G4_PREFILL_CHUNK (64..512, a multiple of 64; default 512): prompt rows per prefill chunk. Linears are
     // row-independent and canonical attention reads committed keys exactly as the overlay, so chunk ends do not
     // change bytes (checked by state/logits digests); shorter chunks fill the two-node pipeline sooner.
+    // CHUNK1024 (lever, opt-in; STRIX_G4_PREFILL_CHUNK1024=1): WMMA linears take max_chunk_rows (1024) per pass:
+    // the many small under-filled GEMM grids (narrow/direct tiles) and the per-pass dispatches halve, while attention
+    // runs in chunk_rows pieces aligned to absolute positions with the 512-row calls' arguments (target.hip), so the
+    // committed bytes equal the 512-row chunks. Exact / a8 / EXL3 linears keep 512 (the exact route measured slower at
+    // 1024); an explicit STRIX_G4_PREFILL_CHUNK and the two-node pair route (pipeline fill) keep their chunk.
     std::size_t prefill_chunk_rows() const override {
         static const std::size_t rows = [] {
-            const char* v = std::getenv("STRIX_G4_PREFILL_CHUNK");
-            if (!v || !*v) return std::size_t(prefill::chunk_rows);
+            const char* v = strix::envcfg::lookup_unrecorded("STRIX_G4_PREFILL_CHUNK");
+            if (!v || !*v) return std::size_t(0);
             char* end = nullptr; const auto n = std::strtoul(v,&end,10);
             if (*end || n < 64 || n > prefill::chunk_rows || n % 64) throw std::invalid_argument("STRIX_G4_PREFILL_CHUNK must be 64..512, a multiple of 64");
             return std::size_t(n);
         }();
-        return prefill_ ? rows : 0;
+        if (!prefill_) return 0;
+        if (rows) return rows;
+        if (prefill_->stats().linears == prefill::Linears::wmma && !pair_enabled() && prefill::lever_enabled(prefill::lever_chunk_1024))
+            return prefill::max_chunk_rows;
+        return prefill::chunk_rows;
     }
     // With the exact decode attention: exact many-row prefill matches non-a8 decode; a8 prefill matches g4-a8-v1 decode.
     // EXL3 keeps its own core order; WMMA prefill never matches decode rows.
     bool prefill_matches_decode() const override { return prefill_matches_decode_; }
-    PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, bool hidden, bool taps) override {
+    bool defer_prefill_draft_hidden() const override { return defer_prefill_draft_hidden_; }
+    PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, HiddenDemand hidden, bool taps) override {
         if (!prefill_) throw std::logic_error("many-row prefill is off");
         auto chunk = prefill_->forward(transaction,tokens,false,false,hidden,taps,true);
         PrefillRows out;
@@ -222,7 +302,7 @@ public:
         out.tap_view = chunk.pinned_taps; out.hidden_view = chunk.pinned_hidden; out.levers = chunk.levers; out.host_ms = chunk.host_ms;
         return out;
     }
-    std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items, bool hidden, bool taps) override {
+    std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items, HiddenDemand hidden, bool taps) override {
         if (!prefill_) throw std::logic_error("many-row prefill is off");
         std::vector<prefill::PrefillSegment> segments;
         for (const auto& item : items) segments.push_back({item.transaction,item.tokens});
@@ -262,7 +342,7 @@ public:
     std::unique_ptr<StreamState> create_stream() override { return create_stream(config_.max_positions); }
     std::unique_ptr<StreamState> create_stream(std::uint32_t admitted) override {
         if (!target_) throw std::logic_error("inspection backend cannot execute");
-        return std::make_unique<DeviceState>(config_,admitted,input_continuation_);
+        return std::make_unique<DeviceState>(config_,admitted,input_continuation_,bands_);
     }
     ForwardResult forward_rows(std::span<const RowPlan> rows) override {
         if (!target_) throw std::logic_error("inspection backend cannot execute");
@@ -287,13 +367,15 @@ public:
         return result;
     }
 private:
+    std::shared_ptr<const DecodeAttentionBands> bands_;
     ModelConfig config_;
     LinearView host_embedding_;
     LinearView host_head_;
     strix::serve::Json metadata_;
     std::unique_ptr<gpu::DeviceTarget> target_;
     std::unique_ptr<prefill::DevicePrefill> prefill_;
-    bool prefill_matches_decode_ = false, prefill_batch_ = false, input_continuation_ = false;
+    bool prefill_matches_decode_ = false, prefill_batch_ = false, wide_prefill_batch_ = false, input_continuation_ = false;
+    bool defer_prefill_draft_hidden_ = false;
     gpu::Buffer head_input_, head_output_, head_failure_, head_scratch_;
 };
 struct DraftAssets {
@@ -377,8 +459,9 @@ private:
     std::unique_ptr<dflash::DeviceDrafter> drafter_;
 };
 }
-std::unique_ptr<Backend> make_device_backend(const ModelManifest& model, RopeTables tables, bool inspect, NativeInputContinuation continuation) {
-    return std::make_unique<DeviceBackend>(model,tables,inspect,continuation);
+std::unique_ptr<Backend> make_device_backend(const ModelManifest& model, RopeTables tables, bool inspect, NativeInputContinuation continuation,
+    DecodeAttentionBands bands, prefill::LowBit low_bit, bool packed_ple) {
+    return std::make_unique<DeviceBackend>(model,tables,inspect,continuation,std::move(bands),low_bit,packed_ple);
 }
 DraftFactory device_drafts(const dflash::Weights& weights, dflash::RopeView rope, LinearView embedding,
     Backend* backend, bool prepare, LinearView head) {

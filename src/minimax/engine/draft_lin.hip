@@ -1,5 +1,6 @@
 // MiniMax DSpark drafter EXL3 linears (see draft_lin.hpp).
 #include "draft_lin.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -48,7 +49,7 @@ constexpr std::uint32_t kK = 1, kV = 2;  // kinds the context appends also run a
 }  // namespace
 
 DraftLinears::Mode DraftLinears::mode_from_env() {
-    const char* e = std::getenv("STRIX_MM_DRAFT_LIN");
+    const char* e = ::strix::levers::raw("STRIX_MM_DRAFT_LIN");
     if (e == nullptr || std::string(e) == "opt") return Mode::opt;
     if (std::string(e) == "lib") return Mode::lib;
     if (std::string(e) == "load") return Mode::load;
@@ -115,7 +116,7 @@ DraftLinears::DraftLinears(const std::string& dir, Mode mode) : pack_(dir), mode
                 pd.suh = {h_suh, suh.bytes};
                 pd.svh = {h_svh, svh.bytes};
                 const strix_stream st = lib_stream(nullptr);
-                dl_lib(strix_weights_prepare_parts(ctx_, &pd, &st, &lib_[s]), "prepare " + p);
+                dl_lib(strix_stage_resident_weights_parts(ctx_, &pd, &st, &lib_[s]), "prepare " + p);
                 device_bytes_ += tr.bytes + suh.bytes + svh.bytes;
             }
             if (!fc && mode_ != Mode::lib) {
@@ -261,10 +262,10 @@ void DraftLinears::run_group(unsigned layer, const std::uint32_t* kinds, unsigne
     mmoe::enqueue_linears_scheduled(j, count, static_cast<unsigned>(rows), opt_ws_, stream, /*draft_block=*/true);
 }
 
-void DraftLinears::warm_up() {
+void DraftLinears::warm_up(bool packed_blocks) {
     for (unsigned s = 0; s < kBlock; ++s) {
         if (lib_has(s)) lib_mm(s, sx_, sy_, 7, nullptr);
-        if (s % kKinds == kK || s % kKinds == kV) lib_mm(s, sx_, sy_, 32, nullptr);
+        if (packed_blocks || s % kKinds == kK || s % kKinds == kV) lib_mm(s, sx_, sy_, 32, nullptr);
     }
     if (has_fc_) {
         lib_mm(kFcSlot, sx_, sy_, 32, nullptr);

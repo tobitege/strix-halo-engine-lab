@@ -171,7 +171,7 @@ void fixture(unsigned hidden,unsigned rows,unsigned top_k,bool bf16,unsigned spe
     }
     // Shared Q4-only staging must reject the newly valid Q5 contract before work.
     guard.run([&] {reset();});const auto before_shared=all_owners();bool shared_rejected=false;
-    try {enqueue_probe_shared_gate_up(request,binding,stream.value);} catch (const std::invalid_argument&) {shared_rejected=true;}
+    try {enqueue_probe_shared_expert_gate_and_up(request,binding,stream.value);} catch (const std::invalid_argument&) {shared_rejected=true;}
     expect(shared_rejected,"Q5 accidentally admitted to Q4 shared staging");no_publication();
     expect(all_owners()==before_shared,"Q5 rejected shared path changed an actual owner byte");
     // Eager scope with graph-only data and a foreign stream both reject before work.

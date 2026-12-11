@@ -317,6 +317,48 @@ void KvStore::restore(KvHandle handle, const StateSnapshot& snapshot) {
   slot.pending = snapshot.pending;
 }
 
+StateSnapshot KvStore::adopt_prompt(std::vector<std::uint32_t> tokens, std::vector<RankState> ranks) const {
+  if (ranks.size() != ranks_) throw std::invalid_argument("adopted prompt state: rank count mismatch");
+  StateSnapshot result;
+  result.consumed = tokens.size();
+  result.purpose = SnapshotPurpose::prompt_reuse;
+  result.tokens = std::move(tokens);
+  for (const auto& r : ranks) {
+    if (!r.owner) throw std::invalid_argument("adopted prompt state: null rank owner");
+    if (r.bytes > UINT64_MAX - result.bytes) throw std::overflow_error("adopted byte count overflow");
+    result.bytes += r.bytes;
+  }
+  result.ranks = std::move(ranks);
+  auto seal = std::make_shared<StateSnapshot::Seal>();
+  seal->origin = store_id_;
+  seal->domain = hooks_.snapshot_domain;
+  seal->schema = hooks_.snapshot_schema;
+  seal->consumed = result.consumed;
+  seal->pending = result.pending;
+  seal->purpose = result.purpose;
+  seal->tokens = result.tokens;
+  seal->ranks = result.ranks;
+  seal->bytes = result.bytes;
+  result.provenance.seal_ = std::move(seal);
+  return result;
+}
+
+bool KvStore::restore_prompt_prefix(KvHandle handle, const StateSnapshot& snapshot, std::uint64_t rows) {
+  if (rows == 0 || rows > snapshot.tokens.size() || snapshot.consumed != snapshot.tokens.size())
+    throw std::invalid_argument("prompt prefix restore: rows outside the checkpoint");
+  if (rows == snapshot.tokens.size()) return restore_prompt(handle, snapshot);
+  auto& slot = checked(handle);
+  validate_snapshot(snapshot);
+  if (snapshot.purpose != SnapshotPurpose::prompt_reuse || snapshot.pending || !hooks_.restore_prompt ||
+      slot.consumed || slot.pending) throw std::invalid_argument("prompt restore requires a fresh lane and prompt checkpoint");
+  std::vector<std::uint32_t> tokens(snapshot.tokens.begin(), snapshot.tokens.begin() + static_cast<std::ptrdiff_t>(rows));
+  bool accepted = false;
+  try { accepted = hooks_.restore_prompt(handle, snapshot.ranks); }
+  catch (...) { slot.poisoned = true; throw; }
+  if (!accepted) return false;
+  slot.tokens.swap(tokens); slot.consumed = rows;
+  return true;
+}
 bool KvStore::restore_prompt(KvHandle handle, const StateSnapshot& snapshot) {
   auto& slot = checked(handle);
   validate_snapshot(snapshot);

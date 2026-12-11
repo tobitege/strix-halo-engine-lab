@@ -10,6 +10,9 @@
 #include "strix/execution_tensor_access.hpp"
 #include "strix/hip_gdn_launcher.hpp"
 #include "strix/hip_gdn_islands.hpp"
+#include "strix/q6p_registry.hpp"
+#include "core/iu4_onfly.hpp"
+#include "core/wmma_tiled.hpp"
 #include "strix/hip_embedding_launcher.hpp"
 #include "strix/prepared_execution.hpp"
 #include "strix/prepared_tensor_views.hpp"
@@ -44,6 +47,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -995,6 +999,74 @@ void run_gdn_island_fixture() {
         islands.reset(); // Graph work is deliberately still potentially in flight.
         d1->complete_before_commit();
         expect(snapshot() == reference[0], "island destructor drains in-flight graph work before releasing captured owners");
+        if (both_wave8 && selected_layout == strix::HipGdnRecurrentLayout::baseline && test.key_heads == 16U) {
+            // IU4 island organization: single-row IU4 copies of qkv, z and out (decode_iu4) are captured as named INT4
+            // nodes. Oracle: the eager launcher reading the same copies. Prompt rows (SuspendScope) and a retired copy
+            // replay the reference organization, bitwise the Q8_0 oracle above.
+            struct Copy { const void* original; void* device; };
+            std::vector<Copy> copies;
+            const auto& tensors = owner->weights->binding().tensors;
+            for (const auto& [index, width, outputs] : std::array<std::tuple<std::size_t, std::uint32_t, std::uint32_t>, 3>{{
+                    {0U, hidden, conv_width}, {1U, hidden, value}, {8U, value, hidden}}}) {
+                void* device = nullptr;
+                check(hipMalloc(&device, strix::core::onfly::copy_bytes(outputs, width)), "island IU4 copy allocate");
+                auto* base = static_cast<std::uint8_t*>(device);
+                owner->guard->run([&] {
+                    check(strix::core::convert_q8_0_iu4(reinterpret_cast<const std::uint8_t*>(tensors[index].address),
+                        static_cast<int>(width), static_cast<int>(outputs), base, reinterpret_cast<std::uint16_t*>(base +
+                        strix::core::onfly::packed_bytes(strix::core::onfly::padded_outputs(outputs), width)), nullptr,
+                        strix::core::iu4_scale_rule_fast_full), "island IU4 conversion");
+                    check(hipDeviceSynchronize(), "island IU4 conversion complete");
+                });
+                const auto* original = reinterpret_cast<const void*>(tensors[index].address);
+                strix::q6p::iu4::register_tensor(original, {base, outputs, width,
+                    std::shared_ptr<const void>(base, [](const void*) {}), strix::q6p::iu4::Layout::tiled, false, true});
+                expect(strix::q6p::iu4_single_row_copy(original, width, outputs), "fixture registers a single-row IU4 copy");
+                copies.push_back({original, device});
+            }
+            const auto run_positions = [&](const strix::ExecutionLauncher& selected) {
+                std::vector<IslandSnapshot> result;
+                for (std::uint64_t position = 0; position < 8U; ++position) {
+                    context.position = position; prepare_input(position); d1->begin();
+                    { const strix::HipLaunchScope scope(d1->scope()); selected.function(context, selected.user_data); }
+                    d1->complete_before_commit(); result.push_back(snapshot());
+                }
+                return result;
+            };
+            context.kernel_id = oracle_variant.id;
+            reset_state();
+            const auto eager_iu4 = run_positions(eager);
+            expect(eager_iu4[0] != reference[0], "eager GDN reads the IU4 copies (bits differ from the Q8_0 oracle)");
+            context.kernel_id = variant.id;
+            auto iu4_islands = create(config, d1->scope());
+            const auto captured = iu4_islands->receipt();
+            expect(captured.islands == 1U && captured.iu4_islands == 1U && captured.iu4_kernel_nodes == captured.kernel_nodes &&
+                captured.organization_identity != initial.organization_identity,
+                "the island captures an IU4 organization of the same node count with its own organization identity");
+            strix::HipGdnLauncherBundle iu4_bundle(config);
+            strix::ExecutionLauncherRegistry iu4_registry;
+            iu4_bundle.register_for_compiled_execution(compiled, iu4_registry, iu4_islands.get());
+            const auto* iu4_installed = iu4_registry.find_kernel_launcher(variant.id);
+            if (!iu4_installed) throw std::runtime_error("IU4 island launcher missing");
+            reset_state();
+            expect(run_positions(*iu4_installed) == eager_iu4, "IU4 island replay equals the eager IU4 step bit for bit");
+            expect(iu4_islands->receipt().iu4_replays == 8U, "IU4 replays counted");
+            reset_state();
+            {
+                const strix::q6p::iu4::SuspendScope prompt_rows;
+                expect(run_positions(*iu4_installed) == reference, "suspended IU4 (prompt rows) replays the Q8_0 reference organization");
+            }
+            expect(iu4_islands->receipt().iu4_replays == 8U && iu4_islands->receipt().replays == 16U,
+                "suspended replays take the reference graph");
+            for (const auto& copy : copies) strix::q6p::iu4::unregister_tensor(copy.original, static_cast<const unsigned char*>(copy.device));
+            reset_state();
+            expect(run_positions(*iu4_installed) == reference, "a retired copy replays the Q8_0 reference organization");
+            iu4_islands.reset();
+            owner->guard->run([&] {
+                check(hipDeviceSynchronize(), "island IU4 drain");
+                for (const auto& copy : copies) check(hipFree(copy.device), "island IU4 copy free");
+            });
+        }
 
         const auto reject_creation = [&](const strix::HipGdnLauncherConfig& bad_config,
             const strix::HipLaunchContext& bad_scope, std::string_view expected_message = {}) {

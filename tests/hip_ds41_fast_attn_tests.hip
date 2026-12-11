@@ -2,6 +2,7 @@
 // Usage: strix-hip-ds41-fast-attn-tests [--no-timing] [--reps N]
 #include "strix/env_arms.hpp"
 #include "strix/hip_ds41_attention.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -153,7 +154,7 @@ void run_case(const char* name, std::uint64_t last, unsigned rows, unsigned head
         // STRIX_ATTN_FLASH_PF (pipelined loads, default ON) claims the single-stage loop's bits: both forced arms and the
         // default call must give the same bytes, or the case fails
         {
-            const char* had = std::getenv("STRIX_ATTN_FLASH_PF");
+            const char* had = ::strix::levers::raw("STRIX_ATTN_FLASH_PF");
             const std::optional<std::string> keep = had ? std::optional<std::string>(had) : std::nullopt;
             std::vector<float> arm[2];
             for (int on = 0; on < 2; ++on) {

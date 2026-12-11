@@ -1,7 +1,7 @@
 #pragma once
 // DSpark Markov chain over a candidate set (drafter numerics change acceptance only; target verify unchanged).
 //
-// Today (DeviceDrafter::markov_step_host x 7 + Engine::peer2): each step scans the rank's vocabulary half of W2 (51 MB),
+// Today (DeviceDrafter::apply_transition_bias_host x 7 + Engine::peer2): each step scans the rank's vocabulary half of W2 (51 MB),
 // syncs the host, and exchanges 8 bytes with the peer. Here, once per draft:
 //   1. each rank selects, per block row k, the canonical SET of the C largest base logits of its half (value descending
 //      with -0 == +0, ties by lower id; exactly C; list order unspecified), packs their ids + values and the values of the H

@@ -1,6 +1,7 @@
 #include "minimax/dspark/minimax_auto.hpp"
 #include "minimax/serve/minimax_dspark_policy.hpp"
 #include "minimax/serve/minimax_control.hpp"
+#include <cstring>
 #include <iostream>
 
 namespace ds = strix::minimax::dspark;
@@ -21,7 +22,12 @@ struct Peer {
         if (corrupt == 4) { c.command = 0; c.ack_round = 999; }
         if (corrupt == 5) ++c.round;            // peer a round ahead (duplicated / dropped control)
         if (corrupt == 6) c.rank = 0;           // both hosts started as rank 0
+        if (corrupt == 7) c.rows = 9;
         std::memcpy(in, &c, sizeof c);
+        if (corrupt == 8) {
+            constexpr auto open = offsetof(ms::Control, active) + offsetof(strix::minimax::engine::PfProgress, open);
+            static_cast<std::byte*>(in)[open] = std::byte{2};
+        }
     }
 };
 int main() {
@@ -55,12 +61,14 @@ int main() {
         catch (const std::invalid_argument&) { rejected = true; }
         check(rejected, "invalid/conflicting admin mode rejected");
     }
-    for (unsigned corrupt = 0; corrupt <= 6; ++corrupt) {
+    for (unsigned corrupt = 0; corrupt <= 8; ++corrupt) {
         Peer peer; peer.corrupt = corrupt;
-        ms::Control c; c.command = 8; c.round = 1;
+        ms::Control c; c.command = 8;
+        strix::pair::Lockstep lock(0U, 1U);
         bool rejected = false;
-        try { (void)ms::exchange(peer, c); } catch (const std::runtime_error&) { rejected = true; }
-        check(rejected == (corrupt != 0) && (corrupt == 0 || peer.aborts > 0), "control version/magic/checkpoint/ack/round/rank validation");
+        try { (void)ms::exchange(peer, c, lock); } catch (const std::runtime_error&) { rejected = true; }
+        check(rejected == (corrupt != 0) && peer.aborts == (corrupt != 0 ? 1U : 0U) && lock.round() == (corrupt != 0 ? 1U : 2U),
+              "control rejects malformed envelopes before acknowledging");
     }
     ds::AutoAdmission a{ds::Mode::automatic, true, 0, false, 100, 4096, 256, true, ds::Prior::structural_v1, {}};
     const auto reason = [&](const char* expected) {

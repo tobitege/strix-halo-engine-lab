@@ -59,7 +59,7 @@ mg::LayerDesc layer(const ModelContract& m, std::uint64_t id, bool qsa) {
 mg::ModelGraph adapt(const GraphTemplate& source) {
     const auto& m = source.contract;
     mg::ModelGraph graph;
-    graph.model = "qwen3.8-flash-next";
+    graph.model = std::string(m.name);
     graph.semantic_version = "qwen-description/v1";
     graph.semantics = {{"source", "qwen_model_description"},
         {"arithmetic", "engine-owned; descriptive identity only"},

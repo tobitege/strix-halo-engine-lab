@@ -24,10 +24,14 @@
 #include "strix/cuda/qwen_options.hpp"
 #include "strix/cuda/qwen_prefill.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/serve/secure_equal.hpp"
 #include "strix/handoff_policy.hpp"
+#include "strix/handoff_split.hpp"
 
 #include "qwen_handoff.hpp"
-#include "qwen_http.hpp"
+#include "strix/serve/http_client.hpp"
+#include "strix/serve/http_wire.hpp"
+#include "qwen_prefill_request.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -42,14 +46,20 @@
 #include <memory>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <netdb.h>  // getaddrinfo / addrinfo for the listener (http_wire.hpp brings the socket calls only)
+#endif
+
 namespace qp = strix::cuda::qwen_prefill;
 namespace qh = strix::qwen_handoff;
 namespace qo = strix::cuda::qwen_options;
-namespace http = strix::qwen_http;
+namespace http = strix::serve;
+namespace qreq = strix::qwen_http;
 using strix::serve::Json;
 using Clock = std::chrono::steady_clock;
 
@@ -98,24 +108,17 @@ Json trace_json(const strix::qwen_prefill_trace::Trace& trace) {
     return t;
 }
 
-struct Job {
-    std::vector<std::uint32_t> tokens;
-    std::string handoff, api_key, codec;
-    bool has_codec = false;
-    bool trace = false, tail_large = false, has_schedule = false;
-    std::uint32_t final_rows = 0;
-    bool has_final_rows = false;
-    std::uint64_t local_rows = 0;
-    std::string node_completions;
-    Json session;
+struct Job : qreq::PrefillRequest {
     Clock::time_point queued_at;
     std::promise<std::pair<int, std::string>> reply;
 };
 
 class Service {
 public:
-    Service(qp::Prefill& p, const qp::Config& config, std::string handoff_key, qh::Options handoff)
-        : p_(p), config_(config), max_positions_(config.max_positions), handoff_key_(std::move(handoff_key)), handoff_(std::move(handoff)) {
+    Service(qp::Prefill& p, const qp::Config& config, std::string handoff_key, qh::Options handoff,
+            std::optional<strix::handoff::SplitModel> coop, strix::handoff::PromptOffloadPolicy placement)
+        : p_(p), config_(config), max_positions_(config.max_positions), handoff_key_(std::move(handoff_key)), handoff_(std::move(handoff)),
+          coop_(std::move(coop)), placement_(placement) {
         worker_ = std::thread([this] { loop(); });
     }
     ~Service() {
@@ -132,7 +135,10 @@ public:
         j.set("model", Json("qwen3.8-flash-next"));
         j.set("max_positions", Json(static_cast<std::uint64_t>(max_positions_)));
         j.set("served", Json(served_));
-        j.set("arithmetic_contract", Json(qo::cp::arithmetic_contract(qo::choice_of(config_))));
+        if (placement_.min_prompt_tokens)
+            j.set("handoff_min_prompt_tokens", Json(placement_.min_prompt_tokens));
+        j.set("arithmetic_contract", Json(qo::config_arithmetic_contract(config_)));
+        j.set("expert_dispatch", qo::expert_dispatch_json(config_, p_.weight_pack_id(), p_.native_experts(), p_.moe_rows()));
         j.set("block_schedule", Json(config_.tail_large ? "tail-large" : "default"));
         j.set("final_block_rows", Json(static_cast<std::uint64_t>(config_.final_block_rows)));
         j.set("block_capacity", Json(static_cast<std::uint64_t>(*std::max_element(config_.block_schedule.begin(), config_.block_schedule.end()))));
@@ -141,6 +147,15 @@ public:
     }
     std::future<std::pair<int, std::string>> submit(std::unique_ptr<Job> job) {
         auto f = job->reply.get_future();
+        if (!placement_.offload(job->tokens.size())) {
+            Json reply = Json::object();
+            reply.set("route", Json("local"));
+            reply.set("reason", Json("below-handoff-min-prompt-tokens"));
+            reply.set("tokens", Json(static_cast<std::uint64_t>(job->tokens.size())));
+            reply.set("min_prompt_tokens", Json(placement_.min_prompt_tokens));
+            job->reply.set_value({200, reply.dump()});
+            return f;
+        }
         std::lock_guard<std::mutex> l(m_);
         if (failed_) { job->reply.set_value({503, R"({"error":"service failed"})"}); return f; }
         if (q_.size() >= 16) { job->reply.set_value({503, R"({"error":"queue full"})"}); return f; }
@@ -191,6 +206,22 @@ private:
             if (layout.max_context && job.tokens.size() + 1 > layout.max_context)
                 return {413, R"({"error":"prompt does not fit the node context"})"};
             const std::vector<std::uint32_t> prefix(job.tokens.begin(), job.tokens.begin() + static_cast<std::ptrdiff_t>(position));
+            // "local_rows":"auto": the cut from the node's published state bytes, the link and the node's measured
+            // prefill curve (strix/handoff_split.hpp). Placement only: the imported state is the same bits for any cut.
+            std::optional<strix::handoff::SplitPlan> coop_plan;
+            if (job.local_auto) {
+                if (!coop_) return {400, R"({"error":"local_rows auto needs the service started with --coop-local-rate"})"};
+                auto m = *coop_;
+                m.row_bytes = static_cast<double>(layout.row_bytes);
+                m.fixed_bytes = static_cast<double>(layout.fixed_bytes);
+                const bool encoded = options.codec == "bp-v1" &&
+                                     std::find(layout.codecs.begin(), layout.codecs.end(), "bp-v1") != layout.codecs.end();
+                const strix::handoff::CodecModel codec;
+                m.ratio_rows = encoded ? codec.ratio_bf16 : 1.0;
+                m.ratio_fixed = encoded ? codec.ratio_fp32 : 1.0;
+                coop_plan = strix::handoff::choose_split(m, position, false);
+                job.local_rows = coop_plan->local_rows;
+            }
             if (job.local_rows >= position) return {400, R"({"error":"local_rows must be below the prompt length - 1"})"};
             sender.begin(prefix, position, qo::handoff_numerical_id_config(kNumericalName, config_), kReduction, kStateUpdate, job.local_rows);
             // Cooperative: the node prefills prompt[0, q] itself meanwhile (its prefix cache keeps the checkpoint at q).
@@ -199,7 +230,7 @@ private:
             if (job.local_rows) {
                 std::string url = job.node_completions;
                 if (url.empty()) {
-                    const auto u = http::parse_url(job.handoff);
+                    const auto u = http::parse_http_url(job.handoff);
                     url = "http://" + u.host + ":" + u.port + "/v1/completions";
                 }
                 std::string body = "{\"prompt\":[";
@@ -208,12 +239,12 @@ private:
                 const auto key = job.api_key.empty() ? handoff_key_ : job.api_key;
                 node_prefix = std::async(std::launch::async, [url, body = std::move(body), key, &node_prefix_s] {
                     const auto t0 = Clock::now();
-                    const auto u = http::parse_url(url);
-                    http::Client client("http://" + u.host + ":" + u.port, 600);
-                    http::Headers h{{"Content-Type", "application/json"}};
+                    const auto u = http::parse_http_url(url);
+                    http::HttpKeepAliveClient client("http://" + u.host + ":" + u.port, 600);
+                    http::HttpKeepAliveClient::Headers h{{"Content-Type", "application/json"}};
                     if (!key.empty()) h.emplace_back("Authorization", "Bearer " + key);
                     auto r = client.request("POST", u.path, h,
-                        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(body.data()), body.size()));
+                        std::string_view(body));
                     node_prefix_s = secs(t0, Clock::now());
                     return r;
                 });
@@ -261,6 +292,16 @@ private:
             reply.set("wire_bytes", Json(sender.timing().wire_bytes));
             reply.set("encoding", Json(sender.timing().encoding));
             if (job.local_rows) reply.set("local_rows", Json(job.local_rows));
+            if (coop_plan) {  // the cost model's prediction for this request (not a measurement)
+                Json c = Json::object();
+                c.set("kind", Json(std::string(strix::handoff::split_kind_name(coop_plan->kind))));
+                c.set("local_rows", Json(coop_plan->local_rows));
+                c.set("predicted_s", Json(coop_plan->predicted_s));
+                c.set("predicted_local_s", Json(coop_plan->local_s));
+                c.set("predicted_remote_s", Json(coop_plan->remote_s));
+                c.set("predicted_remote_only_s", Json(coop_plan->remote_only_s));
+                reply.set("coop", c);
+            }
             try { reply.set("import", strix::serve::parse_json(node)); } catch (...) { reply.set("import", Json(node)); }
             return {200, reply.dump()};
         } catch (const std::exception& e) {
@@ -284,6 +325,8 @@ private:
     std::uint32_t max_positions_;
     std::string handoff_key_;
     qh::Options handoff_;
+    std::optional<strix::handoff::SplitModel> coop_;  // set by --coop-local-rate; enables "local_rows":"auto"
+    strix::handoff::PromptOffloadPolicy placement_;
     std::mutex m_;
     std::condition_variable cv_;
     std::deque<std::unique_ptr<Job>> q_;
@@ -292,53 +335,47 @@ private:
     std::thread worker_;
 };
 
-void handle(Service& svc, http::Sock s, std::uint32_t max_positions, const std::string& api_key) {
-    http::set_timeouts(s, 3600);
-    http::Message m;
+#ifdef _WIN32
+const http::WireSocket kNoListenSock = INVALID_SOCKET;
+#else
+constexpr http::WireSocket kNoListenSock = -1;
+#endif
+
+void handle(Service& svc, http::WireSocket s, std::uint32_t max_positions, const std::string& api_key) {
+    http::wire_set_timeouts(s, 3600);
+    http::HttpWireMessage m;
     std::string carry;
-    const auto err = http::read_message(s, m, std::size_t{64} << 20, false, carry);
-    if (!err.empty()) { http::respond(s, 400, R"({"error":")" + err + "\"}"); http::close_sock(s); return; }
+    const auto err = http::wire_read_message(s, m, std::size_t{64} << 20, false, carry);
+    if (!err.empty()) {
+        http::wire_respond_close(s, strix::serve::http_wire_error_status(err), R"({"error":")" + err + "\"}");
+        http::wire_close(s);
+        return;
+    }
     const auto sp1 = m.start.find(' '), sp2 = m.start.find(' ', sp1 + 1);
     const std::string method = m.start.substr(0, sp1), path = m.start.substr(sp1 + 1, sp2 - sp1 - 1);
-    if (path == "/health") { http::respond(s, 200, svc.health()); http::close_sock(s); return; }
+    if (path == "/health") { http::wire_respond_close(s, 200, svc.health()); http::wire_close(s); return; }
     if (!api_key.empty()) {
-        const auto auth = m.header("authorization"), key = m.header("x-api-key");
-        if (auth != "Bearer " + api_key && key != api_key) { http::respond(s, 401, R"({"error":"unauthorized"})"); http::close_sock(s); return; }
+        // Both comparisons always run, each in time independent of the key content.
+        const bool by_bearer = strix::serve::secure_equal(m.header("authorization"), "Bearer " + api_key);
+        const bool by_header = strix::serve::secure_equal(m.header("x-api-key"), api_key);
+        if (!by_bearer && !by_header) { http::wire_respond_close(s, 401, R"({"error":"unauthorized"})"); http::wire_close(s); return; }
     }
-    if (path != "/v1/prefill" || method != "POST") { http::respond(s, 404, R"({"error":"not found"})"); http::close_sock(s); return; }
+    if (path != "/v1/prefill" || method != "POST") { http::wire_respond_close(s, 404, R"({"error":"not found"})"); http::wire_close(s); return; }
     auto job = std::make_unique<Job>();
     job->queued_at = Clock::now();
     try {
-        const auto j = strix::serve::parse_json(m.body);
-        for (const auto& t : j.find("tokens")->as_array()) job->tokens.push_back(static_cast<std::uint32_t>(t.as_int()));
-        job->handoff = j.find("handoff")->as_string();
-        if (const auto* x = j.find("session")) job->session = *x;
-        if (const auto* x = j.find("handoff_api_key")) job->api_key = x->as_string();
-        if (const auto* x = j.find("handoff_codec")) { job->codec = x->as_string(); job->has_codec = true; }
-        if (const auto* x = j.find("local_rows")) job->local_rows = static_cast<std::uint64_t>(x->as_int());
-        if (const auto* x = j.find("trace")) job->trace = x->as_bool();
-        if (const auto* x = j.find("block_schedule")) {
-            const auto schedule = x->as_string();
-            if (schedule != "default" && schedule != "tail-large") throw std::invalid_argument("block_schedule");
-            job->has_schedule = true; job->tail_large = schedule == "tail-large";
-        }
-        if (const auto* x = j.find("final_block_rows")) {
-            auto n = x->as_int();
-            if (n < 0 || n > qp::kMaxBlockRows) throw std::invalid_argument("final_block_rows");
-            job->has_final_rows = true; job->final_rows = static_cast<std::uint32_t>(n);
-        }
-        if (const auto* x = j.find("node_completions")) job->node_completions = x->as_string();
+        qreq::parse_prefill_request(strix::serve::parse_json(m.body), qp::kMaxBlockRows, *job);
     } catch (const std::exception& e) {
-        http::respond(s, 400, R"({"error":"bad request body"})");
-        http::close_sock(s);
+        http::wire_respond_close(s, 400, R"({"error":"bad request body"})");
+        http::wire_close(s);
         return;
     }
-    if (job->tokens.size() < 2) { http::respond(s, 400, R"({"error":"need at least 2 tokens"})"); http::close_sock(s); return; }
-    if (job->tokens.size() - 1 > max_positions) { http::respond(s, 413, R"({"error":"prompt too long"})"); http::close_sock(s); return; }
+    if (job->tokens.size() < 2) { http::wire_respond_close(s, 400, R"({"error":"need at least 2 tokens"})"); http::wire_close(s); return; }
+    if (job->tokens.size() - 1 > max_positions) { http::wire_respond_close(s, 413, R"({"error":"prompt too long"})"); http::wire_close(s); return; }
     auto f = svc.submit(std::move(job));
     const auto [status, body] = f.get();
-    http::respond(s, status, body);
-    http::close_sock(s);
+    http::wire_respond_close(s, status, body);
+    http::wire_close(s);
 }
 
 }  // namespace
@@ -350,6 +387,7 @@ int main(int argc, char** argv) {
             std::printf("usage: strix-cuda-qwen-prefill-service --model FILE.gguf --tables DIR --rope-table FILE\n"
                         "         [--mtp-sidecar FILE] [--max-positions N] [--bind ADDR] [--port N]\n"
                         "         [--devices FILE | --device-id ID]\n"
+                        "         [--handoff-min-prompt-tokens N] reply route=local below N (0 disables)\n"
                         "Exact CUDA Qwen prefill for a node (state hand-off). Protocol and options:\n"
                         "docs/engine/serving/qwen-cuda-prefill.md\n");
             return 0;
@@ -369,6 +407,11 @@ int main(int argc, char** argv) {
     // family defaults; --handoff-link CLASS|MB/s declares the link so `auto` can choose codec and encode threads.
     const strix::handoff::Choice handoff_family{strix::handoff::Codec::bp_v1, 2, 4, 1};
     strix::handoff::Request handoff_req;
+    strix::handoff::PromptOffloadPolicy placement;
+    std::vector<strix::handoff::RatePoint> coop_local;
+    std::uint64_t coop_unit = 4096;
+    double coop_remote_rate = 0.0, coop_remote_fixed_s = 0.0;
+    std::optional<strix::handoff::SplitModel> coop;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(1); } return argv[++i]; };
@@ -384,7 +427,22 @@ int main(int argc, char** argv) {
         else if (a == "--handoff-encode-threads") handoff_req.encode_threads = next();
         else if (a == "--handoff-connections") handoff_req.streams = next();
         else if (a == "--handoff-link") handoff_req.link = next();
+        else if (a == "--handoff-min-prompt-tokens") {
+            try { placement = strix::handoff::PromptOffloadPolicy::parse(next()); }
+            catch (const std::invalid_argument& e) { std::fprintf(stderr, "%s: %s\n", a.c_str(), e.what()); return 1; }
+        }
         else if (a == "--handoff-chunk-mib") handoff.chunk_bytes = static_cast<std::uint64_t>(std::max(1, std::atoi(next().c_str()))) << 20;
+        // Cooperative cut ("local_rows":"auto", strix/handoff_split.hpp): the node's measured one-node prefill curve,
+        // its checkpoint interval (--prefix-cache-every, node default 4096), optional producer rate / fixed seconds.
+        else if (a == "--coop-local-rate" || a == "--coop-unit" || a == "--coop-remote-rate" || a == "--coop-remote-fixed-s") {
+            const std::string v = next();
+            try {
+                if (a == "--coop-local-rate") coop_local = strix::handoff::parse_rate_points(v, a);
+                else if (a == "--coop-unit") coop_unit = std::stoull(v);
+                else if (a == "--coop-remote-rate") coop_remote_rate = std::stod(v);
+                else coop_remote_fixed_s = std::stod(v);
+            } catch (const std::exception& e) { std::fprintf(stderr, "%s %s: %s\n", a.c_str(), v.c_str(), e.what()); return 1; }
+        }
         else { std::fprintf(stderr, "unknown flag %s\n", a.c_str()); return 1; }
     }
     qo::Resolved resolved;
@@ -408,6 +466,22 @@ int main(int argc, char** argv) {
         handoff.encode_threads = r.choice.encode_threads;
         for (const auto& line : r.lines)
             if (line.rfind("handoff encode_batch", 0) != 0) std::fprintf(stderr, "qwen prefill service: %s\n", line.c_str());
+        if (!coop_local.empty()) {
+            // The link prices the cut: the declared one, else the measured PC -> node 1 GbE row (stated, never silent).
+            const auto link = r.link ? *r.link : *strix::handoff::find_link("1gbe");
+            strix::handoff::SplitModel m;
+            m.local = coop_local;
+            m.unit = coop_unit;
+            m.rate_remote_tok_s = coop_remote_rate;
+            m.remote_fixed_s = coop_remote_fixed_s;
+            m.goodput_MBps = link.goodput_MBps;
+            m.row_bytes = 1.0;  // replaced per request by the node layout
+            strix::handoff::validate(m);
+            coop = m;
+            std::fprintf(stderr, "qwen prefill service: coop local_rows auto: link %s %.1f MB/s%s, unit %llu, %zu local rate points\n",
+                         std::string(link.name).c_str(), link.goodput_MBps, r.link ? "" : " (undeclared: measured 1gbe)",
+                         static_cast<unsigned long long>(coop_unit), coop_local.size());
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;
@@ -418,7 +492,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "invalid final block rows\n");
         return 1;
     }
-    http::startup();
+    http::wire_startup();
     // Bind before loading so a busy port fails fast.
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -426,10 +500,10 @@ int main(int argc, char** argv) {
     hints.ai_flags = AI_PASSIVE;
     addrinfo* res = nullptr;
     if (getaddrinfo(bind.c_str(), port.c_str(), &hints, &res) != 0 || !res) { std::fprintf(stderr, "cannot resolve %s\n", bind.c_str()); return 2; }
-    http::Sock ls = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    http::WireSocket ls = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     int one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
-    if (ls == http::kNoSock || ::bind(ls, res->ai_addr, static_cast<int>(res->ai_addrlen)) != 0 || ::listen(ls, 16) != 0) {
+    if (ls == kNoListenSock || ::bind(ls, res->ai_addr, static_cast<int>(res->ai_addrlen)) != 0 || ::listen(ls, 16) != 0) {
         std::fprintf(stderr, "cannot listen on %s:%s\n", bind.c_str(), port.c_str());
         return 2;
     }
@@ -441,12 +515,21 @@ int main(int argc, char** argv) {
     catch (const std::exception& e) { std::fprintf(stderr, "invalid configuration: %s\n", e.what()); return 1; }
     qp::Prefill& p = *loaded;
     std::printf("{\"event\":\"loaded\",\"describe\":%s}\n", p.describe().c_str());
-    Service svc(p, c, handoff_key, handoff);
+    Service svc(p, c, handoff_key, handoff, coop, placement);
     std::printf("{\"event\":\"READY\",\"bind\":\"%s\",\"port\":%s}\n", bind.c_str(), port.c_str());
     std::fflush(stdout);
+    // At most kMaxLiveConnections handlers run at once (a handler closes its own socket); a refused connection, or
+    // one whose thread cannot start, is answered 503 and closed here. Requests are read under a total deadline.
+    constexpr int kMaxLiveConnections = 32;
+    std::atomic<int> live{0};
     for (;;) {
-        const http::Sock s = ::accept(ls, nullptr, nullptr);
-        if (s == http::kNoSock) continue;
-        std::thread([&svc, s, &c, api_key] { handle(svc, s, c.max_positions, api_key); }).detach();
+        const http::WireSocket s = ::accept(ls, nullptr, nullptr);
+        if (s == kNoListenSock) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); continue; }
+        const bool started = strix::serve::spawn_counted_connection(live, kMaxLiveConnections,
+            [&svc, s, &c, api_key] { handle(svc, s, c.max_positions, api_key); });
+        if (!started) {
+            http::wire_respond_close(s, 503, R"({"error":"too many live connections"})");
+            http::wire_close(s);
+        }
     }
 }

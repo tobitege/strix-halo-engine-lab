@@ -11,7 +11,7 @@
 // usage: hip_glm_pf_moe_tests [--no-timing]
 #include "glm/kernels/glm_tier_a.hpp"
 #include "glm/prefill/glm_pf_moe.hpp"
-#include "strix_trellis.h"
+#include "strix/core/trellis_sdk.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -94,7 +94,7 @@ Mat make_w(strix_context c, strix_stream* st, unsigned N, unsigned K, Rng& g, bo
     p.suh = {suh.data(), suh.size() * 2};
     p.svh = {svh.data(), svh.size() * 2};
     Mat m;
-    sok(strix_weights_prepare_parts(c, &p, st, &m.w), "prepare");
+    sok(strix_stage_resident_weights_parts(c, &p, st, &m.w), "prepare");
     m.p = PF::moe_exl3_from_weights(m.w, N, K, kBits);  // throws on a span size mismatch
     if (check_span) {  // the derived pointers hold exactly the uploaded parts
         std::vector<unsigned char> tb(tr64.size() * 8);

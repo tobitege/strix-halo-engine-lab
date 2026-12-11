@@ -1,6 +1,7 @@
 // Device tests of the minimax-m3 MSA kernels: every kernel output equals the host reference bit for bit.
 // STRIX_MINIMAX_MSA_BENCH=1 adds kernel timings (R1/R8 at 8K, 32K, 128K, TP rank shape).
 #include "strix/hip_minimax_msa.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -104,20 +105,20 @@ HostOut host_pipeline(const Case& c, const Run& run) {
     const float *qw = run.w.data(), *kw = qw + 128, *iqw = kw + 128, *ikw = iqw + 128;
     for (unsigned r = 0; r < c.rows; ++r) {
         const std::uint64_t p = run.pos[r];
-        for (unsigned hd = 0; hd < c.q_heads; ++hd) msa::head_norm_rope(&h.q[(r * c.q_heads + hd) * 128], qw, run.rope[r]);
+        for (unsigned hd = 0; hd < c.q_heads; ++hd) msa::normalize_and_rotate_heads(&h.q[(r * c.q_heads + hd) * 128], qw, run.rope[r]);
         for (unsigned g = 0; g < c.kv_heads; ++g) {
             float x[128];
             std::memcpy(x, &run.k[(r * c.kv_heads + g) * 128], sizeof x);
-            msa::head_norm_rope(x, kw, run.rope[r]);
+            msa::normalize_and_rotate_heads(x, kw, run.rope[r]);
             for (unsigned d = 0; d < 128; ++d) {
                 h.k_cache[(p * c.kv_heads + g) * 128 + d] = msa::float_to_bf16(x[d]);
                 h.v_cache[(p * c.kv_heads + g) * 128 + d] = msa::float_to_bf16(run.v[(r * c.kv_heads + g) * 128 + d]);
             }
         }
-        for (unsigned hd = 0; hd < c.idx_heads; ++hd) msa::head_norm_rope(&h.iq[(r * c.idx_heads + hd) * 128], iqw, run.rope[r]);
+        for (unsigned hd = 0; hd < c.idx_heads; ++hd) msa::normalize_and_rotate_heads(&h.iq[(r * c.idx_heads + hd) * 128], iqw, run.rope[r]);
         float x[128];
         std::memcpy(x, &run.ik[r * 128], sizeof x);
-        msa::head_norm_rope(x, ikw, run.rope[r]);
+        msa::normalize_and_rotate_heads(x, ikw, run.rope[r]);
         for (unsigned d = 0; d < 128; ++d) h.ik_cache[p * 128 + d] = msa::float_to_bf16(x[d]);
     }
     const std::uint64_t cap = c.last_pos + 1;
@@ -331,7 +332,7 @@ int main() {
         {1, 32, 2, 2, 524287},
     };
     for (const Case& c : cases) run_case(c, rng);
-    if (const char* b = std::getenv("STRIX_MINIMAX_MSA_BENCH"); b != nullptr && std::strcmp(b, "1") == 0) bench(rng);
+    if (const char* b = ::strix::levers::raw("STRIX_MINIMAX_MSA_BENCH"); b != nullptr && std::strcmp(b, "1") == 0) bench(rng);
     if (g_fail != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_fail);
         return 1;

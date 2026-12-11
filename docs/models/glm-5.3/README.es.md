@@ -12,6 +12,11 @@ en sí: [dos nodos por USB4](../../pair.es.md).
 
 <a id="glm-pair"></a>
 
+En el par HIP, EXACT usa R1b para decode, R1 para prefill y MTP en la ruta greedy
+admisible. FAST, el perfil del modelo por defecto, habilita el prefill WMMA en
+prompts frescos admisibles de 1.024 a 8.192 tokens. TURBO hereda FAST y añade la
+ejecución CLI medida a 31.258 tokens. Consulta los [valores por nivel](README.md#tier-defaults).
+
 ## Ejecución: el par
 
 **Pesos:** [hyukudan/GLM-5.3-Flash-exl3-mirror](https://huggingface.co/hyukudan/GLM-5.3-Flash-exl3-mirror) (réplica de `turboderp/GLM-5.3-Flash-exl3`, 4.05 bpw, usada tal
@@ -73,7 +78,7 @@ que se ejecuta.
 | `STRIX_GLM_PF_OBAR` | 10, 7, 6, 5, 4, 2 |
 | `STRIX_GLM_PF_MLA_GEMM` | 3, 2, 1 |
 | `STRIX_GLM_PF_SCORES` | 7, 6, 5, 4, 3, 2 |
-| `STRIX_GLM_PF_KDA_SCAN` | 5, 3, 1 |
+| `STRIX_GLM_PF_KDA_SCAN` | 6, 5, 3, 1 |
 | `STRIX_GLM_PF_DENSE_ROWS` | 4, 3, 2, 1 |
 | `STRIX_GLM_PF_DENSE_FORM` | 0, 1, 2, 3, 4, 5, 6, 7 (forma física de la versión 4; 0 = automática según la forma de la llamada) |
 
@@ -93,10 +98,36 @@ con los mismos tokens. Ambos rangos arrancan el temporizador del prefill tras un
 informan el mismo tiempo de prefill y ninguno incluye el tiempo de carga del otro (se imprime la espera en la barrera;
 `STRIX_GLM_PF_TIMER_BARRIER=0` restaura el arranque anterior). `strix-tokenize MODEL_DIR encode|plain|decode FILE` ejecuta el tokenizador del motor (el
 mismo `MODEL_DIR/tokenizer.json` que carga el servidor) en la línea de comandos. `--identity r1` selecciona una identidad de referencia distinta. El prefill usa automáticamente
-8192 filas si ambos ranks las admiten; en caso contrario, 4096. Véanse el [resolutor](../../../apps/glm_rank_defaults.hpp),
+8192 filas si ambos ranks las admiten; en caso contrario, 4096. Véanse el [resolutor](../../../src/glm/load/glm_rank_defaults.hpp),
 las [familias de modelos](../model-families.md) y la [cualificación/rendimiento](../../performance.md).
 
 Interruptores MLA del prefill: `STRIX_GLM_PF_SCORES=6` y `STRIX_GLM_PF_OBAR=7` (o-bar v7; `=5` v5) restauran etapas anteriores; la o-bar v10, predeterminada, prepara 2 k por lote con las mismas cadenas (logits del par idénticos bit a bit a la v7 con 8K y 32K; tiempo de o-bar un 7-9 % menor, TTFT con 8K −0.7 % y con 32K −0.3 %). `STRIX_GLM_PF_MLA_GEMM=2` restaura la GEMM v2 (`=1`, la heredada); la v3, predeterminada, conserva las cadenas FMA con k ascendente (logits y estado del par idénticos bit a bit a la v2 con 8K y 32K; tiempo de la GEMM MLA un 41-43 % menor, TTFT con 8K −1.9 % y con 32K −2.3 %).
+
+<a id="glm-image"></a>
+
+## Entrada de imágenes: el par (borrador)
+
+Un prompt puede llevar imágenes mediante el fichero de proyector del modelo (un GGUF aparte,
+`clip.projector_type = glm5v`). La torre se ejecuta en CPU antes de la ejecución y los ranks insertan sus filas en
+el prefill del prompt:
+
+```sh
+./build/strix-glm5-vision encode MMPROJ.gguf IMAGE.png IMAGE.rows
+./build/strix-glm5-vision expand PROMPT.u32 PROMPT.image.u32 IMAGE.rows
+./build/strix-glm5-rank MODEL_DIR --world 2 --rank R --transport usb4-auto \
+    --prompt PROMPT.image.u32 --embed-rows IMAGE.rows --decode 64
+```
+
+El servidor acepta partes `image_url` de las peticiones de chat con `--vision MMPROJ.gguf` en el rank 0; codifica cada
+imagen nueva en su CPU y envía las filas al rank 1 una sola vez.
+
+Borrador: la mitad de host está probada con ficheros de proyector sintéticos y un motor simulado. En la revisión
+integrada de #1281 (`4d91c55c`, par gfx1151), el mantenedor ejecutó una petición de imagen con el proyector sintético
+de prueba del repositorio. Es una prueba básica HTTP, no una cualificación de calidad de imagen. Los identificadores
+de tokens de texto coincidieron con el main anterior en los casos voraces y de muestreo con semilla fija indicados.
+La cualificación con proyector real, la calidad de las respuestas y los tiempos quedan pendientes en esta build;
+la prueba anterior del colaborador con proyector real se hizo en otra build.
+Órdenes, estado y límites: [entrada de imágenes](../../engine/vision.es.md#glm-53-flash).
 
 <a id="glm-serve"></a>
 
@@ -115,19 +146,35 @@ Valores predeterminados: 8 slots de petición (`--slots`, 8 como máximo), 8192 
 autoespeculación MTP exacta con una sola petición en curso, verificación MTP por lotes con varias
 (`STRIX_GLM_SERVE_G2=0` = pasos simples por lotes) y prefill por chunks de 512 tokens con prioridad al decode mientras
 otras peticiones decodifican (`--prefill-chunk 0` = prompts enteros). Tras el primer chunk de un prompt, los chunks se agrupan según la cohorte en decode (hasta 4 x 512 tokens con dos peticiones en decode como máximo, con una estimación de admisión de 3 s basada en la última llamada, no un límite de latencia, conservando las rutas densas de los chunks base y las colas y las rondas pendientes tras completar el prompt; `STRIX_SERVE_PREFILL_INTERLEAVE=0` = un chunk de 512 tokens por ronda; el rango 0 imprime `effective serve-prefill-interleave=...`): un prompt de 8,192 tokens admitido mientras una petición decodifica llega a su primer token en 15.0 a 15.1 s frente a 18.5 a 18.7 s (tres ejecuciones por brazo, perfil fast, los mismos 16 tokens que el prompt solo), y la petición en decode recibe 2.3 a 2.5 tokens/s durante ese prefill frente a 2.0, con un hueco máximo de 1.8 s frente a 1.2 a 1.3 s. El chunk lo resuelve la misma regla de rutas que la CLI: ambos rangos imprimen `effective serve-prefill-chunk=...` con el núcleo denso que toman sus llamadas y el motivo cuando un chunk no alcanza el núcleo de llamadas grandes. `--serial` admite una petición cada vez;
-`--api-key-file F` exige una clave bearer. `--selftest N` en el rank 0 (sin HTTP) ejecuta N prompts integrados juntos
+`--api-key-file F` exige una clave bearer.
+Las peticiones muestreadas (`temperature > 0`) decodifican con pasos simples salvo que `STRIX_GLM_SERVE_SAMPLED_MTP`
+nombre una regla en los dos ranks (opcional, pendiente de sus gates del par en esta versión, ver
+[glm-serve-sampled-mtp](../../optimizations.md#glm-serve-sampled-mtp); valores `0` = apagado, `coupled`, `rejection`;
+lo resuelve la misma resolución de perfil que cualquier palanca y se imprime como `effective serve-sampled-mtp=...`).
+Con `coupled` una petición muestreada en vuelo
+decodifica por MTP, y el rank 0 decide cada fila de verificación con el muestreador de la petición sobre el vocabulario
+completo de la fila (el rank 1 envía su mitad), aceptando un borrador solo cuando coincide con ese token muestreado, de modo que una semilla da los tokens del muestreo simple. Desde temperatura 0.7 los borradores se extraen de las filas del borrador de la misma forma. `rejection` selecciona muestreo por rechazo (exacto en distribución, no los tokens del muestreo simple; solo con `--profile fast` o `turbo`). Los recuentos de borradores están en `strix.sampling_receipt`; los campos `strix.mtp_*` de la respuesta valen 0 en este servidor, voraz o muestreado.
+`--selftest N` en el rank 0 (sin HTTP) ejecuta N prompts integrados juntos
 y cada uno por separado e informa EXACT/FAIL con tok/s por nivel de concurrencia.
 
 `--prefix-cache-gib G` fija la LRU de snapshots de prompts en RAM en G GiB por rango
 (4 por defecto; `--prefix-cache-gib 0` la desactiva; ambos rangos deben usar el mismo presupuesto). Solo se guarda si ambos rangos
-confirman su snapshot y cada uno tiene al menos 16 GiB de MemAvailable; sin lectura de memoria o si
-el snapshot supera el presupuesto, se rechaza el guardado. Un acierto restaura la clave de prefijo
-estricto más larga y procesa el sufijo con el planificador de chunks habitual. Con MTP, la clave
-incluye el primer token greedy de salida y se restaura en la frontera del prompt original.
+confirman su snapshot y cada uno tiene MemAvailable para el snapshot más el margen de RAM de la admisión de carga
+(8 GiB, `STRIX_GLM_MEM_MARGIN_GIB`); sin lectura de memoria o si
+el snapshot supera el presupuesto, se rechaza el guardado. Con la caché llena, el lead libera espacio en ambos rangos
+antes de preparar el snapshot. Primero libera la entrada de la misma clave si existe, y después las menos usadas
+recientemente. Las entradas que se están restaurando quedan protegidas. La suma de lo retenido y lo preparado queda
+dentro del presupuesto. Si un rango rechaza el guardado por el margen de memoria, un fallo de copia o una diferencia
+en el formato, ambos descartan el nuevo snapshot y las expulsiones se mantienen. Un acierto restaura la clave de prefijo
+estricto más larga y procesa el sufijo con el planificador de chunks habitual. Con MTP, la clave contiene los tokens
+del prompt y el snapshot restaura en esa frontera.
 El contrato exige restauración exacta del tronco y tokens emitidos iguales; las filas MTP conservan
 la regla existente de chunks. Con la caché activa, `strix.prefix_cache` informa de `hit_tokens`,
 `prefill_tokens` y `restore_ms`. `--selftest N --selftest-prefix` compara
-conversaciones de dos turnos con repeticiones tras vaciar la caché y exige aciertos;
+conversaciones de dos turnos con repeticiones tras vaciar la caché y exige aciertos; en el par compara además
+los digests de estado de ambos rangos tras cada prefill (restauración más sufijo frente al prefill con la caché vacía;
+componentes del tronco bit a bit, la capa MTP se informa sin bloquear) e imprime
+`prefix selftest state digest: N/N EXACT|FAIL (rank 0 .., rank 1 ..)`;
 `--selftest-prefix-long L` usa primeros turnos de unos L tokens e imprime el tiempo de admisión a listo
 del turno 2 desde la caché y en frío. Los demás selftests también restauran prompts repetidos desde la
 caché; use `--prefix-cache-gib 0` para cifras sin caché.
@@ -149,6 +196,51 @@ opciones (`--profile`, `--print-effective-config`, `--vram-total-gib`) están en
 <a id="how-fast"></a>
 
 ## Resultados medidos: el par
+
+### Decode en Strix Halo
+
+Los nodos Strix Halo usados en estas pruebas tienen Radeon 8060S, 128 GB por nodo y límites de potencia
+de fábrica.
+
+Medido en `697e0a9296`, 2026-11-30. FAST con sus ajustes por defecto. Una petición HTTP (C1), hasta 256
+tokens de salida en modo voraz, tras el calentamiento. La tasa excluye el tiempo hasta el primer token
+(TTFT). Cada triplete sigue el orden de los tamaños de prompt.
+
+| Modelo | Hardware | Contenido | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| GLM-5.3 Flash | Par USB4 | Código | MTP | 1,695 / 6,062 / 19,829 | 42.6 / 38.5 / 39.3 | 25.9 / 25.5 / 25.2 |
+| GLM-5.3 Flash | Par USB4 | Prosa | MTP | 1,813 / 6,377 / 24,390 | 45.7 / 41.2 / 42.9 | 25.8 / 25.5 / 25.1 |
+| GLM-5.3 Flash | Par USB4 | Chat | MTP | 1,781 / 6,717 / 25,017 | 39.5 / 36.5 / 32.8 | 25.9 / 25.5 / 25.2 |
+
+Medido en `42fd3c3f7e`, 2026-11-30. CLI en FAST con sus ajustes por defecto, una petición y hasta 128
+tokens de salida.
+
+| Modelo | Hardware | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| GLM-5.3 Flash | Par USB4 | MTP | 2,048 / 8,192 | 40.0 / 34.6 | — |
+
+### Prefill en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto salvo donde figura TURBO. Los pares
+medidos usaron transporte USB4 host-only en la configuración 2bq. Las filas CLI de 32,500 tokens proceden
+de una sola ejecución. En HTTP se descartó el calentamiento.
+
+| Modelo | Hardware | Ruta | Perfil | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| GLM-5.3 Flash | Par USB4 | CLI (TP2) | FAST | 2,048 / 8,192 / 32,500 | 721.1 / 913.3 / 634.0 |
+| GLM-5.3 Flash | Par USB4 | HTTP | FAST | 2,037 | 698.0 |
+
+### Cohortes HTTP en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto. C indica clientes concurrentes.
+Tasas agregadas en tok/s de pared, incluido TTFT, con hasta 128 tokens por petición tras el
+calentamiento. Se usaron prompts cortos y las plazas indicadas.
+
+| Modelo | Hardware | Servidor | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| GLM-5.3 Flash | Par USB4 | Ruta por cohortes | 27.9 | 33.3 | 36.8 | 40.5 | 40.5 |
+
+### Mediciones anteriores
 
 Fuentes: [registros de rendimiento](../../performance.md) y [valores predeterminados/pruebas actuales de GLM](../../optimizations.md#glm).
 
@@ -186,10 +278,6 @@ en GiB de los términos de ruta, espacio de trabajo, instalación/staging, segur
 
 | Modo | Prompt / contexto | Medido | Build / exactitud |
 |---|---|---:|---|
-| Prefill, perfil `fast` (opcional; calificación de calidad en curso) | 8K, motor, proceso nuevo, más de 110 GiB de memoria libre en ambos nodos | **8.92 s = 918 tok/s**; con la memoria de un nodo llena de caché de páginas al arrancar, la misma ejecución tardó 9.5-10.1 s (el driver pausa las colas de la GPU mientras se recuperan páginas durante la carga): liberar memoria en ambos nodos antes de medir el par | main `ae06f9466`; hashes de logits y estado iguales entre ejecuciones |
-| Prefill, router en paralelo por wave (exacto, por defecto) y experto compartido FAST en tramos de 128 filas (opcional con `fast`; calificación de calidad en curso; `STRIX_GLM_PF_WMMA_SHARED128=0` vuelve a 64 filas) | 8K / 32K, motor, segundo prefill en caliente en el proceso, ABAB estricto | exacto 8K **12,366 s = 664 tok/s** frente a 12,478 s (3 pares), 32K 51,064 s = 642 tok/s frente a 51,265 s (1 par); `fast` 8K en caliente **8,571 s = 957 tok/s** frente a 8,606 s (2 pares); kernel del router con 4.096 filas 1,116 -> 0,033 ms | #637; logits exactos bit a bit, FAST con los mismos bits que los tramos de 64 filas |
-| Prefill servido bajo carga, `fast` (opcional; calificación de calidad en curso) | prompt de 8K admitido mientras un flujo decodifica, ABAB x3 | TTFT **15.03-15.06 s** con chunks agrupados según la cohorte en decode (por defecto) frente a 18.50-18.55 s con `STRIX_SERVE_PREFILL_INTERLEAVE=0`; flujo en decode 2.32 frente a 1.89 tok/s durante el prefill, mayor pausa 1.80 frente a 1.20 s | #590; tokens de la petición de 8K iguales a la petición sola |
-| Prefill servido bajo carga, cortado por capas, `fast` (opcional; calificación de calidad en curso) | el mismo prompt de 8K junto a un flujo que decodifica, 3 ejecuciones por brazo | TTFT mediano **10,82 s** con unidades de capa (por defecto) frente a 15,14 s con `STRIX_GLM_SERVE_PREFILL_UNITS=0` (-28,5 %); flujo en decode 4,10-4,12 frente a 3,20-3,30 tok/s, mayor hueco 0,96 frente a 1,81 s; un prompt de 7.999 tokens mantiene chunks de tokens (14,85 s); tokens iguales en reposo y bajo carga | #601 (medido en su cabeza final) |
 | Decode greedy, R1 | prompt de chat de 31 tokens + 64 tokens generados | **45.29 ms/token = 22.1 tok/s**; **51 %** del suelo calculado de 23.2 ms | `1836c99c`; tokens iguales a la referencia |
 | Decode por batch, R1 | Ocho filas independientes, contexto del benchmark no especificado | **122.0 ms/step = 65.5 tok/s agregados** | `1836c99c`; tokens iguales a la referencia anterior del par real |
 | Prefill por fragmentos exacto | prompts de benchmark de 1K / 8K / 32K, tipo no especificado | TTFT **4.268 / 34.70 / 144.75 s** (240 / 236 / 226 tok/s) | `875ca821`, integrado en `41d8cfdc`; los logits de ambos ranks son iguales bit a bit al prefill exacto anterior |
@@ -214,11 +302,11 @@ en GiB de los términos de ruta, espacio de trabajo, instalación/staging, segur
 | Prefill por fragmentos exacto, MLA scores v7 (sobre los predeterminados de PR #279) | prompts de benchmark de 8K / 32K, fragmentos de 8,192 filas | kernel de scores del rango 0 **2.60 → 2.27 s** a 32K (−12 %) y **0.533 → 0.485 s** a 8K (−9 %); TTFT no más lento: 32K 65.68 → 65.54 s (−0.2 %, media de ambos órdenes: 65.574 → 65.524 con el nuevo primero, 65.778 → 65.549 con el anterior primero), 8K 16.23 → 16.12 s (−0.6 %, 4 brazos) | logits bit a bit iguales a v6 en ambos rangos; mismo binario, v6 con `STRIX_GLM_PF_SCORES=6`; el rango 0 corrió bajo el trazador de kernels; el cambio de TTFT está dentro de la dispersión de ~1 s entre ejecuciones a 32K |
 | Prefill por fragmentos exacto, dense rows v2 (predeterminado; `STRIX_GLM_PF_DENSE_ROWS=1` restaura v1) | prompts de benchmark de 1K / 8K (1,024 / 8,192 tokens), brazos v2 / v1 intercalados | TTFT 8K **15.06 → 14.92 s** (−0.9 %, 544 → 549 tok/s), 1K en caliente **2.80 → 2.75 s** (−1.9 %, 366 → 372 tok/s); cada brazo v2 más rápido que cada brazo v1; kernels KDA f_b / g_b (128 → 4096) **1.19–1.21×** con 8,192 filas. Roofline: con 14.92 s para 8,192 tokens (549 tok/s), el prefill exacto del par funciona a cerca del 16 % de su mínimo de cómputo solo de lineales (31.8 GFLOP/token en 2 x 54 TF = 2.4 s); el límite que manda es la planificación exacta de los kernels, no el ancho de banda de memoria ni el cable: los lineales MoE y densos se ejecutan en teselas VALU FP32 para conservar la identidad bit a bit, y este cambio solo acorta la parte de filas densas de esa planificación. | logits y estado bit a bit iguales a v1 en ambos rangos (misma cadena FMA ascendente por salida); compuerta de dispositivo 80/80 bit a bit; las cadenas de 16,384 elementos de la ruta mHC heredada conservan el tile v1 |
 | Prefill por fragmentos exacto, colapso de mezcla mHC y norma en un solo kernel (predeterminado; `STRIX_GLM_PF_MIXNORM=0` restablece los dos kernels) | prompts de benchmark de 8K / 32K (8,192 / 32,768 tokens), brazos activado / desactivado alternos | TTFT 8K **15.07 → 14.95 s** (−0.8 %, 544 → 548 tok/s), 32K **63.23 → 62.23 s** (−1.6 %, 518 → 527 tok/s, frente a la media de los brazos desactivados que lo rodean). Roofline: con 14.95 s para 8,192 tokens (548 tok/s) y 62.23 s para 32,768 tokens (527 tok/s), el prefill exacto del par funciona a cerca del 16 % / 15 % de su mínimo de cómputo solo de lineales (31.8 GFLOP/token en 2 x 54 TF = 2.4 s a 8K, 9.6 s a 32K); el límite que manda es la planificación exacta de los kernels, no el ancho de banda de memoria ni el cable: los lineales MoE y densos se ejecutan en teselas VALU FP32 para conservar la identidad bit a bit, y este cambio solo elimina un viaje de ida y vuelta a memoria por sitio de hiperconexión. | logits bit a bit iguales a las referencias en el par con 1K, 8K y 32K; gate de dispositivo bit a bit de 1 a 4096 filas y con valores especiales (solo pueden diferir las cargas de NaN propagados) |
-| Núcleos lineales WMMA FAST del prefill (`glm-pf-wmma-x`, opcional `STRIX_GLM_PF_WMMA=1`) | Prompts de benchmark de 8K / 32K, fragmentos de 8,192 filas, proceso nuevo por brazo | TTFT **15.45 → 12.94 s (−16.3 %)** a 8K y **62.3 → 51.2 s (−17.8 %)** a 32K (media de ambos órdenes); núcleos lineales del rango 0 a 8K: MoE 5.15 → 3.42 s, X3 densos 2.61 → 1.71 s | FAST, no es bit a bit el prefill exacto: comprobación de paridad de calidad prerregistrada superada a 1K / 8K / 32K; desactivado (`STRIX_GLM_PF_WMMA=0` o sin definir, predeterminado) igual a las anclas de logits exactas en ambos rangos |
+| Núcleos lineales WMMA FAST del prefill (`glm-pf-wmma-x`, opcional `STRIX_GLM_PF_WMMA=1`) | Prompts de benchmark de 8K / 32K, fragmentos de 8,192 filas, proceso nuevo por brazo | TTFT **15.45 → 12.94 s (−16.3 %)** a 8K y **62.3 → 51.2 s (−17.8 %)** a 32K (media de ambos órdenes); núcleos lineales del rango 0 a 8K: MoE 5.15 → 3.42 s, X3 densos 2.61 → 1.71 s | FAST, no es bit a bit el prefill exacto: comprobación de paridad de calidad prerregistrada superada a 1K / 8K / 32K; desactivado (`STRIX_GLM_PF_WMMA=0` para forzar la ruta exacta) igual a las anclas de logits exactas en ambos rangos |
 | Proyecciones KDA de pesos planos en WMMA, FAST (`glm-pf-kda-wmma-v1`, activo con `STRIX_GLM_PF_WMMA=1`; `STRIX_GLM_PF_KDA_WMMA=0` lo desactiva) | Prompts de benchmark de 8K / 32K, proceso nuevo por brazo, frente a FAST sin ello | Prefill 8K **9.25 → 9.05 s (−2.1 %)** (2 pares alternos), 32K **37.74 → 37.13 s (−1.6 %)** (2 ejecuciones sin / 3 con; se descarta una ejecución perturbada de cada brazo) | FAST, no bit a bit: teacher-forced 3 × 256 posiciones KL 0.0038 / 0.0004 / 0.0004 nats, top-1 98.0 / 100 / 100 %, cambio de NLL −0.006 / +0.001 / +0.002; desactivado conserva los bytes anteriores |
 | GEMMs MLA absorb / out en el núcleo compartido de teselas FP16 WMMA, FAST (`glm-pf-mla-wmma-v1`, activo con `STRIX_GLM_PF_WMMA=1`; `STRIX_GLM_PF_MLA_WMMA=0` lo desactiva), con imágenes bf16 de q-tilde y FP16 de o-bar | Prompts de benchmark de 8K / 32K, proceso nuevo por brazo, frente a FAST sin ello | Prefill 8K **8,504 → 8,399 s en caliente (−1,2 %), 9,847 → 9,489 s en frío (−3,6 %)** (3 pares alternos, antes de las imágenes q-tilde / o-bar; banco de capa con ambas −5,0 ms por llamada) | FAST, no bit a bit: puerta frente a FAST KL 0,0053, top-1 98,2 %, dNLL -0,0002 (1.536 filas prosa / código / chat) |
 | Núcleo de atención MLA/DSA fusionado FAST (`glm-pf-attn-wmma`, activo con `STRIX_GLM_PF_WMMA=1`; `STRIX_GLM_PF_ATTN_WMMA=0` lo desactiva) | Prompts de benchmark de 8K / 32K, fragmentos de 8,192 filas, proceso nuevo por brazo, frente a FAST sin el núcleo | Prefill 8K **10.600 → 9.695 s (−8.5 %)** (2 pares alternos), 32K **44.30 → 40.26 s (−9.1 %)** (una serie off / on / off); banco de capa: scores + softmax + o-bar 2.6× / 3.2× más rápido en las posiciones de 8K / 32K | FAST, no es bit a bit: KL de logits del prefill 7.8e-4 nats a 8K, top-1 y greedy iguales en 8 pasos de decode; el modo exacto no cambia (logits iguales a las anclas en ambos rangos); comprobación teacher-forced con 3 prompts pendiente |
-| Prefill por fragmentos exacto, expansión mHC y norma con dos filas por bloque (predeterminado; `STRIX_GLM_PF_HC_EXPAND_ROWS=1` restablece una fila por bloque) | prompt de benchmark de 8K (8,192 tokens), brazos activado / desactivado alternos, con las demás palancas exactas de prefill de esa compilación activadas | TTFT 8K **13.671 → 13.611 s** (−0.44 %, por encima de la dispersión de 0.024 s dentro de un brazo) | logits bit a bit iguales a las referencias en ambos rangos con 8K; gates de host y de dispositivo bit a bit frente al kernel de una fila |
+| Prefill por fragmentos exacto, expansión mHC y norma con dos filas por bloque (el kernel de esa compilación; sustituido después por la expansión de filas compartida, `STRIX_GLM_PF_HC_EXPAND_BW`, mismos bits) | prompt de benchmark de 8K (8,192 tokens), brazos activado / desactivado alternos, con las demás palancas exactas de prefill de esa compilación activadas | TTFT 8K **13.671 → 13.611 s** (−0.44 %, por encima de la dispersión de 0.024 s dentro de un brazo) | logits bit a bit iguales a las referencias en ambos rangos con 8K; gates de host y de dispositivo bit a bit frente al kernel de una fila |
 | Prefill por fragmentos exacto / FAST, transformación de entrada gate/up del MoE en orden de tokens (predeterminado; `STRIX_GLM_PF_IN_TOKEN=0` restaura la transformación por tiles) | prompts de benchmark de 8K / 32K, brazos activado / desactivado en ambos órdenes, proceso nuevo por brazo | TTFT FAST 8K **10.55 → 10.21 s** (mediana de 4 pares); exacto 8K 13.195 → 12.868 s; FAST 32K 43.49 → 42.39 s (un par); exacto 32K: 56.32 → 53.41 s y 57.63 → 55.52 s en dos pares (desactivado primero, activado primero): −2.9 / −2.1 s, media −2.5 s (−4.5 %), ficheros completos de logits idénticos en ambos rangos (un par anterior mostró −5.5 s por un brazo desactivado lento; no se reprodujo). | digests de logits y estado idénticos en todos los brazos en ambos rangos; ficheros completos de logits idénticos en los brazos exactos |
 | Concordancia R1b con teacher forcing | 32 prompts, 256 posiciones cada uno; chat, código, JSON, matemáticas, razonamiento, traducción | **8,126/8,192 = 99.19 %** top-1; KL media **~1.8e-3 nats** | `4dad4c19`; las ejecuciones libres divergen en **28/32** prompts entre 19 y 227 tokens |
 

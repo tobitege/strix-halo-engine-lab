@@ -1,5 +1,7 @@
 #include "strix/hip_gdn_launcher.hpp"
 #include "strix/hip_setup_quiescence.hpp"
+#include "strix/known_window_cohort.hpp"
+#include "strix/q6p_registry.hpp"
 #include "attn_core/recurrent_state.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -163,14 +165,17 @@ struct Fixture {
             upload(dt, uniform<float>(heads, -1.0F, 1.0F, rng)); upload(a, uniform<float>(heads, -2.0F, -0.3F, rng));
             upload(norm, uniform<float>(dim, 0.5F, 1.5F, rng));
         }
-        control = owner.allocate(sizeof(GdnWindowControl));
+        // New weights, possibly at a freed fixture's addresses: the q8_rows lane form (32+ row cohorts) must not
+        // reuse an image repacked from the previous fixture's weights.
+        strix::testing::invalidate_gdn_projection_weights();
+        control = owner.allocate(sizeof(GdnRowSpanControl));
         state0 = uniform<float>(state_floats, -0.2F, 0.2F, rng);
         state_image0 = state_image(state0, type);
         history0 = uniform<std::uint16_t>(static_cast<std::size_t>(conv_width) * kernel, -1.0F, 1.0F, rng);
         for (auto* side : {&window, &serial}) {
             side->matrix = owner.allocate(state_image0.size());
             side->conv = owner.allocate(history0.size() * sizeof(std::uint16_t));
-            side->retained = owner.allocate(static_cast<std::size_t>(gdn_window_retained_bytes(config.model)));
+            side->retained = owner.allocate(static_cast<std::size_t>(gdn_row_span_retained_bytes(config.model)));
             for (unsigned row = 0; row < 16U; ++row) {
                 side->input.push_back(owner.allocate(hidden * sizeof(std::uint16_t)));
                 side->output.push_back(owner.allocate(hidden * sizeof(std::uint16_t)));
@@ -183,8 +188,8 @@ struct Fixture {
             write(window.input[row], values); write(serial.input[row], values);
         }
     }
-    GdnWindowLayer layer(const Side& side) const {
-        GdnWindowLayer result;
+    GdnRowSpanLayer layer(const Side& side) const {
+        GdnRowSpanLayer result;
         result.qkv = qkv.address; result.z = z.address; result.beta = beta.address; result.alpha = alpha.address;
         result.out = out.address; result.conv = conv_weights.address; result.dt = dt.address; result.a = a.address;
         result.norm = norm.address; result.gate_type = q8_gates ? 8U : 0U;
@@ -194,8 +199,8 @@ struct Fixture {
         result.retained = side.retained.address;
         return result;
     }
-    std::vector<GdnWindowRow> rows(const Side& side, unsigned first, unsigned count) const {
-        std::vector<GdnWindowRow> result;
+    std::vector<GdnRowSpanRow> rows(const Side& side, unsigned first, unsigned count) const {
+        std::vector<GdnRowSpanRow> result;
         for (unsigned r = first; r < first + count; ++r)
             result.push_back({reinterpret_cast<const std::uint16_t*>(side.input[r].address),
                 reinterpret_cast<std::uint16_t*>(side.output[r].address), reinterpret_cast<float*>(side.workspace[r].address)});
@@ -212,27 +217,27 @@ struct Fixture {
         check(hipMemset(window.retained.address, 0x5a, window.retained.bytes), "poison deferred GDN retained rows");
     }
     void set_control(std::uint32_t pending, std::uint32_t slot) {
-        const GdnWindowControl value{pending, slot};
+        const GdnRowSpanControl value{pending, slot};
         check(hipMemcpyAsync(control.address, &value, sizeof(value), hipMemcpyHostToDevice, owner.stream), "set deferred GDN control");
         owner.finish();
     }
-    const GdnWindowControl* device_control() const { return reinterpret_cast<const GdnWindowControl*>(control.address); }
+    const GdnRowSpanControl* device_control() const { return reinterpret_cast<const GdnRowSpanControl*>(control.address); }
     void serial_rows(unsigned first, unsigned count) {
         const auto views = rows(serial, first, count);
-        for (const auto& row : views) gdn_window_serial_row_probe(layer(serial), row, config, owner.stream);
+        for (const auto& row : views) gdn_row_span_serial_row_probe(layer(serial), row, config, owner.stream);
         owner.finish();
     }
     void window_rows(unsigned first, unsigned count, bool capture) {
         const auto views = rows(window, first, count);
-        if (!capture) { gdn_window_enqueue(layer(window), views, device_control(), config, owner.stream); owner.finish(); return; }
+        if (!capture) { gdn_row_span_enqueue(layer(window), views, device_control(), config, owner.stream); owner.finish(); return; }
         hipGraph_t graph = nullptr; hipGraphExec_t exec = nullptr;
         check(hipStreamBeginCapture(owner.stream, hipStreamCaptureModeThreadLocal), "begin deferred GDN capture");
-        gdn_window_enqueue(layer(window), views, device_control(), config, owner.stream);
+        gdn_row_span_enqueue(layer(window), views, device_control(), config, owner.stream);
         check(hipStreamEndCapture(owner.stream, &graph), "end deferred GDN capture"); owner.graphs.push_back(graph);
         check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate deferred GDN graph"); owner.execs.push_back(exec);
         check(hipGraphLaunch(exec, owner.stream), "launch deferred GDN graph"); owner.finish();
     }
-    void commit() { gdn_window_commit_enqueue(layer(window), device_control(), config, owner.stream); owner.finish(); }
+    void commit() { gdn_row_span_commit_enqueue(layer(window), device_control(), config, owner.stream); owner.finish(); }
     void same_rows(unsigned first, unsigned count, const std::string& what) const {
         for (unsigned r = first; r < first + count; ++r) {
             require(read(window.workspace[r]) == read(serial.workspace[r]), what + ": workspace/core of row " + std::to_string(r) + " differs");
@@ -279,7 +284,7 @@ struct Fixture {
     }
 };
 // Cohort: several sessions (own state, history, retained rows, control and inputs) in one
-// gdn_window_cohort_enqueue against each session's own gdn_window_enqueue from the same state.
+// gdn_row_span_cohort_enqueue against each session's own gdn_row_span_enqueue from the same state.
 struct CohortSession {
     Side together, alone;
     Buffer control_together, control_alone;
@@ -295,25 +300,25 @@ void cohort_scenarios(Fixture& f, unsigned& cases) {
         for (auto* side : {&session.together, &session.alone}) {
             side->matrix = f.owner.allocate(f.state_image0.size());
             side->conv = f.owner.allocate(session.history.size() * sizeof(std::uint16_t));
-            side->retained = f.owner.allocate(static_cast<std::size_t>(gdn_window_retained_bytes(f.config.model)));
+            side->retained = f.owner.allocate(static_cast<std::size_t>(gdn_row_span_retained_bytes(f.config.model)));
             for (unsigned row = 0; row < 16U; ++row) {
                 side->input.push_back(f.owner.allocate(hidden * sizeof(std::uint16_t)));
                 side->output.push_back(f.owner.allocate(hidden * sizeof(std::uint16_t)));
                 side->workspace.push_back(f.owner.allocate(workspace_floats * sizeof(float)));
             }
         }
-        session.control_together = f.owner.allocate(sizeof(GdnWindowControl));
-        session.control_alone = f.owner.allocate(sizeof(GdnWindowControl));
+        session.control_together = f.owner.allocate(sizeof(GdnRowSpanControl));
+        session.control_alone = f.owner.allocate(sizeof(GdnRowSpanControl));
         for (unsigned row = 0; row < 16U; ++row) {
             const auto values = uniform<std::uint16_t>(hidden, -1.0F, 1.0F, rng);
             write(session.together.input[row], values); write(session.alone.input[row], values);
         }
     }
     const auto control = [&](Buffer buffer, std::uint32_t pending, std::uint32_t slot) {
-        const GdnWindowControl value{pending, slot};
+        const GdnRowSpanControl value{pending, slot};
         check(hipMemcpyAsync(buffer.address, &value, sizeof(value), hipMemcpyHostToDevice, f.owner.stream), "set cohort GDN control");
     };
-    const auto device = [](Buffer buffer) { return reinterpret_cast<const GdnWindowControl*>(buffer.address); };
+    const auto device = [](Buffer buffer) { return reinterpret_cast<const GdnRowSpanControl*>(buffer.address); };
     struct Case { std::vector<unsigned> sizes; };
     // Up to 8 rows (one launch of the 1..8-row forms) and 16 / 32 rows (cohorts of several 8-row chunks:
     // input and output projections as one 16- or 32-row launch, the recurrence per session); both with the
@@ -330,15 +335,22 @@ void cohort_scenarios(Fixture& f, unsigned& cases) {
     for (const auto& shape : shapes) {
         unsigned total = 0;
         for (const auto size : shape.sizes) total += size;
-        if (total > gdn_window_max_rows && !dense) {
-            // Wider cohorts require dense A8: the Q8 FP32 forms are rejected before any launch.
+        // Wider cohorts without dense A8 run the exact FP32 Q8 wide forms while the exact batch lever admits them (no
+        // lossy weight copy registered): they then take the cohort-versus-alone bitwise check below. Otherwise they
+        // are rejected before any launch.
+        const bool exact_wide = known_window_exact_wide_rows(q6p::q8_copy_count() != 0U || q6p::iu4::count() != 0U ||
+            q6p::iu4::tap_active());
+        if (total > gdn_row_span_max_rows && !dense && !exact_wide) {
             f.config.dense_a8_projections = false;
-            std::vector<GdnWindowCohortSegment> segments;
-            for (std::size_t k = 0; k < shape.sizes.size(); ++k)
-                segments.push_back({f.layer(sessions[k].together), f.rows(sessions[k].together, 8U, shape.sizes[k]),
-                    device(sessions[k].control_together)});
+            // The segments hold spans: their row vectors must outlive the enqueue.
+            std::vector<std::vector<GdnRowSpanRow>> kept(shape.sizes.size());
+            std::vector<GdnRowSpanCohortSegment> segments;
+            for (std::size_t k = 0; k < shape.sizes.size(); ++k) {
+                kept[k] = f.rows(sessions[k].together, 8U, shape.sizes[k]);
+                segments.push_back({f.layer(sessions[k].together), kept[k], device(sessions[k].control_together)});
+            }
             bool thrown = false;
-            try { gdn_window_cohort_enqueue(segments, f.config, f.owner.stream); } catch (const std::invalid_argument&) { thrown = true; }
+            try { gdn_row_span_cohort_enqueue(segments, f.config, f.owner.stream); } catch (const std::invalid_argument&) { thrown = true; }
             require(thrown, "GDN cohort of 16 or 32 rows without dense A8 was not rejected");
             continue;
         }
@@ -348,9 +360,10 @@ void cohort_scenarios(Fixture& f, unsigned& cases) {
             std::string label = dense ? "cohort dense A8" : "cohort";
             for (const auto size : shape.sizes) label += " " + std::to_string(size);
             label += " variant " + std::to_string(variant);
-            std::vector<GdnWindowCohortSegment> segments;
-            std::vector<std::vector<GdnWindowRow>> together_rows(count), alone_rows(count);
+            std::vector<GdnRowSpanCohortSegment> segments;
+            std::vector<std::vector<GdnRowSpanRow>> together_rows(count), alone_rows(count);
             std::vector<unsigned> first_rows(count), pending(count), keep(count);
+            std::vector<GdnRowSpanControl> replay(count);  // variants 1 and 2: the round's host plan, same values
             for (std::size_t k = 0; k < count; ++k) {
                 auto& session = sessions[k];
                 for (auto* side : {&session.together, &session.alone}) {
@@ -366,19 +379,21 @@ void cohort_scenarios(Fixture& f, unsigned& cases) {
                 pending[k] = (variant + k) % (first_rows[k] + 1U);
                 keep[k] = 1U + (variant * 3U + k) % shape.sizes[k];
                 control(session.control_together, 0U, 1U); control(session.control_alone, 0U, 1U);
-                gdn_window_enqueue(f.layer(session.together), f.rows(session.together, 0U, first_rows[k]),
+                gdn_row_span_enqueue(f.layer(session.together), f.rows(session.together, 0U, first_rows[k]),
                     device(session.control_together), f.config, f.owner.stream);
-                gdn_window_enqueue(f.layer(session.alone), f.rows(session.alone, 0U, first_rows[k]),
+                gdn_row_span_enqueue(f.layer(session.alone), f.rows(session.alone, 0U, first_rows[k]),
                     device(session.control_alone), f.config, f.owner.stream);
                 control(session.control_together, pending[k], 0U); control(session.control_alone, pending[k], 0U);
                 together_rows[k] = f.rows(session.together, 8U, shape.sizes[k]);
                 alone_rows[k] = f.rows(session.alone, 8U, shape.sizes[k]);
-                segments.push_back({f.layer(session.together), together_rows[k], device(session.control_together)});
+                replay[k] = {pending[k], 0U};
+                segments.push_back({f.layer(session.together), together_rows[k], device(session.control_together),
+                    variant == 0U ? nullptr : &replay[k]});
             }
             f.owner.finish();
-            gdn_window_cohort_enqueue(segments, f.config, f.owner.stream);
+            gdn_row_span_cohort_enqueue(segments, f.config, f.owner.stream);
             for (std::size_t k = 0; k < count; ++k)
-                gdn_window_enqueue(f.layer(sessions[k].alone), alone_rows[k], device(sessions[k].control_alone), f.config, f.owner.stream);
+                gdn_row_span_enqueue(f.layer(sessions[k].alone), alone_rows[k], device(sessions[k].control_alone), f.config, f.owner.stream);
             f.owner.finish();
             for (std::size_t k = 0; k < count; ++k) {
                 const auto& session = sessions[k];
@@ -394,8 +409,8 @@ void cohort_scenarios(Fixture& f, unsigned& cases) {
             for (std::size_t k = 0; k < count; ++k) {
                 auto& session = sessions[k];
                 control(session.control_together, keep[k], 1U); control(session.control_alone, keep[k], 1U);
-                gdn_window_commit_enqueue(f.layer(session.together), device(session.control_together), f.config, f.owner.stream);
-                gdn_window_commit_enqueue(f.layer(session.alone), device(session.control_alone), f.config, f.owner.stream);
+                gdn_row_span_commit_enqueue(f.layer(session.together), device(session.control_together), f.config, f.owner.stream);
+                gdn_row_span_commit_enqueue(f.layer(session.alone), device(session.control_alone), f.config, f.owner.stream);
             }
             f.owner.finish();
             for (std::size_t k = 0; k < count; ++k) {
@@ -429,7 +444,7 @@ void benchmark() {
         fixture.reset();
         const auto serial_layer = fixture.layer(fixture.serial), window_layer = fixture.layer(fixture.window);
         const auto serial_row = fixture.rows(fixture.serial, 0U, 1U)[0];
-        const float one = median_ms(fixture.owner, [&] { gdn_window_serial_row_probe(serial_layer, serial_row, fixture.config, fixture.owner.stream); });
+        const float one = median_ms(fixture.owner, [&] { gdn_row_span_serial_row_probe(serial_layer, serial_row, fixture.config, fixture.owner.stream); });
         std::cout << (storage == GdnRecurrentStorage::key_value ? "key_value" : "value_key")
                   << " transposed: serial R1 layer " << one * 1000.0F << " us\n";
         for (const unsigned t : {1U, 2U, 4U, 8U}) {
@@ -437,17 +452,17 @@ void benchmark() {
             for (const unsigned pending : {0U, (t + 1U) / 2U}) {
                 fixture.set_control(pending, 0U);
                 const float window = median_ms(fixture.owner, [&] {
-                    gdn_window_enqueue(window_layer, views, fixture.device_control(), fixture.config, fixture.owner.stream); });
+                    gdn_row_span_enqueue(window_layer, views, fixture.device_control(), fixture.config, fixture.owner.stream); });
                 std::cout << "  T=" << t << " pending=" << pending << ": window " << window * 1000.0F << " us vs "
                           << t << "x serial " << one * static_cast<float>(t) * 1000.0F << " us (" << one * static_cast<float>(t) / window << "x)\n";
             }
         }
         fixture.set_control(4U, 0U);
         const float commit = median_ms(fixture.owner, [&] {
-            gdn_window_commit_enqueue(window_layer, fixture.device_control(), fixture.config, fixture.owner.stream); });
+            gdn_row_span_commit_enqueue(window_layer, fixture.device_control(), fixture.config, fixture.owner.stream); });
         fixture.set_control(0U, 0U);
         const float empty = median_ms(fixture.owner, [&] {
-            gdn_window_commit_enqueue(window_layer, fixture.device_control(), fixture.config, fixture.owner.stream); });
+            gdn_row_span_commit_enqueue(window_layer, fixture.device_control(), fixture.config, fixture.owner.stream); });
         std::cout << "  commit 4 rows " << commit * 1000.0F << " us, commit 0 rows " << empty * 1000.0F << " us\n";
     }
 }
@@ -479,14 +494,14 @@ void benchmark_cold() {
         for (const unsigned pending : {0U, 1U, 2U, 4U, 8U}) {
             fixture.set_control(pending, 0U);
             std::cout << "cold T=" << t << " pending=" << pending << ": window "
-                      << cold_ms([&] { gdn_window_enqueue(window_layer, views, fixture.device_control(), fixture.config, fixture.owner.stream); })
+                      << cold_ms([&] { gdn_row_span_enqueue(window_layer, views, fixture.device_control(), fixture.config, fixture.owner.stream); })
                       << " us\n";
         }
     }
     for (const unsigned pending : {0U, 1U, 4U, 8U}) {
         fixture.set_control(pending, 0U);
         std::cout << "cold commit pending=" << pending << ": "
-                  << cold_ms([&] { gdn_window_commit_enqueue(window_layer, fixture.device_control(), fixture.config, fixture.owner.stream); })
+                  << cold_ms([&] { gdn_row_span_commit_enqueue(window_layer, fixture.device_control(), fixture.config, fixture.owner.stream); })
                   << " us\n";
     }
     (void)hipEventDestroy(start); (void)hipEventDestroy(stop);
@@ -509,13 +524,13 @@ void benchmark_gates() {
         for (const unsigned t : {2U, 4U, 8U}) {
             const auto views = fixture.rows(fixture.window, 0U, t);
             // Untimed warm-up of this specialization (first launch, code object load).
-            gdn_window_enqueue(window_layer, views, fixture.device_control(), fixture.config, fixture.owner.stream);
+            gdn_row_span_enqueue(window_layer, views, fixture.device_control(), fixture.config, fixture.owner.stream);
             check(hipStreamSynchronize(fixture.owner.stream), "warm-up");
             std::vector<float> samples;
             for (unsigned i = 0; i < 25U; ++i) {
                 if (cold) check(hipMemsetAsync(flush, static_cast<int>(i), flush_bytes, fixture.owner.stream), "MALL flush");
                 check(hipEventRecord(start, fixture.owner.stream), "record");
-                gdn_window_enqueue(window_layer, views, fixture.device_control(), fixture.config, fixture.owner.stream);
+                gdn_row_span_enqueue(window_layer, views, fixture.device_control(), fixture.config, fixture.owner.stream);
                 check(hipEventRecord(stop, fixture.owner.stream), "record");
                 check(hipEventSynchronize(stop), "sync"); samples.push_back(elapsed(start, stop));
             }
@@ -552,41 +567,41 @@ void benchmark_state(bool cold, RecurrentStateType type = RecurrentStateType::f3
     };
     const auto serial_layer = f.layer(f.serial), window_layer = f.layer(f.window);
     const auto serial_row = f.rows(f.serial, 0U, 1U)[0];
-    run_case("r1", [&] { gdn_window_serial_row_probe(serial_layer, serial_row, f.config, f.owner.stream); });
+    run_case("r1", [&] { gdn_row_span_serial_row_probe(serial_layer, serial_row, f.config, f.owner.stream); });
     for (const unsigned t : {1U, 2U, 8U})
         for (const unsigned pending : {0U, t}) {
             f.set_control(pending, 0U);
             const auto views = f.rows(f.window, 0U, t);
             run_case("w" + std::to_string(t) + "p" + std::to_string(pending),
-                [&] { gdn_window_enqueue(window_layer, views, f.device_control(), f.config, f.owner.stream); });
+                [&] { gdn_row_span_enqueue(window_layer, views, f.device_control(), f.config, f.owner.stream); });
         }
     f.set_control(2U, 0U);
-    run_case("commit2", [&] { gdn_window_commit_enqueue(window_layer, f.device_control(), f.config, f.owner.stream); });
+    run_case("commit2", [&] { gdn_row_span_commit_enqueue(window_layer, f.device_control(), f.config, f.owner.stream); });
     // Eight chats of one layer (C8 cohort): own state, conv history, retained rows and control each.
     std::vector<Side> chats(8);
     std::vector<Buffer> controls;
     for (auto& chat : chats) {
         chat.matrix = f.owner.allocate(f.state_image0.size()); write(chat.matrix, f.state_image0);
         chat.conv = f.owner.allocate(f.history0.size() * sizeof(std::uint16_t)); write(chat.conv, f.history0);
-        chat.retained = f.owner.allocate(static_cast<std::size_t>(gdn_window_retained_bytes(f.config.model)));
+        chat.retained = f.owner.allocate(static_cast<std::size_t>(gdn_row_span_retained_bytes(f.config.model)));
         for (unsigned row = 0; row < 2U; ++row) {
             chat.input.push_back(f.window.input[row]);
             chat.output.push_back(f.owner.allocate(hidden * sizeof(std::uint16_t)));
             chat.workspace.push_back(f.owner.allocate(workspace_floats * sizeof(float)));
         }
-        controls.push_back(f.owner.allocate(sizeof(GdnWindowControl)));
-        check(hipMemset(controls.back().address, 0, sizeof(GdnWindowControl)), "zero cohort control");
+        controls.push_back(f.owner.allocate(sizeof(GdnRowSpanControl)));
+        check(hipMemset(controls.back().address, 0, sizeof(GdnRowSpanControl)), "zero cohort control");
     }
     for (const unsigned rows : {1U, 2U}) {
-        std::vector<std::vector<GdnWindowRow>> views;
+        std::vector<std::vector<GdnRowSpanRow>> views;
         for (const auto& chat : chats) views.push_back(f.rows(chat, 0U, rows));
-        std::vector<GdnWindowCohortSegment> segments;
+        std::vector<GdnRowSpanCohortSegment> segments;
         for (std::size_t k = 0; k < chats.size(); ++k)
-            segments.push_back({f.layer(chats[k]), views[k], reinterpret_cast<const GdnWindowControl*>(controls[k].address)});
+            segments.push_back({f.layer(chats[k]), views[k], reinterpret_cast<const GdnRowSpanControl*>(controls[k].address)});
         // 8 chats x 2 rows = 16 rows: the wide cohort forms need dense A8 (restored after the case).
         const bool dense_before = f.config.dense_a8_projections;
         if (rows == 2U) f.config.dense_a8_projections = true;
-        run_case("c8r" + std::to_string(rows), [&] { gdn_window_cohort_enqueue(segments, f.config, f.owner.stream); });
+        run_case("c8r" + std::to_string(rows), [&] { gdn_row_span_cohort_enqueue(segments, f.config, f.owner.stream); });
         f.config.dense_a8_projections = dense_before;
     }
     f.owner.finish();

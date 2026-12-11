@@ -1,3 +1,5 @@
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "strix/hip_check.hpp"
 #include "minimax/engine/route_identity.hpp"
 // minimax-m3 MSA decode, fused and batched (src/minimax/attn/msa_fused.hpp). Every arithmetic step is the one of
@@ -7,10 +9,14 @@
 #include "msa_norm_rope.hpp"
 #include "msa_inblock_layout.hpp"
 #include "msa_select_dump.hpp"
+#include "attn_core/chunk_exact_combine.hpp"
+#include "attn_core/select_mark_radix_hip.hpp"
 #include "attn_core/index_score_band.hpp"
 #include "attn_core/index_score_wmma.hpp"
 #include "attn_core/sparse_flash_keysplit.hpp"
 #include "attn_core/sparse_flash_rowgroup.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -28,9 +34,14 @@ constexpr unsigned kChunks16 = kBlock * kHeadDim * 2 / 16;  // 16-byte pieces of
 constexpr unsigned kPartial = 2 + kHeadDim;
 using InblockLayout = inblock::Layout<kHeadDim, kMaxChunks, kGroup, kTile>;
 static_assert(InblockLayout::kSharedBytes == 18496);
-constexpr unsigned kCountMax = 256;         // selection: rank by counting up to this many candidates, else radix
 
 // butterfly_sum, norm_rope_lane: msa_norm_rope.hpp (shared with the q projection finish)
+// Chunk-partial combine: the shared exact form (attn_core/chunk_exact_combine.hpp) with the declared exp.
+struct CombineSpec {
+    static constexpr unsigned kDim = kHeadDim, kMaxChunks = msa::kMaxChunks;
+    __device__ __forceinline__ static float exp(float x) { return exp_f(x); }
+};
+static_assert(kPartial == strix::attn_core::chunk_exact::kPartial<CombineSpec>);
 __device__ __forceinline__ float max_of(float a, float b) { return a < b ? b : a; }  // std::max(a, b)
 __device__ __forceinline__ float lo_bf16(std::uint32_t w) { return u2f(w << 16U); }
 __device__ __forceinline__ float hi_bf16(std::uint32_t w) { return u2f(w & 0xFFFF0000U); }
@@ -573,98 +584,9 @@ static_assert(IdxWmmaPolicyT<false>::kRows == 64U && IdxWmmaPolicyT<true>::kRows
 
 // ---------------------------------------------------------------- attend launch (K3 + K4 + combine)
 
-__device__ __forceinline__ std::uint32_t order_key(float x) {
-    const std::uint32_t b = f2u(x == 0.0F ? 0.0F : x);
-    return (b & 0x80000000U) != 0U ? ~b : (b | 0x80000000U);
-}
-// Inclusive block scan of one flag per thread (NT threads); returns the prefix and the block total.
-template <unsigned NT> __device__ __forceinline__ unsigned block_scan(bool flag, unsigned* wave_tot, unsigned& total) {
-    const unsigned lane = threadIdx.x & 31U, wave = threadIdx.x >> 5U;
-    const unsigned mask = static_cast<unsigned>(__ballot(flag));
-    const unsigned in_wave = static_cast<unsigned>(__popc(mask & ((2U << lane) - 1U)));
-    if (lane == 31U) wave_tot[wave] = static_cast<unsigned>(__popc(mask));
-    __syncthreads();
-    unsigned before = 0;
-    total = 0;
-    for (unsigned w = 0; w < NT / 32; ++w) {
-        if (w < wave) before += wave_tot[w];
-        total += wave_tot[w];
-    }
-    __syncthreads();
-    return before + in_wave;
-}
-// Marks chosen[i] for the k best of n keys by (key desc, index asc), n > k: rank by counting for small n, else a
-// 4-pass 8-bit radix threshold (digit found by a parallel suffix scan of the histogram; each thread owns 256 / NT
-// consecutive digits from the top) and the ties at the threshold in index order. Same total order as the K3 kernel,
-// so the same set. Integer counts only.
-template <unsigned NT>
-__device__ void choose_topk(const std::uint32_t* keys, std::uint32_t n, std::uint32_t k, std::uint8_t* chosen,
-                            unsigned* hist, unsigned* wave_tot, std::uint32_t* sh) {
-    constexpr unsigned D = NT >= 256 ? 1U : 256 / NT;  // digits per thread (threads past 256 own none)
-    const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U;
-    if (n <= kCountMax) {
-        for (std::uint32_t i = tid; i < n; i += NT) {
-            const std::uint32_t key = keys[i];
-            std::uint32_t beaten = 0;
-            for (std::uint32_t o = 0; o < n; ++o) {
-                const std::uint32_t ko = keys[o];
-                beaten += (ko > key || (ko == key && o < i)) ? 1U : 0U;
-            }
-            chosen[i] = beaten < k ? 1U : 0U;
-        }
-        __syncthreads();
-        return;
-    }
-    std::uint32_t prefix = 0, prefix_mask = 0, need = k;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (unsigned i = tid; i < 256; i += NT) hist[i] = 0;
-        __syncthreads();
-        for (unsigned i = tid; i < n; i += NT)
-            if ((keys[i] & prefix_mask) == prefix) atomicAdd(&hist[(keys[i] >> shift) & 255U], 1U);
-        __syncthreads();
-        // Thread t owns digits 255 - (t * D + i), i < D: count of keys with digit >= each, by an inclusive scan.
-        unsigned h[D], own = 0;
-        if (tid * D < 256) {
-            for (unsigned i = 0; i < D; ++i) {
-                h[i] = hist[255U - (tid * D + i)];
-                own += h[i];
-            }
-        }
-        unsigned incl = own;
-        for (unsigned d = 1; d < 32; d <<= 1U) {
-            const unsigned y = static_cast<unsigned>(__shfl_up(static_cast<int>(incl), d, 32));
-            if (lane >= d) incl += y;
-        }
-        if (lane == 31U) wave_tot[wave] = incl;
-        __syncthreads();
-        if (tid * D < 256) {
-            for (unsigned w = 0; w < wave; ++w) incl += wave_tot[w];
-            unsigned above = incl - own;  // keys with a larger digit than this thread's first ("above" of the serial search)
-            for (unsigned i = 0; i < D; ++i) {
-                if (above < need && above + h[i] >= need) {
-                    sh[0] = prefix | ((255U - (tid * D + i)) << shift);
-                    sh[1] = need - above;
-                }
-                above += h[i];
-            }
-        }
-        __syncthreads();
-        prefix = sh[0];
-        need = sh[1];
-        prefix_mask |= 255U << shift;
-    }
-    unsigned ties_before = 0;
-    for (std::uint32_t base = 0; base < n; base += NT) {
-        const std::uint32_t i = base + tid;
-        const std::uint32_t key = i < n ? keys[i] : 0U;
-        const bool tie = i < n && key == prefix;
-        unsigned tie_total = 0;
-        const unsigned tie_rank = ties_before + block_scan<NT>(tie, wave_tot, tie_total);  // inclusive
-        if (i < n) chosen[i] = (key > prefix || (tie && tie_rank <= need)) ? 1U : 0U;
-        ties_before += tie_total;
-    }
-    __syncthreads();
-}
+using attn_core::select::block_scan;
+using attn_core::select::mark_radix_topk;
+using attn_core::select::order_key_zero_equal;
 
 template <unsigned NT> struct SelScratch {
     std::uint32_t keys[kMaxBlocks];
@@ -713,7 +635,7 @@ __device__ __forceinline__ void stamp(std::uint64_t* phase, unsigned k) {
 template <unsigned HW, bool DENSE> __global__ __launch_bounds__(HW * 32) void attend_kernel(DecodeView v, int select) {
     constexpr unsigned NT = HW * 32, PARTS = kGroup / HW;
     __shared__ AttnSmem<NT> S;
-    __shared__ alignas(16) float qs[HW * kHeadDim];
+    alignas(16) __shared__ float qs[HW * kHeadDim];
     __shared__ std::uint32_t pick[2];
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U;
     const unsigned rgp = blockIdx.x, part = rgp % PARTS, rg = rgp / PARTS, r = rg / v.kv_heads, g = rg % v.kv_heads;
@@ -730,9 +652,9 @@ template <unsigned HW, bool DENSE> __global__ __launch_bounds__(HW * 32) void at
         cnt = kTopK;
         const std::uint32_t rest = nb - 1;
         const float* sc = v.scores + static_cast<std::size_t>(rg) * v.max_blocks;  // index head g = KV head g
-        for (unsigned b = tid; b < rest; b += NT) S.sel.keys[b] = order_key(sc[b]);
+        for (unsigned b = tid; b < rest; b += NT) S.sel.keys[b] = order_key_zero_equal(sc[b]);
         __syncthreads();
-        choose_topk<NT>(S.sel.keys, rest, kTopK - 1, S.sel.chosen, S.sel.hist, S.sel.wave_tot, S.sel.sh);
+        mark_radix_topk<NT, true>(S.sel.keys, rest, kTopK - 1, S.sel.chosen, S.sel.hist, S.sel.wave_tot, S.sel.sh);
         const bool out = c == 0 && part == 0;
         unsigned before = 0;  // ascending compaction (block scans), slot c's id is this block's chunk
         for (std::uint32_t base = 0; base < rest; base += NT) {
@@ -946,7 +868,7 @@ __device__ __forceinline__ float xor_lane(float v) {
     if constexpr (TREE == 1) {
         return swz_xor(v, D);
     } else if constexpr (D == 16) {
-        return u2f(static_cast<std::uint32_t>(__builtin_amdgcn_permlanex16(f2u(v), f2u(v), 0x76543210U, 0xfedcba98U, false, false)));
+        return u2f(static_cast<std::uint32_t>(STRIX_HIP_EXCHANGE16(f2u(v), f2u(v), false, false)));
     } else {
         return u2f(static_cast<std::uint32_t>(__builtin_amdgcn_update_dpp(0, static_cast<int>(f2u(v)), 0x160 + D, 0xF, 0xF, false)));
     }
@@ -1041,9 +963,9 @@ __global__ __launch_bounds__(HW * 32) void attend2_kernel(View input, int select
             blk = rest;  // the newest block, always last: no need to select
         } else {
             const float* sc = v.scores + static_cast<std::size_t>(rg) * v.max_blocks;  // index head g = KV head g
-            for (unsigned b = tid; b < rest; b += NT) sel.keys[b] = order_key(sc[b]);
+            for (unsigned b = tid; b < rest; b += NT) sel.keys[b] = order_key_zero_equal(sc[b]);
             __syncthreads();
-            choose_topk<NT>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
+            mark_radix_topk<NT, true>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
             const bool out = c == 0 && part == 0;
             unsigned before = 0;  // ascending compaction (block scans), slot c's id is this block's chunk
             for (std::uint32_t base = 0; base < rest; base += NT) {
@@ -1232,32 +1154,7 @@ __global__ __launch_bounds__(HW * 32) void attend2_kernel(View input, int select
     // Combine: every chunk's (m, l) and this lane's 4 dims of acc loaded up front (independent loads), then the
     // declared chunk-order chains.
     const float* pt = v.partial + (static_cast<std::size_t>(r) * q_heads + qh) * kMaxChunks * kPartial;
-    const float mc = lane < cnt ? pt[lane * kPartial] : -__builtin_inff();
-    const float lc = lane < cnt ? pt[lane * kPartial + 1] : 0.0F;
-    float ac[kMaxChunks][kDimsPerLane];
-#pragma unroll
-    for (unsigned cc = 0; cc < kMaxChunks; ++cc)
-        for (unsigned i = 0; i < kDimsPerLane; ++i) ac[cc][i] = cc < cnt ? pt[cc * kPartial + 2 + lane * kDimsPerLane + i] : 0.0F;
-    float big = -__builtin_inff();
-#pragma unroll
-    for (unsigned cc = 0; cc < kMaxChunks; ++cc)
-        if (cc < cnt) big = max_of(big, rl(mc, static_cast<int>(cc)));
-    const float ec_own = exp_f(mc - big);  // lane cc: e of chunk cc
-    float L = 0.0F, e[kMaxChunks];
-#pragma unroll
-    for (unsigned cc = 0; cc < kMaxChunks; ++cc)
-        if (cc < cnt) {
-            e[cc] = rl(ec_own, static_cast<int>(cc));
-            L = __builtin_fmaf(rl(lc, static_cast<int>(cc)), e[cc], L);
-        }
-    float* o = v.o + (static_cast<std::size_t>(r) * q_heads + qh) * kHeadDim;
-    for (unsigned i = 0; i < kDimsPerLane; ++i) {
-        float a = 0.0F;
-#pragma unroll
-        for (unsigned cc = 0; cc < kMaxChunks; ++cc)
-            if (cc < cnt) a = __builtin_fmaf(ac[cc][i], e[cc], a);
-        o[lane * kDimsPerLane + i] = a / L;
-    }
+    strix::attn_core::chunk_exact::combine_lanes<CombineSpec>(pt, cnt, lane, [&]() __attribute__((always_inline)) { return v.o + (static_cast<std::size_t>(r) * q_heads + qh) * kHeadDim; });
     stamp(v.phase, 7);
 }
 
@@ -1351,7 +1248,7 @@ __global__ __launch_bounds__(256) void prefill_index_refine_kernel(PrefillView p
         norm_rope_lane(x, v.iq_w, v.rope[r], lane);
         *reinterpret_cast<float4*>(q + lane * kDimsPerLane) = make_float4(x[0], x[1], x[2], x[3]);
     }
-    for (unsigned b = tid; b < rest; b += 256) sel.keys[b] = order_key(sc[b]);
+    for (unsigned b = tid; b < rest; b += 256) sel.keys[b] = order_key_zero_equal(sc[b]);
     __syncthreads();
     const auto fmax = [](float a, float b) { return a > b ? a : b; };
     const auto fmin = [](float a, float b) { return a < b ? a : b; };
@@ -1359,7 +1256,7 @@ __global__ __launch_bounds__(256) void prefill_index_refine_kernel(PrefillView p
     const float wq = aidx::group_reduce(tid < kIdxDim ? __builtin_fabsf(1.0F + v.iq_w[tid]) : 0.0F, fslot, fmax);
     const float wk = aidx::group_reduce(tid < kIdxDim ? __builtin_fabsf(1.0F + v.ik_w[tid]) : 0.0F, fslot, fmax);
     const float delta = aidx::kSplitDotRelError * (static_cast<float>(kIdxDim) * 1.01F) * wq * wk * kScale;
-    choose_topk<256>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
+    mark_radix_topk<256, true>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
     __syncthreads();
     float mine = __builtin_inff();
     for (unsigned b = tid; b < rest; b += 256)
@@ -1396,9 +1293,9 @@ __global__ __launch_bounds__(256) void prefill_select_kernel(PrefillView p) {
         SelView<256> sel(selection_mem, v.max_blocks);
         const unsigned rest = nb - 1;
         const float* sc = v.scores + static_cast<std::size_t>(rg) * v.max_blocks;
-        for (unsigned b = tid; b < rest; b += 256) sel.keys[b] = order_key(sc[b]);
+        for (unsigned b = tid; b < rest; b += 256) sel.keys[b] = order_key_zero_equal(sc[b]);
         __syncthreads();
-        choose_topk<256>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
+        mark_radix_topk<256, true>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
         unsigned before = 0;
         for (unsigned base = 0; base < rest; base += 256) {
             const unsigned i = base + tid;
@@ -1423,32 +1320,7 @@ __global__ __launch_bounds__(256) void prefill_combine_kernel(PrefillView p) {
     const unsigned g = qh / kGroup;
     const unsigned cnt = DENSE ? static_cast<unsigned>(block_count(v.pos[r] + 1)) : v.idx_count[r * v.kv_heads + g];
     const float* pt = v.partial + (static_cast<std::size_t>(r) * q_heads + qh) * kMaxChunks * kPartial;
-    const float mc = lane < cnt ? pt[lane * kPartial] : -__builtin_inff();
-    const float lc = lane < cnt ? pt[lane * kPartial + 1] : 0.0F;
-    float ac[kMaxChunks][kDimsPerLane];
-#pragma unroll
-    for (unsigned cc = 0; cc < kMaxChunks; ++cc)
-        for (unsigned i = 0; i < kDimsPerLane; ++i) ac[cc][i] = cc < cnt ? pt[cc * kPartial + 2 + lane * kDimsPerLane + i] : 0.0F;
-    float big = -__builtin_inff();
-#pragma unroll
-    for (unsigned cc = 0; cc < kMaxChunks; ++cc)
-        if (cc < cnt) big = max_of(big, rl(mc, static_cast<int>(cc)));
-    const float ec_own = exp_f(mc - big);
-    float L = 0.0F, e[kMaxChunks];
-#pragma unroll
-    for (unsigned cc = 0; cc < kMaxChunks; ++cc)
-        if (cc < cnt) {
-            e[cc] = rl(ec_own, static_cast<int>(cc));
-            L = __builtin_fmaf(rl(lc, static_cast<int>(cc)), e[cc], L);
-        }
-    float* o = v.o + (static_cast<std::size_t>(r) * q_heads + qh) * kHeadDim;
-    for (unsigned i = 0; i < kDimsPerLane; ++i) {
-        float a = 0.0F;
-#pragma unroll
-        for (unsigned cc = 0; cc < kMaxChunks; ++cc)
-            if (cc < cnt) a = __builtin_fmaf(ac[cc][i], e[cc], a);
-        o[lane * kDimsPerLane + i] = a / L;
-    }
+    strix::attn_core::chunk_exact::combine_lanes<CombineSpec>(pt, cnt, lane, [&]() __attribute__((always_inline)) { return v.o + (static_cast<std::size_t>(r) * q_heads + qh) * kHeadDim; });
 }
 
 template <unsigned HPW, bool DENSE, class View = DecodeView, bool SEPARATE = false, bool STREAM = false, bool COMPACT = SEPARATE, bool PACKED = false,
@@ -1711,9 +1583,9 @@ __global__ __launch_bounds__(kGroup / HPW * 32, INBLOCK ? 12 : 1) void attend4_k
             blk = rest;
         } else {
             const float* sc = v.scores + static_cast<std::size_t>(rg) * v.max_blocks;
-            for (unsigned b = tid; b < rest; b += NT) sel.keys[b] = order_key(sc[b]);
+            for (unsigned b = tid; b < rest; b += NT) sel.keys[b] = order_key_zero_equal(sc[b]);
             __syncthreads();
-            choose_topk<NT>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
+            mark_radix_topk<NT, true>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
             const bool out = c == 0;
             unsigned before = 0;
             for (std::uint32_t base = 0; base < rest; base += NT) {
@@ -1995,32 +1867,7 @@ __global__ __launch_bounds__(kGroup / HPW * 32, INBLOCK ? 12 : 1) void attend4_k
         for (unsigned h = 0; h < HPW; ++h) {  // combine, version 3's code per head
             const unsigned qh = qh0 + h;
             const float* pt = v.partial + (static_cast<std::size_t>(r) * q_heads + qh) * kMaxChunks * kPartial;
-            const float mc = lane < cnt ? pt[lane * kPartial] : -__builtin_inff();
-            const float lc = lane < cnt ? pt[lane * kPartial + 1] : 0.0F;
-            float ac[kMaxChunks][kDimsPerLane];
-#pragma unroll
-            for (unsigned cc = 0; cc < kMaxChunks; ++cc)
-                for (unsigned i = 0; i < kDimsPerLane; ++i) ac[cc][i] = cc < cnt ? pt[cc * kPartial + 2 + lane * kDimsPerLane + i] : 0.0F;
-            float big = -__builtin_inff();
-#pragma unroll
-            for (unsigned cc = 0; cc < kMaxChunks; ++cc)
-                if (cc < cnt) big = max_of(big, rl(mc, static_cast<int>(cc)));
-            const float ec_own = exp_f(mc - big);
-            float L = 0.0F, e[kMaxChunks];
-#pragma unroll
-            for (unsigned cc = 0; cc < kMaxChunks; ++cc)
-                if (cc < cnt) {
-                    e[cc] = rl(ec_own, static_cast<int>(cc));
-                    L = __builtin_fmaf(rl(lc, static_cast<int>(cc)), e[cc], L);
-                }
-            float* o = v.o + (static_cast<std::size_t>(r) * q_heads + qh) * kHeadDim;
-            for (unsigned i = 0; i < kDimsPerLane; ++i) {
-                float a = 0.0F;
-#pragma unroll
-                for (unsigned cc = 0; cc < kMaxChunks; ++cc)
-                    if (cc < cnt) a = __builtin_fmaf(ac[cc][i], e[cc], a);
-                o[lane * kDimsPerLane + i] = a / L;
-            }
+            strix::attn_core::chunk_exact::combine_lanes<CombineSpec>(pt, cnt, lane, [&]() __attribute__((always_inline)) { return v.o + (static_cast<std::size_t>(r) * q_heads + qh) * kHeadDim; });
         }
         stamp(v.phase, 7);
     }
@@ -2203,7 +2050,7 @@ __global__ __launch_bounds__(1024) void prefill_r16_kernel(PrefillView input) {
 }
 
 // Selection once per (row, KV head) (DecodeView::select_once): the K3 work of the attend launch's selecting blocks,
-// done by one 256-thread block per (row, KV head) instead of by every chunk block. Same order keys, same choose_topk,
+// done by one 256-thread block per (row, KV head) instead of by every chunk block. Same order keys, same radix selection,
 // same ascending compaction with the newest block last, so idx / idx_count are the bytes the attend launch writes
 // with select; the attend launch then runs with select = false.
 #include "minimax/attn/msa_flash_policy.hpp"
@@ -2221,9 +2068,9 @@ template <unsigned NT> __global__ __launch_bounds__(NT) void select_kernel(Decod
     }
     const std::uint32_t rest = nb - 1;
     const float* sc = v.scores + static_cast<std::size_t>(rg) * v.max_blocks;  // index head g = KV head g
-    for (unsigned b = tid; b < rest; b += NT) sel.keys[b] = order_key(sc[b]);
+    for (unsigned b = tid; b < rest; b += NT) sel.keys[b] = order_key_zero_equal(sc[b]);
     __syncthreads();
-    choose_topk<NT>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
+    mark_radix_topk<NT, true>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
     unsigned before = 0;
     for (std::uint32_t base = 0; base < rest; base += NT) {
         const std::uint32_t i = base + tid;
@@ -2245,7 +2092,7 @@ using strix::hip_check;
 
 namespace {
 unsigned g_index_grid_cap = [] {
-    const char* e = std::getenv("STRIX_MMATTN_INDEX_GRID");
+    const char* e = ::strix::levers::raw("STRIX_MMATTN_INDEX_GRID");
     const long x = e != nullptr ? std::strtol(e, nullptr, 10) : 0;
     return x > 0 ? static_cast<unsigned>(x) : 160U;
 }();
@@ -2261,7 +2108,7 @@ void enqueue_index(const DecodeView& v, hipStream_t stream) {
     const unsigned items = v.seqs * local;
     const unsigned cap = index_grid_cap(), grid = items == 0 ? 1U : items < cap ? items : cap;  // >= 1: K/V rows
     const std::size_t lds = kChunks16 * sizeof(uint4) + static_cast<std::size_t>(rows) * v.idx_heads * kIdxDim * sizeof(float);
-    hipLaunchKernelGGL((index_kernel<DecodeView>), dim3(grid), dim3(kIdxThreads), lds, stream, v);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (index_kernel<DecodeView>), dim3(grid), dim3(kIdxThreads), lds, stream, v);
     hip_check(hipGetLastError(), "minimax fused index");
 }
 
@@ -2284,9 +2131,9 @@ template <bool DENSE> void launch_attend(const DecodeView& v, bool select, hipSt
         const dim3 grid4(rows * v.kv_heads, kMaxChunks);
         const int sel4 = select ? 1 : 0;
         switch (hpw) {
-        case 1: hipLaunchKernelGGL((attend4_kernel<1, DENSE>), grid4, dim3(16 * 32), lds4, stream, v, sel4); break;
-        case 2: hipLaunchKernelGGL((attend4_kernel<2, DENSE>), grid4, dim3(8 * 32), lds4, stream, v, sel4); break;
-        case 4: hipLaunchKernelGGL((attend4_kernel<4, DENSE>), grid4, dim3(4 * 32), lds4, stream, v, sel4); break;
+        case 1: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<1, DENSE>), grid4, dim3(16 * 32), lds4, stream, v, sel4); break;
+        case 2: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE>), grid4, dim3(8 * 32), lds4, stream, v, sel4); break;
+        case 4: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<4, DENSE>), grid4, dim3(4 * 32), lds4, stream, v, sel4); break;
         default: throw std::invalid_argument("minimax fused attend: heads_per_wave must be 1, 2 or 4");
         }
         hip_check(hipGetLastError(), "minimax fused attend v4");
@@ -2303,15 +2150,15 @@ template <bool DENSE> void launch_attend(const DecodeView& v, bool select, hipSt
     if (!diet && g_attend_lds_min > lds) lds = g_attend_lds_min;
     if (ver < 1 || ver > 3) throw std::invalid_argument("minimax fused attend: attend_version must be 1, 2, 3 or 4");
     switch (hw * 10 + ver) {
-    case 161: hipLaunchKernelGGL((attend_kernel<16, DENSE>), grid, dim3(16 * 32), 0, stream, v, sel); break;
-    case 81: hipLaunchKernelGGL((attend_kernel<8, DENSE>), grid, dim3(8 * 32), 0, stream, v, sel); break;
-    case 41: hipLaunchKernelGGL((attend_kernel<4, DENSE>), grid, dim3(4 * 32), 0, stream, v, sel); break;
-    case 162: hipLaunchKernelGGL((attend2_kernel<16, DENSE>), grid, dim3(16 * 32), lds, stream, v, sel); break;
-    case 82: hipLaunchKernelGGL((attend2_kernel<8, DENSE>), grid, dim3(8 * 32), lds, stream, v, sel); break;
-    case 42: hipLaunchKernelGGL((attend2_kernel<4, DENSE>), grid, dim3(4 * 32), lds, stream, v, sel); break;
-    case 163: hipLaunchKernelGGL((attend2_kernel<16, DENSE, true>), grid, dim3(16 * 32), lds, stream, v, sel); break;
-    case 83: hipLaunchKernelGGL((attend2_kernel<8, DENSE, true>), grid, dim3(8 * 32), lds, stream, v, sel); break;
-    case 43: hipLaunchKernelGGL((attend2_kernel<4, DENSE, true>), grid, dim3(4 * 32), lds, stream, v, sel); break;
+    case 161: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend_kernel<16, DENSE>), grid, dim3(16 * 32), 0, stream, v, sel); break;
+    case 81: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend_kernel<8, DENSE>), grid, dim3(8 * 32), 0, stream, v, sel); break;
+    case 41: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend_kernel<4, DENSE>), grid, dim3(4 * 32), 0, stream, v, sel); break;
+    case 162: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend2_kernel<16, DENSE>), grid, dim3(16 * 32), lds, stream, v, sel); break;
+    case 82: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend2_kernel<8, DENSE>), grid, dim3(8 * 32), lds, stream, v, sel); break;
+    case 42: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend2_kernel<4, DENSE>), grid, dim3(4 * 32), lds, stream, v, sel); break;
+    case 163: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend2_kernel<16, DENSE, true>), grid, dim3(16 * 32), lds, stream, v, sel); break;
+    case 83: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend2_kernel<8, DENSE, true>), grid, dim3(8 * 32), lds, stream, v, sel); break;
+    case 43: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend2_kernel<4, DENSE, true>), grid, dim3(4 * 32), lds, stream, v, sel); break;
     default: throw std::invalid_argument("minimax fused attend: heads_per_block must be 4, 8 or 16");
     }
     hip_check(hipGetLastError(), "minimax fused attend");
@@ -2339,7 +2186,7 @@ template <bool DENSE> void launch_prefill_attend(const PrefillView& p, unsigned 
         const unsigned end_row = (p.first_window + windows) * kMaxRows;
         if (scheduled.rows > end_row) scheduled.rows = end_row;
         if constexpr (!DENSE) {
-            hipLaunchKernelGGL(prefill_select_kernel, dim3(kMaxRows * v.kv_heads, 1, windows), dim3(256),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prefill_select_kernel, dim3(kMaxRows * v.kv_heads, 1, windows), dim3(256),
                                sel_bytes(v.max_blocks, 256), stream, scheduled);
             hip_check(hipGetLastError(), "minimax prefill shared selection");
         }
@@ -2357,14 +2204,20 @@ template <bool DENSE> void launch_prefill_attend(const PrefillView& p, unsigned 
             const unsigned rows = scheduled.rows - p.first_window * kMaxRows;
             const MsaFlashArgs args{scheduled, DENSE ? 1U : 0U};
             const unsigned rg = p.rg_rows != 0U ? p.rg_rows : DENSE ? 8U : 4U;
-            const auto go = [&](auto rows_c) {
+            static const bool lazy = envcfg::flag("STRIX_MM_PF_MSA_LAZY_RESCALE", true, EnvFlagMatch::exact);
+            const auto go = [&](auto rows_c, auto opt_c) {
                 constexpr unsigned R = decltype(rows_c)::value;
+                constexpr unsigned Opt = decltype(opt_c)::value;
                 using RG = ks::RowGroup<kGroup, kHeadDim, MsaFlashPolicy::kMaxSegs, R>;
-                hipLaunchKernelGGL((ks::flash_rowgroup_kernel<MsaFlashPolicy, ks::kRgLazyRescale, R>),
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (ks::flash_rowgroup_kernel<MsaFlashPolicy, Opt, R>),
                                    dim3((rows + RG::kRows - 1) / RG::kRows * v.kv_heads), dim3(RG::kThreads), 0, stream, args);
             };
-            if (rg == 8U) go(std::integral_constant<unsigned, 8>{});
-            else go(std::integral_constant<unsigned, 4>{});
+            const auto launch = [&](auto rows_c) {
+                if (lazy) go(rows_c, std::integral_constant<unsigned, ks::kRgLazyRescale>{});
+                else go(rows_c, std::integral_constant<unsigned, 0U>{});
+            };
+            if (rg == 8U) launch(std::integral_constant<unsigned, 8>{});
+            else launch(std::integral_constant<unsigned, 4>{});
             hip_check(hipGetLastError(), "minimax prefill flash attend (row groups)");
             if (flash_launches != nullptr) ++(*flash_launches)[rg == 8U ? 6U : 5U];
             return;
@@ -2381,10 +2234,10 @@ template <bool DENSE> void launch_prefill_attend(const PrefillView& p, unsigned 
             // p.flash_keys: load schedule of the core (same bits): 0 incumbent, 1 keys first, 2 key halves.
             const auto go = [&](auto split, auto opt) {
                 if (q16) {
-                hipLaunchKernelGGL((ks::flash_rows_keysplit_kernel<MsaFlashQ16Policy, decltype(split)::value, decltype(opt)::value>), grid,
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (ks::flash_rows_keysplit_kernel<MsaFlashQ16Policy, decltype(split)::value, decltype(opt)::value>), grid,
                                    block, 0, stream, args);
                 } else {
-                hipLaunchKernelGGL((ks::flash_rows_keysplit_kernel<MsaFlashPolicy, decltype(split)::value, decltype(opt)::value>), grid,
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (ks::flash_rows_keysplit_kernel<MsaFlashPolicy, decltype(split)::value, decltype(opt)::value>), grid,
                                    block, 0, stream, args);
                 }
             };
@@ -2404,7 +2257,7 @@ template <bool DENSE> void launch_prefill_attend(const PrefillView& p, unsigned 
             // Mode 8 producer/combine in one block per (row, group); v2 uses
             // reserved numerator scratch and LDS scalar partials/IDs.
             const RepairedPrefillView repaired{scheduled};
-            hipLaunchKernelGGL((attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true, true, false, 1, true>),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true, true, false, 1, true>),
                                dim3((scheduled.rows - p.first_window * kMaxRows) * v.kv_heads), dim3(256),
                                InblockLayout::kSharedBytes, stream, repaired, 0);
             hip_check(hipGetLastError(), "minimax prefill in-block attend");
@@ -2414,11 +2267,11 @@ template <bool DENSE> void launch_prefill_attend(const PrefillView& p, unsigned 
             // Mode 7 with the 16-key tile max as an exact lane tree (8: ds_swizzle, 9: DPP/permlanex16).
             const RepairedPrefillView repaired{scheduled};
             if (p.msa_rework == 8)
-                hipLaunchKernelGGL((attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true, true, true, 1>),
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true, true, true, 1>),
                                    dim3(static_cast<unsigned>(chunks * v.kv_heads)), dim3(256),
                                    4 * kTile * kHeadDim * sizeof(std::uint16_t), stream, repaired, 0);
             else
-                hipLaunchKernelGGL((attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true, true, true, 2>),
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true, true, true, 2>),
                                    dim3(static_cast<unsigned>(chunks * v.kv_heads)), dim3(256),
                                    4 * kTile * kHeadDim * sizeof(std::uint16_t), stream, repaired, 0);
             hip_check(hipGetLastError(), "minimax prefill fused tree partial producers");
@@ -2428,7 +2281,7 @@ template <bool DENSE> void launch_prefill_attend(const PrefillView& p, unsigned 
             // Mode 6 producer with the ticket combine fused into the last chunk block of each (row, group):
             // same partials, same combine expressions and ascending chunk order, no separate combine launch.
             const RepairedPrefillView repaired{scheduled};
-            hipLaunchKernelGGL((attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true, true, true>),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true, true, true>),
                                dim3(static_cast<unsigned>(chunks * v.kv_heads)), dim3(256),
                                4 * kTile * kHeadDim * sizeof(std::uint16_t), stream, repaired, 0);
             hip_check(hipGetLastError(), "minimax prefill fused partial producers");
@@ -2436,34 +2289,34 @@ template <bool DENSE> void launch_prefill_attend(const PrefillView& p, unsigned 
         }
         if (p.msa_rework == 4) {
             const unsigned blocks = static_cast<unsigned>(block_count(p.pos0 + scheduled.rows));
-            hipLaunchKernelGGL((prefill_r16_kernel<DENSE>), dim3(blocks, v.kv_heads, windows), dim3(1024),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (prefill_r16_kernel<DENSE>), dim3(blocks, v.kv_heads, windows), dim3(1024),
                                4 * kTile * kHeadDim * sizeof(std::uint16_t), stream, scheduled);
         } else if (p.msa_rework == 6) {
             const RepairedPrefillView repaired{scheduled};
-            hipLaunchKernelGGL((attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true, true>),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true, true>),
                                dim3(static_cast<unsigned>(chunks * v.kv_heads)), dim3(256),
                                4 * kTile * kHeadDim * sizeof(std::uint16_t), stream, repaired, 0);
         } else if (p.msa_rework == 5) {
             const RepairedPrefillView repaired{scheduled};
-            hipLaunchKernelGGL((attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true>),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true>),
                                dim3(static_cast<unsigned>(chunks * v.kv_heads)), dim3(256),
                                4 * kTile * kHeadDim * sizeof(std::uint16_t), stream, repaired, 0);
         } else if (p.msa_rework == 3) {
             const RepairedPrefillView repaired{scheduled};
-            hipLaunchKernelGGL((attend4_kernel<2, DENSE, RepairedPrefillView, true, true>),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, RepairedPrefillView, true, true>),
                                dim3(static_cast<unsigned>(chunks * v.kv_heads)), dim3(256),
                                4 * kTile * kHeadDim * sizeof(std::uint16_t), stream, repaired, 0);
         } else if (p.msa_rework == 2) {
-            hipLaunchKernelGGL((attend4_kernel<2, DENSE, PrefillView, true, true>),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, PrefillView, true, true>),
                                dim3(static_cast<unsigned>(chunks * v.kv_heads)), dim3(256),
                                4 * kTile * kHeadDim * sizeof(std::uint16_t), stream, scheduled, 0);
         } else {
-            hipLaunchKernelGGL((attend4_kernel<2, DENSE, PrefillView, true>),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, PrefillView, true>),
                                dim3(static_cast<unsigned>(chunks * v.kv_heads)), dim3(256),
                                kChunks16 * sizeof(uint4), stream, scheduled, 0);
         }
         hip_check(hipGetLastError(), "minimax prefill partial producers");
-        hipLaunchKernelGGL((prefill_combine_kernel<DENSE>), dim3(kMaxRows, v.q_heads / 8, windows),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (prefill_combine_kernel<DENSE>), dim3(kMaxRows, v.q_heads / 8, windows),
                            dim3(256), 0, stream, scheduled);
         hip_check(hipGetLastError(), "minimax prefill separate combine");
         return;
@@ -2473,12 +2326,12 @@ template <bool DENSE> void launch_prefill_attend(const PrefillView& p, unsigned 
     if (attend_version(v) == 4) {
         const std::size_t need = DENSE ? 0 : sel_bytes(v.max_blocks, 8 * 32);
         const std::size_t lds = need > kChunks16 * sizeof(uint4) ? need : kChunks16 * sizeof(uint4);
-        hipLaunchKernelGGL((attend4_kernel<2, DENSE, PrefillView>), grid, dim3(8 * 32), lds, stream, p, select);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, PrefillView>), grid, dim3(8 * 32), lds, stream, p, select);
     } else {
         const std::size_t need = DENSE ? 0 : sel_bytes(v.max_blocks, 16 * 32);
         std::size_t lds = need > kChunks16 * sizeof(uint4) ? need : kChunks16 * sizeof(uint4);
         if (g_attend_lds_min > lds) lds = g_attend_lds_min;
-        hipLaunchKernelGGL((attend2_kernel<16, DENSE, true, PrefillView>), grid, dim3(16 * 32), lds, stream, p, select);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend2_kernel<16, DENSE, true, PrefillView>), grid, dim3(16 * 32), lds, stream, p, select);
     }
     hip_check(hipGetLastError(), "minimax batched prefill attend");
 }
@@ -2491,44 +2344,44 @@ template <bool DENSE> void launch_prefill_partials(const PrefillView& p, unsigne
     const auto chunks = prefill_chunk_prefix(p.pos0 + p.rows) -
                         prefill_chunk_prefix(p.pos0 + p.first_window * kMaxRows);
     if (p.msa_rework == 0) {
-        hipLaunchKernelGGL((attend4_kernel<2, DENSE, PrefillView, true, false, false>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, PrefillView, true, false, false>),
                            dim3(kMaxRows * v.kv_heads, kMaxChunks, windows), dim3(256),
                            kChunks16 * sizeof(uint4), stream, p, 0);
     } else if (p.msa_rework == 1) {
-        hipLaunchKernelGGL((attend4_kernel<2, DENSE, PrefillView, true>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, PrefillView, true>),
                            dim3(static_cast<unsigned>(chunks * v.kv_heads)), dim3(256),
                            kChunks16 * sizeof(uint4), stream, p, 0);
     } else if (p.msa_rework == 4) {
         const unsigned blocks = static_cast<unsigned>(block_count(p.pos0 + p.rows));
-        hipLaunchKernelGGL((prefill_r16_kernel<DENSE>), dim3(blocks, v.kv_heads, windows), dim3(1024),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (prefill_r16_kernel<DENSE>), dim3(blocks, v.kv_heads, windows), dim3(1024),
                            4 * kTile * kHeadDim * sizeof(std::uint16_t), stream, p);
     } else if (p.msa_rework == 8 || p.msa_rework == 9 || p.msa_rework == 10) {  // diagnostic: modes 8/9 = mode 6 producer with the tree max (10 keeps 8's partials in registers)
         const RepairedPrefillView repaired{p};
         if (p.msa_rework != 9)
-            hipLaunchKernelGGL((attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true, true, false, 1>),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true, true, false, 1>),
                                dim3(static_cast<unsigned>(chunks * v.kv_heads)), dim3(256),
                                4 * kTile * kHeadDim * sizeof(std::uint16_t), stream, repaired, 0);
         else
-            hipLaunchKernelGGL((attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true, true, false, 2>),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true, true, false, 2>),
                                dim3(static_cast<unsigned>(chunks * v.kv_heads)), dim3(256),
                                4 * kTile * kHeadDim * sizeof(std::uint16_t), stream, repaired, 0);
     } else if (p.msa_rework == 6 || p.msa_rework == 7) {  // diagnostic: mode 7 = mode 6 producer (no tickets here)
         const RepairedPrefillView repaired{p};
-        hipLaunchKernelGGL((attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true, true>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true, true>),
                            dim3(static_cast<unsigned>(chunks * v.kv_heads)), dim3(256),
                            4 * kTile * kHeadDim * sizeof(std::uint16_t), stream, repaired, 0);
     } else if (p.msa_rework == 5) {
         const RepairedPrefillView repaired{p};
-        hipLaunchKernelGGL((attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, RepairedPrefillView, true, true, true, true>),
                            dim3(static_cast<unsigned>(chunks * v.kv_heads)), dim3(256),
                            4 * kTile * kHeadDim * sizeof(std::uint16_t), stream, repaired, 0);
     } else if (p.msa_rework == 3) {
         const RepairedPrefillView repaired{p};
-        hipLaunchKernelGGL((attend4_kernel<2, DENSE, RepairedPrefillView, true, true>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, RepairedPrefillView, true, true>),
                            dim3(static_cast<unsigned>(chunks * v.kv_heads)), dim3(256),
                            4 * kTile * kHeadDim * sizeof(std::uint16_t), stream, repaired, 0);
     } else {
-        hipLaunchKernelGGL((attend4_kernel<2, DENSE, PrefillView, true, true>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (attend4_kernel<2, DENSE, PrefillView, true, true>),
                            dim3(static_cast<unsigned>(chunks * v.kv_heads)), dim3(256),
                            4 * kTile * kHeadDim * sizeof(std::uint16_t), stream, p, 0);
     }
@@ -2585,7 +2438,7 @@ void enqueue_prefill_selection(const PrefillView& p, hipStream_t stream) {
     if (dense == windows) return;
     PrefillView scheduled = p;
     scheduled.first_window = dense;
-    hipLaunchKernelGGL(prefill_select_kernel, dim3(kMaxRows * p.window.kv_heads, 1, windows - dense),
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prefill_select_kernel, dim3(kMaxRows * p.window.kv_heads, 1, windows - dense),
                        dim3(256), sel_bytes(p.window.max_blocks, 256), stream, scheduled);
     hip_check(hipGetLastError(), "minimax prefill diagnostic selection");
 }
@@ -2618,7 +2471,7 @@ void enqueue_prefill_index(const PrefillView& p, hipStream_t stream) {
             aidx::launch<IdxWmmaPolicyT<false>>(p, aidx::wmma_split(v.max_blocks), (sparse + 3U) / 4U, stream);
         hip_check(hipGetLastError(), "minimax prefill index wmma");
         if (mode == aidx::kModeExact) {  // rescore the cut-off band: the selection is the exact one
-            hipLaunchKernelGGL(prefill_index_refine_kernel, dim3(kMaxRows * v.idx_heads, 1, sparse), dim3(256),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prefill_index_refine_kernel, dim3(kMaxRows * v.idx_heads, 1, sparse), dim3(256),
                                kRefineExtra * sizeof(uint4) + sel_bytes(v.max_blocks, 256), stream, p);
             hip_check(hipGetLastError(), "minimax prefill index refine");
         }
@@ -2642,12 +2495,12 @@ void launch_prefill_index_exact(const PrefillView& p, hipStream_t stream) {
     const std::size_t lds = kChunks16 * sizeof(uint4) + query_lds;
     if (p.index_tile && rows == 64) {
         const unsigned tiles = (sparse + 3U) / 4U;
-        hipLaunchKernelGGL(prefill_index_q64_kernel, dim3(grid, tiles), dim3(kIdxThreads), lds, stream, p);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prefill_index_q64_kernel, dim3(grid, tiles), dim3(kIdxThreads), lds, stream, p);
     } else if (p.index_tile) {
         const unsigned tiles = (sparse + rows / kMaxRows - 1) / (rows / kMaxRows);
-        hipLaunchKernelGGL(prefill_index_tile_kernel, dim3(grid, tiles), dim3(kIdxThreads), lds, stream, p, rows);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prefill_index_tile_kernel, dim3(grid, tiles), dim3(kIdxThreads), lds, stream, p, rows);
     } else {
-        hipLaunchKernelGGL((index_kernel<PrefillView>), dim3(grid, sparse), dim3(kIdxThreads), lds, stream, p);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (index_kernel<PrefillView>), dim3(grid, sparse), dim3(kIdxThreads), lds, stream, p);
     }
     hip_check(hipGetLastError(), "minimax batched prefill index");
 }
@@ -2794,7 +2647,7 @@ void check_prefill_view(const PrefillView& p) {
 // K / V / index-key cache rows of the chunk (norm, RoPE, pack): the only persistent state the stage writes.
 void launch_prefill_prep(const PrefillView& p, hipStream_t stream, PrefillStageMarker marker, void* user) {
     if (marker != nullptr) marker(user, "msa-prep", true);
-    hipLaunchKernelGGL(prefill_prep_kernel, dim3(index_grid_cap()), dim3(kIdxThreads), 0, stream, p);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prefill_prep_kernel, dim3(index_grid_cap()), dim3(kIdxThreads), 0, stream, p);
     hip_check(hipGetLastError(), "minimax batched prefill prep");
     if (marker != nullptr) marker(user, "msa-prep", false);
 }
@@ -2850,7 +2703,7 @@ void enqueue_decode(const DecodeView& v, hipStream_t stream) {
         const unsigned rows = v.seqs * v.rows_per_seq;
         if (rows == 0 || rows > kMaxRows || v.max_blocks > kMaxBlocks || v.idx_heads != v.kv_heads || v.shard_count != 1)
             throw std::invalid_argument("minimax fused select: bad view (context-parallel views select by candidates/merge)");
-        hipLaunchKernelGGL((select_kernel<256>), dim3(rows * v.kv_heads), dim3(256), sel_bytes(v.max_blocks, 256), stream, v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (select_kernel<256>), dim3(rows * v.kv_heads), dim3(256), sel_bytes(v.max_blocks, 256), stream, v);
         hip_check(hipGetLastError(), "minimax fused select");
         enqueue_attend(v, false, stream);
         return;

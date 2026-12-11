@@ -1,4 +1,4 @@
-# GDN FP16 chunked prefill: `qwen-gdn-fp16-chunk`, revisions 2 and 3
+# GDN FP16 chunked prefill
 
 Status: FAST (bit-changing) engine item, default OFF; `--profile fast` applies it as a provisional row. `STRIX_QPF2K_GDN_FP16_CHUNK=1` replaces the conv, the recurrence
 and the gated norm of the GDN prefill row route with a chunked route on FP16 WMMA operands with FP32 accumulation.
@@ -11,7 +11,8 @@ It is the prefill option `gdn_fp16_chunk` (identity tag `gdnchunk16`): `STRIX_PR
 
 The mathematics is the public chunked (WY) form of the gated delta rule. The rounding points below define the identity.
 
-Source: `src/hip_gdn_fp16_chunk.inc` (engine hook and norm epilogue in `src/hip_gdn_launcher.hip`).
+The shared HIP kernels are in `src/core/gdn_chunk_prep.hpp` and `src/core/gdn_chunk_scan.hpp`.
+`src/hip_gdn_fp16_chunk.inc` binds scratch and launch policy. `src/hip_gdn_launcher.hip` binds the projection and norm epilogues.
 Test: `tests/hip_gdn_fp16_chunk_tests.hip` (target `strix-hip-gdn-fp16-chunk-tests`).
 
 ## Numerical contract (revision 2)
@@ -35,7 +36,7 @@ q = k = v = 0, beta = 0 and carry the prefix of row `m - 1`.
   - `Y16 = fp16(fmaf(-e_r, KS, v))`; `U = W(T'16, Y16)`; `U16 = fp16(U)`; `U2_16 = fp16(U * f_r)`.
   - `S^T <- W(K16^T, U2_16, seed eL * S^T)`.
   - `O = W(P16, U16, seed QS * e_r)`.
-- **Output.** O (FP32) goes through the production gated-norm expression: `gdn_window_key_sum` of squares / 128 + eps,
+- **Output.** O (FP32) goes through the production gated-norm expression: `gdn_row_span_key_sum` of squares / 128 + eps,
   `rsqrtf`, times the norm weight and `sigmoid(z)`. The result then goes to CORE16, dense A8 or the FP32 core, as on
   the production route.
 - **Bits.** Results are deterministic run to run. Splits at multiples of 32 are bitwise invariant.
@@ -112,6 +113,24 @@ done
 STRIX_QPF2K_GDN_FP16_CHUNK=1 ./build/strix-hip-gdn-fp16-chunk-tests --time
 STRIX_QPF2K_GDN_FP16_CHUNK=3 ./build/strix-hip-gdn-fp16-chunk-tests --time
 ```
+
+## C64 candidate
+
+Start the HIP CLI or HTTP server with `--profile turbo --allow-pending --gdn-fp16-chunk 4`. The environment equivalent is
+`STRIX_QPF2K_GDN_FP16_CHUNK=4` with the TURBO profile and `STRIX_QWEN_PROFILE_ALLOW_PENDING=1`; without the pending
+admission the value is refused, so C64 stays outside public resolution until its gates pass. Value `1` selects C32 revision 2 for comparisons. The existing
+individual and master off controls remove the GDN option, and the `gdnchunk16c64-v1` tag separates the candidate's
+compiled execution, recurrent state and prefix-cache identities. C64 is opt-in while its quality and timing gates are pending.
+
+C64 joins two wave32 gate prefixes, keeps the unfactored decay expression and solves in ascending pivot order.
+The state-cast and update boundaries are at multiples of 64. T/P stores only the ten causal 16×16 panels per matrix.
+The scan consumes V and Z where used and reuses the Q/K region for T/P and then O. The optional
+`STRIX_QPF2K_GDN_PROJECTION_CONV=1` projection epilogue uses the same padded scratch geometry as preparation and scan.
+
+The `strix-hip-gdn-fp16-chunk-c64-tests` CTest case covers the FP64 recurrence screen, all 64 tail lengths, reset
+and tiny-decay boundaries, both state layouts, a BF16 matrix, FP32 and BF16 input rows, and 64-aligned split identity.
+Device qualification also measures preparation and scan separately, checks emitted register and scratch use, and
+compares CLI and HTTP logits and recurrent state before timing 8K and 32K prompts.
 
 The operator fixture calls the chunk route directly, so `=0` exercises its retained rev-2 implementation; engine
 OFF restoration requires complete output/state comparison on the production entry point. Inspect prep VGPR/LDS

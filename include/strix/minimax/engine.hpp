@@ -1,5 +1,6 @@
 #pragma once
 #include "strix/file_snapshot.hpp"
+#include "strix/model_runtime_binding.hpp"
 // MiniMax M3.1 Flash engine, TP2 over the pair (fork of the DeepSeek V4.1 TP2 engine; see qualification notes).
 // Rank r holds q heads 32r..32r+31, KV / index-q heads {2r, 2r+1}, half of every MLP intermediate (dense, shared, all 128
 // experts), and its vocabulary half of the head; router, index key and embedding are replicated. Per layer two exchanges
@@ -7,6 +8,8 @@
 // order sum, Gemma norm, router top-4), so the residual is bit-identical on both ranks. Weights are loaded once and stay
 // resident (O_DIRECT reads through one pinned staging buffer).
 #include "strix/dist/communicator.hpp"
+#include <hip/hip_runtime.h>
+#include "strix/minimax/pair_state.hpp"
 #include "strix/minimax/prefill_types.hpp"
 
 #include <array>
@@ -19,6 +22,7 @@
 #include <vector>
 
 namespace strix::xport { template<class Traits> class Channel; }
+namespace strix::pair { struct TpBinding; }
 namespace strix::minimax::xfer {
 struct MinimaxTraits;
 using Exchanger = strix::xport::Channel<MinimaxTraits>;
@@ -42,6 +46,8 @@ struct Options {
     // Prefill unit cap in max_rows chunks; group width can cap it further and units may cross layer-cut blocks.
     // 0 = STRIX_MM_PF_GROUP. Bit-neutral: chunk bits do not depend on the unit (strix/pair/prefill_group.hpp).
     std::uint32_t unit_chunks = 0;
+    std::uint32_t step_rows = 8;    // serving target rows, within max_rows
+    std::uint32_t world = pair::state::decl::minimax.world;
 };
 
 struct LoadReport {
@@ -76,6 +82,8 @@ class Engine {
 public:
     using PrefillTapSink = std::function<void(const float* taps, std::size_t n, std::uint32_t slot, std::uint64_t pos0)>;
     Engine(Options options, dist::Communicator& comm);
+    // The plan supplies the local rank, width and resident layer segment for grouped decode.
+    Engine(Options options, dist::Communicator& comm, const pair::TpBinding& stage);
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
@@ -84,9 +92,30 @@ public:
     // Positions [pos0, pos0 + n) of `slot` (prefill, chunked by max_rows); returns the greedy next token after the last
     // row (identical on both ranks).
     std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0);
+    // Whole prompts of several slots as grouped prefill units (serve multi-slot prompt prefill): units of at most
+    // prefill_slots_width() members run layer-interleaved like the chunks of one long prompt (each member's kernels get
+    // the arguments of its own prefill(): rows, slot, positions; the routed experts of a unit in one group-wide call that
+    // keeps every member's split classes), then ONE head call over the members' last rows (the decode step's head form;
+    // its score rows are the members in order, read like a step's rows). Each member's caches and greedy id are those of
+    // prefill(slot, tokens, pos0). Members: 2..8, distinct slots, 1..max_rows rows each, outside the INT4 regime; a
+    // collective call (both ranks, same members). No open resumable prefill.
+    struct PrefillMember {
+        std::uint32_t slot = 0;
+        std::span<const std::uint32_t> tokens;
+        std::uint64_t pos0 = 0;
+    };
+    std::vector<std::uint32_t> prefill_slots(std::span<const PrefillMember> members);
+    // Members of one multi-slot unit (the interleaved prefill group width; 0 = no multi-slot unit under this
+    // configuration: no interleaved exchange, profiling, FP32 prefill, prompt-output checks) and the rows of a member.
+    [[nodiscard]] unsigned prefill_slots_width() const;
+    [[nodiscard]] std::uint64_t prefill_slots_member_rows() const;
     // One decode step of up to 8 rows; rows of one slot must have consecutive ascending positions (a verify window:
     // each row sees the rows before it, exactly as if they had been decoded one by one). Returns each row's greedy token.
     std::vector<std::uint32_t> step(std::span<const Row> rows);
+    // Both ranks use the binding passed at construction. The front writes two FP32
+    // [rows][hidden] matrices to seam (residual first, normalized input second).
+    // The tail consumes those same bits and returns the head's decisions.
+    std::vector<std::uint32_t> step_group(std::span<const Row> rows, const pair::TpBinding& stage, std::span<float> seam);
     // Resumable prefill (serve scheduler, qualification notes): prefill()'s chunks / groups paused between two layers.
     // begin opens it (one active plus one explicitly parked parent); resume runs at most `layers` (>= 1) more layers and returns true with *next = the
     // greedy token once complete. The slot's caches and the token are bit-identical to prefill() (the same kernel calls,
@@ -155,19 +184,25 @@ public:
     [[nodiscard]] std::vector<float> last_logits(std::size_t rows) const;
     // Control channel: `bytes` (1..65536) of host memory sent, the peer's `bytes` received (both ranks, same size).
     void exchange_bytes(const void* out, void* in, std::size_t bytes);
+    // Hash weights before loading them into UMA. The startup exchange follows local admission.
+    [[nodiscard]] static ModelContentIdentity pair_model_identity(const std::string& model_dir);
+    void agree_pair(const ModelContentIdentity& model, bool serving, std::uint32_t draft_protocol = 0);
     void abort(const std::string& reason);
     // Data channel for device buffers of any size (both ranks, same size): `local` (ordered after its producer on
     // `stream`) to the peer, the peer's bytes into `remote` (enqueued on `stream`). One control-tagged comm.exchange.
     void exchange_device(const void* local, void* remote, std::size_t bytes, void* stream);
     [[nodiscard]] std::uint64_t capacity() const;
     [[nodiscard]] std::uint32_t slots() const;
+    [[nodiscard]] std::uint32_t max_step_rows() const;
     // Copy positions [0, positions) of every layer's caches from slot `src` to slot `dst` (no exchange).
     void copy_slot(std::uint32_t dst, std::uint32_t src, std::uint64_t positions);
     // Prompt-state hand-off (RTX PRO prefill): this rank's cache rows of positions [pos0, pos0 + n)
     // of `slot`, every layer, as one host blob: for L = 0..59: K [n][256] BF16, V [n][256] BF16, index key [n][128] BF16
     // (rank r = KV heads 2r, 2r + 1; the index key is replicated). n * 60 * 1280 bytes. No exchange.
-    static constexpr std::size_t kStateRowBytes = 60 * 1280;
+    static constexpr std::size_t kStateRowBytes = kv::pieces[kv::key].layers * kv::layer_row_bytes;
     void export_rows(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n, void* host) const;
+    void export_rows_layers(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n,
+                            unsigned first_layer, unsigned end_layer, void* host) const;
     void import_rows(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n, const void* host);
     // One layer's block of that blob (K [n][256], V [n][256], index key [n][128]): n * 1280 bytes.
     void import_layer(std::uint32_t slot, unsigned layer, std::uint64_t pos0, std::uint64_t n, const void* host);
@@ -186,6 +221,8 @@ public:
     [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> vocab_range() const;
     // This rank's head on n <= 8 device rows -> device logits [n][count] (valid until the next call).
     const float* head_logits(const float* rows, std::size_t n);
+    // Contiguous draft blocks with the same per-block head arithmetic, writing directly into the caller's device buffer.
+    void head_logits_blocks(const float* rows, std::size_t n, std::size_t block_rows, float* out);
     // Exchange two words with the other rank (control channel); returns the peer's.
     std::array<std::uint32_t, 2> peer2(std::uint32_t a, std::uint32_t b);
     // Run the drafter's 35 linears through this engine's strix-trellis path on an EXL3 requant of the draft (dir with
@@ -262,10 +299,12 @@ public:
     // STRIX_MM_PF_IDX_CONC=0 (default), 1 (original events), 2 (disable system fences).
     void set_prefill_index_concurrent(int mode);
     [[nodiscard]] int prefill_index_concurrent() const;
-    // STRIX_MM_PF_KV_TILE=off (default), auto, or config index; K/V prefill only.
+    // STRIX_MM_PF_KV_TILE=off, auto (default), or a config index; Trellis GEMM K/V prefill only.
     // -1 = off/library policy, -2 = auto (rows >= 2048: tile 1; otherwise tile 7).
     void set_prefill_kv_tile(int cfg);
     [[nodiscard]] int prefill_kv_tile() const;
+    // Cumulative requested and applied K/V pairs. Read between prefill tasks.
+    [[nodiscard]] std::array<std::uint64_t, 2> prefill_kv_tile_counts() const;
     // STRIX_MM_INDEX_CONC=1: decode index projection concurrent with q/k/v (same kernels, same bits).
     void set_index_concurrent(bool on);
     // STRIX_MM_ATTEND_DIET (default ON): decode attend v3 at its 32 KB LDS on two single-row sparse sequences >= 8K.

@@ -4,6 +4,7 @@
 // arrives (Content-Length, chunked or read-to-close), so a Server-Sent-Events stream passes through event by event.
 // No TLS, no redirects, no connection reuse.
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -25,6 +26,8 @@ struct HttpClientRequest {
     // (a generation may think for a long time before its first token).
     int idle_timeout_ms = 0;
     std::uint64_t max_head_bytes = 64ULL << 10U;
+    // Optional numeric socket destination. The HTTP Host still uses host.
+    std::string connect_host;
 };
 
 struct HttpClientHead {
@@ -57,10 +60,51 @@ struct HttpClientResult {
     std::string error;               // empty when ok
 };
 
+// Numeric TCP destinations in dial order, including the numeric IPv6 scope when present.
+// IPv4-mapped addresses compare as IPv4. Empty when the host cannot be resolved.
+[[nodiscard]] std::vector<std::string> resolve_http_hosts(const std::string& host, std::uint16_t port);
+
 [[nodiscard]] HttpClientResult http_exchange(const HttpClientRequest& request, const HttpClientSink& sink);
 
 // Whole-body convenience for small control requests (status routes). `body` is capped at max_body_bytes.
 [[nodiscard]] HttpClientResult http_fetch(const HttpClientRequest& request, std::string& body,
     std::uint64_t max_body_bytes = 4ULL << 20U);
+
+// "http://host[:port][/path]" (IPv6 hosts in brackets). Throws std::invalid_argument on another scheme or no host.
+struct HttpUrl {
+    std::string host, port = "80", path = "/";
+};
+[[nodiscard]] HttpUrl parse_http_url(const std::string& url);
+
+// A blocking client bound to one origin that keeps its connection open between requests (HTTP/1.1 keep-alive),
+// for bulk transfers that issue many requests (the RTX state hand-off). When the server closes the connection
+// (Connection: close, no Content-Length, EOF) the next request reconnects; a request whose send fails, or whose
+// reply finds the connection closed, on a REUSED connection is sent once more on a fresh one. timeout_s bounds each
+// socket wait. Large send buffer (8 MiB), TCP_NODELAY. Not thread safe: one client per thread.
+class HttpKeepAliveClient {
+public:
+    using Headers = std::vector<std::pair<std::string, std::string>>;
+    HttpKeepAliveClient(const std::string& origin, int timeout_s);
+    ~HttpKeepAliveClient();
+    HttpKeepAliveClient(const HttpKeepAliveClient&) = delete;
+    HttpKeepAliveClient& operator=(const HttpKeepAliveClient&) = delete;
+    // Returns (status, reply body). Throws std::runtime_error on a transport failure.
+    std::pair<int, std::string> request(const std::string& method, const std::string& path, const Headers& headers,
+        std::string_view body, std::size_t max_reply = std::size_t{64} << 20U);
+    std::pair<int, std::string> get(const std::string& path, const Headers& headers = {}) {
+        return request("GET", path, headers, {});
+    }
+    std::pair<int, std::string> post(const std::string& path, const Headers& headers, std::string_view body) {
+        return request("POST", path, headers, body);
+    }
+
+private:
+    void drop();
+    HttpUrl origin_;
+    int timeout_s_;
+    std::uintptr_t socket_;
+    bool open_ = false;
+    std::string carry_;
+};
 
 } // namespace strix::serve

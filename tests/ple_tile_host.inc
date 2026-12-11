@@ -1,4 +1,5 @@
 // Shared by the HIP executable's --ple-tile-host mode and a standalone host build.
+#include "strix/ple_projection_format.hpp"
 #include "strix/ple_projection_tile.hpp"
 #include <array>
 #include <bit>
@@ -29,6 +30,20 @@ inline std::uint16_t input_bits(unsigned row, unsigned f) {
     return static_cast<std::uint16_t>(0x3800U + ((row * 71U + f * 17U) % 2048U));
 }
 inline void contracts() {
+    using strix::ple_projection::Rows;
+    using strix::ple_projection::q8_gemv;
+    using strix::ple_projection::rows;
+    constexpr unsigned q8 = 8U, bf16 = 30U;
+    require(q8_gemv(q8, 2048U) && !q8_gemv(bf16, 2048U) && !q8_gemv(q8, 2040U),
+        "decode Q8 GEMV format and block width");
+    require(rows(q8, q8, 2048U, true, true) == Rows::q8_0 &&
+        rows(q8, q8, 2048U, false, true) == Rows::q8_0 &&
+        rows(q8, q8, 2040U, true, true) == Rows::scalar, "prefill Q8 rows format and block width");
+    require(rows(bf16, bf16, 2048U, true, true) == Rows::bf16 &&
+        rows(bf16, bf16, 2048U, false, true) == Rows::scalar &&
+        rows(bf16, bf16, 2048U, true, false) == Rows::scalar &&
+        rows(q8, bf16, 2048U, true, true) == Rows::scalar &&
+        rows(bf16, q8, 2048U, true, true) == Rows::scalar, "BF16 rows and mixed-format fallback");
     using namespace strix::ple_tile;
     require(requested("1") && !requested(nullptr) && !requested("") && !requested("0") &&
         !requested("01") && !requested("10") && !requested("true"), "strict opt-in/default off");

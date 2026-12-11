@@ -98,6 +98,8 @@ struct IndexView {
     void* qprep;                  // scratch R x kIdxPrepBytes
 };
 void enqueue_index_scores(const IndexView& v, cudaStream_t stream);
+// FAST BF16 tensor scores, using the same packed key and query preparation.
+void enqueue_index_scores_bf16(const IndexView& v, cudaStream_t stream);
 
 struct SelectView {
     std::uint32_t rows, ratio, max_count, topk, cand_blocks, block_size;

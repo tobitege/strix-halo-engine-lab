@@ -1,9 +1,13 @@
 #include "strix/ple_reclaim.hpp"
 #include "../apps/ple_reclaim_mapping.hpp"
 #include "../apps/ple_resident_fallback.hpp"
-#include "strix/mtp_window_controller.hpp"
+#include "strix/spec/mtp/mtp_window_controller.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include <condition_variable>
 #include <cstdlib>
 #include <string>
@@ -16,6 +20,7 @@
 #include <set>
 #include <stdexcept>
 #include <utility>
+#include "strix/levers.hpp"
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -506,7 +511,7 @@ void bf16_reader_binding() {
     runtime.storage=RuntimeTensorStorage::file_mapped;
     runtime.address=reinterpret_cast<std::uintptr_t>(table.data()); runtime.bytes=table.size(); runtime.allocation_generation=23;
     const std::array<std::uint64_t,3> ids{12,13,12}; // straddling, repeated, order-sensitive
-    FileMappedPleLookupBackend reference, target;
+    FileMappedPleEmbeddingLookupBackend reference, target;
     std::vector<std::byte> warm(ids.size()*320U), leased(warm.size());
     reference.finish(reference.start({ids,320,&tensor,&runtime}),warm);
     Fake fake;
@@ -562,7 +567,7 @@ void accounting() {
         refuses([&] { (void)rolling_positions(nullptr,nullptr,text); });
     for (const auto* text : {"256","1024","65536"}) expect(rolling_positions(nullptr,nullptr,text) > 0, "valid H");
     ModelContract model;
-    const auto contract = build_ple_hash_contract(model);
+    const auto contract = build_ple_history_hash_contract(model);
     Config c;
     // Model assets may pad the table beyond the minimum hash vocabulary.
     c.table_rows = 320001536; c.stored_row_bytes = 90;
@@ -677,7 +682,7 @@ struct PreflightMapping {
         return posix_fadvise(file->fd,static_cast<off_t>(offset),static_cast<off_t>(count),POSIX_FADV_DONTNEED);
     }
 };
-void verified_preflight_mapping(const PleHashContract& contract, std::span<const std::uint32_t> prompt) {
+void verified_preflight_mapping(const PleHistoryHashContract& contract, std::span<const std::uint32_t> prompt) {
     auto file = std::make_shared<Table>(28800138240ULL,true);
     auto mapping = std::make_shared<PreflightMapping>(); mapping->file = file;
     Config c;
@@ -721,18 +726,22 @@ void verified_preflight_mapping(const PleHashContract& contract, std::span<const
             return static_cast<std::int64_t>(::pread(file->fd,out,n,static_cast<off_t>(at)));
         };
         // User threads only: io_uring's kernel workers (comm "iou-*") are listed under the process as well.
-        const auto thread_count=[] {
-            std::ptrdiff_t n=0;
+        // Compare thread ids, not counts: a thread joined just before (the previous iteration's async
+        // runner) can still be listed until the kernel reaps it, so a count drops without any new thread.
+        const auto thread_ids=[] {
+            std::set<std::string> ids;
             for (const auto& task : std::filesystem::directory_iterator("/proc/self/task")) {
                 std::ifstream comm(task.path()/"comm"); std::string name; std::getline(comm,name);
-                if (!name.starts_with("iou-")) ++n;
+                if (!name.starts_with("iou-")) ids.insert(task.path().filename().string());
             }
-            return n;
+            return ids;
         };
         auto construction=std::async(std::launch::async,[&] {
-            const auto before=thread_count();
+            const auto before=thread_ids();
             { Prefetcher owner(only,contract,prompt,true);
-              expect(thread_count()==before,"credit-only setup starts no helper threads");
+              const auto during=thread_ids();
+              expect(std::includes(before.begin(),before.end(),during.begin(),during.end()),
+                  "credit-only setup starts no helper threads");
               expect(owner.credit_bytes()==25193033728ULL,"credit-only serial/MTP preserve baseline sparse credit"); }
         });
         const bool completed=construction.wait_for(std::chrono::seconds(5))==std::future_status::ready;
@@ -817,7 +826,7 @@ void verified_credit() {
     c.drop_page_cache = [&](auto offset, auto bytes) { return posix_fadvise(file.fd,
         static_cast<off_t>(offset),static_cast<off_t>(bytes),POSIX_FADV_DONTNEED); };
     direct_config(c, file);
-    const auto contract = build_ple_hash_contract(ModelContract{});
+    const auto contract = build_ple_history_hash_contract(ModelContract{});
     const std::array<std::uint32_t,4> prompt{1,2,3,4};
     {
         auto overlap=c;
@@ -835,7 +844,7 @@ void verified_credit() {
     Prefetcher verified(c,contract,prompt);
     expect(verified.credit_bytes() == 25193033728ULL, "runtime getter exposes rolling credit only after verified setup");
     expect(verified.claim_stage_prime() && !verified.claim_stage_prime(), "only one setup staging prime across owners");
-    const auto* prior_stats = std::getenv("STRIX_PLE_ROLLING_STATS");
+    const auto* prior_stats = ::strix::levers::raw("STRIX_PLE_ROLLING_STATS");
     const std::string saved_stats = prior_stats ? prior_stats : "";
     const bool had_stats = prior_stats != nullptr;
     auto* capture = std::tmpfile();
@@ -843,8 +852,8 @@ void verified_credit() {
     std::fflush(stderr);
     const auto saved_stderr = dup(fileno(stderr));
     expect(saved_stderr >= 0 && dup2(fileno(capture), fileno(stderr)) >= 0, "redirect stderr for stats parser");
-    std::array<PleHashResult, 4> hashes;
-    std::array<std::uint32_t, PleHashContract::maximum_ngram - 1U> context{};
+    std::array<PleHistoryHashResult, 4> hashes;
+    std::array<std::uint32_t, PleHistoryHashContract::maximum_ngram - 1U> context{};
     std::fill_n(context.begin(), contract.ngram_size - 1U, contract.eos_token_id);
     for (std::size_t i = 0; i < prompt.size(); ++i) {
         hashes[i] = hash_ple_token(contract, prompt[i], std::span<const std::uint32_t>(context.data(), contract.ngram_size - 1U));
@@ -901,7 +910,7 @@ void verified_credit() {
             suffix_turn->phase(false); suffix_turn->finish();
         } else {
             suffix->gather_range(2, 2, copy);
-            suffix->on_gather(2, std::span<const PleHashResult>(hashes).subspan(2), {});
+            suffix->on_gather(2, std::span<const PleHistoryHashResult>(hashes).subspan(2), {});
         }
         suffix->finish();
         expect(!suffix->stats().hash_mismatches && !suffix->stats().rows_outside_prompt,
@@ -1002,7 +1011,7 @@ void verified_credit() {
     std::array<std::uint32_t,2> eos{contract.eos_token_id,contract.eos_token_id};
     auto wrong = hash_ple_token(contract,prompt[0],eos);
     wrong.row_ids[0] ^= 1U;
-    refuses([&] { mismatch.on_gather(0,std::span<const PleHashResult>(&wrong,1),{}); });
+    refuses([&] { mismatch.on_gather(0,std::span<const PleHistoryHashResult>(&wrong,1),{}); });
     auto rejected = c;
     bool dropped = false;
     rejected.open_direct_read_only = {};
@@ -1024,7 +1033,7 @@ std::uint64_t digest(std::span<const std::byte> bytes) {
 void long_file() {
     auto model = ModelContract{};
     model.ngram_vocab_size_base = 4096;
-    const auto contract = build_ple_hash_contract(model);
+    const auto contract = build_ple_history_hash_contract(model);
     Table file(static_cast<std::size_t>(37 + contract.minimum_table_rows*90));
     Config c;
     c.mapping_base = reinterpret_cast<std::uintptr_t>(file.base); c.mapping_bytes = file.bytes;
@@ -1044,11 +1053,11 @@ void long_file() {
         tokens[i] = i % 251U == 0 ? contract.eos_token_id : random % 100000U;
     }
     const auto old = plan_prompt(c,contract,tokens);
-    std::array<std::uint32_t, PleHashContract::maximum_ngram - 1U> context{};
+    std::array<std::uint32_t, PleHistoryHashContract::maximum_ngram - 1U> context{};
     std::fill_n(context.begin(), contract.ngram_size - 1U, contract.eos_token_id);
     for (std::size_t first = 0; first < tokens.size();) {
         const auto n = std::min<std::size_t>((first / 2048U) % 2U ? 2048U : 8192U, tokens.size() - first);
-        std::vector<PleHashResult> hashes(n);
+        std::vector<PleHistoryHashResult> hashes(n);
         hash_ple_tokens(contract, std::span<const std::uint32_t>(tokens).subspan(first, n),
             std::span<const std::uint32_t>(context.data(), contract.ngram_size - 1U), hashes);
         for (std::size_t i = 0; i < n; ++i) {
@@ -1071,7 +1080,7 @@ void long_file() {
     binding.bytes = tensor.byte_size; binding.allocation_generation = 1;
     std::vector<std::uint64_t> reference(tokens.size()*contract.head_count);
     std::vector<std::byte> row_reference(c.table_rows*contract.row_bytes);
-    FileMappedPleLookupBackend backend;
+    FileMappedPleEmbeddingLookupBackend backend;
     std::vector<std::byte> gathered(contract.head_count*contract.row_bytes);
     const auto copy = [&](std::uint64_t p, bool compare) {
         std::vector<std::uint64_t> ids(old.rows.begin()+static_cast<std::ptrdiff_t>(p*contract.head_count),
@@ -1107,7 +1116,7 @@ void long_file() {
             std::vector<std::byte> staging(count * contract.head_count * contract.row_bytes);
             std::vector<std::future<void>> workers;
             for (unsigned worker = 0; worker < 8; ++worker) workers.push_back(std::async(std::launch::async, [&, worker] {
-                FileMappedPleLookupBackend helper;
+                FileMappedPleEmbeddingLookupBackend helper;
                 helper.bind_prompt_source(source.view, source.table, source.offset);
                 for (auto pos = begin + worker; pos < begin + count; pos += 8U) {
                     std::vector<std::uint64_t> ids(old.rows.begin() + static_cast<std::ptrdiff_t>(pos * contract.head_count),
@@ -1125,7 +1134,7 @@ void long_file() {
             }));
             for (auto& worker : workers) worker.get();
         });
-        std::vector<PleHashResult> receipt(n);
+        std::vector<PleHistoryHashResult> receipt(n);
         for (std::uint64_t i = 0; i < n; ++i) {
             receipt[i].row_count = contract.head_count;
             std::copy_n(old.rows.begin()+static_cast<std::ptrdiff_t>((first+i)*contract.head_count),
@@ -1173,7 +1182,7 @@ void long_file() {
             // turn binding; no process-global hook is installed for this test.
             std::vector<std::future<void>> workers;
             for (unsigned worker = 0; worker < 8; ++worker) workers.push_back(std::async(std::launch::async, [&, worker] {
-                FileMappedPleLookupBackend helper;
+                FileMappedPleEmbeddingLookupBackend helper;
                 helper.bind_residency(turn);
                 helper.bind_prompt_source(view,binding.address,c.table_offset);
                 std::vector<std::byte> local_gathered(gathered.size());
@@ -1237,10 +1246,94 @@ void long_file() {
     std::cout << "200000 positions: " << reference.size() << " gathered row hashes and bytes identical\n";
 }
 #endif
+// qf_ple: one shared page ledger between the calibration cache and a pre-started prompt pipeline.
+void shared_ledger_prestart() {
+    {
+        std::vector<std::uint64_t> erased;
+        PageLedger ledger([&](auto pages) { erased.insert(erased.end(), pages.begin(), pages.end()); });
+        const std::array<std::uint64_t,2> a{5,6};
+        const std::array<std::uint64_t,1> b{6};
+        ledger.acquire(a); ledger.acquire(b);
+        ledger.drop(b);
+        expect(erased.empty() && ledger.owners(6) == 1U, "a page leaves memory only with its last owner");
+        ledger.drop(a);
+        expect(erased.size() == 2U && ledger.pages() == 0U, "last owner drop evicts every dead page once");
+        refuses([&] { ledger.drop(b); });
+    }
+    struct Io {
+        std::mutex mutex;
+        std::set<std::uint64_t> resident, evicted;
+        std::map<std::uint64_t, std::uint32_t> reads;
+        std::set<std::uint64_t> critical;
+    } io;
+    RollingPages::Io callbacks;
+    callbacks.prefetch = [&io](auto pages) {
+        const std::lock_guard lock(io.mutex);
+        for (auto pg : pages) { ++io.reads[pg]; io.resident.insert(pg); }
+        return static_cast<std::uint64_t>(pages.size());
+    };
+    callbacks.critical = [&io](auto pages) {
+        const std::lock_guard lock(io.mutex);
+        for (auto pg : pages) { io.critical.insert(pg); if (io.resident.insert(pg).second) ++io.reads[pg]; }
+        return static_cast<std::uint64_t>(pages.size());
+    };
+    callbacks.evict = [&io](auto pages) {
+        const std::lock_guard lock(io.mutex);
+        for (auto pg : pages) { io.resident.erase(pg); io.evicted.insert(pg); }
+    };
+    callbacks.resident = [&io] { const std::lock_guard lock(io.mutex); return static_cast<std::uint64_t>(io.resident.size()) * 4096U; };
+    callbacks.reclaimable = [](auto pg) { return pg >= 2U && pg < 1000000U; };
+    constexpr std::uint64_t page = 4096, quota = 16U * page, cap = 64U * page;
+    // Row r is page r + 2; 4 positions x 16 heads = rows 0..63 = pages 2..65.
+    std::vector<std::uint32_t> prompt(64);
+    for (std::uint32_t i = 0; i < prompt.size(); ++i) prompt[i] = i;
+    auto m = std::make_shared<ResidencyManager>("prestart", 8192, 7, 256, page, 8192, page,
+        1000000, 16, cap + quota, quota, 1, callbacks);
+    m->configure_prompt({prompt, cap, 4, 4, 0});
+    auto t = m->begin();
+    const auto copy_in = [&io](std::span<const std::uint64_t> rows) {
+        const std::lock_guard lock(io.mutex);
+        for (auto r : rows) { ++io.reads[r + 2U]; io.resident.insert(r + 2U); }
+    };
+    const std::array<std::uint64_t,2> calibration{0,1};
+    t->source(8192,7,calibration,[&] { copy_in(calibration); });
+    expect(t->prestart_prompt() && !t->prestart_prompt(), "one pre-started prompt pipeline per turn");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+        { const std::lock_guard lock(io.mutex); if (io.reads.contains(33)) break; }
+        expect(std::chrono::steady_clock::now() < deadline, "pre-started pipeline issues block 0 before phase(true)");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // Calibration keeps sourcing: its LRU drops rows 0/1, which the prompt pipeline also owns.
+    for (std::uint64_t r = 100; r < 120; ++r) {
+        const std::array<std::uint64_t,1> rows{r};
+        t->source(8192,7,rows,[&] { copy_in(rows); });
+    }
+    {
+        const std::lock_guard lock(io.mutex);
+        expect(!io.evicted.contains(2) && !io.evicted.contains(3) && io.resident.contains(2),
+            "calibration eviction keeps pages the prompt pipeline owns");
+        expect(io.evicted.contains(102), "calibration-only pages still leave through the ledger");
+        expect(io.critical.contains(102) && !io.critical.contains(33) && !io.critical.contains(2),
+            "calibration demand outranks the prelude; the prelude reads at lookahead priority");
+    }
+    t->phase(true);
+    {
+        const std::lock_guard lock(io.mutex);
+        expect(!io.evicted.contains(2) && io.resident.contains(33) && !io.resident.contains(119),
+            "phase(true) clears calibration pages, the adopted pipeline keeps block 0");
+    }
+    expect(m->healthy(), "adopted pipeline healthy");
+    t->phase(false);
+    t->finish();
+    const std::lock_guard lock(io.mutex);
+    expect(io.resident.empty(), "turn end evicts every page of both owners");
+    expect(io.reads.at(2) == 2U && io.reads.at(33) == 1U, "block-0 pages read once by the pipeline, never re-read");
+}
 } // namespace
 int main() {
     try {
-        windows(); completion(); pipeline(); leases(); bf16_reader_binding(); accounting();
+        windows(); completion(); pipeline(); leases(); shared_ledger_prestart(); bf16_reader_binding(); accounting();
 #if defined(__linux__)
         verified_credit(); long_file();
 #endif

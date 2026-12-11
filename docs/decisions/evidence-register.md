@@ -55,18 +55,18 @@ their content is not part of the public record.
 
 | E-035 | published + observed | The pinned GGML format revision defines IQ4_XS as 256-element, 136-byte blocks: a global FP16 scale, 8 local 6-bit scales and 128 bytes of 4-bit codes indexing a 16-value non-linear table. The core now has a byte contract and an independent fixture covering positive, negative and zero scales. | `ggml-org/llama.cpp@8019dc563b1ecbae6b161a70c3a1359f1b206c1e` (format reference); `include/strix/iq4_xs.hpp`; `src/iq4_xs.cpp`; `tests/iq4_xs_tests.cpp`. | IQ4_XS can move to an experimental A1.1 kernel without closing P-002 yet. |
 
-| E-036 | published + observed | The pinned Transformers revision defines assisted greedy verification as accepting the contiguous candidate prefix equal to the target `argmax`, followed by one bonus token from the target; after EOS/length it recomputes `n_matches = valid_tokens - 1` and trims `candidate_length - n_matches` cache positions. The same revision defines sampled speculation with the `p/q` ratio and the `[p-q]+` fallback, but its exact replay depends on the RNG. | `huggingface/transformers@ebd5de00b43e94cae2da6d7aeb5a76ecdda51dae`, `generation/utils.py`, `generation/candidate_generator.py`; `include/strix/speculation.hpp`; `tests/speculation_tests.cpp`. | Close greedy MTP acceptance; keep sampled mode blocked until the RNG stream/consumption is fixed. |
+| E-036 | published + observed | The pinned Transformers revision defines assisted greedy verification as accepting the contiguous candidate prefix equal to the target `argmax`, followed by one bonus token from the target; after EOS/length it recomputes `n_matches = valid_tokens - 1` and trims `candidate_length - n_matches` cache positions. The same revision defines sampled speculation with the `p/q` ratio and the `[p-q]+` fallback, but its exact replay depends on the RNG. | `huggingface/transformers@ebd5de00b43e94cae2da6d7aeb5a76ecdda51dae`, `generation/utils.py`, `generation/candidate_generator.py`; `include/strix/spec/verify/speculation.hpp`; `tests/speculation_tests.cpp`. | Close greedy MTP acceptance; keep sampled mode blocked until the RNG stream/consumption is fixed. |
 
-| E-037 | published + observed | The Qwen MTP head is a one-layer head with an embedding+hidden combiner, an attention+MoE block wrapped in hyper-connections, and a recurrent hidden state carried between draft steps. Source: an external reference implementation (recorded in `docs/reference/sources-ledger.md`); it is not adopted as a semantic oracle. The engine uses it only to derive structural tensor families for auditing and keeps MTP execution blocked. | External reference implementation (see `docs/reference/sources-ledger.md`); `include/strix/mtp_draft_contract.hpp`; `include/strix/mtp_draft_tensor_audit.hpp`. | Keep structure and semantics separate; require an independent contract before implementing the MTP forward pass. |
+| E-037 | published + observed | The Qwen MTP head is a one-layer head with an embedding+hidden combiner, an attention+MoE block wrapped in hyper-connections, and a recurrent hidden state carried between draft steps. Source: an external reference implementation (recorded in `docs/reference/sources-ledger.md`); it is not adopted as a semantic oracle. The engine uses it only to derive structural tensor families for auditing and keeps MTP execution blocked. | External reference implementation (see `docs/reference/sources-ledger.md`); `include/strix/spec/mtp/mtp_draft_contract.hpp`; `include/strix/spec/mtp/mtp_draft_tensor_audit.hpp`. | Keep structure and semantics separate; require an independent contract before implementing the MTP forward pass. |
 
-| E-038 | published + observed | MTP input fusion with hyper-connections: the normalized embedding is projected once and shared across streams; the normalized wide hidden state is interpreted as `hc_count` streams of `hidden_size`, the same `fc_hidden` projection is applied to each stream, and the embedding projection is added. Two external reference implementations (recorded in `docs/reference/sources-ledger.md`) agree on these semantics. An independent CPU oracle was added for this sub-operation. This does NOT resolve attention/QSA or the full MTP forward pass. | External reference implementations (see `docs/reference/sources-ledger.md`); `include/strix/mtp_input_fusion.hpp`; `tests/mtp_input_fusion_tests.cpp`. | Mark only input fusion as semantically resolved; keep construction of full MTP execution blocked. |
+| E-038 | published + observed | MTP input fusion with hyper-connections: the normalized embedding is projected once and shared across streams; the normalized wide hidden state is interpreted as `hc_count` streams of `hidden_size`, the same `fc_hidden` projection is applied to each stream, and the embedding projection is added. Two external reference implementations (recorded in `docs/reference/sources-ledger.md`) agree on these semantics. An independent CPU oracle was added for this sub-operation. This does NOT resolve attention/QSA or the full MTP forward pass. | External reference implementations (see `docs/reference/sources-ledger.md`); `include/strix/spec/mtp/mtp_input_fusion.hpp`; `tests/mtp_input_fusion_tests.cpp`. | Mark only input fusion as semantically resolved; keep construction of full MTP execution blocked. |
 
-| E-039 | published + observed | The state that feeds the next MTP step is the wide hyper-connection residual after the MTP block and before the final output mixer. For the pinned config this is 4 streams × 2560 = 10240 values per row/request. Two external reference implementations (recorded in `docs/reference/sources-ledger.md`) agree on this. A host-side contract was added that rejects using the already-collapsed hidden state as the next-step state. | External reference implementations (see `docs/reference/sources-ledger.md`); `include/strix/mtp_draft_state_contract.hpp`; `tests/mtp_draft_state_contract_tests.cpp`. | Mark draft-state propagation as a resolved sub-contract; keep QSA/output and the full forward pass blocked. |
+| E-039 | published + observed | The state that feeds the next MTP step is the wide hyper-connection residual after the MTP block and before the final output mixer. For the pinned config this is 4 streams × 2560 = 10240 values per row/request. Two external reference implementations (recorded in `docs/reference/sources-ledger.md`) agree on this. A host-side contract was added that rejects using the already-collapsed hidden state as the next-step state. | External reference implementations (see `docs/reference/sources-ledger.md`); `include/strix/spec/mtp/mtp_draft_state_contract.hpp`; `tests/mtp_draft_state_contract_tests.cpp`. | Mark draft-state propagation as a resolved sub-contract; keep QSA/output and the full forward pass blocked. |
 
-| E-040 | observed + project fixture | The QSA oracle in `tools/oracles/qwen4_exp_oracle.py` fixes, for tie-free cases: averaging of keys per compressed block, RMSNorm of the pooled key, RoPE applied to the compressed key at the block's starting position, score as the sum over heads of `max(0, q·k)` scaled by `1/sqrt(head_dim)`, top-k block selection and preservation of the partial tail. The oracle itself rejects any tie that could affect the cutoff. | `tools/oracles/qwen4_exp_oracle.py`; `include/strix/qsa_selection_plan.hpp`; `tests/qsa_selection_plan_tests.cpp`. | Mark tie-free QSA selection as resolved; keep the tie-breaking contract open and, therefore, the full MTP attention gate. |
+| E-040 | observed + project fixture | The QSA oracle in `tools/oracles/qwen4_exp_oracle.py` fixes, for tie-free cases: averaging of keys per compressed block, RMSNorm of the pooled key, RoPE applied to the compressed key at the block's starting position, score as the sum over heads of `max(0, q·k)` scaled by `1/sqrt(head_dim)`, top-k block selection and preservation of the partial tail. The oracle itself rejects any tie that could affect the cutoff. | `tools/oracles/qwen4_exp_oracle.py`; `include/strix/sparse_key_selection_plan.hpp`; `tests/sparse_key_selection_plan_tests.cpp`. | Mark tie-free QSA selection as resolved; keep the tie-breaking contract open and, therefore, the full MTP attention gate. |
 
 | E-041 | published + observed | The pinned canonical Transformers forward pass confirms the QSA pipeline: indexer Q/K projection, RMSNorm of Q, raw K cache, FP32 averaging over complete groups, RMSNorm of the pooled key, RoPE at the block's starting position, `relu(q·k)` score summed over heads and scaled by `1/sqrt(head_dim)`, top-k block selection and an uncompressed partial tail. `torch.topk` tie-breaking is not an explicit portable contract. | `huggingface/transformers@ebd5de00b43e94cae2da6d7aeb5a76ecdda51dae:src/transformers/models/qwen4_exp/modeling_qwen4_exp.py`; `tools/oracles/qwen4_exp_oracle.py`. | Keep the no-tie path resolved, keep the cutoff tie open and do not yet enable the full MTP forward pass. |
-| E-042 | published + observed | The MTP head applies a final hyper-connection mixer before the logits; the repository has an independent oracle for the gated-residual formula. An MTP head may carry an explicit `shared_head`; when it is absent, the target output head is a possible fallback. This was cross-checked against two external reference implementations (recorded in `docs/reference/sources-ledger.md`). The engine's plan resolves the binding only when the manifest contains exactly one `shared_head`. | External reference implementations (see `docs/reference/sources-ledger.md`); `include/strix/mtp_output_contract.hpp`. | Separate the resolved mixer from the head binding; do not assume a target fallback without an explicit binding. |
+| E-042 | published + observed | The MTP head applies a final hyper-connection mixer before the logits; the repository has an independent oracle for the gated-residual formula. An MTP head may carry an explicit `shared_head`; when it is absent, the target output head is a possible fallback. This was cross-checked against two external reference implementations (recorded in `docs/reference/sources-ledger.md`). The engine's plan resolves the binding only when the manifest contains exactly one `shared_head`. | External reference implementations (see `docs/reference/sources-ledger.md`); `include/strix/spec/mtp/mtp_output_contract.hpp`. | Separate the resolved mixer from the head binding; do not assume a target fallback without an explicit binding. |
 
 | E-043 | published + reproducible decision | The canonical QSA forward pass uses `torch.topk`, and PyTorch does not guarantee index stability for tied elements. Upstream therefore defines no portable order at the cutoff. The engine fixes descending score with the lower block index winning on equal scores, using the same rule for serial and MTP; the `qsa_tie` fixture covers the case. | PyTorch `torch.topk` docs; D-013; `qsa_select_tokens_deterministic`; `tools/oracles/fixtures/qwen4_exp_small.json`. | Close the tie-breaking gate as an explicit engine contract, without attributing that rule to Qwen/PyTorch. |
 
@@ -249,3 +249,88 @@ this observation does not assert deployment of a remote user binary. Detailed
 receipts and original comparative inputs remain outside Git. See the
 [profile adoption record](../engine/decode/optimization-profile.md#qualified-adoption-2026-10-15)
 for the model identity, fallback policy, measurement scope and remaining gates.
+
+## Inkling 2 Mini Q8_0 attention and head on gfx1151
+
+**observed** (2026-11-23). Policy `weights.attention_head.q8_0@1` (attention projections and output head stored as
+Q8_0, converted from BF16 at load), HIP (device compiler clang 24.0.0git, commit d6f6cb691863) on gfx1151,
+checkpoint SHA-256 `65e60f51…39d1`. Gate v2 used the device's BASE reference (`--profile exact`), a null arm
+and 39 held-out windows of three content classes (prose, code, structured) at 8K, 32K and 64K context.
+
+- Prefill regime: PASS, 2,457 pooled rows (KL 0.00044, top-1 0.9963, dNLL -0.00066 ± 0.00053), every class, band
+  and window inside its limits. Prompt timing on the same device: 4K 2,544 -> 2,541 ms, 8K 4,684 -> 4,673 ms,
+  32K 20,650 -> 20,732 ms (no gain: the prompt projections are bound by the WMMA rate, not by weight bytes). The
+  decision row is therefore gate-only (`kMiniWeightLoadRows`, regime `prefill`, band <= 65,536).
+- Decode qualification is pending. The frozen R4 assessment is diagnostic. Registering a decode row requires a
+  PASS from the production gate and a speed receipt covering the regime.
+- One resident image serves prefill and decode. Automatic Q8_0 selection requires a gate v2 PASS in both regimes
+  and a measured gain covering the instance's context and lane count. FAST and TURBO currently default to BF16
+  for the serial CLI and all server slot and context settings. On a native resident route, `--profile fast
+  --qualify-q8` selects the explicit Q8_0 qualification arm for both phases.
+
+Detailed receipts (per-window reductions, tickets, timing summaries) remain outside Git.
+
+## Inkling 2 Mini Strix pack SP4 attention and head (decode) on gfx1151
+
+**observed** (2026-11-26). Policy `weights.attention_head.sp4t@1` (attention query / key / value / output projections
+and the output head in `strix.sp4t@1` from a calibrated pack, identity `ede1ecc1…e5ef`, every other role BF16), HIP
+on gfx1151, decode-only route (BF16 image prefills the teacher prefix, the SP4 copies run the decode steps), checkpoint
+SHA-256 `65e60f51…39d1`. Gate v2 decode with the exact BF16 reference (`--profile exact`), a null arm and route replay on the 39 held-out
+windows of three content classes (prose, code, structured) at 8K, 32K and 64K context.
+
+- Decode regime, FAST limits: PASS, 2,457 pooled rows (KL 0.00207, top-1 0.9813, dNLL -0.00014 ± 0.00149, route flip
+  ratio 0.00); every class final and PASS (819 rows each); 32 windows PASS, 7 UNRESOLVED and cleared by their class,
+  none FAIL; every context band (8K, 32K, 64K; 819 rows each) PASS.
+- Timing (command line, B=1, `--profile fast` with MTP speculation, 1,024-token held-out prefixes, 512 tokens):
+  code 18.55 -> 16.94 ms per token, prose 17.42 -> 16.16 ms. No served receipt yet, so no decision row: a FAST row
+  needs a served lever for the pack and a served speed receipt at the decode step widths.
+
+Detailed receipts (per-window reductions, tickets, timing summaries) remain outside Git.
+
+## Inkling 2 Mini CUDA: window programs at load, served lone-lane speculation, chat default effort
+
+**observed** (2026-11-26). RTX PRO, Inkling 2 Mini CUDA, `--profile exact`, `--speculation auto` with the DSpark
+drafter, 256 decode tokens per command line run; receipts q64 and q65. Catalogue rows:
+[verify window programs](../optimizations.md#verify-window-program),
+[served lone-lane speculation](../optimizations.md#inkling2-served-lone-lane-spec),
+[chat default effort](../optimizations.md#inkling2-chat-default-effort).
+
+- q64, verify window programs on by default with every width captured at load (prewarmed 7 == captured 7): code
+  176.51 / 176.99 tok/s warm and 174.82 / 176.82 / 176.17 cold against 133.57 / 132.50 eager (+32.9 %, 51 model passes
+  in every arm); prose 99.51 against 99.22 eager. Ids equal in all 10 arms (code against the resident reference, prose
+  against the earlier prose reference).
+- q65, served lone-lane speculation (one live lane): code C1 172.71 tok/s, 0.966x the command line's 178.83 for the
+  same 656-token prompt at the same effort; C8 median 215.4 tok/s. Served C1 ids equal the command line's; served
+  C8 ids equal C1. The 0.98 served/command line band is not met.
+- q65, chat default effort: the command line now renders a request without `reasoning_effort` with the model file's
+  default (`none`), as the server does. Earlier builds rendered 0.9, so the prompt ids and the output for the same
+  input change. Reference rows at the new default: code auto 178.83 / plain 97.51 tok/s (656 prompt tokens), prose auto
+  98.76 / plain 102.12 (478 prompt tokens).
+
+## Gemma 4 INT8 global KV shadow decode timing
+
+**observed** (2026-11). Radeon 8060S (gfx1151), Q4_K_M, `fast` profile, drafting off, one node, 128 greedy tokens, fresh
+process per run, ABBA. Catalogue row:
+[Int8 global KV shadow](../optimizations.md#g4-int8-global-kv-shadow).
+
+- G4D, decode C1 exact attention vs g4-dattn-f2: 2K 46.06 -> 48.31, 8K 41.65 -> 45.34, 32K 29.60 -> 43.21, 64K
+  21.18 -> 38.52 tok/s (x1.049 / x1.089 / x1.460 / x1.819; noise <= 2 %). C1 only: no multi-stream arm was timed.
+
+Detailed receipts (per-arm logs, tickets) remain outside Git.
+
+## MiniMax serving host route default and the GLM 2x1x40 prefill layout
+
+**observed** (2026-11-27). Radeon 8060S pair over USB4, layout 2x1x40 (two cables, one host stream each, GPU-direct
+streams present) unless marked layout 1. Catalogue rows:
+[MiniMax serving host route](../optimizations.md#minimax-serve-host-route-default),
+[GLM 2x1x40 prefill layout](../optimizations.md#glm-pf-wmma-2x1x40).
+
+- M3D, MiniMax served 8K TTFT, three runs per arm: GPU-direct (the former default) 17.33 / 17.39 / 17.36 s, host route
+  12.24 / 11.60 / 12.01 s; decode equal; outputs identical. The new binary without `--transport`: 12.33 / 11.71 /
+  12.79 s, transport usb4-host, identical outputs. With usb4gpu the server declined its session cache (route not
+  qualified); the host route is the qualified session-cache route (`session_cache_gate.sh`: ON == OFF).
+- G4B, GLM pair CLI ABAB at 2,049 tokens (earlier binary): default (2x1x40 not in the layout list) = exact cores
+  3.821 / 3.824 s; forced band `STRIX_GLM_PF_WMMA=1` 2.777 / 2.775 s (x1.377; layout 1 x1.37). 8,192 tokens not timed
+  on 2x1x40 (8,192-row admission needs about 113 GiB per rank; the node had 101 GiB).
+
+Detailed receipts (per-arm logs, tickets) remain outside Git.

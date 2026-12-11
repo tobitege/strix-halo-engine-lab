@@ -1,6 +1,6 @@
 # Qwen batched HTTP request ownership
 
-The HIP batched HTTP entry constructs `qwen::HttpSessionOwner`, which enters
+The HIP batched HTTP entry constructs `serve::NativeBatchOwner`, which enters
 the existing `serve::SessionRuntime::run()`. SessionRuntime owns every taken
 request, FIFO reservation, logical lease generation, publication, terminal
 receipt and completion. The previous batched entry's live ticket vector,

@@ -6,17 +6,17 @@
 int main() {
     using strix::qwen_pp::Seam;
     const auto check = [](bool pass) { if (!pass) throw std::runtime_error("layer-split layout check failed"); };
-    check(Seam::row_bytes == 25616U && Seam::hc_bytes == 20480U && Seam::residual_bytes == 5120U);
+    check(strix::qwen_pp::SeamGeometry::flash_next().row_bytes() == 25616U && strix::qwen_pp::SeamGeometry::flash_next().hc_bytes() == 20480U && strix::qwen_pp::SeamGeometry::flash_next().attention_bytes() == 5120U);
     Seam seam(3);
     check(seam.bytes.size() == 76848U);
     for (std::uint32_t row = 0; row < 3U; ++row) {
-        for (std::size_t element = 0; element < (Seam::hc_bytes + Seam::residual_bytes) / 2U; ++element) {
+        for (std::size_t element = 0; element < (strix::qwen_pp::SeamGeometry::flash_next().hc_bytes() + strix::qwen_pp::SeamGeometry::flash_next().attention_bytes()) / 2U; ++element) {
             const auto bf16_bits = static_cast<std::uint16_t>((row << 13U) ^ element);
             std::memcpy(seam.row(row) + element * 2U, &bf16_bits, sizeof(bf16_bits));
         }
         for (std::size_t coefficient = 0; coefficient < 4U; ++coefficient) {
             const float value = static_cast<float>(row * 4U + coefficient);
-            std::memcpy(seam.row(row) + Seam::hc_bytes + Seam::residual_bytes + coefficient * 4U, &value, sizeof(value));
+            std::memcpy(seam.row(row) + strix::qwen_pp::SeamGeometry::flash_next().hc_bytes() + strix::qwen_pp::SeamGeometry::flash_next().attention_bytes() + coefficient * 4U, &value, sizeof(value));
         }
     }
     const auto saved = seam.bytes;

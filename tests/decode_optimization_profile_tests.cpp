@@ -3,6 +3,8 @@
 #include <filesystem>
 #include <fstream>
 #include <array>
+#include <cstdlib>
+#include <utility>
 #include "teacher_rows_test_directory.hpp"
 #include <string>
 #include <vector>
@@ -20,10 +22,15 @@ Options parse(std::initializer_list<const char*> args) {
     for (auto& arg : storage) argv.push_back(arg.data());
     return parse_options(static_cast<int>(argv.size()), argv.data());
 }
-template<class Function> void rejects(Function operation, std::string_view message) {
+template<class Function> void rejects(Function operation, std::string_view message,
+                                      std::string_view receipt_tier = {}) {
     try { operation(); expect(false, "expected CLI rejection"); }
     catch (const std::invalid_argument& error) {
-        if (std::string_view(error.what()) != message) {
+        const std::string_view actual(error.what());
+        const bool matches = receipt_tier.empty() ? actual == message :
+            actual.starts_with(std::string(message) + "; strix-kv: ") &&
+            actual.find(std::string("\"tier\":\"") + std::string(receipt_tier) + "\"") != std::string_view::npos;
+        if (!matches) {
             ++failures; std::cerr << "expected CLI rejection: " << message << "\nactual CLI rejection: " << error.what() << '\n';
         }
     }
@@ -730,6 +737,40 @@ int main() {
     rejects([&] { validate_resolved_prompt_lookup(missing_lookup_status); }, "prompt lookup requires resolved D1 and paired wave8 GDN input/output");
     auto missing_lookup_wave = lookup; missing_lookup_wave.wave8_q8_gdn_input = false;
     rejects([&] { validate_resolved_prompt_lookup(missing_lookup_wave); }, "prompt lookup requires resolved D1 and paired wave8 GDN input/output");
+    // Explicit full rows on the manual organization (the k-cacheci CLI cell: window + full rows + D1/wave8 only) named
+    // the missing HC rows flags instead of running every row through the single-workgroup reference
+    // mixer (> 20 min for a 2K prompt); with them, or set by the route itself (automatic, YaRN), it is admitted.
+    {
+        const std::vector<std::string> cell{"decoder", "m", "1", "2", "--generate", "2", "--known-prefix-window",
+            "--known-prefix-full-rows", "--known-prefix-prefill-rows", "2048", "--known-prefix-workspace-budget-bytes", "8589934592",
+            "--known-prefix-host-metadata-budget-bytes", "2147483648", "--known-prefix-uma-budget-bytes", "103079215104",
+            "--known-prefix-host-headroom-bytes", "4294967296", "--deferred-moe-status", "--virtual-q8-gdn-input",
+            "--prefetch-q8-gdn-input", "--virtual-q8-gdn-output", "--wave8-q8-gdn-input", "--wave8-q8-gdn-output"};
+        const auto parse_cell = [&](std::initializer_list<const char*> extra) {
+            auto args = cell;
+            args.insert(args.end(), extra.begin(), extra.end());
+            std::vector<char*> argv;
+            for (auto& arg : args) argv.push_back(arg.data());
+            return parse_options(static_cast<int>(argv.size()), argv.data());
+        };
+        const auto old_cell = parse_cell({});
+        expect(old_cell.known_prefix_full_rows && old_cell.known_prefix_full_rows_explicit && !old_cell.parallel_hyper_mix,
+            "the explicit full-rows cell parses on the manual organization");
+        rejects([&] { validate_resolved_known_prefix_window(old_cell); },
+            "known-prefix full rows require resolved HC rows; missing --parallel-hyper-mix --staged-hyper-projections "
+            "--fused-staged-hyper-mix --typed-fused-hyper-projections --prefetch-typed-hyper-rows --prefetch-q8-hyper-output");
+        const auto fixed_cell = parse_cell({"--parallel-hyper-mix", "--staged-hyper-projections", "--fused-staged-hyper-mix",
+            "--typed-fused-hyper-projections", "--prefetch-typed-hyper-rows", "--prefetch-q8-hyper-output"});
+        validate_resolved_known_prefix_window(fixed_cell);
+        auto no_output_prefetch = fixed_cell; no_output_prefetch.prefetch_q8_hyper_output = false;
+        rejects([&] { validate_resolved_known_prefix_window(no_output_prefetch); },
+            "known-prefix full rows require resolved HC rows; missing --prefetch-q8-hyper-output");
+        auto route_set = old_cell; route_set.known_prefix_full_rows_explicit = false;  // automatic / YaRN routes set the rows
+        validate_resolved_known_prefix_window(route_set);
+        auto rows_off = parse_cell({"--known-prefix-full-rows=0"});
+        expect(!rows_off.known_prefix_full_rows, "--known-prefix-full-rows=0 clears the request");
+        validate_resolved_known_prefix_window(rows_off);
+    }
     paired_prompt.wave8_q8_gdn_output = false;
     rejects([&] { validate_resolved_known_prefix_window(paired_prompt); },
         "known-prefix window requires resolved D1 and explicit paired wave8 GDN input/output");
@@ -872,18 +913,25 @@ int main() {
     rejects([] { (void)parse({"decoder", "m", "1", "--gdn-recurrent-storage", "unknown"}); }, "GDN recurrent storage must be key-value or value-key");
     expect(defaults.attention_kv_storage == AttentionKvStorage::bf16 && !defaults.attention_kv_storage_explicit,
         "the BF16 KV cache is the default");
-    auto int8_kv = parse({"decoder", "m", "1", "--attention-kv-storage", "kv-int8-tok-v1"});
+    auto int8_kv = parse({"decoder", "m", "1", "--profile", "fast", "--attention-kv-storage", "kv-int8-tok-v1"});
     expect(int8_kv.attention_kv_storage == AttentionKvStorage::int8_token && int8_kv.attention_kv_storage_explicit,
         "kv-int8-tok-v1 has an explicit selector");
     expect(parse({"decoder", "m", "1", "--attention-kv-storage=bf16"}).attention_kv_storage == AttentionKvStorage::bf16,
         "explicit BF16 KV storage");
     validate_resolved_attention_kv_storage(int8_kv);
-    for (unsigned mutation = 0; mutation < 4; ++mutation) {
+    for (unsigned mutation = 0; mutation < 10; ++mutation) {
         auto admitted = int8_kv;
         if (mutation == 0) admitted.known_prefix_window = true;
         if (mutation == 1) admitted.gdn_islands = true;
         if (mutation == 2) admitted.prepared_eager = true;
         if (mutation == 3) admitted.moe_shared_overlap = true;
+        // Served routes: the cohort / multi-slot writers and readers implement kv-int8-tok-v1.
+        if (mutation == 4) admitted.http_serve = true;
+        if (mutation == 5) admitted.serving_concurrency = 8;
+        if (mutation == 6) admitted.serving_tensor_cohort_rows = 8;
+        if (mutation == 7) admitted.serving_prefill_rows = 8;
+        if (mutation == 8) admitted.mtp.cohort.emplace_back();
+        if (mutation == 9) admitted.prefix_cache_host_bytes = 1ULL << 30U;
         validate_resolved_attention_kv_storage(admitted);
     }
     for (unsigned mutation = 0; mutation < 8; ++mutation) {
@@ -894,15 +942,185 @@ int main() {
         if (mutation == 3) bad.prefix_cache_roundtrip = true;
         if (mutation == 4) bad.qsa_gqa_heads_per_block = 2;
         if (mutation == 5) bad.qsa_hierarchical_selection = true;
-        if (mutation == 6) bad.serving_concurrency = 2;
+        if (mutation == 6) bad.serving_prefix_files.emplace_back("prefix.bin");
         if (mutation == 7) bad.gpu_greedy_token = true;
-        rejects([&] { validate_resolved_attention_kv_storage(bad); }, "kv-int8-tok-v1 requires eager C1 decode, known-prefix windows/prefill "
-            "or MTP windows without graph/integer head, GPU greedy, prefix cache, prompt lookup, serving, QSA GQA/hierarchical, "
-            "RAW/reference or offline tuning");
+        rejects([&] { validate_resolved_attention_kv_storage(bad); }, "kv-int8-tok-v1 requires eager decode, known-prefix "
+            "windows/prefill, MTP windows or serving without graph/integer head, GPU greedy, prefix-cache roundtrip, prompt "
+            "lookup, serving prefix files, QSA GQA/hierarchical, RAW/reference or offline tuning");
     }
     rejects([] { (void)parse({"decoder", "m", "1", "--attention-kv-storage", "int8"}); }, "attention KV storage must be bf16 or kv-int8-tok-v1");
     rejects([] { (void)parse({"decoder", "m", "1", "--attention-kv-storage=bf16", "--attention-kv-storage=kv-int8-tok-v1"}); },
         "duplicate attention KV storage option");
+    // Shared --kv toggle (strix/session/kv_precision.hpp): the legacy option is one spelling of it.
+    expect(defaults.kv.word() == "bf16" && defaults.kv.source == strix::session::kv_precision::Source::native &&
+           defaults.kv.json().find("\"precision\":\"bf16\"") != std::string::npos, "the receipt names the native BF16 KV");
+    expect(int8_kv.kv.word() == "int8" && int8_kv.kv.form == "kv-int8-tok-v1" && int8_kv.kv.changes_output(),
+           "the legacy int8 spelling resolves through --kv");
+    auto kv_int8 = parse({"decoder", "m", "1", "--kv", "int8", "--profile", "fast"});
+    expect(kv_int8.attention_kv_storage == AttentionKvStorage::int8_token && kv_int8.attention_kv_storage_explicit &&
+           kv_int8.kv.word() == "int8", "--kv int8 selects kv-int8-tok-v1");
+    expect(parse({"decoder", "m", "1", "--kv=bf16"}).attention_kv_storage == AttentionKvStorage::bf16, "--kv=bf16");
+    rejects([] { (void)parse({"decoder", "m", "1", "--profile", "exact", "--kv", "int8"}); },
+        "qwen-hip: --kv int8 refused: exact requires native KV", "exact");
+    rejects([] { (void)parse({"decoder", "m", "1", "--attention-kv-storage=kv-int8-tok-v1", "--profile=exact"}); },
+        "qwen-hip: --attention-kv-storage int8 refused: exact requires native KV", "exact");
+    rejects([] { (void)parse({"decoder", "m", "1", "--kv", "fp8"}); },
+        "qwen-hip: --kv fp8 refused: this engine has no fp8 KV path (supported: bf16|int8; native bf16); "
+        "the HIP 8-bit KV form is --kv int8 (kv-int8-tok-v1)", "fast");
+    rejects([] { (void)parse({"decoder", "m", "1", "--kv", "int8", "--attention-kv-storage", "bf16"}); },
+        "duplicate attention KV storage option");
+    rejects([] { (void)parse({"decoder", "m", "1", "--attention-kv-storage", "bf16", "--kv", "int8"}); },
+        "--kv: the KV precision is already set by --attention-kv-storage");
+    {
+        // The TURBO KV default is data in the shared KV form table (qwen-hip row turbo_default; the table admits int8
+        // there only with a TURBO gate receipt). Until it names int8, TURBO keeps BF16 and says so.
+        namespace kvp = strix::session::kv_precision;
+        namespace kvf = strix::session::kv_forms;
+        const bool table_int8 = kvf::row(kvf::Engine::qwen_flash, kvf::Backend::hip).turbo_default == kvp::Precision::int8;
+        expect((strix::qwen::profile::kTurboKv == kvp::TierDefault::eight_bit_if_supported) == table_int8,
+               "the Qwen HIP TURBO KV policy follows the shared KV form table");
+        const auto turbo = parse({"decoder", "m", "1", "--profile", "turbo"});
+        if (table_int8)
+            expect(turbo.attention_kv_storage == AttentionKvStorage::int8_token && turbo.kv.source == kvp::Source::tier &&
+                   turbo.qsa_fast_int8, "turbo reads int8 KV once the table names it");
+        else
+            expect(turbo.attention_kv_storage == AttentionKvStorage::bf16 && turbo.kv.word() == "bf16" &&
+                   turbo.kv.note.find("turbo default fp8 unavailable") != std::string::npos,
+                   "turbo keeps BF16 on HIP and says so (never a silent int8)");
+        // The 8-bit tier policy (what the table flip selects): TURBO reads kv-int8-tok-v1 as the tier default, the fast
+        // prefill QSA takes its int8 loaders, EXACT / FAST stay BF16, --kv bf16 opts out.
+        constexpr auto eight = kvp::TierDefault::eight_bit_if_supported;
+        auto t8 = turbo;
+        t8.kv = qwen_tier_kv(turbo, strix::profile::Name::turbo, eight);
+        expect(t8.kv.precision == kvp::Precision::int8 && t8.kv.source == kvp::Source::tier &&
+               t8.kv.form == "kv-int8-tok-v1" && qwen_qsa_fast_int8(t8.kv) &&
+               t8.kv.json().find("turbo-default") != std::string::npos, "8-bit policy: turbo reads int8, stated");
+        t8.attention_kv_storage = AttentionKvStorage::int8_token;
+        t8.qsa_fast_int8 = qwen_qsa_fast_int8(t8.kv);
+        validate_resolved_attention_kv_storage(t8);  // the fast prefill QSA runs its int8 loaders: admitted
+        t8.qsa_fast_int8 = false;
+        if ((numerical_profile_pair(t8).fast_components & strix::kFastPrefillQsa) != 0U)
+            rejects([&] { validate_resolved_attention_kv_storage(t8); },
+                "kv-int8-tok-v1 cannot run with the fast prefill QSA component (STRIX_QSA_FAST_INT8=1 admits it)");
+        expect(qwen_tier_kv(parse({"decoder", "m", "1", "--profile", "fast"}), strix::profile::Name::fast, eight).precision ==
+               kvp::Precision::bf16, "8-bit policy: fast keeps BF16 KV");
+        const auto opt_out = qwen_tier_kv(parse({"decoder", "m", "1", "--profile", "turbo", "--kv", "bf16"}),
+            strix::profile::Name::turbo, eight);
+        expect(opt_out.precision == kvp::Precision::bf16 && opt_out.source == kvp::Source::explicit_option &&
+               qwen_qsa_fast_int8(opt_out) == strix::qsa_fast_int8_enabled(), "8-bit policy: --kv bf16 keeps BF16");
+        const auto explicit_int8 = qwen_tier_kv(parse({"decoder", "m", "1", "--profile", "turbo", "--kv", "int8"}),
+            strix::profile::Name::turbo, eight);
+        expect(explicit_int8.source == kvp::Source::explicit_option &&
+               qwen_qsa_fast_int8(explicit_int8) == strix::qsa_fast_int8_enabled(),
+               "an explicit --kv int8 keeps the STRIX_QSA_FAST_INT8 opt-in for the fast prefill QSA");
+        // A route without int8 readers keeps BF16 under the tier default and names the route (never fails, never silent).
+        const auto greedy_options = parse({"decoder", "fixture.gguf", "1", "--generate", "2", "--gpu-greedy-token",
+            "--profile", "turbo"});
+        const auto greedy = qwen_tier_kv(greedy_options, strix::profile::Name::turbo, eight);
+        expect(greedy.precision == kvp::Precision::bf16 && !greedy.changes_output() &&
+               greedy.note == "turbo int8 declined: GPU greedy token" &&
+               greedy.json().find("turbo int8 declined: GPU greedy token") != std::string::npos,
+               "8-bit policy: declined on the GPU greedy route, stated in the receipt");
+        // --kv is a precision toggle, not a route: the automatic organization stays (the tier default needs no flag).
+        const auto toggled = parse({"decoder", "m", "1", "--profile", "turbo", "--kv", "int8"});
+        const auto toggled_eq = parse({"decoder", "m", "1", "--profile", "turbo", "--kv=bf16"});
+        expect(!toggled.route_owned && !toggled.any_low_level_flag && !toggled_eq.route_owned,
+               "--kv does not own the route");
+        // The joint TURBO 4-bit dense + int8 KV run (decode_iu4 with kv-int8-tok-v1) is tested in onfly_i4_tests.cpp.
+    }
+    {
+        // Route prune cap9: the TURBO cell resolves per regime from the shared ladder (band receipt bound to the run's
+        // own execution key); the CLI spells that key, and an HTTP request resolves through the same function.
+        constexpr const char* product = "gfx1151|AMD Radeon Graphics|cu40|mem137438953472|clk2900000|hip70253211|drv70253211";
+        const auto parse_on = [&](std::string tier, std::string_view device, std::string_view fixture_product) {
+            // A known device product spells the promotion scope (Qwen has a sealed FAST promotion row), which hashes
+            // the model file: the fixture model is a real (tiny) file.
+            static const std::string fixture_model = [] {
+                const auto path = std::filesystem::temp_directory_path() / "strix-decode-optimization-profile-model.gguf";
+                std::ofstream(path, std::ios::binary) << "strix fixture model";
+                return path.string();
+            }();
+            std::vector<std::string> storage{"decoder", fixture_model, "1", "--profile", std::move(tier)};
+            std::vector<char*> argv;
+            for (auto& arg : storage) argv.push_back(arg.data());
+            return parse_options(static_cast<int>(argv.size()), argv.data(), false, {}, DecodeAssets::verify, device, fixture_product);
+        };
+        const auto prune = [](const Options& options, std::uint64_t prompt, bool http = false) {
+            auto copy = options;
+            copy.http_serve = http;
+            const auto resolved = resolve_request_product_profile(copy, prompt);
+            const auto* row = resolved.find("moe_route_prune");
+            return row ? std::pair<std::string, bool>{row->value, profile::applied(row->status)}
+                       : std::pair<std::string, bool>{"missing", false};
+        };
+        const auto turbo = parse_on("turbo", "gfx1151", product);
+        const auto fast = parse_on("fast", "gfx1151", product);
+        const auto entry = turbo.product_profile.find("moe_route_prune");
+        expect(!qwen_ladder_execution(turbo, 8192U).empty() && entry && !entry->ladder_reference.empty() &&
+               qwen_ladder_execution(turbo, 8192U).find("backend=hip") != std::string::npos &&
+               qwen_ladder_execution(turbo, 8192U).find(product) != std::string::npos,
+               "the CLI regime carries a non-empty execution key");
+        {
+            // The promotion key: unknown scope -> empty; known scope -> pack / route / ranks spelled; ordinary key unchanged.
+            const std::string sha(64, 'a');
+            auto scoped = turbo;
+            const std::string ordinary = qwen_ladder_execution(scoped, 8192U);
+            // The sealed FAST prompt-packet row makes the parse spell the scope (the fixture model's own content).
+            expect(turbo.promotion.known() && fast.promotion.known() &&
+                       qwen_promotion_execution(turbo, 8192U).find("route=cli|ranks=1") != std::string::npos,
+                   "a sealed Qwen promotion row: a known device product spells the promotion scope");
+            scoped.promotion = {};
+            expect(qwen_promotion_execution(scoped, 8192U).empty(), "no promotion scope: the promotion execution is empty");
+            scoped.promotion = strix::profile::PromotionScope{product, sha, "cli", 1U};
+            const std::string promoted = qwen_promotion_execution(scoped, 8192U);
+            expect(promoted.find("pack=" + sha + "|route=cli|ranks=1") != std::string::npos &&
+                   qwen_ladder_execution(scoped, 8192U) == ordinary && ordinary.find("pack=") == std::string::npos,
+                   "a known scope spells pack / route / ranks in the promotion key; the ordinary key is unchanged");
+            scoped.promotion.route = "serve";
+            expect(qwen_promotion_execution(scoped, 8192U).find("route=serve") != std::string::npos,
+                   "the serve route spells route=serve");
+        }
+        for (const std::uint64_t prompt : {4096U, 6000U, 8192U, 8193U, 20000U, 32768U})
+            expect(prune(turbo, prompt) == std::pair<std::string, bool>{"cap9", true} &&
+                   !prune(fast, prompt).second, "TURBO resolves cap9 inside the bands, FAST does not");
+        for (const std::uint64_t prompt : {1U, 4095U, 32769U, 65536U})
+            expect(!prune(turbo, prompt).second, "outside the bands TURBO keeps FAST");
+        expect(!prune(parse_on("turbo", "sm_120", product), 8192U).second &&
+               !prune(parse_on("turbo", "gfx1151", ""), 8192U).second,
+               "another device class or an unknown device product keeps FAST");
+        expect(prune(turbo, 8192U, true) == prune(turbo, 8192U) && prune(turbo, 32768U, true) == prune(turbo, 32768U) &&
+               prune(turbo, 5000U, true) == prune(turbo, 5000U),
+               "an HTTP request resolves like the CLI for the same prompt length");
+        {
+            // Under a model preset (strix run/serve --profile turbo): the measured cap9 row applies, a provisional TURBO
+            // row stays pending.
+            struct Preset {
+                std::string previous;
+                Preset() {
+                    if (const char* prior = profile::environment({}, profile::kPresetEnv)) previous = prior;
+                    expect(profile::export_environment(profile::kPresetEnv, "1"), "enable the model preset marker");
+                }
+                ~Preset() { (void)profile::export_environment(profile::kPresetEnv, previous.c_str()); }
+            } preset;
+            const auto under = parse_on("turbo", "gfx1151", product);
+            auto copy = under;
+            const auto resolved = resolve_request_product_profile(copy, 8192U);
+            const auto* cap = resolved.find("moe_route_prune");
+            const auto* wmma = resolved.find("index_proj_wmma");
+            expect(cap && cap->value == "cap9" && profile::applied(cap->status) &&
+                   wmma && !profile::applied(wmma->status),
+                   "the preset TURBO applies cap9 at 8K gfx1151 and keeps provisional rows pending");
+        }
+        auto serve = turbo;
+        serve.http_serve = true;
+        serve.product_profile = qwen::profile::resolve(*serve.product_profile_requested, [&] {
+            auto inputs = serve.product_profile_inputs;
+            inputs.regime = profile::startup_prefill_regime("gfx1151");
+            return inputs;
+        }());
+        expect(!profile::applied(serve.product_profile.find("moe_route_prune")->status),
+               "the startup regime (no prompt, no execution key) keeps FAST");
+    }
     auto instrumented = parse({"decoder", "fixture.gguf", "1", "--host-dispatch-telemetry"});
     const auto instrumented_profile = resolve_optimization_profile(instrumented, model, info, manifest,
         validated_model_content_identity, true);
@@ -937,7 +1155,7 @@ int main() {
     // Use the real production resolved validators, not a test copy of the
     // concurrency predicate. These callbacks are metadata-only on this path.
     validate_resolved_mtp_cli(concurrent);
-    validate_resolved_q8_projection_organization(concurrent);
+    validate_resolved_q8_weight_projection_organization(concurrent);
     validate_resolved_q51_slot_parallel_down(concurrent);
     validate_resolved_gdn_islands(concurrent);
     validate_resolved_gdn_recurrent_layout(concurrent);
@@ -1102,7 +1320,7 @@ int main() {
         "--graph-workspace-bytes","1","--graph-executable-bytes","1",
         "--graph-capture-peak-bytes","1","--graph-budget-bytes","3"});
     fallback(graph, "execution-mode-not-qualified");
-    auto integer = parse({"decoder","m","1","--residency","copy","--integer-lm-head","a8-iu8",
+    auto integer = parse({"decoder","m","1","--residency","copy","--integer-lm-head","a8-iu8","--allow-pending",
         "--integer-internal-bytes","1","--integer-retained-bytes","1"});
     fallback(integer, "integer-head-explicit");
     auto ranked = parse({"decoder","m","1","--parallel-moe-router","--ranked-moe-router-topk"});
@@ -1130,6 +1348,25 @@ int main() {
     auto explicit_context = parse({"decoder","m","1","--context","8192","--optimization-profile","auto"});
     expect(resolve_optimization_profile(explicit_context, model, info, manifest,
         validated_model_content_identity, true).automatic_applied, "explicit qualified context eligible");
+    // Both spellings of the context option (the README served form is `-- ... --context=N`), and the served
+    // form keeps the qualified profile at a long capacity (unqualified-context is implied, as the CLI resolver does).
+    {
+        const auto equals = parse({"decoder","m","1","--context=36864"});
+        const auto spaced = parse({"decoder","m","1","--context","36864"});
+        expect(spaced.context_tokens == 36864U && equals.context_tokens == 36864U && equals.context_explicit,
+               "--context N and --context=N are one option");
+        auto served = equals;
+        served.http_serve = true;
+        expect(served_context_implies_unqualified(served), "served explicit long context implies unqualified-context");
+        served.context_tokens = 8192U;
+        expect(!served_context_implies_unqualified(served), "served 8192 stays qualified");
+        served.context_tokens = 36864U; served.unqualified_context = true;
+        expect(!served_context_implies_unqualified(served), "explicit unqualified-context is kept as is");
+        expect(!served_context_implies_unqualified(equals), "CLI form never implies it");
+        const auto cli = parse({"decoder","m","1","--context=36864","--unqualified-context"});
+        expect(cli.context_tokens == 36864U && cli.unqualified_context, "--context=N parses in the CLI form");
+        rejects([] { (void)parse({"decoder","m","1","--context=x"}); }, "context must be an unsigned integer");
+    }
     auto roundtrip = parse({"decoder","m","1","--generate","511","--prefix-cache-roundtrip"});
     roundtrip.tokens.assign(43,1);
     expect(resolve_optimization_profile(roundtrip, model, info, manifest,
@@ -1307,7 +1544,8 @@ int main() {
                 "numerical profile requires the admitted canonical content, model and context");
             rejects([&] { auto result = base; apply_numerical_profile(candidate, model, manifest,
                 validated_model_content_identity, false, result); },
-                "numerical profile requires the admitted canonical content, model and context");
+                "numerical profile requires the Q4K A8 runtime: this build lacks it, configure with "
+                "-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON");
             auto stale_manifest = manifest; ++stale_manifest.layout_identity;
             rejects([&] { auto result = base; apply_numerical_profile(candidate, model, stale_manifest,
                 validated_model_content_identity, true, result); },
@@ -1345,6 +1583,11 @@ int main() {
     auto teacher = parse({"decoder", "m", "1", "2", "3", "--generate", "1", "--teacher-forced-score"});
     expect(teacher.teacher_forced_score && !teacher.any_low_level_flag && teacher.logprob_token_ids.empty(),
         "teacher forcing has a separate bounded dynamic-label diagnostic intent");
+    auto prompt_teacher = parse({"decoder", "m", "1", "2", "--generate", "1", "--teacher-forced-score=prompt",
+        "--teacher-logits-file=fresh-logits.bin"});
+    expect(prompt_teacher.teacher_prompt_route && prompt_teacher.teacher_forced_score &&
+        !prompt_teacher.route_owned && !prompt_teacher.any_low_level_flag && !teacher.teacher_prompt_route,
+        "teacher prompt capture leaves the shared route resolver in charge and the legacy diagnostic stays explicit");
     auto spool_teacher = parse({"decoder", "m", "1", "2", "--generate", "1", "--teacher-forced-score", "--teacher-logits-file", "fresh-logits.bin"});
     expect(spool_teacher.teacher_logits_path == "fresh-logits.bin" && !spool_teacher.any_low_level_flag,
         "teacher full-logit spool preserves diagnostic intent without selecting a numerical recipe");

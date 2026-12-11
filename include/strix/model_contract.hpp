@@ -1,27 +1,53 @@
 #pragma once
 
 #include "strix/hip_qwen_rotary_table.hpp"
+#include "strix/kv_storage.hpp"
 #include "strix/recurrent_state_type.hpp"
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace strix {
 
 class HipQwenRotaryTable;
 
 // Storage of the target model's QSA attention KV cache (the MTP head keeps its
-// own BF16 cache). bf16 is the canonical model dtype. int8_token is the opt-in
-// kv-int8-tok-v1 identity: per token, per KV head and per K/V half, symmetric
-// int8 codes of the BF16-rounded values with one FP32 scale (absmax / 127).
-enum class AttentionKvStorage : std::uint32_t { bf16 = 0, int8_token = 1 };
+// own BF16 cache). The forms, their identity words and the role / tier rule
+// have one table: strix/kv_storage.hpp. bf16 is the canonical model dtype.
+// int8_token is the opt-in kv-int8-tok-v1 identity: per token, per KV head and
+// per K/V half, symmetric int8 codes of the BF16-rounded values with one FP32
+// scale (absmax / 127). This contract admits only those two forms
+// (ModelContract::validate); e4m3_token has no HIP reader.
+using AttentionKvStorage = kv::Form;
 
 [[nodiscard]] constexpr const char* attention_kv_storage_name(AttentionKvStorage storage) noexcept {
-    return storage == AttentionKvStorage::int8_token ? "kv-int8-tok-v1" : "bf16";
+    return kv::name(storage).data();  // every name is a string literal: NUL-terminated
 }
 
 // Captured from the official Qwen config pinned in artifacts/. These values
 // describe shapes only; they do not define operator semantics.
 struct ModelContract {
+    // Described identity (models/<name>.toml): the description name, the GGUF general.architecture of the
+    // shipped pack and its pack label. Defaults are the Flash Next contract; qwen4_35b_a3b() rebinds them.
+    std::string_view name = "qwen3.8-flash-next";
+    std::string_view gguf_architecture = "qwen4exp";
+    std::string_view source_pack = "Q4_K_XL";
+    // FAST gate v2 PASS receipt of the capability lever column ([gates] fast_v2 of the description; empty = none, FAST
+    // resolves the EXACT column). Flash Next has none: its qualified content has its own path.
+    std::string_view fast_gate_v2{};
+    // FAST gate v2 PASS receipt of the prompt column without the A8 routed set ([gates] fast_v2_prompt; empty = none):
+    // qwen_lever::fast_prompt_column, for a file the whole column above does not admit.
+    std::string_view fast_gate_v2_prompt{};
+    // Gate v2 PASS receipt of the A8 envelope union prompt under the A8 column ([gates] fast_v2_a8_envelope; empty =
+    // none: the union runs only under the shared pending admission): qwen_lever::prompt_a8_envelope_gated.
+    std::string_view fast_gate_v2_a8_envelope{};
+    // TURBO gate v2 PASS receipt of the calibrated decode_iu4 pack ([gates] turbo_decode_iu4; empty = none) and the
+    // content identities (pack_content_identity, 64 hex) of the packs beside the model file the TURBO column admits.
+    std::string_view turbo_decode_iu4_gate{};
+    std::span<const std::string_view> turbo_decode_iu4_packs{};
     std::uint64_t vocab_size = 248320;
     std::uint64_t hidden_size = 2560;
     std::uint64_t max_position_embeddings = 262144;
@@ -82,9 +108,19 @@ struct ModelContract {
     std::uint64_t bytes_bf16 = 2;
     std::uint64_t bytes_fp32 = 4;
     RecurrentStateType recurrent_state = RecurrentStateType::f32;  // GDN matrix storage; qwen38_flash_next() takes the policy
+    // Rounding cadence of a 16-bit GDN state across a known window (STRIX_RECURRENT_STATE_ACCUM; row = incumbent).
+    RecurrentStateCadence recurrent_state_cadence = RecurrentStateCadence::row;
     AttentionKvStorage attention_kv_storage = AttentionKvStorage::bf16;
 
     [[nodiscard]] static ModelContract qwen38_flash_next();
+    // Same operator graph, smaller dimensions (models/qwen4-35b-a3b.toml, bound from its generated header).
+    // Admission is opt-in: see admit_described_qwen_contract.
+    [[nodiscard]] static ModelContract qwen4_35b_a3b();
+    // Every described contract of the Qwen adapter, Flash Next first (the default when nothing else matches).
+    [[nodiscard]] static std::vector<ModelContract> described_qwen_contracts();
+    // The described contract named by a description file; nullopt when the name is not described.
+    [[nodiscard]] static std::optional<ModelContract> described_qwen_contract(std::string_view name);
+    [[nodiscard]] bool is_qwen38_flash_next() const noexcept { return name == "qwen3.8-flash-next"; }
 
     [[nodiscard]] constexpr std::uint64_t rotary_dim() const noexcept {
         return static_cast<std::uint64_t>(
@@ -107,6 +143,14 @@ struct ModelContract {
 
     [[nodiscard]] std::string validate() const;
 };
+
+// Opt-in admission of a described contract other than Flash Next: STRIX_QWEN_DESCRIBED_MODELS is a comma list of
+// description names (default empty = only Flash Next is admitted, as before). Returns an empty string when admitted,
+// else the refusal text naming the switch.
+[[nodiscard]] std::string admit_described_qwen_contract(const ModelContract& model, const char* switch_value);
+// One startup receipt line for the resolved contract (name, architecture, the dimensions that differ between
+// described contracts, admission state).
+[[nodiscard]] std::string described_qwen_contract_receipt(const ModelContract& model);
 
 // Shared numerical predicate for captures, MTP and merged QSA rows. A table
 // allocation may be replaced by byte-identical coefficients for eager work;

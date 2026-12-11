@@ -4,6 +4,8 @@
 #include "strix/deepseek41_serve_sched.hpp"
 #include "strix/dist/transport.hpp"
 #include "strix/engine_profile.hpp"
+#include "strix/pair/mode.hpp"
+#include "strix/serve/deployment.hpp"
 
 #include <algorithm>
 #include <array>
@@ -28,11 +30,12 @@ struct Args {
     std::string dspark, hetero_listen;
     std::uint32_t context = 4096, slots = 4, layers = 40, prefill_rows = 4096;
     std::uint64_t prefix_cache_mb = 0, session_ram_bytes = 0;
-    bool engram_direct = true, device_prefill = true, prefill_rows_auto = false;
+    bool engram_direct = true, device_prefill = true, prefill_rows_auto = false, tp = false;
+    std::optional<strix::pair::StartupMode> pair_mode;
     std::shared_ptr<const strix::deploy::Spec> deploy_spec;
     std::shared_ptr<const strix::deploy::Plan> deployment_plan;
 };
-struct NativeOptions { std::uint32_t context, slots; };
+struct NativeOptions { std::uint32_t context, slots, world = 2; bool tp_attention = true; };
 NativeOptions forward_options(const Args& a, void*, std::uint32_t) { return {a.context, a.slots}; }
 struct BatchForward {
     struct Footprint { std::uint64_t weights, state_per_slot, workspace, pool, trellis; };
@@ -42,6 +45,8 @@ struct BatchForward {
     }
     static std::map<std::string, std::uint64_t> file_form_weight_sizes(const std::string&, const NativeOptions&) { return {}; }
 };
+// Host stand-in for the serve binary's slot ceiling (the fixture has no cohort route: the row limit).
+std::uint32_t max_serve_slots(const Args&) { return BatchForward::configured_row_limit(); }
 #include "../apps/deepseek41_deploy.inc"
 
 void require(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
@@ -99,6 +104,56 @@ int main() try {
     try { resolve_live_deployment(a, 0, peer); } catch (const std::exception&) { refused = true; }
     require(refused, "peer hash mismatch refused");
     fake_memory("");
+    // The pair-mode class of the binding: replica charges both EP2 ranks co-resident on each node (the in-process
+    // pair), split charges one rank per node, and a refused deployment plan refuses every mode.
+    Args m;
+    m.device_prefill = false;
+    m.pair_mode = strix::pair::StartupMode::automatic;
+    const auto node = [](std::uint64_t gib) {
+        strix::deploy::DeviceFacts f;
+        f.mem_total_bytes = f.mem_free_bytes = gib << 30; f.source = "fixture";
+        return std::array<strix::deploy::DeviceFacts, 2>{f, f};
+    };
+    auto decision = deepseek_pair_mode(m, node(192));
+    require(decision.effective == strix::pair::StartupMode::replica && decision.replicas[0] && decision.replicas[1],
+            "both co-resident ranks fit: replica");
+    decision = deepseek_pair_mode(m, node(64));
+    require(decision.effective == strix::pair::StartupMode::split && !decision.replicas[0] && decision.split_form == "ep2",
+            "one rank per node fits, both ranks do not: split (ep2)");
+    m.pair_mode = strix::pair::StartupMode::replica;
+    decision = deepseek_pair_mode(m, node(64));
+    require(!decision.effective && decision.reason == "whole model fits on neither node", "forced replica that does not fit refuses");
+    strix::deploy::Plan refused_plan;
+    refused_plan.refused = true;
+    refused_plan.refusal = "fixture";
+    decision = deepseek_pair_mode(m, node(192), &refused_plan);
+    require(!decision.effective && decision.reason.find("deployment plan refused: fixture") != std::string::npos,
+            "a refused plan refuses every mode");
+    {   // One worker-status binding for the legacy and the cohort route: equal launches publish equal identities
+        // (a strict --pair router admits either), the capacity is the route's own, the plan only with --deploy.
+        Args w;
+        strix::serve::DeploymentCallbacks legacy, cohort;
+        bind_worker_status(legacy, w, "id-1", [] { return strix::serve::ServeCapacity{4, 1, 4096, 2}; });
+        bind_worker_status(cohort, w, "id-1", [] { return strix::serve::fixed_slot_capacity(4, 3, 5, std::nullopt); });
+        require(legacy.execution_identity && cohort.execution_identity &&
+                legacy.execution_identity() == cohort.execution_identity(), "both routes publish the same identity");
+        const auto c = cohort.capacity_provider();
+        require(c.slots_total == 4 && c.slots_busy == 3 && c.queue_depth == 5 && !c.kv_bytes_free,
+                "cohort capacity: running lanes, queued requests, unknown KV is null");
+        require(legacy.capacity_provider().kv_bytes_free == 4096U, "legacy capacity keeps its pool credit");
+        require(!cohort.deployment_json && !cohort.deployment_id, "no --deploy: no plan published");
+        bool threw = false;
+        try { bind_worker_status(cohort, w, "", [] { return strix::serve::ServeCapacity{}; }); } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "an empty identity is refused (the router would refuse the worker)");
+        threw = false;
+        try { bind_worker_status(cohort, w, "id-1", {}); } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "a worker without capacity is refused");
+        w.deployment_plan = std::make_shared<const strix::deploy::Plan>();
+        strix::serve::DeploymentCallbacks planned;
+        bind_worker_status(planned, w, "id-1", [] { return strix::serve::ServeCapacity{}; });
+        require(planned.deployment_json && planned.deployment_id &&
+                planned.deployment_id() == w.deployment_plan->hash(), "--deploy publishes the agreed plan id");
+    }
     std::cout << "DS41 deployment host binding tests passed\n";
     return 0;
 } catch (const std::exception& e) { fake_memory(""); std::cerr << e.what() << '\n'; return 1; }

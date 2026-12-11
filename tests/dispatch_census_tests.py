@@ -84,6 +84,18 @@ class DispatchCensusTests(unittest.TestCase):
         self.assertEqual(base['distinct_kernels'], 1)
         self.assertEqual(full['source']['format'], 'records-json')
 
+    def test_small_grids_follow_window_boundaries(self):
+        out = C.run(DATA / 'kernel_trace.csv', window_kernel='^marker_kernel$',
+                    include_boundary=True, drop_last=True, grid_census=True)
+        self.assertEqual(out['small_grids']['totals'], {'zero': 0, 'single': 1, 'multiple': 3})
+        self.assertEqual(out['small_grids']['by_kernel'], {'marker_kernel': {'zero': 0, 'single': 1}})
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'zero.csv'
+            trace = (DATA / 'kernel_trace.csv').read_text()
+            p.write_text(trace.replace(',0,0,1,1,1,1,1,1\n', ',0,0,1,1,1,0,1,1\n'))
+            zeros = C.run(p, window_kernel='^marker_kernel$', include_boundary=True, grid_census=True)
+            self.assertEqual(zeros['small_grids']['by_kernel']['marker_kernel'], {'zero': 2, 'single': 0})
+
     def test_base_name(self):
         self.assertEqual(C.base_name('void f<(anonymous namespace)::X, 2>(float*, int)'), 'void f<(anonymous namespace)::X, 2>')
         self.assertEqual(C.base_name('plain'), 'plain')

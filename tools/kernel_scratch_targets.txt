@@ -1,0 +1,28 @@
+# Built targets the kernel scratch check covers, read by tools/check_kernel_scratch.py --targets (the CI step
+# "Kernel scratch budget") and by CMake (strix_check_kernel_scratch_manifest). One line per CMake target:
+#   <cmake-target> <family> <blocking|advisory>
+# blocking: a kernel over tools/kernel_scratch_allowance.txt that neither known list covers fails the check, and so
+#           does the target when it is not built.
+# advisory: scanned and reported per family, never failing: a binary whose baseline is not recorded yet. Record it
+#           (--write-new-known on the CI image's build, into tools/kernel_scratch_known_models.txt) and make the
+#           line blocking in the same change.
+# Every model binary the HIP offline CI job builds belongs here. A shared kernel is checked once per binary that
+# instantiates it, so a spill that only one model's instantiation shows is caught in that model's line.
+
+# Qwen (the three binaries the check covered before this list).
+strix-hip-decode-token qwen blocking
+strix-hip-qwen35-decode qwen blocking
+strix-hip-qwen35-spec qwen blocking
+
+# Sibling model binaries.
+strix-inkling2-mini-hip inkling2 blocking
+strix-gemma4-decode gemma4 blocking
+strix-gemma4-serve gemma4 blocking
+strix-hy4-rank hy4 blocking
+strix-deepseek41-rank deepseek41 blocking
+strix-deepseek41-serve deepseek41 blocking
+strix-deepseek41-prefill deepseek41 blocking
+strix_glm5_kernels glm5 blocking
+strix_minimax_msa_hip minimax blocking
+strix_minimax_moe_opt_hip minimax blocking
+strix-serve serve blocking

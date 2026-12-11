@@ -1,3 +1,5 @@
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/hip_arch_caps.hpp"
 #include "strix/hip_integer_projection.hpp"
@@ -10,97 +12,9 @@
 
 namespace strix::integer_projection {
 namespace {
-using int2=int __attribute__((ext_vector_type(2)));
-using int4=int __attribute__((ext_vector_type(4)));
-using int8=int __attribute__((ext_vector_type(8)));
-__device__ __constant__ int book[16]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+#include "core/lowprec_hip/bound_integer_head.hpp"
 using strix::hip_check;
 void require(bool ok,const char* reason){if(!ok)throw std::invalid_argument(reason);}
-// One thread per actual row/group. Canonical sequential absmax and exact
-// binary64 division; no cross-row statistics, reciprocal, fast math or atomics.
-__global__ void prepare_kernel(const double* input,std::uint8_t* codes,double* scales,
-    std::int32_t* sums,unsigned* error,std::uint32_t rows,std::uint32_t k,bool a4) {
-    const std::uint64_t group=static_cast<std::uint64_t>(blockIdx.x)*blockDim.x+threadIdx.x;
-    if(group>=static_cast<std::uint64_t>(rows)*(k/32U))return;
-    const auto start=group*32U;
-    double maximum=0;
-    for(unsigned j=0;j<32;++j){const double x=input[start+j];
-        if(!isfinite(x)){atomicOr(error,1U);return;}maximum=fmax(maximum,fabs(x));}
-    const int qmax=a4?7:127;
-    const double scale=maximum==0?1.0:maximum/static_cast<double>(qmax);
-    if(!isfinite(scale)||scale<=0){atomicOr(error,2U);return;}
-    int sum=0;
-    for(unsigned j=0;j<32;++j) {
-        const double x=input[start+j]/scale;
-        const double lower=floor(x),fraction=x-lower;
-        int q=static_cast<int>(lower);
-        if(fraction>0.5||(fraction==0.5&&q%2!=0))++q;
-        q=q>qmax?qmax:(q< -qmax?-qmax:q);
-        codes[start+j]=static_cast<std::uint8_t>(static_cast<unsigned>(q)&(a4?15U:255U));sum+=q;
-    }
-    scales[group]=scale;sums[group]=sum;
-}
-template<bool Four,bool IQ,bool A4>
-__global__ void project_kernel(const std::uint8_t* activations,const double* activation_scales,
-    const std::int32_t* sums,const std::uint8_t* weights,const double* weight_scales,
-    double* output,std::int32_t* integer_groups,unsigned* error,
-    std::uint32_t rows,std::uint32_t columns,std::uint32_t k) {
-#if defined(__HIP_DEVICE_COMPILE__) && !STRIX_HAS_RDNA35_WMMA
-#error This experimental fragment ABI requires RDNA 3.5 IU4/IU8 WMMA builtins.
-#endif
-    const unsigned lane=threadIdx.x; // exactly one Wave32 per workgroup
-    const std::uint32_t input_row=blockIdx.y*16U+lane%16U;
-    const std::uint32_t column=blockIdx.x*16U+lane%16U;
-    const unsigned groups=k/32U;
-    double result[8]={};
-    for(unsigned g=0;g<groups;++g) {
-        int8 accumulator{};
-        for(unsigned panel=0;panel<2;++panel) {
-            std::uint32_t aw[4]={},bw[4]={};
-            constexpr unsigned bits=Four?4U:8U,per=32U/bits,mask=(1U<<bits)-1U;
-            for(unsigned j=0;j<16;++j) {
-                const auto kk=g*32U+panel*16U+j;
-                int av=0,bv=0;
-                if(input_row<rows) {
-                    const unsigned code=activations[static_cast<std::uint64_t>(input_row)*k+kk];
-                    if constexpr(A4)av=code<8U?static_cast<int>(code):static_cast<int>(code)-16;
-                    else av=code<128U?static_cast<int>(code):static_cast<int>(code)-256;
-                }
-                if(column<columns) {
-                    const auto packed=weights[(static_cast<std::uint64_t>(column)*groups+g)*16U+j];
-                    const unsigned code=panel==0?packed&15U:packed>>4U;
-                    if constexpr(IQ)bv=book[code];else bv=static_cast<int>(code);
-                } // mask AFTER interpretation: IQ index zero is not padding.
-                aw[j/per]|=(static_cast<unsigned>(av)&mask)<<((j%per)*bits);
-                bw[j/per]|=(static_cast<unsigned>(bv)&mask)<<((j%per)*bits);
-            }
-            if constexpr(Four) {
-                int2 a{},b{};for(unsigned v=0;v<2;++v){a[v]=__builtin_bit_cast(int,aw[v]);b[v]=__builtin_bit_cast(int,bw[v]);}
-                accumulator=__builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true,a,false,b,accumulator,false);
-            } else {
-                int4 a{},b{};for(unsigned v=0;v<4;++v){a[v]=__builtin_bit_cast(int,aw[v]);b[v]=__builtin_bit_cast(int,bw[v]);}
-                accumulator=__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true,a,IQ,b,accumulator,false);
-            }
-        }
-        // Accumulator VGPR v maps row 2*v+lane/16, column lane%16.
-        // Every group is bounded by 32*127*127=516128. No saturation.
-        for(unsigned v=0;v<8;++v) {
-            const auto row=blockIdx.y*16U+2U*v+lane/16U;
-            if(row>=rows||column>=columns)continue;
-            std::int64_t corrected=accumulator[v];
-            if constexpr(!IQ)corrected-=8LL*sums[static_cast<std::uint64_t>(row)*groups+g];
-            if(corrected< -516128LL||corrected>516128LL){atomicOr(error,4U);continue;}
-            const auto index=static_cast<std::uint64_t>(row)*columns+column;
-            integer_groups[index*groups+g]=static_cast<std::int32_t>(corrected);
-            const double scale=weight_scales[static_cast<std::uint64_t>(column)*groups+g]*
-                activation_scales[static_cast<std::uint64_t>(row)*groups+g];
-            result[v]+=scale*static_cast<double>(corrected);
-            if(!isfinite(result[v]))atomicOr(error,8U);
-        }
-    }
-    for(unsigned v=0;v<8;++v){const auto row=blockIdx.y*16U+2U*v+lane/16U;
-        if(row<rows&&column<columns)output[static_cast<std::uint64_t>(row)*columns+column]=result[v];}
-}
 __global__ void validate_weight_scales(const double* scales,std::uint64_t count,unsigned* status) {
     const auto i=static_cast<std::uint64_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if(i==0){status[1]=static_cast<unsigned>(warpSize);if(warpSize!=32)atomicOr(status,32U);}
@@ -257,16 +171,16 @@ HipProjectionOutcome HipIntegerProjectionLauncher::execute(const ExecutionPlan& 
         const auto rows=static_cast<std::uint32_t>(r.shape.rows),columns=static_cast<std::uint32_t>(r.shape.columns),k=static_cast<std::uint32_t>(r.shape.inner);
         hip_check(hipStreamWaitEvent(native_stream(impl_->stream),impl_->retained->inputs.producer_ready->native_handle(),0),"projection input producer dependency");
         hip_check(hipMemsetAsync(pointer<unsigned>(b,BufferRole::status_u32),0,8,native_stream(impl_->stream)),"projection status initialization");
-        hipLaunchKernelGGL(validate_weight_scales,dim3(a.weight_scale_blocks),dim3(128),0,native_stream(impl_->stream),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, validate_weight_scales,dim3(a.weight_scale_blocks),dim3(128),0,native_stream(impl_->stream),
             pointer<const double>(b,BufferRole::weight_scales_f64),static_cast<std::uint64_t>(columns)*(k/32U),pointer<unsigned>(b,BufferRole::status_u32));
         hip_check(hipGetLastError(),"projection weight validation launch");
-        hipLaunchKernelGGL(prepare_kernel,dim3(a.preparation_blocks),dim3(128),0,native_stream(impl_->stream),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prepare_kernel,dim3(a.preparation_blocks),dim3(128),0,native_stream(impl_->stream),
             pointer<const double>(b,BufferRole::input_f64),pointer<std::uint8_t>(b,BufferRole::activation_codes),
             pointer<double>(b,BufferRole::activation_scales_f64),pointer<std::int32_t>(b,BufferRole::activation_sums_i32),
             pointer<unsigned>(b,BufferRole::status_u32),rows,k,r.activations==low_precision::ActivationEncoding::symmetric_a4);
         hip_check(hipGetLastError(),"projection preparation launch");impl_->status();
         const dim3 grid(a.grid_columns,a.grid_rows),threads(32);
-#define LAUNCH(Four,IQ,A4) hipLaunchKernelGGL((project_kernel<Four,IQ,A4>),grid,threads,0,native_stream(impl_->stream),pointer<const std::uint8_t>(b,BufferRole::activation_codes),pointer<const double>(b,BufferRole::activation_scales_f64),pointer<const std::int32_t>(b,BufferRole::activation_sums_i32),pointer<const std::uint8_t>(b,BufferRole::packed_weights),pointer<const double>(b,BufferRole::weight_scales_f64),pointer<double>(b,BufferRole::staged_output_f64),pointer<std::int32_t>(b,BufferRole::integer_groups_i32),pointer<unsigned>(b,BufferRole::status_u32),rows,columns,k)
+#define LAUNCH(Four,IQ,A4) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (project_kernel<Four,IQ,A4>),grid,threads,0,native_stream(impl_->stream),pointer<const std::uint8_t>(b,BufferRole::activation_codes),pointer<const double>(b,BufferRole::activation_scales_f64),pointer<const std::int32_t>(b,BufferRole::activation_sums_i32),pointer<const std::uint8_t>(b,BufferRole::packed_weights),pointer<const double>(b,BufferRole::weight_scales_f64),pointer<double>(b,BufferRole::staged_output_f64),pointer<std::int32_t>(b,BufferRole::integer_groups_i32),pointer<unsigned>(b,BufferRole::status_u32),rows,columns,k)
         if(r.instruction==Instruction::iu4){LAUNCH(true,false,true);}
         else if(r.weights==WeightEncoding::iq4_xs){if(r.activations==low_precision::ActivationEncoding::symmetric_a4){LAUNCH(false,true,true);}else{LAUNCH(false,true,false);}}
         else{if(r.activations==low_precision::ActivationEncoding::symmetric_a4){LAUNCH(false,false,true);}else{LAUNCH(false,false,false);}}

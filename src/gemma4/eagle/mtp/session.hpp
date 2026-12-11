@@ -1,7 +1,7 @@
 #pragma once
 
 // engine::DraftSession adapter for the MTP assistant drafter.
-// Needs from the target per cycle: the post-final-norm hidden of the last committed row (A1: wants_hidden +
+// Needs from the target per cycle: the post-final-norm hidden of the last committed row (A1: hidden_demand +
 // stage_rows) and read-only committed KV views of target layers 22 (sliding) and 23 (full) (A6: attach + kv_view).
 // The admitted k is passed through A1's propose_window. No drafter state besides that one hidden row.
 #include "mtp.hpp"
@@ -40,8 +40,10 @@ std::pair<std::uint32_t, std::uint32_t> shared_kv_layers(const ModelConfig& targ
 
 class Session final : public engine::DraftSession {
 public:
+    using Acquire = std::function<std::unique_ptr<Drafter>()>;
     using Release = std::function<void(std::unique_ptr<Drafter>)>;
     Session(std::unique_ptr<Drafter> drafter, std::pair<std::uint32_t, std::uint32_t> kv_layers, Release release = {});
+    Session(Config config, std::pair<std::uint32_t, std::uint32_t> kv_layers, Acquire acquire, Release release);
     ~Session() override;
     std::array<std::uint32_t, 7> propose(std::uint32_t anchor, std::uint64_t position) override;
     void append(std::span<const float> taps, std::span<const std::uint64_t> positions) override;
@@ -49,12 +51,15 @@ public:
     void publish() override;
     void discard() noexcept override;
     std::array<std::uint32_t, 7> propose_window(std::uint32_t anchor, std::uint64_t position, std::uint32_t k) STRIX_G4_MTP_ROWS;
-    [[nodiscard]] bool wants_hidden() const STRIX_G4_MTP_ROWS { return true; }
+    // The last committed row's hidden only: prefill keeps no other row alive for it (HiddenDemand contract).
+    [[nodiscard]] HiddenDemand hidden_demand() const STRIX_G4_MTP_ROWS { return HiddenDemand::last_committed; }
     // stage_rows keeps only the last final hidden row; target taps are never read.
     [[nodiscard]] bool wants_taps() const STRIX_G4_MTP_ROWS { return false; }
     // Cost grows per depth from a small base (~0.56 ms/depth on E4B): eligible for multi-stream auto,
     // still admitted only on its measured draft cost and the measured batch step.
     [[nodiscard]] bool multi_stream_candidate() const STRIX_G4_MTP_MULTI { return true; }
+    bool enqueue_proposal(const strix::serve::CohortProposal& lane) override;
+    engine::DraftSession::RoundProposal finish_proposal() override;
 #if defined(STRIX_G4_DRAFT_CONFIDENCE_API)
     // Drafter-confidence-gated window (engine::ConfidenceConfig): draft config.first depths, extend by config.step
     // (Drafter::extend, no recomputation on device) while the cumulative top-1 probability >= tau and depth < kmax;
@@ -64,7 +69,7 @@ public:
     // Per-drafter defaults when the env leaves them open: config.json confidence_* keys, else the builtin tau for
     // these weights (builtin_confidence_tau), else ConfidenceConfig::builtin_tau.
     [[nodiscard]] engine::ConfidenceConfig resolve_confidence(const engine::ConfidenceConfig& config) const STRIX_G4_MTP_CONF {
-        const auto& c = drafter_->config();
+        const auto& c = config_;
         return config.resolved(c.confidence_tau, c.confidence_max_k, c.confidence_first, c.confidence_builtin);
     }
     Confident propose_confident(std::uint32_t anchor, std::uint64_t position, std::uint32_t kmax,
@@ -82,7 +87,10 @@ public:
 private:
     // Draft inputs of a cycle at (anchor, position); false when the previous row's hidden or the KV views are missing.
     bool inputs(std::uint32_t anchor, std::uint64_t position, Inputs& in) const;
+    Drafter& acquire_drafter();
     std::unique_ptr<Drafter> drafter_;
+    Config config_;
+    Acquire acquire_;
     std::pair<std::uint32_t, std::uint32_t> layers_;
     Release release_;
     KvSource source_;

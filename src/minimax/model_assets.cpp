@@ -1,12 +1,13 @@
 #include "strix/minimax/model_assets.hpp"
-#include "strix/serve/json.hpp"
 #include "strix/minimax/asset_input.hpp"
 #include "strix/minimax/model_description.hpp"
+#include "weight/readers/pack_safetensors.hpp"
 #include <set>
 #include <stdexcept>
 
 namespace strix::minimax::assets {
-std::map<std::string, std::filesystem::path> pack_weight_map(const std::filesystem::path& dir, LoaderSnapshot* snapshot) {
+namespace {
+weight::SafetensorsManifest manifest(const std::filesystem::path& dir, LoaderSnapshot* snapshot) {
     // Optional deployment contract; legacy correct packs need no new file.
     const auto contract = dir / "minimax-m3.1-flash.toml";
     if (description::check_enabled() && std::filesystem::exists(contract)) {
@@ -19,16 +20,13 @@ std::map<std::string, std::filesystem::path> pack_weight_map(const std::filesyst
     }
     const auto index = dir / "model.safetensors.index.json";
     Input in(index, snapshot);
-    if (!in) throw std::runtime_error("cannot open " + index.string());
-    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-    const auto json = serve::parse_json_unique(text);
-    const auto* weights = json.find("weight_map");
-    if (!weights || !weights->is_object()) throw std::runtime_error("invalid weight_map: " + index.string());
+    return weight::read_safetensors_manifest(in, index.string());
+}
+}  // namespace
+
+std::map<std::string, std::filesystem::path> pack_weight_map(const std::filesystem::path& dir, LoaderSnapshot* snapshot) {
     std::map<std::string, std::filesystem::path> out;
-    for (const auto& [name, value] : weights->as_object()) {
-        if (!value.is_string()) throw std::runtime_error("weight_map." + name + ": expected string, actual " + value.dump());
-        out.emplace(name, dir / value.as_string());
-    }
+    for (const auto& [name, shard] : manifest(dir, snapshot).weights) out.emplace(name, dir / shard);
     return out;
 }
 std::vector<std::filesystem::path> pack_files(const std::filesystem::path& dir, LoaderSnapshot* snapshot) {
@@ -40,10 +38,14 @@ std::vector<std::filesystem::path> pack_files(const std::filesystem::path& dir, 
     }
     return out;
 }
-std::vector<std::filesystem::path> draft_files(const std::filesystem::path& dir) {
-    std::vector<std::filesystem::path> out;
-    for (const auto& entry : std::filesystem::directory_iterator(dir))
-        if (entry.path().extension() == ".safetensors") out.push_back(entry.path());
+std::vector<weight::PackShard> pack_shards(const std::filesystem::path& dir, LoaderSnapshot* snapshot) {
+    const auto spec = manifest(dir, snapshot);
+    std::vector<weight::PackShard> out;
+    std::set<std::string> seen;
+    for (const auto& [tensor, name] : spec.weights) {
+        (void)tensor;
+        if (seen.insert(name).second) out.push_back(spec.shard(dir, name));
+    }
     return out;
 }
 } // namespace strix::minimax::assets

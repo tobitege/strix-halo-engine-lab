@@ -10,8 +10,13 @@ work as it stood on their date; documents marked **Superseded** name their repla
 - [Getting started: requirements, build and run](getting-started/README.md) ([Español](getting-started/README.es.md)): Requirements per engine, the complete build, where each engine's launch command lives.
 - [Install the release packages](install.md) ([Español](install.es.md)): Support matrix (OS x backend x arch, qualified or not), runtime dependencies, DEB / RPM / tar.gz / Windows ZIP, service, smoke test, package build kit (`packaging/`).
 - [Using a discrete GPU (optional)](discrete-gpu.md) ([Español](discrete-gpu.es.md)): Tested card, driver and CUDA, what runs where for each NVIDIA route, measured gains, when a route does not help, pinning the GPU, troubleshooting.
+- [Model specifications](model-specification.md) ([Español](model-specification.es.md)) describe how checkpoints, execution stages and drafters bind to the HIP and CUDA catalogue.
+- [Topology and N-node partitions](engine/topology.md) ([Español](engine/topology.es.md)) cover cluster facts, predicted placements and bound routes.
+- [Shared weight and execution owners](engine/shared-cores.md#execution-and-weight-admission) ([Español](engine/shared-cores.es.md#ejecución-y-admisión-de-pesos)) map readers, formats and device capability admission.
+- [Shared serve shell](engine/session-layer.md#shell-build-and-inspection) ([Español](engine/session-layer.es.md)) describes registry selection, inspection and the HTTP lifecycle.
+- [Device profiles and rank splits](devices.md#adding-or-tuning-a-profile-unequal-pairs) cover tunable per-rank budgets and placement.
 - [Engine reference](getting-started/engine-reference.md): Decode configuration, build options, full CLI, prefill, draft vocab, env switches, repo layout, docs map.
-- [Toggles](toggles.md) ([Español](toggles.es.md)): Every switch, its default, profiles, the regime rule, CLI flags, CMake options and env index.
+- [Toggles](toggles.md) ([Español](toggles.es.md)): Profile selection, the generated lever registry, CLI flags, CMake options and environment controls.
 
 ## Models
 
@@ -23,7 +28,7 @@ work as it stood on their date; documents marked **Superseded** name their repla
 - [MiniMax H3](models/minimax-h3/README.md) ([Español](models/minimax-h3/README.es.md)): Opt-in audio + video build: the 405.5 s pair clip with its stage breakdown, install, model files, one command per clip, rollback, packages and switches.
 - [Model families](models/model-families.md): Model-family registry in the core and how to add a family; deepseek41 as worked example.
 - [deepseek41 decode attention (CSA2)](models/deepseek-v4.1/attention.md): deepseek41 CSA2 decode attention on gfx1151: shapes, indexer, RoPE, declared arithmetic, host references.
-- [Sixteen-row BatchForward steps](models/deepseek-v4.1/batch-rows16.md): STRIX_DS41_BATCH_ROWS16: up to sixteen rows per BatchForward step.
+- [Sixteen-row BatchForward steps](models/deepseek-v4.1/batch-rows16.md): up to sixteen rows per BatchForward step (model data; eight by default, STRIX_DS41_BATCH_ROWS16=1 on).
 - [deepseek41 CUDA attention (sm_120)](models/deepseek-v4.1/cuda-attention.md): deepseek41 CSA2 attention on CUDA sm_120, bitwise equal to host reference.
 - [CUDA prefill with bounded passes](models/deepseek-v4.1/cuda-bounded-pass-prefill.md): Experimental CUDA prefill with bounded passes (--pass-rows) for million-token contexts.
 - [Exact CUDA decode launch fusions](models/deepseek-v4.1/cuda-decode-fusions.md): Exact CUDA decode launch fusions --fuse-hc and --fuse-shared for decode and pipeline FRONT.
@@ -49,7 +54,7 @@ work as it stood on their date; documents marked **Superseded** name their repla
 - [Trellis library adapters](models/deepseek-v4.1/trellis-library-api.md): STRIX_DS41_TRELLIS_API CMake selection of trellis library adapters (v12, tp03, splitk04).
 - [Optional single-session latency kernels](models/qwen3.8/latency-kernels.md): Optional STRIX_QKERN_* single-session latency kernel switches for Qwen decode.
 - [Qwen attention, draft and recurrent dispatch experiments](models/qwen3.8/persistence-kernels.md): STRIX_QPERSIST_* attention, draft and recurrent persistent dispatch experiments for Qwen.
-- [Shared down R8 organization (draft)](models/qwen3.8/shared-down-r8.md): Draft STRIX_QWEN_SHARED_DOWN_NARROW shared-expert down projection organization for R8 windows.
+- [Shared down R8 organization](models/qwen3.8/shared-down-r8.md): Default STRIX_QWEN_SHARED_DOWN_NARROW shared-expert down projection organization for R8 windows.
 
 
 ## Performance
@@ -59,6 +64,7 @@ work as it stood on their date; documents marked **Superseded** name their repla
 - [Measurement kits](benchmarking.md) ([Español](benchmarking.es.md)): The ABAB kits under `scripts/bench/<area>/` (prefill length matrices, served decode classes, FAST gates, vision battery, RTX routes) with their validity rules and commands.
 - [Measured gains](measured-gains.md) ([Español](measured-gains.es.md)): Changelog of every shipped default with its measured gain, exactness evidence and off switch.
 - [Two nodes over USB4](pair.md) ([Español](pair.es.md)): The pair, what it needs, how DeepSeek, MiniMax and GLM run on it, links to the transport internals.
+- [Shared cohort decoder](engine/scheduling/multi-request-cohort.md#shared-serving-decoder) describes multi-request scheduling, per-lane state and live-concurrency arm selection.
 - [Serving over HTTP](serving.md) ([Español](serving.es.md)): Which server each engine has, serving features, exposing the servers safely.
 
 ## Architecture (normative)
@@ -92,13 +98,14 @@ work as it stood on their date; documents marked **Superseded** name their repla
 - [Experimental exact grouped Q5_1 down probe](engine/kernels/q51-grouped-down-probe.md): Standalone exact grouped Q5_1 down probe: workgroup layout, shapes, host tests, build target. *Historical.*
 - [Opt-in exact grouped Q5_1 down runtime](engine/kernels/q51-grouped-down-runtime.md): Opt-in exact grouped Q5_1 down-projection runtime (--grouped-exact-q51-down): contract, identity, qualification status.
 - [Slot-parallel Q5_1 down projection](engine/kernels/q51-slot-parallel.md): Experimental slot-parallel Q5_1 down projection with ordered weighted merge.
-- [Experimental Q8 projection organizations](engine/kernels/q8-projection-organization.md): Experimental Q8 LM-head and GDN input projection organizations (prefetch, wave8).
+- [Experimental Q8 projection organizations](engine/kernels/q8-weight-projection-organization.md): Experimental Q8 LM-head and GDN input projection organizations (prefetch, wave8).
 - [Selected-attention GQA reuse diagnostic](engine/kernels/qsa-gqa-reuse.md): QSA GQA reuse: 2/4 query heads per workgroup sharing KV (--qsa-gqa-heads-per-block).
 - [Hierarchical QSA selection diagnostic](engine/kernels/qsa-hierarchical-selection.md): Hierarchical QSA top-512 block selection (--qsa-hierarchical-selection) diagnostic and integration.
 - [Experimental staged router logits](engine/kernels/staged-router-logits.md): Experimental staged router logits organization (--staged-moe-router-logits).
 - [Experimental virtual Q8 GDN input projection](engine/kernels/virtual-q8-gdn-input.md): Experimental --virtual-q8-gdn-input one-wave Q8 GDN input projection.
 - [Experimental prefetch8 Q8 GDN input variant](engine/kernels/virtual-q8-gdn-prefetch.md): Experimental --prefetch-q8-gdn-input prefetch8 variant of virtual Q8 GDN input.
 - [Verify-window step folds](engine/kernels/window-step-folds.md): Opt-in verify-window step folds (inject/norm, combine/inject, commit/combine) via env switches.
+- [rot-lut weight format](formats/rot-lut.md): Native rot-lut4 / rot-lut6 g32 weights (rotation, per-matrix LUT, quarter-octave tiers), pack tool, device bench, kernel receipts. *Engine binding pending.* ([Español](formats/rot-lut.es.md))
 - [Shared trellis (EXL3) weight codec](engine/kernels/trellis-codec.md): The one reader and codebook for packed trellis weights that GLM, MiniMax, Gemma and the tiled core share.
 - [CUDA compressed-weight linears: design](engine/kernels/cuda-trellis-design.md): Experimental trellis-weight linears on CUDA (`STRIX_ENABLE_CUDA_TRELLIS`, off by default). *Experimental.*
 - [CUDA compressed-weight linears: report](engine/kernels/cuda-trellis-report.md): Implementation report, build and tests of the CUDA prototype. *Experimental.*
@@ -136,6 +143,7 @@ work as it stood on their date; documents marked **Superseded** name their repla
 - [MTP sidecar source and explicit shared tensors](engine/speculative/mtp-sidecar-assets.md): MTP sidecar loader profile and explicit shared target embedding/output tensors.
 - [Observed prompt lookup depth](engine/speculative/prompt-lookup-adaptive.md): --prompt-lookup-adaptive: bounded depth policy (0-2) for prompt lookup by observed cost.
 - [Prompt lookup](engine/speculative/prompt-lookup.md): Explicit occupied-KV snapshot format for the lookup route.
+- [Paged KV and paged lookup binding](engine/paged-kv-binding.md): Opt-in switches, tier gates and identities of the paged KV pool and the paged trigram lookup, and the engine binding layers.
 - [Multi-row verify window: design and status](engine/speculative/verify-window-plan.md): Multi-row verify window design and status: profiling motivation, design, result, kernel work packages.
 
 ## Engine: scheduling

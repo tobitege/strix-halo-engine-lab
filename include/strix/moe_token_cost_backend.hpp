@@ -2,7 +2,7 @@
 #include "strix/model_runtime_binding.hpp"
 #include "strix/moe_token_schedule.hpp"
 #include "strix/serial_request.hpp"
-#include "strix/speculation_controller.hpp"
+#include "strix/spec/verify/speculation_controller.hpp"
 #include <array>
 #include <cstdint>
 #include <cstddef>

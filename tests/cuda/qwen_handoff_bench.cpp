@@ -4,7 +4,7 @@
 //
 //   qwen_handoff_bench <import url> <position> [codec identity|bp-v1] [connections] [chunk MiB] [block rows] [repeat]
 #include "qwen_handoff.hpp"
-#include "qwen_http.hpp"
+#include "strix/serve/http_wire.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -26,7 +26,7 @@ int main(int argc, char** argv) {
     o.chunk_bytes = (argc > 5 ? std::strtoull(argv[5], nullptr, 10) : 32ULL) << 20U;
     const std::uint64_t block = argc > 6 ? std::strtoull(argv[6], nullptr, 10) : 8192ULL;
     const int repeat = argc > 7 ? std::atoi(argv[7]) : 1;
-    strix::qwen_http::startup();
+    strix::serve::wire_startup();
     // Synthetic content: BF16-like words (random low byte, narrow high byte) so the codec ratio is not trivial.
     std::mt19937_64 rng(7);
     for (int rep = 0; rep < repeat; ++rep) {

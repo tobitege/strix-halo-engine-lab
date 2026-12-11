@@ -1,9 +1,14 @@
 #include "core/weight_load_queue.hpp"
+#include "core/weight_slice_loader.hpp"
+
+#include <array>
 
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <new>
 #include <iostream>
 #include <map>
@@ -12,6 +17,9 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 #ifdef _MSC_VER
 #include <crtdbg.h>
 #include <malloc.h>
@@ -481,6 +489,115 @@ void small_budget_ranges() {
 }
 }  // namespace
 
+// Qwen dense HIP loader (src/qwen35/hip/engine.hip Loader): GGUF tensors back to back at 32-byte aligned offsets,
+// sizes from a 4-byte norm to more than the staging budget, each into its own device buffer, on an O_DIRECT-aligned
+// source: every tensor lands byte-exact, neighbours sharing a page do not overwrite each other, staging stays bounded.
+void gguf_tensor_ranges() {
+    constexpr std::uint64_t mib = std::uint64_t{1} << 20;
+    const std::vector<std::uint64_t> sizes{4, 3 * mib + 17, 64, mib, 5, 2 * mib + 4096, 4, 96, 777};
+    std::uint64_t at = 4096 + 32;  // after a header
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> tensors;
+    for (const auto n : sizes) {
+        tensors.emplace_back(at, n);
+        at = (at + n + 31) / 32 * 32;
+    }
+    const MemorySource s(static_cast<std::size_t>(at), 4096, 29);
+    HostUploader up;
+    std::vector<std::vector<std::uint8_t>> dev;
+    for (const auto& t : tensors) dev.emplace_back(static_cast<std::size_t>(t.second), std::uint8_t{0xA5});
+    {
+        WeightLoadQueue q(up, {4, 2 * mib, nullptr, false});
+        WeightRangeTickets r(q);
+        for (std::size_t i = 0; i < tensors.size(); ++i) r.load(s, tensors[i].first, tensors[i].second, dev[i].data());
+        r.flush();
+        q.publish();
+    }
+    bool same = true;
+    for (std::size_t i = 0; i < tensors.size(); ++i)
+        same = same && std::memcmp(dev[i].data(), s.bytes() + tensors[i].first, static_cast<std::size_t>(tensors[i].second)) == 0;
+    require(same && up.peak_bytes <= 2 * mib && up.clean(), "GGUF tensors back to back land byte-exact in their own buffers");
+}
+
+static void resident_slice_ranges() {
+    namespace weight = strix::weight;
+    const std::array<std::uint8_t, 6> raw{0x80, 0x3f, 0x00, 0x00, 0x60, 0x40};
+    const auto source = weight::memory_source(std::as_bytes(std::span(raw)));
+    weight::RawTensor gain, bias;
+    gain.wire_dtype = "BF16";
+    gain.payload = {source, {0U, 2U}};
+    bias.wire_dtype = "F32";
+    bias.payload = {source, {2U, 4U}};
+    constexpr std::size_t alignment = 16;
+    const auto plan = weight::ResidentSlicePlan::make({{"bias", &bias}, {"gain", &gain}}, alignment);
+    alignas(alignment) std::array<std::uint8_t, 32> destination;
+    destination.fill(0xff);
+    HostUploader uploader(std::chrono::milliseconds(10));
+    strix::core::WeightSliceLoader loader(uploader, {});
+    try {
+        loader.load_resident(plan, std::span(destination).subspan(1));
+        throw std::runtime_error("resident loader accepted a misaligned address");
+    } catch (const std::invalid_argument&) {
+        require(loader.stats().upload_bytes == 0U, "misaligned resident plan queued an upload");
+    }
+    loader.load_resident(plan, destination);
+    const auto view = weight::ResidentSlices::bind(plan, destination);
+    require(view.bf16("gain").front() == 0x3f80 && view.f32("bias").front() == 3.5F &&
+            destination[2] == 0xff && destination[15] == 0xff && destination[20] == 0xff &&
+            loader.stats().upload_bytes == raw.size(), "resident load drains queued copies and preserves padding");
+}
+
+#if defined(__linux__)
+static void positioned_resident_reads() {
+    namespace weight = strix::weight;
+    struct TempFile {
+        std::string path = (std::filesystem::temp_directory_path() / "strix-resident-read-XXXXXX").string();
+        TempFile() {
+            const int fd = ::mkstemp(path.data());
+            if (fd < 0) throw std::runtime_error("could not create resident read fixture");
+            ::close(fd);
+        }
+        ~TempFile() {
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+    } file;
+    constexpr std::size_t mib = std::size_t{1} << 20U;
+    const MemorySource expected(7U * mib + 117U, 1U, 17U);
+    {
+        std::ofstream out(file.path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(expected.bytes()), static_cast<std::streamsize>(expected.size()));
+        out.close();
+        require(out.good(), "write resident read fixture");
+    }
+    std::shared_ptr<const weight::Source> source;
+    require(static_cast<bool>(weight::open_source(file.path, source)), "open file-backed resident source");
+    const auto named = weight::namespace_source(source, "resident");
+    const weight::Slice slice{named, {117U, expected.size() - 117U}};
+    for (const bool positioned : {false, true}) {
+        std::vector<std::uint8_t> destination(static_cast<std::size_t>(slice.range.bytes));
+        HostUploader uploader(std::chrono::milliseconds(2));
+        {
+            WeightSliceLoader loader(uploader, {4U, 3U * mib, nullptr, false}, positioned);
+            loader.load(slice, destination);
+            loader.ready();
+            require(loader.stats().tickets > 1U, "file-backed range spans multiple staging tickets");
+        }
+        require(uploader.clean() &&
+                std::memcmp(destination.data(), expected.bytes() + slice.range.offset, destination.size()) == 0,
+                "both resident read arms deliver every byte from the same indexed file");
+    }
+    {
+        std::ofstream append(file.path, std::ios::binary | std::ios::app);
+        append.put('x');
+        append.close();
+        require(append.good(), "mutate the resident read fixture");
+    }
+    std::array<weight::Byte, 1> out{};
+    require(weight::read_for_resident_load(*named, {117U, out.size()}, out).code == weight::Error::stale_source,
+            "positioned staging rejects a changed file before publishing its bytes");
+}
+#endif
+
 int main() {
 #ifdef _MSC_VER
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
@@ -501,6 +618,11 @@ int main() {
         failed_upload_wait();
         cancel_in_cleanup();
         small_budget_ranges();
+        gguf_tensor_ranges();
+        resident_slice_ranges();
+#if defined(__linux__)
+        positioned_resident_reads();
+#endif
     } catch (const std::exception& e) {
         std::cerr << "weight load queue tests: " << e.what() << "\n";
         return 1;

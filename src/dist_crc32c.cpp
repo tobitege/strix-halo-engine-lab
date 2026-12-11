@@ -1,6 +1,7 @@
 // CRC-32C of the pair transport's payloads. Its own translation unit: it has no operating-system
 // dependency, so every platform builds it, including those without the transport itself.
 #include "strix/dist/communicator.hpp"
+#include "strix/env_flags.hpp"
 #include "dist_crc32c_parallel.hpp"
 #include "dist_crc32c_vector.hpp"
 
@@ -45,7 +46,7 @@ std::uint32_t crc32c(std::span<const std::byte> bytes) noexcept {
 #if defined(__x86_64__)
     static const bool hardware = __builtin_cpu_supports("sse4.2");
     if (hardware) {
-        static const bool parallel = [] { const char* v = std::getenv("STRIX_DIST_CRC_PARALLEL"); return !v || std::string(v) != "0"; }();  // default on
+        static const bool parallel = [] { const char* v = strix::envcfg::text("STRIX_DIST_CRC_PARALLEL"); return !v || std::string(v) != "0"; }();  // default on
         if (parallel && bytes.size() >= 1024U && detail::crc32c_vector_available()) return detail::crc32c_vector(bytes);
         if (parallel && bytes.size() >= 12288U) return detail::crc32c_parallel(bytes);
         return crc32c_sse42(bytes);

@@ -133,10 +133,10 @@ bool execution_use_is_logits(ExecutionBufferUse use) noexcept {
 }
 
 SerialExecutionIoPlan build_serial_execution_io_plan(
-    const SerialExecutionPlan& execution_plan, bool parallel_moe_router) {
+    const SerialExecutionPlan& execution_plan, bool parallel_moe_router, bool fp32_router_input) {
     SerialExecutionIoPlan output;
     output.expanded_hidden_slots = 2;
-    output.hidden_slots = 3;
+    output.hidden_slots = fp32_router_input ? 4U : 3U;
     output.injection_slots = 1;
     output.route_index_slots = 1;
     output.route_weight_slots = 1;
@@ -256,11 +256,12 @@ SerialExecutionIoPlan build_serial_execution_io_plan(
                 write_use(hidden(0)),
                 write_use(injection()),
             };
+            if (fp32_router_input) io.writes.push_back(write_use(hidden(3)));
             io.temporaries = {temporary_use(hyper_workspace())};
             break;
 
         case SerialOp::moe_route:
-            io.reads = {read_use(hidden(0))};
+            io.reads = {read_use(hidden(fp32_router_input ? 3U : 0U))};
             io.writes = {
                 write_use(route_indices()),
                 write_use(route_weights()),

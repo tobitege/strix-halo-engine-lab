@@ -23,7 +23,7 @@ std::vector<PrefillPass> plan_prefill_passes(std::uint32_t total, std::uint32_t 
     return passes;
 }
 
-PrefillRoutes build_prefill_routes(std::span<const std::uint32_t> ids, std::uint32_t rows, std::uint32_t top_k,
+PrefillExpertAssignments build_prefill_expert_assignments(std::span<const std::uint32_t> ids, std::uint32_t rows, std::uint32_t top_k,
                                    std::uint32_t experts, std::uint32_t split, std::uint32_t batch_rows, std::uint32_t first,
                                    std::uint32_t end) {
     if (end == 0U) end = experts;
@@ -31,7 +31,7 @@ PrefillRoutes build_prefill_routes(std::span<const std::uint32_t> ids, std::uint
     if (rows == 0U || top_k == 0U || experts == 0U || top_k > experts || (batch_rows != 8U && batch_rows != 16U && batch_rows != 32U) ||
         ids.size() != static_cast<std::size_t>(rows) * top_k)
         throw std::invalid_argument("ds41 prefill routes need rows * top_k expert ids and a batch of 8, 16 or 32 rows");
-    PrefillRoutes r;
+    PrefillExpertAssignments r;
     r.rows = rows; r.top_k = top_k; r.experts = experts; r.batch_rows = batch_rows;
     std::vector<std::uint32_t> counts(experts, 0U);
     r.order.resize(ids.size());

@@ -2,10 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <fstream>
-#include <istream>
 #include <limits>
-#include <streambuf>
 #include <string>
 #include <stdexcept>
 #include <utility>
@@ -17,12 +14,10 @@ namespace {
 // budget and the header (bounded by `limits`) describes a well-formed file of exactly that length.
 std::vector<std::byte> read_all(const std::filesystem::path& path, const gguf::Limits& limits, const HostBudget& budget) {
     const std::string name = path.filename().string();
-    std::ifstream in(path, std::ios::in | std::ios::binary);
-    if (!in) throw std::runtime_error("vision weights: cannot open " + name);
-    in.seekg(0, std::ios::end);
-    const auto end = in.tellg();
-    if (end < 0) throw std::runtime_error("vision weights: cannot size " + name);
-    const auto size = static_cast<std::uint64_t>(end);
+    std::shared_ptr<const weight::Source> source;
+    if (auto status = weight::open_source_path(path, source); !status)
+        throw std::runtime_error("vision weights: cannot open " + name + ": " + status.detail);
+    const auto size = source->size();
     if (budget.exact_bytes != 0 && size != budget.exact_bytes)
         throw std::invalid_argument("vision weights: " + name + " is " + std::to_string(size) + " bytes, the admitted file is " +
                                     std::to_string(budget.exact_bytes));
@@ -30,56 +25,37 @@ std::vector<std::byte> read_all(const std::filesystem::path& path, const gguf::L
         std::cmp_greater(size, std::numeric_limits<std::streamsize>::max()))
         throw std::invalid_argument("vision weights: " + name + " is " + std::to_string(size) + " bytes, over the host budget of " +
                                     std::to_string(budget.max_bytes));
-    in.seekg(0, std::ios::beg);
-    (void)gguf::read(in, size, limits);  // throws on a malformed header; the tensor table is re-read from the bytes
-    in.clear();
-    in.seekg(0, std::ios::beg);
-    if (!in) throw std::runtime_error("vision weights: cannot rewind " + name);
+    gguf::FileInfo header;
+    if (auto status = weight::load_gguf(source, header, limits); !status)
+        throw std::runtime_error(status.detail);
+    if (budget.admit) budget.admit(header);
     std::vector<std::byte> bytes(static_cast<std::size_t>(size));
     std::size_t done = 0;
     while (done < bytes.size()) {  // bounded chunks: one read of several GiB is not portable
         const std::size_t chunk = std::min<std::size_t>(bytes.size() - done, std::size_t{256} << 20U);
-        in.read(reinterpret_cast<char*>(bytes.data() + done), static_cast<std::streamsize>(chunk));
-        if (static_cast<std::size_t>(in.gcount()) != chunk) throw std::runtime_error("vision weights: short read");
+        if (auto status = weight::read_slice({source, {done, chunk}}, std::span(bytes).subspan(done, chunk)); !status)
+            throw std::runtime_error("vision weights: " + status.detail);
         done += chunk;
     }
     return bytes;
 }
 
-struct ViewStream final : std::streambuf {
-    explicit ViewStream(const std::vector<std::byte>& b) {
-        char* p = const_cast<char*>(reinterpret_cast<const char*>(b.data()));
-        setg(p, p, p + b.size());
-    }
-    pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode) override {
-        char* base = dir == std::ios_base::beg ? eback() : dir == std::ios_base::cur ? gptr() : egptr();
-        if (off < eback() - base || off > egptr() - base) return pos_type(off_type(-1));
-        setg(eback(), base + off, egptr());
-        return pos_type(gptr() - eback());
-    }
-    pos_type seekpos(pos_type pos, std::ios_base::openmode mode) override { return seekoff(off_type(pos), std::ios_base::beg, mode); }
-};
-
-gguf::FileInfo parse(const std::vector<std::byte>& bytes, const gguf::Limits& limits) {
-    ViewStream view(bytes);
-    std::istream in(&view);
-    return gguf::read(in, bytes.size(), limits);
-}
-
 }  // namespace
 
 GgufWeights::GgufWeights(const std::filesystem::path& path, const gguf::Limits& limits, const HostBudget& budget)
-    : bytes_(std::make_shared<const std::vector<std::byte>>(read_all(path, limits, budget))) {
-    info_ = parse(*bytes_, limits);
+    : bytes_(std::make_shared<const std::vector<std::byte>>(read_all(path, limits, budget))),
+      owner_(weight::view_source(*bytes_, bytes_)) {
+    if (auto status = weight::load_gguf(owner_, info_, limits); !status) throw std::runtime_error(status.detail);
     index();
 }
 
-GgufWeights::GgufWeights(gguf::FileInfo info, std::vector<std::byte> bytes) : info_(std::move(info)), bytes_(std::make_shared<const std::vector<std::byte>>(std::move(bytes))) {
+GgufWeights::GgufWeights(gguf::FileInfo info, std::vector<std::byte> bytes)
+    : info_(std::move(info)), bytes_(std::make_shared<const std::vector<std::byte>>(std::move(bytes))),
+      owner_(weight::view_source(*bytes_, bytes_)) {
     index();
 }
 
 void GgufWeights::index() {
-    owner_ = weight::view_source(*bytes_,bytes_);
     for (std::size_t i = 0; i < info_.tensors.size(); ++i)
         if (!by_name_.emplace(info_.tensors[i].name, i).second)
             throw std::invalid_argument("vision weights: duplicate tensor " + info_.tensors[i].name);
@@ -111,19 +87,20 @@ Tensor GgufWeights::tensor(std::string_view name) {
         }
     }
     if (rows == 0 || cols == 0 || rows > std::numeric_limits<std::uint64_t>::max() / cols / element ||
-        rows * cols * element != t.byte_size || t.absolute_offset > bytes_->size() ||
-        t.byte_size > bytes_->size() - t.absolute_offset || t.absolute_offset % element != 0)
+        rows * cols * element != t.byte_size || t.absolute_offset % element != 0)
         throw std::invalid_argument("vision weights: tensor " + t.name + " does not fit the file");
-    const auto& owner = owner_;
-    weight::TensorIndex index; index.container = weight::Container::gguf; index.owner = owner;
-    weight::RawTensor raw; raw.id = weight::tensor_id(*owner,t.name); raw.name = t.name; raw.wire_type = t.ggml_type;
-    raw.shape.rank = static_cast<std::uint8_t>(t.dimensions.size());
-    std::reverse_copy(t.dimensions.begin(), t.dimensions.end(), raw.shape.dims.begin()); raw.extents.assign(t.dimensions.rbegin(), t.dimensions.rend());
-    raw.payload = {owner,{t.absolute_offset,t.byte_size}}; index.tensors.push_back(raw);
+    weight::RawTensor raw;
+    if (auto status = weight::index_gguf_tensor(info_, t, owner_, raw); !status)
+        throw std::invalid_argument("vision weights: tensor " + t.name + " does not fit the file");
+    const auto id = raw.id;
+    weight::TensorIndex index;
+    index.container = weight::Container::gguf;
+    index.owner = owner_;
+    index.tensors.push_back(std::move(raw));
     weight::WeightMap admitted;
     auto status = weight::bind_vision(index,admitted);
     if (!status) throw std::invalid_argument("vision weight admission: " + status.detail);
-    if (std::none_of(weights_.begin(),weights_.end(),[&](const auto& e){ return e.binding.tensor == raw.id; }))
+    if (std::none_of(weights_.begin(),weights_.end(),[&](const auto& e){ return e.binding.tensor == id; }))
         weights_.insert(weights_.end(),admitted.begin(),admitted.end());
     out.data = bytes_->data() + t.absolute_offset;
     out.rows = static_cast<std::size_t>(rows);

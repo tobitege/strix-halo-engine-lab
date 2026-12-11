@@ -1,4 +1,6 @@
 #include "strix/deepseek41_plan.hpp"
+#include "strix/ds41_dense_geometry.hpp"
+#include "strix/pair/tp_binding.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -76,6 +78,35 @@ int main() try {
         expect(plan.buffer_elements(Buffer::stream) == 20480 && plan.buffer_elements(Buffer::logits) == 129280 &&
                    plan.buffer_elements(Buffer::o_low) == 8192,
                "buffer geometry");
+    }
+
+    // A grouped front and tail must load exactly the same ordered operations and tensor slices as TP2.
+    {
+        namespace pair = strix::pair;
+        constexpr auto width = strix::ds41::dense_geometry::kTpWorld;
+        const auto layers = model.config.num_hidden_layers;
+        const auto whole = build_decode_plan(model, 0, layers);
+        const auto equal_step = [](const Step& a, const Step& b) {
+            return a.op == b.op && a.layer == b.layer && a.site == b.site && a.weights == b.weights &&
+                   a.inputs == b.inputs && a.outputs == b.outputs && a.owner == b.owner && a.identity == b.identity;
+        };
+        for (const auto cut : {1U, 20U, layers - 1U}) {
+            const auto group = pair::tp_cut(cut, layers, width);
+            for (std::uint32_t rank = 0; rank < width; ++rank) {
+                const auto f = pair::bind_tp(group, rank, layers, width);
+                const auto t = pair::bind_tp(group, width + rank, layers, width);
+                const auto front = build_decode_plan(model, f.layer_begin, f.layer_end, true, f.head);
+                const auto tail = build_decode_plan(model, t.layer_begin, t.layer_end, false, t.head);
+                expect(front.ranks == f.world && tail.ranks == t.world && f.rank == rank && t.rank == rank &&
+                       front.expert_split == whole.expert_split && tail.expert_split == whole.expert_split,
+                       "grouped plans keep the original local expert shards");
+                std::vector<Step> joined = front.steps;
+                joined.insert(joined.end(), tail.steps.begin(), tail.steps.end());
+                expect(std::ranges::equal(joined, whole.steps, equal_step), "grouped plans keep the ordered TP2 weight operations");
+                expect(count(front, Op::routed_experts) == cut && count(tail, Op::routed_experts) == layers - cut,
+                       "routed experts load within the resident segment");
+            }
+        }
     }
 
     // Trimmed model of P4: layers 0-3 + head, every attention organisation of the encoder half present.

@@ -106,7 +106,7 @@ int main() try {
         mtp.rotary = RotaryDescriptor::yarn(2U);
         mtp.mtp.enabled = true;
         if (bundled) mtp.mtp_bundle_path = "model.mtp-bundle.json";
-        const auto automatic = resolve(mtp, {{"STRIX_PREFILL_INDEX_PROJ_WMMA","1"}});
+        const auto automatic = resolve(mtp, {{"STRIX_PREFILL_INDEX_PROJ_WMMA","1"},{"STRIX_QWEN_PROFILE_ALLOW_PENDING","1"}});
         check(automatic.prefill_option_mask == 0U && automatic.options.resolved_prefill_option_mask == 0U &&
             automatic.options.prefill_disabled == (kPrefillOptionsReady | kPrefillOptionsCandidates),
             "automatic YaRN MTP retains upstream arithmetic even with candidate opt-in");
@@ -209,7 +209,11 @@ int main() try {
     check(!qpf2k::index_batch_enabled(getter,true,false) && !qpf2k::index_batch_enabled(getter,false,true), "batch baseline and GSQ suppression");
     const auto idx = prefill_option_bit(PrefillOption::index_proj_wmma);
     check(parse_prefill_option_list("index_proj_wmma") == idx && !(kPrefillOptionsReady & idx), "index option recognized but not READY");
-    const Environment optin{{"STRIX_PREFILL_INDEX_PROJ_WMMA","1"}};
+    // FAST index projections and scores are candidates: refused without the shared pending admission.
+    for (const char* name : {"STRIX_PREFILL_INDEX_PROJ_WMMA", "STRIX_PREFILL_INDEX_SCORE_WMMA"})
+        check([&] { try { (void)resolve(plain, {{name,"1"}}); } catch (const std::invalid_argument&) { return true; }
+            return false; }(), "FAST index candidates need pending admission");
+    const Environment optin{{"STRIX_PREFILL_INDEX_PROJ_WMMA","1"},{"STRIX_QWEN_PROFILE_ALLOW_PENDING","1"}};
     const auto index_on = resolve(plain,optin);
     check(index_on.prefill_option_mask == (1U | idx), "index WMMA explicit opt-in");
     check(prefill_identity_name(index_on.prefill_option_mask) == "fp16-v1+hcout16+idxproj16", "index identity tag");
@@ -219,7 +223,7 @@ int main() try {
     }
     check(resolve(plain, {{"STRIX_PREFILL_INDEX_PROJ_WMMA","0"}}).prefill_option_mask == 1U, "index env off preserves base");
     const auto score = prefill_option_bit(PrefillOption::index_score_wmma);
-    const Environment score_optin{{"STRIX_PREFILL_INDEX_SCORE_WMMA","1"}};
+    const Environment score_optin{{"STRIX_PREFILL_INDEX_SCORE_WMMA","1"},{"STRIX_QWEN_PROFILE_ALLOW_PENDING","1"}};
     check(resolve(plain, score_optin).prefill_option_mask == (1U | score) && !(kPrefillOptionsReady & score),
         "score WMMA explicit candidate opt-in");
     check(prefill_identity_fields(1U | score).find("index_score_wmma") != std::string::npos,
@@ -241,7 +245,10 @@ int main() try {
         "GDN chunk explicit opt-in names its identity");
     for (const auto* flag : {"--prefill-disable=gdn_fp16_chunk", "--prefill-exact-fp16"})
         check(!(resolve(parse({"decoder", "model.gguf", "1",flag}),gdn_optin).prefill_option_mask & gdn), "GDN chunk off and master dominate opt-in");
-    const Environment gdn_v3{{"STRIX_QPF2K_GDN_FP16_CHUNK","3"}};
+    // Rev 3 is a candidate outside the FAST cell (=1): it runs only under the shared pending admission.
+    check([&] { try { (void)resolve(plain, {{"STRIX_QPF2K_GDN_FP16_CHUNK","3"}}); } catch (const std::invalid_argument&) {
+        return true; } return false; }(), "GDN rev 3 is refused without pending admission");
+    const Environment gdn_v3{{"STRIX_QPF2K_GDN_FP16_CHUNK","3"},{"STRIX_QWEN_PROFILE_ALLOW_PENDING","1"}};
     const auto v3 = resolve(plain,gdn_v3);
     check(v3.prefill_option_mask == (1U | gdn | kPrefillGdnChunkRev3) &&
         prefill_identity_name(v3.prefill_option_mask) == "fp16-v1+hcout16+gdnchunk16r3" &&
@@ -254,6 +261,36 @@ int main() try {
     }
     check(resolve(plain, {{"STRIX_QPF2K_GDN_FP16_CHUNK","3"},{"STRIX_PREFILL_EXACT_FP16","1"}}).prefill_option_mask == 0U,
         "environment master removes rev 3 and its discriminator");
+    {
+        bool parse_refused = false;
+        try { (void)parse({"decoder", "model.gguf", "1", "--profile", "turbo", "--gdn-fp16-chunk", "4"}); }
+        catch (const std::invalid_argument&) { parse_refused = true; }
+        check(parse_refused, "C64 stays outside public resolution without the pending admission (startup parse)");
+        const auto turbo = parse({"decoder", "model.gguf", "1", "--profile", "turbo", "--gdn-fp16-chunk", "4",
+                                  "--allow-pending"});
+        Environment wide_env;
+        qwen::profile::propose_exports(turbo.product_profile, [&](const char* key, const char* value) {
+            wide_env[key] = value;
+            return true;
+        });
+        check(wide_env.at("STRIX_QPF2K_GDN_FP16_CHUNK") == "4", "TURBO CLI exports the explicit C64 value");
+        wide_env["STRIX_QWEN_PROFILE_ALLOW_PENDING"] = "1";  // C64 gates pending: the shared pending admission runs it
+        const auto wide = resolve(turbo, wide_env);
+        check((wide.prefill_option_mask & (gdn | kPrefillGdnChunkRev3 | kPrefillGdnChunkRev4)) == (gdn | kPrefillGdnChunkRev4) &&
+            gdn_chunk_revision(wide.prefill_option_mask) == 4U, "C64 resolves to on with its own revision");
+        check(prefill_identity_name(wide.prefill_option_mask).find("+gdnchunk16c64-v1") != std::string::npos &&
+            prefill_identity_hash(wide.prefill_option_mask) != prefill_identity_hash(v3.prefill_option_mask),
+            "C64 publishes a separate numerical identity");
+        auto off = turbo;
+        off.prefill_disabled |= gdn;
+        check(!(resolve(off, wide_env).prefill_option_mask & (gdn | kPrefillGdnChunkRev4)), "GDN off removes C64 identity");
+        off.prefill_exact_fp16 = true;
+        check(resolve(off, wide_env).prefill_option_mask == 0U, "the exact master removes C64 identity");
+        bool rejected = false;
+        try { (void)resolve(plain, {{"STRIX_QPF2K_GDN_FP16_CHUNK", "4"}}); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "C64 requires TURBO");
+    }
     for (const auto* value : {"0", "2", "30", "invalid"})
         check(resolve(plain, {{"STRIX_QPF2K_GDN_FP16_CHUNK",value}}).prefill_option_mask == 1U,
             "GDN unsupported values stay off");

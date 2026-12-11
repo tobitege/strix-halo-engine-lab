@@ -5,6 +5,7 @@
 //   - public: the public drafter weights. That case runs only when STRIX_PFLASH_DRAFTER_GGUF names the
 //     file; the weights are not part of the repository.
 #include "strix/pflash/drafter.hpp"
+#include "strix/levers.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -599,7 +600,7 @@ void test_files(const Synthetic& s) {
 
 // The public drafter. Only run when the weights are present on this machine.
 void test_public_golden() {
-    const char* path = std::getenv("STRIX_PFLASH_DRAFTER_GGUF");
+    const char* path = ::strix::levers::raw("STRIX_PFLASH_DRAFTER_GGUF");
     if (path == nullptr || *path == '\0') {
         std::cout << "public: skipped (STRIX_PFLASH_DRAFTER_GGUF is not set)\n";
         return;

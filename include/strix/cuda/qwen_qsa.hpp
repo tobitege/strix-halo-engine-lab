@@ -13,22 +13,23 @@
 #include <cuda_runtime.h>
 
 #include "strix/cuda/amd_math.cuh"
+#include "strix/cuda/qwen_exp_shape.hpp"
 
 namespace strix::cuda::qwen_qsa {
 
 // Model geometry (include/strix/model_contract.hpp defaults; the engine uses these, not GGUF metadata).
-inline constexpr std::uint32_t kHidden = 2560;
-inline constexpr std::uint32_t kHeads = 24, kKvHeads = 2, kHeadDim = 256;
+inline constexpr std::uint32_t kHidden = ::strix::cuda::qwen_exp::kShape.hidden;
+inline constexpr std::uint32_t kHeads = ::strix::cuda::qwen_exp::kShape.qsa_heads, kKvHeads = ::strix::cuda::qwen_exp::kShape.qsa_kv_heads, kHeadDim = ::strix::cuda::qwen_exp::kShape.qsa_head_dim;
 inline constexpr std::uint32_t kQGateWidth = kHeads * kHeadDim * 2U;   // 12288: per head [256 q | 256 gate]
 inline constexpr std::uint32_t kKvWidth = kKvHeads * kHeadDim;         // 512
 inline constexpr std::uint32_t kAttnWidth = kHeads * kHeadDim;         // 6144
-inline constexpr std::uint32_t kIndexHeads = 4, kIndexDim = 128;
+inline constexpr std::uint32_t kIndexHeads = ::strix::cuda::qwen_exp::kShape.index_heads, kIndexDim = ::strix::cuda::qwen_exp::kShape.index_head_dim;
 inline constexpr std::uint32_t kIndexQWidth = kIndexHeads * kIndexDim; // 512
 inline constexpr std::uint32_t kRotaryDim = 64;                        // 256 * partial_rotary_factor 0.25, all 4 sites
 inline constexpr std::uint32_t kRotaryPairs = kRotaryDim / 2U;         // 32
-inline constexpr std::uint32_t kRatio = 4;                             // indexer_compress_ratio
-inline constexpr std::uint32_t kTopK = 512;                            // indexer_budget 2048 / ratio
-inline constexpr std::uint32_t kMaxSelected = 2048U + kRatio - 1U;     // 2051 = maximum_selected_tokens (score row stride)
+inline constexpr std::uint32_t kRatio = ::strix::cuda::qwen_exp::kShape.compress_ratio;                             // indexer_compress_ratio
+inline constexpr std::uint32_t kTopK = ::strix::cuda::qwen_exp::kShape.index_top_k();                            // indexer_budget 2048 / ratio
+inline constexpr std::uint32_t kMaxSelected = ::strix::cuda::qwen_exp::kShape.index_budget + kRatio - 1U;     // 2051 = maximum_selected_tokens (score row stride)
 inline constexpr float kEpsilon = 1e-6F;                               // rms_norm_epsilon
 // theta = 1e7 (rope_theta) only enters through the cos/sin table.
 
@@ -55,6 +56,7 @@ struct LayerState {
     // rows, so the values are the same); blocks touching rows >= first_position are recomputed.
     float* pooled = nullptr;
     std::uint32_t* pooled_valid = nullptr;
+    bool kv_fp16 = false;
 };
 
 // Row buffers of `rows` consecutive positions first_position .. first_position + rows - 1 (row-major, dense).
@@ -103,6 +105,12 @@ void block_scores(const float* index_query, std::uint32_t rows, std::uint64_t fi
 enum class ScoreForm : std::uint8_t { shuffle = 0, tree = 1 };
 void block_scores_form(ScoreForm form, const float* index_query, std::uint32_t rows, std::uint64_t first_position,
     const float* pooled_keys, float* block_scores, std::uint32_t max_blocks, cudaStream_t stream);
+// The screened producer writes exact scores for candidates and -inf for
+// groups certified below the cutoff. Consume immediately with select_rows.
+// A false return leaves scores untouched so the caller can use block_scores.
+bool block_scores_screened(const float* index_query, std::uint32_t rows, std::uint64_t first_position,
+    const float* pooled_keys, float* scores, std::uint32_t max_blocks, void* scratch, std::size_t bytes,
+    cudaStream_t stream);
 // select_rows_kernel: selected[r][0..count(r)) (also sets the selected block scores to -inf, as HIP).
 void select_rows(float* block_scores, std::uint32_t max_blocks, std::uint32_t rows, std::uint64_t first_position,
     std::uint32_t* selected, cudaStream_t stream);
@@ -111,10 +119,18 @@ void select_rows(float* block_scores, std::uint32_t max_blocks, std::uint32_t ro
 void attention(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
     const std::uint16_t* kv, float* scores, float* attention_output, const amdmath::Tables& tables, cudaStream_t stream,
     bool mma = false);
-// FAST form (Config::forms.qsa_mma): scores + softmax + values + gate in one flash kernel on BF16 tensor cores, FP32 accumulation.
-// Same selected[] / kv / q_gate inputs; no scores workspace. Numerically close to attention(), not bit-identical.
+// FAST form (Config::forms.qsa_mma, qwen-cuda-qsa-bf16mma-v2): scores + softmax + values + gate on BF16 tensor cores, FP32
+// accumulation, through the shared row-group core (4 rows walk the union of their selections; core/attention_rowgroup.cuh).
+// Same selected[] / kv / q_gate inputs; workspace >= attention_mma_workspace_bytes(rows) (attention() passes its scores
+// buffer). Numerically close to attention(), not bit-identical.
+[[nodiscard]] std::size_t attention_mma_workspace_bytes(std::uint32_t rows);
 void attention_mma(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
-    const std::uint16_t* kv, float* attention_output, cudaStream_t stream);
+    const std::uint16_t* kv, void* workspace, float* attention_output, cudaStream_t stream);
+// Exact fused form: scores + softmax + values + gate of one (KV head, row) in one block, bit-identical to attention()'s
+// three kernels. No scores workspace. attention() and layer_core_multi take it for prefill-shaped rows when
+// STRIX_QRTX_QSA_FUSED=1.
+void attention_fused(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+    const std::uint16_t* kv, float* attention_output, const amdmath::Tables& tables, cudaStream_t stream);
 
 // The three kernels of attention() separately (same arguments).
 void attention_scores(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
@@ -162,6 +178,7 @@ struct MultiShape {
     std::uint32_t rows = 0, pool_grid = 0, score_grid = 0, slot_runs = 0;
     dim3 tree_grid{0U, 0U, 0U};  // tree scorer: (row tiles, block tiles, segments) covering the largest segment
     bool head_all = false;
+    bool kv_fp16 = false;
     bool tree_aligned = true;  // every segment's pooled keys 16-B aligned (tree scorer admission, else the shuffle scorer)
 };
 // host: validates, fills the map, this window's eager shape and the pooled-valid counts after it (valid_after[count]);
@@ -169,7 +186,7 @@ struct MultiShape {
 bool prepare_multi(const SegmentState* segments, std::uint32_t count, const Workspace& ws, SegmentMap& map, MultiShape& shape,
     std::uint32_t* valid_after);
 // the fixed graph shape for these segment rows; false = this layout cannot be captured (keep the eager core)
-bool graph_shape(const std::uint32_t* segment_rows, std::uint32_t count, const Workspace& ws, MultiShape& shape);
+bool graph_shape(const std::uint32_t* segment_rows, std::uint32_t count, const Workspace& ws, MultiShape& shape, bool kv_fp16 = false);
 // capture: launches that read the map from device_map (copied before each replay). Replay: prepare_replay fills the host
 // map for that copy and advances the pooled-valid counts exactly as layer_core_multi does around its launches.
 void layer_core_device(const RowBuffers& rows_buf, const SegmentMap* device_map, const MultiShape& shape, const LayerWeights& w,

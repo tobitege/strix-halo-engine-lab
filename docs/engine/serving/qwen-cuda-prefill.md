@@ -122,6 +122,32 @@ and asset settings. The `xsched:TOKENS:N[:R]` job runs one prompt under the
 original order, tail-large and (R > 0) an R-row final-block reservation, and
 requires every exported component to be byte-identical across them.
 
+## Cooperative cut chosen by the service (`"local_rows":"auto"`)
+
+Over 1 GbE the hand-off, not the RTX prefill, bounds the time to first token
+(measured RTX PRO + one node: 8K 2.94 s, 32K 8.99 s, about 0.25 ms per prompt
+row, the wire time of one ~30 KB state row). With `local_rows` q the node
+prefills rows [0, q) itself while only rows [q, P) cross the link, so the best
+q balances the two sides. `"local_rows":"auto"` lets the service choose q with
+the shared cost model `include/strix/handoff_split.hpp`:
+
+- local side: the node's measured prefill curve, `--coop-local-rate
+  ROWS:TOK_S[,ROWS:TOK_S...]` (required for `auto`; without it the request is
+  refused with 400);
+- link side: the node layout's row and fixed bytes, the codec in use (bp-v1
+  ratios of `strix/handoff_policy.hpp` when the node lists it) and the declared
+  `--handoff-link` (undeclared: the measured 1 GbE row, stated on startup);
+- `--coop-unit N`: q is a multiple of the node's checkpoint interval
+  (`--prefix-cache-every`, node default 4096); `--coop-remote-rate TOK_S` and
+  `--coop-remote-fixed-s S` add a producer bound and fixed seconds (default 0).
+
+The choice is placement only: rows below q come from the node's own exact
+prefill and the rest from the exact producer, so the imported state is the same
+bits for any q. The reply carries `coop` with the predicted seconds (a
+prediction, not a measurement). A cooperative cut needs the node started with
+`--prefix-cache-host-bytes`; q = 0 (the incumbent, every row on the wire) is
+chosen when no cut is predicted faster.
+
 ## Weight packs (shared admission)
 
 The Qwen CUDA engine admits a GGUF through `include/strix/weight_pack.hpp` (shared, model-agnostic) with the packs
@@ -140,3 +166,7 @@ Served prefill by length for any OpenAI-compatible server: `scripts/bench/common
 `serve-decode.sh --client-cmd` client; finite positive client TTFT and measured positive usage.prompt_tokens are
 required). Rows preserve input order without cold/warm labels or length grouping. `tools/serve_bench.py` reports
 `peak_1s_tok_s` only with measured per-chunk token counts; ordinary SSE text plus final usage leaves it null.
+Multi-turn sessions for any OpenAI-compatible server: `scripts/bench/common/session_turns.py` (also a
+`--client-cmd` client): one conversation over T turns, N sibling conversations with the same system prompt and tools,
+and the history with user turn 2 edited; per request it prints wall time (max_tokens small), prompt tokens,
+`cached_tokens` and a hash of the answer (equal hashes across arms = same greedy answer).

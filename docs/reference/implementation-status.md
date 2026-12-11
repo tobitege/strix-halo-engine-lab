@@ -27,8 +27,9 @@ Speculative MTP decode path. Details: [README.md](../../README.md) and
   attention, PLE n-gram table, hyper-connections) as a UD-Q4_K_XL GGUF plus a
   Q8_0 MTP sidecar.
 - **Draft:** MTP draft chain over a draft vocabulary subset
-  (`--mtp-draft-vocab`, `--mtp-draft-context-vocab`). Q4_0 copies of the draft
-  projections are on by default (`STRIX_MTP_DRAFT_Q4_ALL=0` disables). The chain
+  (`--mtp-draft-vocab`, `--mtp-draft-context-vocab`). The draft projections run
+  from the storage the drafter's target declares (`MtpDraftTarget::draft_projections`): the loaded Q8_0 for
+  Qwen4-35B-A3B, Q4_0 copies for the other drafters; `STRIX_MTP_DRAFT_Q4_ALL=0|1` overrides. The chain
   stops early once the draft probability falls below `--mtp-spec-min-p` (0.85 in
   the measurements below).
 - **Verification:** exact target verification in known-prefix windows of 2, 4 or

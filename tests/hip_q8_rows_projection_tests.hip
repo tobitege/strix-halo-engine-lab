@@ -1,13 +1,16 @@
 #include "strix/hip_gdn_launcher.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/hip_shared_expert_launcher.hpp"
+#include "strix/moe/shared_down_narrow.hpp"
 #include "strix/q6p_registry.hpp"
 #include "strix/env_flags.hpp"
 #include "core/iu4_onfly.hpp"
 #include "core/iu4_rows_plan.hpp"
+#include "core/iu4r.hpp"
 #include "core/wmma_tiled.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -20,6 +23,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // q8_rows engine sites against their R1 kernels, T = 1..8 and 16/32/64: bitwise payloads
@@ -31,6 +35,9 @@
 namespace {
 using namespace strix;
 void require(bool value, const std::string& message) { if (!value) throw std::runtime_error(message); }
+// The fixture's packed Buffer owns the copy and outlives its registration (the stream is synchronised and the
+// tensor unregistered before the Buffer leaves scope), so the registry's lease does not own it.
+std::shared_ptr<const void> non_owning_lease(const void* base) { return {base, [](const void*) {}}; }
 void check(hipError_t error, const char* operation) {
     if (error != hipSuccess) throw std::runtime_error(std::string(operation) + ": " + hipGetErrorString(error));
 }
@@ -51,20 +58,20 @@ struct Buffer {
     void poison(hipStream_t stream) const { check(hipMemsetAsync(reinterpret_cast<void*>(address), 0xa5, bytes, stream), "poison"); }
 };
 
-enum class Site { gdn_input, gdn_output, qsa_input, qsa_output, shared_gate_up, shared_down };
+enum class Site { gdn_input, gdn_output, qsa_input, qsa_output, shared_expert_gate_and_up, shared_down };
 constexpr std::array<Site, 6> sites{Site::gdn_input, Site::gdn_output, Site::qsa_input, Site::qsa_output,
-    Site::shared_gate_up, Site::shared_down};
+    Site::shared_expert_gate_and_up, Site::shared_down};
 const char* name(Site s) {
     switch (s) {
     case Site::gdn_input: return "GDN qkv+z (BF16->FP32)";
     case Site::gdn_output: return "GDN out (FP32->BF16)";
     case Site::qsa_input: return "QSA q (BF16->FP32)";
     case Site::qsa_output: return "QSA out (FP32->BF16)";
-    case Site::shared_gate_up: return "shared gate+up (BF16->FP32)";
+    case Site::shared_expert_gate_and_up: return "shared gate+up (BF16->FP32)";
     default: return "shared down (FP32->BF16, gated)";
     }
 }
-bool bf16_input(Site s) { return s == Site::gdn_input || s == Site::qsa_input || s == Site::shared_gate_up; }
+bool bf16_input(Site s) { return s == Site::gdn_input || s == Site::qsa_input || s == Site::shared_expert_gate_and_up; }
 // Model shapes (width, outputs); gate+up and qkv+z are each one launch of both matrices.
 std::pair<std::uint32_t, std::uint32_t> model_shape(Site s) {
     switch (s) {
@@ -72,7 +79,7 @@ std::pair<std::uint32_t, std::uint32_t> model_shape(Site s) {
     case Site::gdn_output: return {6144U, 2560U};
     case Site::qsa_input: return {2560U, 13952U};
     case Site::qsa_output: return {6144U, 2560U};
-    case Site::shared_gate_up: return {2560U, 1280U};
+    case Site::shared_expert_gate_and_up: return {2560U, 1280U};
     default: return {640U, 2560U};
     }
 }
@@ -142,36 +149,37 @@ struct Fixture {
             }
         }
     }
-    void enqueue(Mode mode, hipStream_t stream) const {
+    void enqueue(Mode mode, hipStream_t stream, unsigned live_rows = 0U) const {
+        const unsigned count = live_rows ? live_rows : rows;
         if (site == Site::gdn_input || site == Site::gdn_output) {
             std::vector<GdnKnownWindowProjectionView> x, y;
-            for (unsigned r = 0; r < rows; ++r) { x.push_back({input[r]->address, input[r]->bytes}); y.push_back({output[r]->address, output[r]->bytes}); }
+            for (unsigned r = 0; r < count; ++r) { x.push_back({input[r]->address, input[r]->bytes}); y.push_back({output[r]->address, output[r]->bytes}); }
             gdn_known_window_rows_projection_probe(site == Site::gdn_input ? GdnKnownWindowProjectionDirection::bf16_to_fp32 :
                 GdnKnownWindowProjectionDirection::fp32_to_bf16, x, {weights.address, weights.bytes}, y, width, outputs, stream,
                 mode == Mode::rows ? GdnKnownWindowRowsProbeMode::rows : mode == Mode::rows_a8 ? GdnKnownWindowRowsProbeMode::rows_a8 :
                 GdnKnownWindowRowsProbeMode::row_loop);
         } else if (site == Site::qsa_input || site == Site::qsa_output) {
             std::vector<HipQsaInputProjectionView> x, y;
-            for (unsigned r = 0; r < rows; ++r) { x.push_back({input[r]->address, input[r]->bytes}); y.push_back({output[r]->address, output[r]->bytes}); }
+            for (unsigned r = 0; r < count; ++r) { x.push_back({input[r]->address, input[r]->bytes}); y.push_back({output[r]->address, output[r]->bytes}); }
             launch_hip_qsa_rows_projection_probe(site == Site::qsa_input ? HipQsaRowsProjection::input : HipQsaRowsProjection::output,
                 mode == Mode::rows ? HipQsaRowsProbeMode::rows : mode == Mode::rows_a8 ? HipQsaRowsProbeMode::rows_a8 : HipQsaRowsProbeMode::row_loop,
                 x, {weights.address, weights.bytes}, y, width, outputs, stream);
         } else {
-            std::vector<HipSharedQ8ProjectionView> x, y, g;
-            for (unsigned r = 0; r < rows; ++r) {
+            std::vector<HipSharedQ8WeightProjectionView> x, y, g;
+            for (unsigned r = 0; r < count; ++r) {
                 x.push_back({input[r]->address, input[r]->bytes}); y.push_back({output[r]->address, output[r]->bytes});
                 if (site == Site::shared_down) g.push_back({gate[r]->address, gate[r]->bytes});
             }
-            launch_hip_shared_rows_projection_probe(site == Site::shared_down ? HipSharedQ8ProjectionRole::down : HipSharedQ8ProjectionRole::gate_up,
+            launch_hip_shared_rows_projection_probe(site == Site::shared_down ? HipSharedQ8WeightProjectionRole::down : HipSharedQ8WeightProjectionRole::gate_up,
                 mode == Mode::rows ? HipSharedRowsProbeMode::rows : mode == Mode::rows_a8 ? HipSharedRowsProbeMode::rows_a8 :
                 mode == Mode::shared_a8_reference ? HipSharedRowsProbeMode::rows_a8_reference :
                 mode == Mode::shared_a8_narrow ? HipSharedRowsProbeMode::rows_a8_narrow : HipSharedRowsProbeMode::row_loop,
                 x, {weights.address, weights.bytes}, g, y, width, outputs, stream);
         }
     }
-    std::vector<std::vector<std::uint8_t>> run(Mode mode, hipStream_t stream) const {
+    std::vector<std::vector<std::uint8_t>> run(Mode mode, hipStream_t stream, unsigned live_rows = 0U) const {
         for (const auto& y : output) y->poison(stream);
-        enqueue(mode, stream);
+        enqueue(mode, stream, live_rows);
         check(hipStreamSynchronize(stream), "complete projection");
         std::vector<std::vector<std::uint8_t>> result;
         for (const auto& y : output) result.push_back(y->download());
@@ -183,11 +191,51 @@ struct Fixture {
     }
 };
 
+void rotated_a8_fixture(hipStream_t stream) {
+    const auto incumbent = core::iu4_rows::execution_policy();
+    auto candidate = incumbent;
+    candidate.reduction = core::iu4_rows::RowReduction::canonical;
+    candidate.rotated_a8 = true;
+    for (const unsigned width : {2560U, 6144U}) {
+        constexpr unsigned kOutputs = 256U;
+        Fixture f(Site::gdn_input, 4U, width, kOutputs);
+        f.prepare(0);
+        Buffer packed(core::onfly::copy_bytes(kOutputs, width));
+        auto* base = reinterpret_cast<std::uint8_t*>(packed.address);
+        auto* scales = reinterpret_cast<std::uint16_t*>(base + core::onfly::packed_bytes(kOutputs, width));
+        check(core::convert_q8_0_iu4(reinterpret_cast<const std::uint8_t*>(f.weights.address),
+            static_cast<int>(width), static_cast<int>(kOutputs), base, scales, stream, core::iu4_scale_rule_mse),
+            "rotated A8 fixture conversion");
+        const auto* original = reinterpret_cast<const void*>(f.weights.address);
+        q6p::iu4::register_tensor(original, {base, kOutputs, width, non_owning_lease(base), q6p::iu4::Layout::tiled_h256});
+        const auto a16 = f.run(Mode::rows, stream);
+        core::iu4_rows::configure_execution_policy(candidate);
+        const auto a8 = f.run(Mode::rows, stream);
+        const auto single = f.run(Mode::rows, stream, 1U);
+        core::iu4_rows::configure_execution_policy(incumbent);
+        q6p::iu4::unregister_tensor(original, base);
+        require(a8.front() == single.front(), "rotated A8 changed row zero across row buckets");
+        require(a8 != a16, "rotated A8 fixture did not exercise the int8 activation path");
+        double error = 0.0, energy = 0.0;
+        for (unsigned r = 0; r < f.rows; ++r) {
+            for (unsigned c = 0; c < kOutputs; ++c) {
+                const double ref = f.value(a16[r], c), actual = f.value(a8[r], c);
+                error += (actual - ref) * (actual - ref);
+                energy += ref * ref;
+            }
+        }
+        require(energy > 0.0 && error <= 0.0009 * energy, "rotated A8 fixture relative RMS error exceeds 3%");
+    }
+    std::cout << "PASS rotated IU4 A8 device fixture widths=2560,6144 rows=1,4\n";
+}
+
 void exact_case(hipStream_t stream, Site site, unsigned rows, std::uint32_t width, std::uint32_t outputs, unsigned flavors,
-    std::uint32_t& cases) {
-    Fixture f(site, rows, width, outputs);
+    std::uint32_t& cases, unsigned panel_rows = 0U) {
+    Fixture f(site, panel_rows ? panel_rows : rows, width, outputs);
     for (unsigned flavor = 0; flavor < flavors; ++flavor) {
         f.prepare(flavor);
+        // The row-loop reference runs every panel row (the QSA/shared diagnostics admit 1/2/4/8/... views); each
+        // row is computed alone, so the live rows' reference bytes do not depend on the panel height.
         const auto expected = f.run(Mode::row_loop, stream);
         for (unsigned repeat = 0; repeat < 2U; ++repeat) {
             const auto actual = f.run(Mode::rows, stream);
@@ -208,14 +256,37 @@ void exact_case(hipStream_t stream, Site site, unsigned rows, std::uint32_t widt
         ++cases;
     }
 }
+
+void verify_window_cases(hipStream_t stream) {
+    // Qwen4 geometry. Input groups use one synthetic Q8 matrix with the
+    // combined output extent. The execution trace covers the real grouping.
+    constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, sites.size()> shapes{{
+        {2048U, 12352U}, {4096U, 2048U}, {2048U, 9216U}, {4096U, 2048U},
+        {2048U, 1024U}, {512U, 2048U}}};
+    std::uint32_t cases = 0;
+    for (std::size_t i = 0; i < sites.size(); ++i) {
+        const auto site = sites[i];
+        const auto [width, outputs] = shapes[i];
+        for (unsigned rows = 1U; rows <= 8U; ++rows) {
+            const bool gdn = site == Site::gdn_input || site == Site::gdn_output;
+            // The QSA/shared window bindings admit 1/2/4/8 here. Higher slots
+            // have distinct scratch and outputs. Only active rows are compared.
+            const unsigned panel = gdn ? rows : std::bit_ceil(rows);
+            exact_case(stream, site, rows, width, outputs, 1U, cases, panel);
+            exact_case(stream, site, rows, 288U, 17U, 2U, cases, panel);
+        }
+    }
+    std::cout << "Q8 verify window memcmp PASS " << cases << " cases, live rows 1..8\n";
+}
 // Six-bit Q8_0 weights through their registered Q6P32 copy: the same bits as the
 // Q8_0 rows kernel. The Q8_0 tensor is poisoned before the Q6P32 run, so an
 // unregistered fallback cannot pass.
 // Q6P32 copy registered and the Q8_0 tensor poisoned: every launch that reads the copy (a registry hit)
 // must give the Q8_0 bits of its mode (exact or dense A8); launches that keep the Q8_0 tensor (exact VOPD
-// forms) count in `kept`.
+// forms) count in `kept`. lossy: the copy is registered as a lossy replacement (decode_q6): no launch may keep the
+// Q8_0 tensor (the VOPD forms read the copy through VopdProducer Q6), and the bits stay the Q8_0 ones (same values).
 void q6_case(hipStream_t stream, Site site, unsigned rows, std::uint32_t width, std::uint32_t outputs, unsigned flavors,
-    std::uint32_t& cases, Mode mode = Mode::rows, std::uint32_t* kept = nullptr) {
+    std::uint32_t& cases, Mode mode = Mode::rows, std::uint32_t* kept = nullptr, bool lossy = false) {
     Fixture f(site, rows, width, outputs);
     Buffer q6(q6p::q6p32_bytes(outputs, width));
     for (unsigned flavor = 0; flavor < flavors; ++flavor) {
@@ -229,7 +300,7 @@ void q6_case(hipStream_t stream, Site site, unsigned rows, std::uint32_t width, 
         q6.upload(packed);
         f.weights.poison(stream);
         q6p::register_tensor(reinterpret_cast<const void*>(f.weights.address),
-            {reinterpret_cast<const unsigned char*>(q6.address), outputs, width, q6p::Kind::q6p32});
+            {reinterpret_cast<const unsigned char*>(q6.address), outputs, width, q6p::Kind::q6p32, lossy, lossy});
         const auto before = q6p::hits();
         const auto actual = f.run(mode, stream);
         const bool read = q6p::hits() != before;
@@ -287,6 +358,51 @@ float median_us(const Fixture& f, Mode mode, bool cold, const Buffer& flush, hip
     std::sort(samples.begin(), samples.end());
     return samples[samples.size() / 2U];
 }
+
+void shared_down_short_k_fixture(hipStream_t stream) {
+    int device = -1;
+    hipDeviceProp_t properties{};
+    char pci[32]{};
+    check(hipGetDevice(&device), "short K fixture current device");
+    check(hipGetDeviceProperties(&properties, device), "short K fixture device properties");
+    check(hipDeviceGetPCIBusId(pci, sizeof(pci), device), "short K fixture PCI address");
+    std::cout << "shared down short K: " << properties.name << ' ' << properties.gcnArchName
+              << " PCI " << pci << " requested=" << strix::envcfg::flag("STRIX_Q8_ROWS_SHORT_K", true) << '\n';
+
+    constexpr unsigned width = 512U, outputs = 2048U;
+    constexpr std::array<unsigned, 4> row_counts{1U, 2U, 4U, 8U};
+    std::uint32_t cases = 0;
+    for (const auto rows : row_counts)
+        for (const unsigned n : {1U, 7U, 33U, outputs})
+            exact_case(stream, Site::shared_down, rows, width, n, 4U, cases);
+    std::cout << "shared down short K: " << cases << " cases match independent row launches bitwise\n";
+    // FNV-1a digest of every rows output. Run once with STRIX_Q8_ROWS_SHORT_K=0 and once with it on: equal digests =
+    // the K=512 schedule stores the generic rows kernel's bits (same arithmetic, not only parity with its own R1).
+    std::uint64_t digest = 0xcbf29ce484222325ULL;
+    for (const auto rows : row_counts)
+        for (const unsigned n : {1U, 7U, 33U, outputs})
+            for (unsigned flavor = 0; flavor < 4U; ++flavor) {
+                Fixture f(Site::shared_down, rows, width, n);
+                f.prepare(flavor);
+                for (const auto& row : f.run(Mode::rows, stream))
+                    for (const auto byte : row) digest = (digest ^ byte) * 0x100000001b3ULL;
+            }
+    std::cout << "shared down short K digest: " << std::hex << digest << std::dec
+              << " short_k=" << strix::envcfg::flag("STRIX_Q8_ROWS_SHORT_K", true) << '\n';
+    if (!strix::envcfg::flag("STRIX_Q8_ROWS_BENCH", false)) return;
+
+    Buffer flush(256ULL << 20U);
+    check(hipMemset(reinterpret_cast<void*>(flush.address), 1, flush.bytes), "init short K fixture flush");
+    for (const auto rows : row_counts) {
+        Fixture f(Site::shared_down, rows, width, outputs);
+        f.prepare(0U);
+        const auto warm = median_us(f, Mode::rows, false, flush, stream);
+        const auto cold = median_us(f, Mode::rows, true, flush, stream);
+        std::cout << "rows=" << rows << " weight_bytes=" << f.weights.bytes
+                  << " warm_event_us=" << warm << " cold_event_us=" << cold << '\n';
+    }
+}
+
 struct SingleDecodeSetting {
     core::iu4_rows::ExecutionPolicy value = core::iu4_rows::execution_policy();
     core::iu4_rows::SingleDecodePolicy policy() const {
@@ -366,7 +482,7 @@ void onfly_row_invariance(hipStream_t stream) {
             stream, core::iu4_scale_rule_fast_full), "row-invariance conversion");
         check(hipStreamSynchronize(stream), "row-invariance conversion complete");
         const auto* original = reinterpret_cast<const void*>(f.weights.address);
-        q6p::iu4::register_tensor(original, {base, outputs, width});
+        q6p::iu4::register_tensor(original, {base, outputs, width, non_owning_lease(base)});
         for (const auto mode : {Mode::rows, Mode::rows_a8}) {
             std::vector<std::uint8_t> native_reference, halves_reference, single_reference;
             for (const unsigned rows : {1U, 2U, 4U, 7U, 8U}) {
@@ -424,6 +540,72 @@ void onfly_row_invariance(hipStream_t stream) {
         << (reduction == core::iu4_rows::RowReduction::canonical) << '\n';
 }
 
+// Rotated IU4 copies (iu4r-h256-v1): the rows kernel on a tiled_h256 copy with input x equals, bit for bit, the plain
+// kernel on the same copy bytes registered as tiled with the input R x computed on the host (core::iu4r::rotate256;
+// FP32-input sites, where the staged FP16 values coincide). BF16-input sites stage R x from BF16 on the plain arm, so
+// they are checked within the BF16 rounding of R x (a wrong lane mapping or sign would differ at O(1)).
+void onfly_rotation_identity(hipStream_t stream) {
+    unsigned cases = 0;
+    for (const auto site : sites) for (const unsigned width : {2048U, 2560U, 4096U, 6144U}) {
+        const auto outputs = model_shape(site).second;
+        if (!core::iu4r::admits(width) || !core::iu4_rows::supports_groups(width / 64U)) continue;
+        for (const unsigned rows : {1U, 2U, 4U, 8U}) {
+            Fixture f(site, rows, width, outputs); f.prepare(0);
+            Buffer packed(core::onfly::copy_bytes(outputs, width));
+            auto* base = reinterpret_cast<std::uint8_t*>(packed.address);
+            check(core::convert_q8_0_iu4(reinterpret_cast<const std::uint8_t*>(f.weights.address),
+                static_cast<int>(width), static_cast<int>(outputs), base,
+                reinterpret_cast<std::uint16_t*>(base + core::onfly::packed_bytes(core::onfly::padded_outputs(outputs), width)),
+                stream, core::iu4_scale_rule_mse), "rotation fixture conversion");
+            check(hipStreamSynchronize(stream), "rotation fixture conversion complete");
+            const auto* original = reinterpret_cast<const void*>(f.weights.address);
+            const bool bf = bf16_input(site);
+            std::vector<std::vector<std::uint8_t>> plain_inputs, rotated_inputs;
+            for (unsigned r = 0; r < rows; ++r) {
+                plain_inputs.push_back(f.input[r]->download());
+                std::vector<float> x(width);
+                for (std::uint32_t i = 0; i < width; ++i) {
+                    if (bf) { std::uint16_t h; std::memcpy(&h, plain_inputs[r].data() + 2U * i, 2U); x[i] = std::bit_cast<float>(std::uint32_t{h} << 16U); }
+                    else std::memcpy(&x[i], plain_inputs[r].data() + 4U * i, 4U);
+                }
+                core::iu4r::rotate_rows(x.data(), 1U, width);
+                std::vector<std::uint8_t> bytes(plain_inputs[r].size());
+                for (std::uint32_t i = 0; i < width; ++i) {
+                    if (bf) { const auto h = bf16(x[i]); std::memcpy(bytes.data() + 2U * i, &h, 2U); }
+                    else std::memcpy(bytes.data() + 4U * i, &x[i], 4U);
+                }
+                rotated_inputs.push_back(std::move(bytes));
+            }
+            q6p::iu4::register_tensor(original, {base, outputs, width, non_owning_lease(base), q6p::iu4::Layout::tiled_h256});
+            auto before = q6p::iu4::launches.load();
+            const auto rotated = f.run(Mode::rows, stream);
+            require(q6p::iu4::launches.load() > before, "rotation fixture: the tiled_h256 arm bypassed IU4");
+            q6p::iu4::unregister_tensor(original, base);
+            for (unsigned r = 0; r < rows; ++r) f.input[r]->upload(rotated_inputs[r]);
+            q6p::iu4::register_tensor(original, {base, outputs, width, non_owning_lease(base)});
+            before = q6p::iu4::launches.load();
+            const auto plain = f.run(Mode::rows, stream);
+            require(q6p::iu4::launches.load() > before, "rotation fixture: the tiled arm bypassed IU4");
+            q6p::iu4::unregister_tensor(original, base);
+            for (unsigned r = 0; r < rows; ++r) {
+                if (!bf) {
+                    require(rotated[r] == plain[r], std::string("rotation fixture: R x on device != host R x on the plain kernel, site ") + name(site));
+                    continue;
+                }
+                double err = 0, energy = 0;
+                for (std::uint32_t i = 0; i < outputs; ++i) {
+                    const double a = f.value(rotated[r], i), b = f.value(plain[r], i);
+                    err += (a - b) * (a - b);
+                    energy += b * b;
+                }
+                require(energy > 0 && err <= 1e-4 * energy, std::string("rotation fixture: BF16 site beyond the R x rounding, site ") + name(site));
+            }
+            ++cases;
+        }
+    }
+    std::cout << "onfly-rotation-identity cases=" << cases << " fp32_sites_bitwise=1 bf16_sites_within_rounding=1\n";
+}
+
 // Diagnostic only: one load-time conversion per fixture; native and IU4 use the same production site.
 // Bandwidth is logical unique weight bytes / GPU event time, not measured DRAM traffic.
 // Compare both row-half policies bytewise before timing the requested policy.
@@ -445,7 +627,7 @@ void onfly_decode_bench(hipStream_t stream) {
                 stream, core::iu4_scale_rule_fast_full), "onfly fixture convert");
             check(hipStreamSynchronize(stream), "onfly fixture convert complete");
             const auto* original = reinterpret_cast<const void*>(f.weights.address);
-            q6p::iu4::register_tensor(original, {base, outputs, width});
+            q6p::iu4::register_tensor(original, {base, outputs, width, non_owning_lease(base)});
             {
                 const q6p::iu4::SuspendScope native;
                 require(f.run(Mode::rows, stream) == exact, "onfly benchmark native arm changed bits");
@@ -503,9 +685,11 @@ void onfly_decode_bench(hipStream_t stream) {
 void shared_down_r8_cases(hipStream_t stream) {
     unsigned cases = 0;
     // Includes partial output waves, unusual Q8 scales/codes, nonfinite inputs,
-    // and the production shape. Compare full BF16 payloads, never a tolerance.
-    for (const unsigned outputs : {1U, 7U, 9U, 33U, 2560U, 2563U}) {
-        Fixture f(Site::shared_down, 8U, 640U, outputs);
+    // and the production shapes: every described shared-expert width (Flash Next 640, Qwen4 512) with both
+    // hidden sizes. Compare full BF16 payloads, never a tolerance.
+    for (const std::uint32_t width : strix::moe::shared_down_narrow_widths)
+    for (const unsigned outputs : {1U, 7U, 9U, 33U, 2048U, 2560U, 2563U}) {
+        Fixture f(Site::shared_down, 8U, width, outputs);
         for (unsigned flavor = 0; flavor < 4U; ++flavor) {
             f.prepare(flavor);
             const auto reference = f.run(Mode::shared_a8_reference, stream);
@@ -515,7 +699,7 @@ void shared_down_r8_cases(hipStream_t stream) {
         }
     }
     std::cout << "shared down R8 A8 narrow bitwise PASS " << cases << " cases x3 repeats\n";
-    if (std::getenv("STRIX_Q8_ROWS_BENCH")) {
+    if (::strix::levers::raw("STRIX_Q8_ROWS_BENCH")) {
         Buffer flush(256ULL << 20U);
         check(hipMemset(reinterpret_cast<void*>(flush.address), 1, flush.bytes), "init flush");
         Fixture f(Site::shared_down, 8U, 640U, 2560U); f.prepare(0);
@@ -558,8 +742,8 @@ void wide_bench(hipStream_t stream) {
     check(hipMemset(reinterpret_cast<void*>(flush.address), 1, flush.bytes), "init flush");
     // STRIX_Q8_ROWS_BENCH_ROWS=64 restricts the row counts, STRIX_Q8_ROWS_BENCH_COLD=1 skips warm runs.
     std::vector<unsigned> counts{8U, 16U, 32U, 64U};
-    if (const char* v = std::getenv("STRIX_Q8_ROWS_BENCH_ROWS")) counts = {static_cast<unsigned>(std::atoi(v))};
-    const bool cold_only = std::getenv("STRIX_Q8_ROWS_BENCH_COLD") != nullptr;
+    if (const char* v = ::strix::levers::raw("STRIX_Q8_ROWS_BENCH_ROWS")) counts = {static_cast<unsigned>(std::atoi(v))};
+    const bool cold_only = ::strix::levers::raw("STRIX_Q8_ROWS_BENCH_COLD") != nullptr;
     for (const bool cold : {false, true})
         for (const auto site : sites) {
             if (cold_only && !cold) continue;
@@ -578,11 +762,31 @@ void wide_bench(hipStream_t stream) {
         }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
+    if (argc == 2 && std::string_view(argv[1]) == "--rotated-a8") {
+        rotated_a8_fixture(stream);
+        check(hipStreamDestroy(stream), "destroy stream");
+        return 0;
+    }
+    if (strix::envcfg::flag("STRIX_Q8_ROWS_VERIFY_FIXTURE", false)) {
+        verify_window_cases(stream);
+        check(hipStreamDestroy(stream), "destroy stream");
+        return 0;
+    }
+    if (strix::envcfg::flag("STRIX_SHARED_DOWN_SHORT_K_FIXTURE", false)) {
+        shared_down_short_k_fixture(stream);
+        check(hipStreamDestroy(stream), "destroy stream");
+        return 0;
+    }
     if (strix::envcfg::flag("STRIX_Q8_ROWS_ONFLY_ROW_INVARIANCE", false)) {
         onfly_row_invariance(stream);
+        check(hipStreamDestroy(stream), "destroy stream");
+        return 0;
+    }
+    if (strix::envcfg::flag("STRIX_Q8_ROWS_ONFLY_ROTATION", false)) {
+        onfly_rotation_identity(stream);
         check(hipStreamDestroy(stream), "destroy stream");
         return 0;
     }
@@ -593,17 +797,17 @@ int main() try {
     }
     std::uint32_t cases = 0;
     shared_down_r8_cases(stream);
-    if (std::getenv("STRIX_SHARED_DOWN_R8_ONLY")) {
+    if (::strix::levers::raw("STRIX_SHARED_DOWN_R8_ONLY")) {
         check(hipStreamDestroy(stream), "destroy stream");
         return 0;
     }
     // STRIX_Q8_ROWS_WIDE_ONLY=1: only the T = 16/32/64 checks (and their benchmark).
-    if (std::getenv("STRIX_Q8_ROWS_WIDE_ONLY")) {
-        if (!std::getenv("STRIX_Q8_ROWS_BENCH_ONLY")) {
+    if (::strix::levers::raw("STRIX_Q8_ROWS_WIDE_ONLY")) {
+        if (!::strix::levers::raw("STRIX_Q8_ROWS_BENCH_ONLY")) {
             wide_cases(stream, cases);
             std::cout << "q8_rows T=16/32/64 payloads equal the R1 kernels bitwise: " << cases << " cases\n";
         }
-        if (std::getenv("STRIX_Q8_ROWS_BENCH")) wide_bench(stream);
+        if (::strix::levers::raw("STRIX_Q8_ROWS_BENCH")) wide_bench(stream);
         check(hipStreamDestroy(stream), "destroy stream");
         return 0;
     }
@@ -636,7 +840,7 @@ int main() try {
         return 0;
     }
     // STRIX_Q8_ROWS_DECODE_BENCH=1: only cold/warm timings of the T = 1/2/4/8 window shapes.
-    if (std::getenv("STRIX_Q8_ROWS_DECODE_BENCH")) {
+    if (::strix::levers::raw("STRIX_Q8_ROWS_DECODE_BENCH")) {
         Buffer flush(256ULL << 20U);
         check(hipMemset(reinterpret_cast<void*>(flush.address), 1, flush.bytes), "init flush");
         for (const bool cold : {false, true})
@@ -696,6 +900,19 @@ int main() try {
         }
     std::cout << "q8_rows Q6P32 payloads equal their Q8_0 tensors bitwise: " << q6_cases << " exact cases (" << q6_kept
               << " launches kept the Q8_0 tensor), " << q6_a8 << " dense A8 cases\n";
+    // Lossy copies (decode_q6): every window of <= 8 rows reads the copy, the 4/6/7/8-row VOPD forms included (no kept
+    // launch is admitted), with the bits of the Q8_0 form over the same values.
+    std::uint32_t q6_lossy = 0;
+    for (const auto site : sites)
+        for (const unsigned rows : {1U, 4U, 6U, 7U, 8U}) {
+            // 6/7-row windows: the GDN fixtures only (the other diagnostics take 1/2/4/8/... rows).
+            if ((rows == 6U || rows == 7U) && site != Site::gdn_input && site != Site::gdn_output) continue;
+            const auto [width, outputs] = model_shape(site);
+            q6_case(stream, site, rows, width, outputs, 2U, q6_lossy, Mode::rows, nullptr, true);
+            for (const std::uint32_t w : {1024U, 2560U}) for (const std::uint32_t o : {7U, 33U})
+                q6_case(stream, site, rows, w, o, 2U, q6_lossy, Mode::rows, nullptr, true);
+        }
+    std::cout << "q8_rows lossy Q6P32 copies read in every <= 8-row window, Q8_0 bits: " << q6_lossy << " cases\n";
     for (const auto site : sites)
         for (const unsigned rows : {1U, 2U, 4U, 8U}) {
             const auto [width, outputs] = model_shape(site);
@@ -705,7 +922,7 @@ int main() try {
                       << "% of max |out|)\n";
             require(relative < 0.05, "A8 error exceeds 5% of the output range");
         }
-    if (std::getenv("STRIX_Q8_ROWS_BENCH")) {
+    if (::strix::levers::raw("STRIX_Q8_ROWS_BENCH")) {
         Buffer flush(256ULL << 20U);
         check(hipMemset(reinterpret_cast<void*>(flush.address), 1, flush.bytes), "init flush");
         for (const bool cold : {false, true})

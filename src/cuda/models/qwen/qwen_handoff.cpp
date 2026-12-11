@@ -1,6 +1,6 @@
 #include "qwen_handoff.hpp"
 
-#include "qwen_http.hpp"
+#include "strix/serve/http_client.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/recurrent_state_policy.hpp"
 #include "strix/serve/json.hpp"
@@ -20,13 +20,6 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 double secs(Clock::time_point a) { return std::chrono::duration<double>(Clock::now() - a).count(); }
-
-std::string hex(const ModelContentIdentity& d) {
-    static const char* k = "0123456789abcdef";
-    std::string s;
-    for (const auto b : d.bytes) { s.push_back(k[b >> 4]); s.push_back(k[b & 15]); }
-    return s;
-}
 
 // u64 fields may arrive as JSON numbers, decimal strings or "0x" hex strings (identities exceed 2^53).
 std::uint64_t u64_of(const serve::Json* j, const char* what) {
@@ -92,8 +85,8 @@ struct Sender::Impl {
     std::string origin, base_path;  // e.g. "http://node:8080", "/admin/rtx-import"
     int timeout_s;
     Options opts;
-    qwen_http::Client client;  // control requests (layout, begin, commit, abort)
-    qwen_http::Headers auth;
+    serve::HttpKeepAliveClient client;  // control requests (layout, begin, commit, abort)
+    serve::HttpKeepAliveClient::Headers auth;
     Layout layout;
     bool have_layout = false;
     std::vector<std::uint32_t> row_width, fixed_width;
@@ -128,7 +121,7 @@ struct Sender::Impl {
 
 namespace {
 std::pair<std::string, std::string> split_url(const std::string& url) {
-    const auto u = qwen_http::parse_url(url);
+    const auto u = serve::parse_http_url(url);
     std::string path = u.path;
     while (path.size() > 1 && path.back() == '/') path.pop_back();
     return {"http://" + u.host + ":" + u.port, path == "/" ? std::string("/admin/rtx-import") : path};
@@ -218,7 +211,7 @@ void Sender::begin(const std::vector<std::uint32_t>& tokens, std::uint64_t posit
     auto hdr = impl_->auth;
     hdr.emplace_back("Content-Type", "application/json");
     auto [status, reply] = impl_->client.post(impl_->base_path + "/begin", hdr,
-        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(body.data()), body.size()));
+        std::string_view(body));
     if (status != 200) throw std::runtime_error("rtx-import begin: HTTP " + std::to_string(status) + " " + reply);
     const auto j = serve::parse_json(reply);
     const auto* id = j.find("id");
@@ -334,7 +327,7 @@ void Sender::pack() {
                 }
                 wire.body = build_chunk_body(batch, widths, s.encoded, s.pool.get());
                 const auto digest = sha256_bytes_fast(std::as_bytes(std::span<const std::uint8_t>(wire.body)));
-                wire.digest_hex = hex(digest);
+                wire.digest_hex = model_content_identity_hex(digest);
                 s.manifest.update(std::as_bytes(std::span<const std::uint8_t>(digest.bytes)));
                 const double took = secs(t0);
                 const std::lock_guard<std::mutex> lock(s.m);
@@ -363,7 +356,7 @@ void Sender::pack() {
 // orders the digests by X-Chunk-Seq).
 void Sender::post(unsigned /*connection*/) {
     Impl& s = *impl_;
-    std::unique_ptr<qwen_http::Client> client;
+    std::unique_ptr<serve::HttpKeepAliveClient> client;
     for (;;) {
         Impl::Wire wire;
         bool skip = false;
@@ -382,14 +375,15 @@ void Sender::post(unsigned /*connection*/) {
         s.cv.notify_all();  // room for the packer
         if (!skip) {
             try {
-                if (!client) client = std::make_unique<qwen_http::Client>(s.origin, s.timeout_s);
+                if (!client) client = std::make_unique<serve::HttpKeepAliveClient>(s.origin, s.timeout_s);
                 auto hdr = s.auth;
                 hdr.emplace_back("Content-Type", "application/octet-stream");
                 hdr.emplace_back("X-Chunk-Sha256", wire.digest_hex);
                 hdr.emplace_back("X-Chunk-Seq", std::to_string(wire.seq));
                 if (encoded) hdr.emplace_back("X-Chunk-Encoding", std::string(bp_codec::codec_name));
                 if (s.opts.trace) s.opts.trace->mark("post_start", wire.seq);
-                auto [status, reply] = client->post(s.base_path + "/chunks?id=" + id, hdr, wire.body);
+                auto [status, reply] = client->post(s.base_path + "/chunks?id=" + id, hdr,
+                    std::string_view(reinterpret_cast<const char*>(wire.body.data()), wire.body.size()));
                 if (s.opts.trace) s.opts.trace->mark("post_ack", wire.seq);
                 if (status != 200) throw std::runtime_error("rtx-import chunks: HTTP " + std::to_string(status) + " " + reply);
                 const std::lock_guard<std::mutex> lock(s.m);
@@ -420,11 +414,11 @@ std::string Sender::commit() {
     if (impl_->opts.trace) impl_->opts.trace->mark("commit_start");
     const auto manifest = impl_->manifest.finalize();
     const std::string body = "{\"chunks\":" + std::to_string(timing_.chunks) + ",\"bytes\":" + std::to_string(timing_.bytes) +
-                             ",\"manifest_sha256\":\"" + hex(manifest) + "\"}";
+                             ",\"manifest_sha256\":\"" + model_content_identity_hex(manifest) + "\"}";
     auto hdr = impl_->auth;
     hdr.emplace_back("Content-Type", "application/json");
     auto [status, reply] = impl_->client.post(impl_->base_path + "/commit?id=" + impl_->id, hdr,
-        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(body.data()), body.size()));
+        std::string_view(body));
     timing_.commit_s = secs(t0);
     if (status != 200) throw std::runtime_error("rtx-import commit: HTTP " + std::to_string(status) + " " + reply);
     if (impl_->opts.trace) impl_->opts.trace->mark("commit_end");

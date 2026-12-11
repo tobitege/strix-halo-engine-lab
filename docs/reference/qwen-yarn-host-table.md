@@ -142,7 +142,7 @@ subject to their normal kernel/shape/resource checks.
 | `STRIX_QPF2K_MOE_DA16` | No | Expert activation/down |
 | `STRIX_QPF2K_MOE_ROUTE` | No | Expert routing |
 | `STRIX_QPF2K_MOE_DEFAULTED` | No | Two-bit MoE provenance mask; both defaults produce `3` |
-| `STRIX_QPF2K_PRE_INJECTED` | No | Startup provenance of the injected defaults across an image restart; never a request (the environment sweep skips it) |
+| `STRIX_HIP_CATALOGUE_STEP` | Yes | Explicit serial HIP launcher catalogue binding at every width. The plan is the registry plan field for field. |
 | `STRIX_PLE_RECLAIMABLE` | No | Page reclaim |
 | `STRIX_STARTUP_MARKERS` | No | Optional monotonic startup diagnostics (`0`/`1`) |
 | `STRIX_INTPREFILL_DENSE_ROWS` | No | Projection row grouping |

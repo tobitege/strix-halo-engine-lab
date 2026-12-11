@@ -31,7 +31,12 @@ inline constexpr lever::Decl serve_cycle_pack_lever{
 // No regime inputs: resolve through envcfg once; changing the switch requires restart.
 [[nodiscard]] inline lever::Choice serve_cycle_pack_choice(std::uint64_t) {
     static_assert(serve_cycle_pack_lever.regime.axis == lever::Axis::none);
-    static const auto choice = lever::select(serve_cycle_pack_lever, lever::Inputs{});
+    static const auto choice = [] {
+        const char* raw = envcfg::lookup_unrecorded("STRIX_SERVE_CYCLE_PACK");
+        const auto selected = lever::select(serve_cycle_pack_lever, lever::Inputs{}, raw);
+        envcfg::record(serve_cycle_pack_lever.env.data(), raw && *raw ? raw : nullptr, selected.on ? "1" : "0");
+        return selected;
+    }();
     return choice;
 }
 

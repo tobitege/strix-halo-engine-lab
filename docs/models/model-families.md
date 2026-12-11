@@ -36,14 +36,19 @@ registration does not migrate that registry or a rank executable.
   unresolved for missing attributable provenance. Host fixtures do not
   establish model fidelity or native performance, and both-rank qualification
   remains pending.
-- **Qwen, DeepSeek, GLM and other serve/rank entry points** retain their existing
-  family paths. Rank-main unification is outside the completed serving slice.
+- **Qwen HIP, Hy4, ERNIE and Inkling 2 Mini** register shared service factories
+  when their service targets are built. DeepSeek and GLM continue to use their
+  own rank entry points. Use `strix-serve --list-models` to inspect the factories
+  in the current binary.
 
-`STRIX_LEGACY_MAINS` defaults ON for Gemma4 and MiniMax compatibility entries.
-OFF retains family libraries, the new server and tests. Gemma4 and MiniMax factories
-are explicitly linked by `strix_session_link_services`; a new family still needs
-root build integration and an explicit factory reference. The future architecture
-proposal is not the current build contract.
+`STRIX_LEGACY_MAINS` controls inclusion of the Gemma4 and MiniMax compatibility
+executables in the default build. With the compatibility-target build split,
+`OFF` leaves them available by explicit target name and omits them from the
+default build and packages. The shared server, family libraries and tests are
+available with the option off. Register a family factory with
+`strix_serve_register_engine` so the shell can install it from the generated table.
+[Shared serve shell](../engine/session-layer.md#shell-build-and-inspection) ·
+[Español](../engine/session-layer.es.md)
 
 Preserve provenance for adopted code, dependencies, model assets and official
 mathematical or ISA references. Keep external review correspondence and
@@ -143,6 +148,78 @@ Registration remains explicit, for example
 `strix::deepseek41::register_family()`. A static library must be explicitly
 referenced by its program so its registration code is linked. Model description
 registry rows are not substitutes for this admission call.
+
+### Weight packs and the TURBO model file
+
+A model file is also admitted against declared weight packs
+(`include/strix/weight_pack.hpp`, per family in for example
+`include/strix/qwen_weight_packs.hpp`). A pack declaration is a list of rules
+(tensor role, name pattern, admitted GGUF types). The first declaration whose rules
+admit every tensor names the pack. The decision comes from tensor types only, never
+from a file hash. A run on a TURBO-class pack prints `weight-pack: <id> <arithmetic>`.
+
+A model whose TURBO pack is a whole model file declares it in its TOML:
+`[presets.turbo.<backend>] model_file` (a file name beside the model) and
+`model_pack` (the pack id that file must admit as). The launcher's turbo preset
+passes them to the engine as `--turbo-profile-model` / `--turbo-profile-model-pack`.
+The engine then loads that file in place of the given one. It refuses to run if
+the file admits as any other pack. When the file is absent, the given model is
+kept and a note is printed. An explicit weight request (`--turbo-weights`, `--turbo-weight-bits`,
+`--turbo-weights-pack` or `--turbo-weights-profile-pack`) also keeps the given model.
+
+Qwen4-35B-A3B declares `qwen4fix4-g5.gguf` for its HIP TURBO launcher preset. Tensor types
+identify it as `qwen4-udplus-g5-q5ple-v1`. The Q8HC quality recipe builds an explicit
+asset with BF16 hyper-connections and Q8_0 experts, dense weights, indexer and PLE.
+Its integrated FAST qualification is pending. See the [Qwen4 pack guide](qwen4-35b-a3b.md)
+for conversion and asset selection.
+
+A Qwen4 pack converted with `tools/qwen4/convert.py --ple-proj-q8` stores the two
+PLE projections (`blk.N.ple_key.weight`, `blk.N.ple_value.weight`) in Q8_0 and
+carries the metadata label `qwen4exp.ple.projection_pack =
+turbo:qwen4-ple-proj-q8-v1`, an unqualified TURBO candidate. The shared reader
+(`read_ple_projection_label`, `include/strix/qwen_weight_packs.hpp`) checks the
+label apart from the pack census: the census still names the pack the tensor
+types admit, and the PLE table (`per_layer_token_embd`) has its own rule, so a
+Q8_0 table never stands for Q8_0 projections. An unknown or non-string label, a
+block with one projection, or a projection that is not Q8_0 is refused by every
+entry, including the shared admission (`admit_file` / `admit_model`). Files
+without the label load as before.
+
+The label requires `--profile turbo` and the file named by explicit path (a
+profile preset never substitutes it). The rule is the same on every backend:
+HIP CLI and HTTP share one entry, and the CUDA loader applies it at load.
+Startup prints `ple-projection-pack: <label> q8_0 pairs N (candidate)` (on HIP
+after the `weight-pack:` census line). The CUDA `--print-effective-config`
+reports `ple_projection_pack` with the label, the pair count and any refusal.
+
+Qwen4-35B-A3B has an explicit HIP candidate, `qwen4-turbo-mixpack-v1`.
+Convert it from the local BF16 release with the existing Qwen4 converter.
+
+```sh
+python3 tools/qwen4/convert.py "$BF16_DIR" qwen4-mixpack.gguf --pack mixpack \
+  --mtp-out qwen4-mixpack-mtp.gguf --receipt qwen4-mixpack.json --plan-only
+python3 tools/qwen4/convert.py "$BF16_DIR" qwen4-mixpack.gguf --pack mixpack \
+  --mtp-out qwen4-mixpack-mtp.gguf --receipt qwen4-mixpack.json --jobs 6
+```
+
+The target stores Q4_K routed gate, up and down experts, Q6_K hyper-connection
+and full-attention projections, and Q8_0 GDN, shared experts, embedding and head.
+PLE uses a Q5_1 table and BF16 projections. The indexer projections stay BF16
+and router weights, norms, convolution and recurrence gains stay F32. The MTP
+sidecar follows the existing Q8_0 contract and shares the target embedding and
+head. The receipt gives the payload size by type and the written file digests.
+With `--reuse`, supply a local pack from the same BF16 release and quantizer
+to copy tensors whose name, type and shape already match the recipe.
+
+Select the candidate by passing its GGUF as the model path to the HIP binary.
+The loader checks the declared pack against the tensor inventory and reports
+the identity in its startup receipt and effective configuration. The Q6_K HC
+and attention projections use generic dispatch where Q8_0-only kernels decline
+them. Native parity, workload measurements and gate v2 TURBO are pending.
+
+UD+5 (`qwen4-udplus-q5ple-v1`, gate/up Q4_K in blocks 0-23) is still admitted when
+it is loaded explicitly, under its own label. It is unqualified (gate v2 TURBO fails
+1 of 52 windows). See `docs/optimizations.json` for both entries.
 
 ## Adding or changing a family
 

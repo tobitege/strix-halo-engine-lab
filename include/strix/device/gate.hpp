@@ -28,6 +28,8 @@ struct Visible {
     std::string arch; // "sm_120", "gfx1151"
     std::uint64_t memory_bytes = 0;
     bool integrated = false;
+    unsigned compute_units = 0; // physical CU count; 0 = not reported
+    unsigned wave_size = 0;     // native lane count; 0 = not reported
 };
 
 // Identity text from what the vendor runtimes report (16 raw UUID bytes; PCI domain/bus/device, function 0).
@@ -46,7 +48,9 @@ public:
 // afterwards. `ordinal` is the nvidia-smi index. parse throws std::invalid_argument; query returns nullopt when the
 // tool is missing, fails or prints something unexpected.
 [[nodiscard]] std::vector<Visible> parse_nvidia_smi(std::string_view csv);
+[[nodiscard]] std::vector<Visible> parse_nvidia_smi_with_arch(std::string_view csv);
 [[nodiscard]] std::optional<std::vector<Visible>> query_nvidia_smi();
+[[nodiscard]] std::optional<std::vector<Visible>> query_nvidia_smi_with_arch();
 // Sets a variable in this process's environment (used to restrict the vendor runtime before it starts). Throws Refusal.
 void set_process_environment(const char* name, const std::string& value);
 
@@ -79,6 +83,9 @@ struct Bound {
     // The memory every route plans for on this binding (budget.hpp), resolved once from the entry's profile /
     // memory_gib and the cpu unit's memory_gib. Routes apply their own flags through resolve_budget's overrides.
     MemoryBudget budget;
+    // The declaration's measured R1 rows tile plans (empty without a declaration). start_gate only resolves them; the
+    // backend binder publishes them for the runtime device it bound, after it owns it (publish_bound_plans).
+    std::vector<r1_rows_tiles::DeviceTable> r1_rows_tiles;
 };
 
 // Thrown for every refusal; what() is the one line to show the operator.
@@ -95,7 +102,8 @@ struct Verdict {
 [[nodiscard]] Verdict classify(const Declaration& declaration, const Visible& visible);
 
 // Pure decision. `declaration` is null when no file was found: every device is then undeclared, except that a lone
-// integrated AMD device keeps working (the behaviour before declarations existed).
+// integrated AMD device keeps working. With an explicit generic-hip profile a lone supported HIP device can
+// also bind without a declaration. The opt-in does not replace a declaration's identity or denial policies.
 [[nodiscard]] Bound resolve(const Declaration* declaration, const std::vector<Visible>& visible, const Request& request);
 
 // Where the declaration and the selection come from, outside the command line.
@@ -110,6 +118,9 @@ struct Environment {
 // Loads the declaration (explicit path > STRIX_DEVICES > per-user default), enumerates and resolves.
 // `request.select` empty falls back to STRIX_DEVICE. Throws Refusal.
 [[nodiscard]] Bound start_gate(Enumerator& enumerator, Request request, const std::string& devices_path = {});
+// The binding's measured plan data, published for the runtime device the backend binder now owns (HIP / CUDA gate,
+// after the device is set): that device's launches read these tables and no other start's.
+void publish_bound_plans(const Bound& bound, r1_rows_tiles::Runtime runtime, int runtime_ordinal);
 
 // "device: id=main vendor=nvidia uuid=GPU-... pci=0000:01:00.0 name="..." arch=sm_120 ordinal=0 attach=pcie gen4 x16
 //  roles=replica,prefill declared=/path/devices.toml"

@@ -10,7 +10,7 @@
 #include "strix/execution_telemetry.hpp"
 #include "strix/known_window_cohort.hpp"
 #include "strix/launch_dispatch.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/runtime_launchers.hpp"
 #include "strix/rows_launch_registry.hpp"
 #include <algorithm>
@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
+#include "strix/levers.hpp"
 
 namespace strix {
 namespace {
@@ -58,11 +59,11 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     const qpf2k::ModelScope defaults_scope(serial_resources.model_manifest ? qpf2k::has_gsq_gate(*serial_resources.model_manifest) : qpf2k::gsq_model);
     // STRIX_PREFILL_TIMING=1: host milliseconds of each phase of every block on stderr.
     std::uint32_t pp_layers = 0;
-    static const char* const pp_env = std::getenv("STRIX_QWEN_PF_LAYER_RANGE"); // R2-13: read once
+    static const char* const pp_env = ::strix::levers::process_raw("STRIX_QWEN_PF_LAYER_RANGE"); // R2-13: read once
     if (pp_env || qwen_pp::pipe_step.active) for (const auto& pp_source : serial.execution.steps)
         if (pp_source.layer) pp_layers = std::max(pp_layers, *pp_source.layer + 1U);
     const auto pp_range = qwen_pp::step_or_process_range(pp_env, pp_layers); // PR-3: the step's range when a step runs
-    const char* pp_test_env = std::getenv("STRIX_QWEN_PF_SPLIT_TEST");
+    const char* pp_test_env = ::strix::levers::raw("STRIX_QWEN_PF_SPLIT_TEST");
     const bool pp_test = pp_test_env && std::string_view(pp_test_env) == "1";
     if (pp_test && (!pp_range.enabled || pp_range.begin != 0 || pp_range.end != 24 || pp_layers != 48))
         throw std::invalid_argument("layer-split split test requires layer range 0:24 on the 48-layer model");
@@ -91,8 +92,8 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     const auto rows=hooks.partial_rows?static_cast<std::uint32_t>(tokens.size()):plan.logical_rows;const auto steps=serial.execution.steps.size();
     require(hooks.static_preflight_only || tokens.size()==rows,"known prefill token count differs from compiled T");
     if(hooks.partial_rows)
-        require(rows>=16U&&rows%8U==0U&&rows<=plan.logical_rows&&plan.output_policy!=KnownWindowOutputPolicy::all_rows,
-            "known prefill partial block needs 16..T rows in multiples of 8 and a terminal-row or state-only plan");
+        require(rows>=16U&&rows%8U==0U&&rows<=plan.logical_rows,
+            "known prefill partial block needs 16..T rows in multiples of 8");
     require(hooks.preflight_scope&&hooks.complete&&hooks.quiesce_or_fail_stop,"known prefill requires scope/completion/fail-stop hooks");
     require(!hooks.yield_point || (hooks.bundle_closed && !hooks.preflight_only),"prefill service requires native bundle closure outside admission");
     if(session.health!=SerialSessionHealth::ready) throw std::logic_error("known prefill requires a ready serial session");
@@ -100,7 +101,7 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     // Every row context binds these model objects: the launch's tensor lookups skip re-validating
     // the whole binding (about 1000 lookups per row, 61 % of the host time of a 4K prompt).
     // STRIX_PREFILL_PIPE bit 8: the scope opens (validating the pair) before the resource check, which then skips it.
-    static const bool early_scope=[]{const char* v=std::getenv("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&8UL)!=0UL;}();
+    static const bool early_scope=[]{const char* v=::strix::qpf2k::raw("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&8UL)!=0UL;}();
     std::optional<ValidatedModelBindingScope> binding_scope;
     if(early_scope&&!strix::qpf2k::suppressed(strix::qpf2k::Item::pipe)&&!serial_resources.distributed_stage&&serial_resources.model_manifest&&serial_resources.model_weights)
         binding_scope.emplace(*serial_resources.model_manifest,*serial_resources.model_weights);
@@ -111,7 +112,7 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     // Likewise each row's arena plan is indexed once instead of searched linearly per buffer.
     // STRIX_PREFILL_PIPE bit 128: the owner's persistent uniform index of its row views answers them instead
     // (no per-block indexing of every row view and no teardown of those indices at the end of the block).
-    static const bool persistent_views=[]{const char* v=std::getenv("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&128UL)!=0UL;}();
+    static const bool persistent_views=[]{const char* v=::strix::qpf2k::raw("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&128UL)!=0UL;}();
     std::optional<ArenaLookupScope> arena_lookup;
     if(persistent_views&&!strix::qpf2k::suppressed(strix::qpf2k::Item::pipe)&&hooks.arena_index&&!hooks.arena_index->empty()) arena_lookup.emplace(*hooks.arena_index);
     else arena_lookup.emplace();
@@ -219,13 +220,13 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     const bool headless=hooks.skip_head;
     // A headless block skips its head. STRIX_PREFILL_PIPE bit 4: it also skips the final hyper mix before it, whose
     // rows only the head reads (the MTP tap is the last MLP injection; no state is written after it).
-    static const bool skip_final_mix=[]{const char* v=std::getenv("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&4UL)!=0UL;}();
+    static const bool skip_final_mix=[]{const char* v=::strix::qpf2k::raw("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&4UL)!=0UL;}();
     std::size_t headless_from=steps-1U-(skip_final_mix&&!strix::qpf2k::suppressed(strix::qpf2k::Item::pipe)&&steps>=2U&&serial.execution.steps[steps-2U].op==SerialOp::final_hyper_mix&&
         serial.execution.steps[steps-2U].writes_state==PersistentState::none?1U:0U);
     // STRIX_PREFILL_PIPE bit 64: with no step observer, a headless block stops after its last persistent-state write
     // (the last layer's KV/recurrent update): the rest of that layer, the final mix and the head feed nothing the
     // session keeps, and the next block starts from its own embeddings.
-    static const bool skip_tail=[]{const char* v=std::getenv("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&64UL)!=0UL;}();
+    static const bool skip_tail=[]{const char* v=::strix::qpf2k::raw("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&64UL)!=0UL;}();
     if(skip_tail&&!strix::qpf2k::suppressed(strix::qpf2k::Item::pipe)&&headless&&!hooks.after_step) {
         std::size_t last_write=0;
         for(std::size_t i=0;i<steps;++i) if(serial.execution.steps[i].writes_state!=PersistentState::none) last_write=i;
@@ -239,7 +240,9 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
         cache_only_step=headless_from-1U;
     if(!headless) {
         if(hooks.partial_rows) {
-            if(plan.output_policy==KnownWindowOutputPolicy::terminal_row) result.logit_row_indices={rows-1U};
+            if (plan.output_policy == KnownWindowOutputPolicy::terminal_row) result.logit_row_indices = {rows - 1U};
+            if (plan.output_policy == KnownWindowOutputPolicy::all_rows)
+                result.logit_row_indices.assign(plan.logit_row_indices.begin(), plan.logit_row_indices.begin() + rows);
         } else result.logit_row_indices=plan.logit_row_indices;
         result.logits.resize(result.logit_row_indices.size());
     }
@@ -251,13 +254,16 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     // same per-row arithmetic). The MTP tap (last MLP injection) is observed on every row, so the default cones the
     // final mix only (the one step the product route can cone).
     const bool final_cone=strix::qpf2k::long_context_item_enabled("STRIX_PREFILL_FINAL_CONE");
-    // "2" (opt-in): every trailing stateless unobserved step, not only the final mix.
-    static const bool cone_tail=[]{const char* v=std::getenv("STRIX_PREFILL_FINAL_CONE");return v&&v[0]=='2'&&!v[1];}();
+    // Default (unset) and "2": every trailing stateless unobserved step (8K TURBO: steps [357,365) instead of [364,365),
+    // logits identical, measured faster); "1": the final mix only. An MTP tap or a detaching prefill step hook still
+    // stops the cone at the final mix (loop below).
+    static const bool cone_tail=[]{const char* v=::strix::levers::raw("STRIX_PREFILL_FINAL_CONE");return !v||!v[0]||(v[0]=='2'&&!v[1]);}();
     std::size_t cone_from=steps;std::uint32_t cone_first=0;
+    std::size_t cache_only_cone_step=SIZE_MAX;std::uint32_t cache_only_cone_split=0;
     if(final_cone&&!headless&&!result.logit_row_indices.empty()&&steps>=2U&&!hooks.preflight_only&&!current_execution_telemetry()) {
         // The coned steps keep their full-T entry (its arithmetic can differ from the 8-row tile's) on the last
         // STRIX_PREFILL_FINAL_CONE_ROWS rows (default 128, whole tiles), or from the first logit row's tile if earlier.
-        static const std::uint32_t cone_rows=[]{const char* v=std::getenv("STRIX_PREFILL_FINAL_CONE_ROWS");
+        static const std::uint32_t cone_rows=[]{const char* v=::strix::levers::raw("STRIX_PREFILL_FINAL_CONE_ROWS");
             const auto n=v?std::strtoul(v,nullptr,10):128UL;return static_cast<std::uint32_t>(n<8UL?8UL:(n>65536UL?65536UL:(n+7UL)/8UL*8UL));}();
         cone_first=rows%8U==0U&&rows>cone_rows?
             std::min(*std::min_element(result.logit_row_indices.begin(),result.logit_row_indices.end())/8U*8U,rows-cone_rows):0U;
@@ -277,16 +283,33 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
                 result.final_cone_first_row=cone_first;result.final_cone_steps=coned;
                 for(std::size_t c=cone_from;c+1U<steps;++c) if(known_window_rows_mode(plan.tile8.mode[c])) result.final_cone_skipped_tiles+=cone_first/8U;
             }
+            // Terminal-row QSA cone (opt-in STRIX_QSA_FINAL_CONE=1): when the cone stops right after an unobserved
+            // indexed-attention step, rows [0, split) only need persistent KV/index writes (cache_only=true),
+            // while [split, rows) run full QSA over the complete causal prefix. The split is cone_first rounded
+            // down to the QSA launch grid (terminal_cone_split_row), which keeps the ladder's row grouping; a full
+            // tail of fewer than 512 rows still leaves the tiled form for the ladder form (same bits by the tiled
+            // routing contract, see kTerminalConeGridRows), so the device receipt must cover such a tail.
+            if(coned&&cone_from>=1U&&!hooks.prefill_step&&
+                serial.execution.steps[cone_from-1U].op==SerialOp::indexed_attention&&
+                plan.tile8.mode[cone_from-1U]==KnownWindowStepMode::qsa_rows&&
+                !(hooks.after_step&&(!hooks.after_step_observes||hooks.after_step_observes(cone_from-1U)))&&
+                strix::qsa_cache_only::terminal_cone_enabled()) {
+                cache_only_cone_split=strix::qsa_cache_only::terminal_cone_split_row(rows,cone_first);
+                if(cache_only_cone_split) cache_only_cone_step=cone_from-1U;
+            }
             if(timing&&coned) std::fprintf(stderr,"prefill final cone: steps [%zu,%zu) rows [%u,%u)\n",cone_from,steps-1U,cone_first,rows);
+            if(timing&&cache_only_cone_step!=SIZE_MAX)
+                std::fprintf(stderr,"prefill terminal QSA cone: step %zu cache-only [0,%u) full [%u,%u)\n",
+                    cache_only_cone_step,cache_only_cone_split,cache_only_cone_split,rows);
         }
     }
     result.execution.completion_order.reserve(rows*steps);
-    for(const auto row:result.logit_row_indices) {
-        const auto c=context(steps-1U,row);require(c.writes.size()==1U,"known prefill head needs one output");
+    for(std::size_t index=0;index<result.logit_row_indices.size();++index) {
+        const auto c=context(steps-1U,result.logit_row_indices[index]);
+        require(c.writes.size()==1U,"known prefill head needs one output");
         const auto output=resolve_dispatch_write(c,0);
         require(serial.vocab_size<=UINT64_MAX/sizeof(float)&&output.bytes>=serial.vocab_size*sizeof(float),"known prefill logit row is undersized");
-        const auto found=std::find(result.logit_row_indices.begin(),result.logit_row_indices.end(),row);
-        if(found!=result.logit_row_indices.end()) result.logits[static_cast<std::size_t>(found-result.logit_row_indices.begin())]=output;
+        result.logits[index]=output;
     }
     const auto position=resolve_dispatch_state(context(0,0),SessionStateComponent::position_history);
     require(position.storage==SessionStateStorage::host&&position.address&&position.bytes>=8U&&position.bytes<=UINTPTR_MAX-position.address,
@@ -301,6 +324,12 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     lap("admit");
     hooks.preflight_scope();
     lap("scope");
+    std::vector<ExecutionDispatchContext> row_contexts;
+    const auto fill_contexts=[&](std::size_t step,std::uint32_t first,std::uint32_t count) {
+        row_contexts.resize(count);
+        for(std::uint32_t r=0;r<count;++r) row_contexts[r]=context(step,first+r);
+        return std::span<const ExecutionDispatchContext>(row_contexts);
+    };
     std::array<double,32> mode_ms{};
     for(std::size_t step=0;step<steps;++step) {
         for(std::size_t f=0;f<flags.size();++f) if(
@@ -335,7 +364,6 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-step_begin).count();
         };
         if(rows_entry&&full_by_id[id]&&rows%8U==0U) {
-            std::vector<ExecutionDispatchContext> all(rows);for(std::uint32_t r=0;r<rows;++r) all[r]=context(step,r);
             // Position-independent full-T entries: the compiled T arena (validated above for every row) makes tile t's
             // views tile 0's plus t row strides, so the plan preflight admits the first and last two tiles; each
             // launch still admits all of its tiles before enqueueing that step. QSA and PLE depend on positions, and the
@@ -343,10 +371,9 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
             const bool edges=mode!=KnownWindowStepMode::qsa_rows&&mode!=KnownWindowStepMode::ple_rows&&
                 mode!=KnownWindowStepMode::routed_expert_union&&rows>32U;
             if(edges) {
-                const std::span<const ExecutionDispatchContext> view(all);
-                full_by_id[id]->preflight(view.first(16U),full_by_id[id]->config);
-                full_by_id[id]->preflight(view.last(16U),full_by_id[id]->config);
-            } else full_by_id[id]->preflight(all,full_by_id[id]->config);
+                full_by_id[id]->preflight(fill_contexts(step,0U,16U),full_by_id[id]->config);
+                full_by_id[id]->preflight(fill_contexts(step,rows-16U,16U),full_by_id[id]->config);
+            } else full_by_id[id]->preflight(fill_contexts(step,0U,rows),full_by_id[id]->config);
             step_done();
             continue;
         }
@@ -377,12 +404,6 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     startup::first_prefill_tile();
     DirectLaunchDispatcher dispatcher(launch);
     const auto ple=std::find_if(serial.execution.steps.begin(),serial.execution.steps.end(),[](const auto& s){return s.op==SerialOp::ple;});
-    if((!pp_range.enabled || pp_range.begin == 0) && resources.ple_lookup&&resources.ple_hash_contract&&resources.ple_prefetch) {
-        require(ple!=serial.execution.steps.end(),"known prefill has PLE resources without PLE step");
-        start_ple_lookup_prefetch(*resources.ple_hash_contract,ple->id,tokens[0],session.next_position,*resources.model_manifest,
-            *resources.model_weights,*resources.tensor_access,*resources.session_state_layout,*resources.session_state_memory,
-            *resources.ple_lookup,*resources.ple_prefetch,false);
-    }
     std::array<double,32> launch_ms{};std::array<std::uint32_t,32> launch_steps{};
     const auto observe=[&](std::size_t step) {
         if(!hooks.after_step) return;
@@ -426,6 +447,27 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
         profile_active = false;
     };
     try {
+        static const bool stage_ple_hash = strix::envcfg::flag("STRIX_PREFILL_PLE_PREPARED_ROWS_HASH_ASYNC", false);
+        bool staged_ple = false;
+        if (stage_ple_hash && !pp_range.enabled && ple != serial.execution.steps.end() && rows >= 32U && rows % 8U == 0U) {
+            const auto step = static_cast<std::size_t>(ple - serial.execution.steps.begin());
+            const auto id = static_cast<std::uint32_t>(plan.tile8.r2_variant[step]);
+            if (plan.tile8.mode[step] == KnownWindowStepMode::ple_rows &&
+                step < cone_from && (!headless || step < headless_from) && full_by_id[id] && full_by_id[id]->stage) {
+                std::vector<ExecutionDispatchContext> all;
+                all.reserve(rows);
+                for (std::uint32_t row = 0; row < rows; ++row) all.push_back(context(step, row));
+                staged_ple = full_by_id[id]->stage(all, full_by_id[id]->config, true);
+            }
+        }
+        if (!staged_ple && (!pp_range.enabled || pp_range.begin == 0) && resources.ple_embedding_lookup &&
+            resources.ple_history_hash_contract && resources.ple_prefetch) {
+            require(ple != serial.execution.steps.end(), "known prefill has PLE resources without PLE step");
+            start_ple_embedding_lookup_prefetch(*resources.ple_history_hash_contract, ple->id, tokens[0],
+                session.next_position, *resources.model_manifest, *resources.model_weights, *resources.tensor_access,
+                *resources.session_state_layout, *resources.session_state_memory, *resources.ple_embedding_lookup,
+                *resources.ple_prefetch, false);
+        }
         if (pp_begin_bounded) pp_boundary(pp_begin, false);
         bool completed_layer=false;
         bool pp_saved = false;
@@ -474,28 +516,43 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
             if(rows_entry&&full_by_id[id]&&rows%8U==0U) {
                 // A coned step runs the same entry on rows [cone_first,rows).
                 const std::uint32_t run_first=coned?cone_first:0U,run_rows=rows-run_first;
-                std::vector<ExecutionDispatchContext> all(run_rows);for(std::uint32_t r=0;r<run_rows;++r) all[r]=context(step,run_first+r);
+                std::span<const ExecutionDispatchContext> all;
+                const auto current_rows=[&] {
+                    if(all.empty()) all=fill_contexts(step,run_first,run_rows);
+                    return all;
+                };
                 auto correlation=current_execution_correlation();correlation.execution_identity=plan.prefill_execution_identity;
-                correlation.position=all[0].position;correlation.step_id=source.id;correlation.op=source.op;correlation.layer=source.layer.value_or(UINT32_MAX);
+                correlation.position=session.next_position+run_first;correlation.step_id=source.id;correlation.op=source.op;correlation.layer=source.layer.value_or(UINT32_MAX);
                 correlation.rows=run_rows;correlation.row=UINT32_MAX;correlation.phase=ExecutionPhase::operator_step;
                 ExecutionCorrelationScope observed(correlation);
-                // STRIX_QPF2K_HC: the owner may enqueue this step folded with the full-T steps after it.
+                // The HC owner may enqueue this step folded with the full-row steps after it.
                 // A step the after_step observer reads is never folded (nor folded into an earlier step's fold).
                 const auto step_observed=[&](std::size_t s) {return hooks.after_step&&(!hooks.after_step_observes||hooks.after_step_observes(s));};
                 const auto full_entry=[&](std::size_t s) {
-                    if(s>=steps||(headless&&s>=headless_from)||(s>=cone_from&&s+1U!=steps)!=coned||step_observed(s)) return false;
+                    if(s>=steps||(headless&&s>=headless_from)||(s>=cone_from&&s+1U!=steps)!=coned||s==cache_only_cone_step||step_observed(s)) return false;
                     const auto m=plan.tile8.mode[s];const auto i=static_cast<std::uint32_t>(plan.tile8.r2_variant[s]);
                     return known_window_rows_mode(m)&&full_by_id[i]!=nullptr&&rows%8U==0U;
                 };
                 const auto contexts_of=[&](std::size_t s) {
                     std::vector<ExecutionDispatchContext> v(run_rows);for(std::uint32_t r=0;r<run_rows;++r) v[r]=context(s,run_first+r);return v;
                 };
-                const strix::qsa_cache_only::Scope cache_only(step==cache_only_step);
-                // STRIX_QPF2K_SCHED first: its hook enqueues only the detached shared expert itself and records the
-                // side-stream join before every other step, so a step that the HC fold enqueues (below) is ordered after it.
-                if(!(hooks.prefill_step&&hooks.prefill_step(step,all))
-                    &&!(hooks.prefill_before_step&&!step_observed(step)&&hooks.prefill_before_step(step,all,full_entry,contexts_of)))
-                    full_by_id[id]->launch(all,full_by_id[id]->config);
+                if(step==cache_only_cone_step) {
+                    {
+                        const strix::qsa_cache_only::Scope cache_only(true);
+                        full_by_id[id]->launch(fill_contexts(step,0U,cache_only_cone_split),full_by_id[id]->config);
+                    }
+                    {
+                        const strix::qsa_cache_only::Scope cache_only(false);
+                        full_by_id[id]->launch(fill_contexts(step,cache_only_cone_split,rows-cache_only_cone_split),full_by_id[id]->config);
+                    }
+                } else {
+                    const strix::qsa_cache_only::Scope cache_only(step==cache_only_step);
+                    // STRIX_QPF2K_SCHED first: its hook enqueues only the detached shared expert itself and records the
+                    // side-stream join before every other step, so a step that the HC fold enqueues (below) is ordered after it.
+                    if(!(hooks.prefill_step&&hooks.prefill_step(step,current_rows()))
+                        &&!(hooks.prefill_before_step&&!step_observed(step)&&hooks.prefill_before_step(step,current_rows,full_entry,contexts_of)))
+                        full_by_id[id]->launch(current_rows(),full_by_id[id]->config);
+                }
                 // Counted per 8-row tile, like the tile path, so receipts compare across both.
                 const auto tiles=run_rows/8U;
                 if(mode==KnownWindowStepMode::shared_rows) result.shared_rows_dispatches+=tiles;
@@ -505,7 +562,8 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
                 result.r2_variant_dispatches[id]+=tiles;
                 if(launch.steps[step].runtime_step) ++result.execution.runtime_steps;else ++result.execution.kernel_steps;
                 ++result.execution.completed_steps;result.execution.completion_order.push_back(source.id);
-                for(std::uint32_t r=0;r<run_rows;++r) result.execution.state.publish_write(source.writes_state);
+                if(source.writes_state!=PersistentState::none)
+                    for(std::uint32_t r=0;r<run_rows;++r) result.execution.state.publish_write(source.writes_state);
                 observe(step);
                 continue;
             }
@@ -514,14 +572,15 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
             // at one pitch; otherwise (or with telemetry) row by row below. Position readers and the head stay per row.
             // Any other step: the schedule hook only orders it after work it detached (never enqueues it).
             if(hooks.prefill_step&&hooks.prefill_step(step,{})) throw std::logic_error("known prefill schedule hook took a row step");
-            static const bool rows_loops=[]{const char* v=std::getenv("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&16UL)!=0UL;}();
+            static const bool rows_loops=[]{const char* v=::strix::qpf2k::raw("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&16UL)!=0UL;}();
             if(rows_loops&&!coned&&!strix::qpf2k::suppressed(strix::qpf2k::Item::pipe)&&mode==KnownWindowStepMode::r1_row_loop&&rows>1U&&step+1U!=steps&&!launch.steps[step].runtime_step&&
                 !reads_position(source.reads_state)&&source.op!=SerialOp::ple&&!current_execution_telemetry())
                 if(const auto batched=rows_launch_for(launch.steps[step].function)) {
-                    std::vector<ExecutionDispatchContext> all(rows);for(std::uint32_t r=0;r<rows;++r) all[r]=context(step,r);
-                    if(batched(all,launch.steps[step].user_data)) {
+                    if(batched(fill_contexts(step,0U,rows),launch.steps[step].user_data)) {
                         result.row_loop_dispatches+=rows;result.execution.kernel_steps+=rows;result.execution.completed_steps+=rows;
-                        for(std::uint32_t r=0;r<rows;++r){result.execution.completion_order.push_back(source.id);result.execution.state.publish_write(source.writes_state);}
+                        result.execution.completion_order.insert(result.execution.completion_order.end(),rows,source.id);
+                        if(source.writes_state!=PersistentState::none)
+                            for(std::uint32_t r=0;r<rows;++r) result.execution.state.publish_write(source.writes_state);
                         observe(step);
                         continue;
                     }
@@ -583,10 +642,10 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
         std::uint64_t final_position=0;std::memcpy(&final_position,reinterpret_cast<const void*>(position.address),sizeof(final_position));
         if(final_position!=post-1U) throw std::logic_error("known prefill final host position differs from completed row frontier");
     } catch(const KnownPrefillCancelled&) {
-        if(resources.ple_lookup&&resources.ple_prefetch) cancel_ple_lookup_prefetch(*resources.ple_lookup,*resources.ple_prefetch);
+        if(resources.ple_embedding_lookup&&resources.ple_prefetch) cancel_ple_embedding_lookup_prefetch(*resources.ple_embedding_lookup,*resources.ple_prefetch);
         session.health=SerialSessionHealth::poisoned;session.arithmetic_lineage.tainted=true;throw;
     } catch(...) {
-        if(resources.ple_lookup&&resources.ple_prefetch) cancel_ple_lookup_prefetch(*resources.ple_lookup,*resources.ple_prefetch);
+        if(resources.ple_embedding_lookup&&resources.ple_prefetch) cancel_ple_embedding_lookup_prefetch(*resources.ple_embedding_lookup,*resources.ple_prefetch);
         session.health=SerialSessionHealth::poisoned;session.arithmetic_lineage.tainted=true;
         try {hooks.quiesce_or_fail_stop();} catch(...) {std::terminate();}throw;
     }
@@ -874,7 +933,7 @@ std::vector<KnownWindowResult> execute_known_prefix_prefill_segments_eager(const
                 if(!segment_hooks.stage_ple || mode!=KnownWindowStepMode::ple_rows || !full_by_id[id] || !full_by_id[id]->stage) return;
                 std::vector<ExecutionDispatchContext> all(rows[s]);
                 for(std::uint32_t r=0;r<rows[s];++r) all[r]=context(step,s,r);
-                full_by_id[id]->stage(all,full_by_id[id]->config);
+                full_by_id[id]->stage(all,full_by_id[id]->config,false);
             };
             for(std::size_t s=0;s<count;++s) {
                 auto& result=results[s];
@@ -927,13 +986,13 @@ std::vector<KnownWindowResult> execute_known_prefix_prefill_segments_eager(const
         }
     } catch(const KnownPrefillCancelled&) {
         for(std::size_t s=0;s<count;++s) {
-            if(resources[s].ple_lookup&&resources[s].ple_prefetch) cancel_ple_lookup_prefetch(*resources[s].ple_lookup,*resources[s].ple_prefetch);
+            if(resources[s].ple_embedding_lookup&&resources[s].ple_prefetch) cancel_ple_embedding_lookup_prefetch(*resources[s].ple_embedding_lookup,*resources[s].ple_prefetch);
             segments[s].session->health=SerialSessionHealth::poisoned;segments[s].session->arithmetic_lineage.tainted=true;
         }
         throw;
     } catch(...) {
         for(std::size_t s=0;s<count;++s) {
-            if(resources[s].ple_lookup&&resources[s].ple_prefetch) cancel_ple_lookup_prefetch(*resources[s].ple_lookup,*resources[s].ple_prefetch);
+            if(resources[s].ple_embedding_lookup&&resources[s].ple_prefetch) cancel_ple_embedding_lookup_prefetch(*resources[s].ple_embedding_lookup,*resources[s].ple_prefetch);
             auto& session=*segments[s].session;session.health=SerialSessionHealth::poisoned;session.arithmetic_lineage.tainted=true;
         }
         try {hooks.quiesce_or_fail_stop();} catch(...) {std::terminate();}throw;

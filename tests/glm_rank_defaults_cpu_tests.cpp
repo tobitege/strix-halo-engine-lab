@@ -3,11 +3,12 @@
 // the old path while explicit settings win.
 //   measured decode configuration: decode 64 + R8 batch, qualification passed
 //   measured prefill configuration: hp host path, exact TTFT 1K/8K
-#include "glm_rank_defaults.hpp"
+#include "glm/load/glm_rank_defaults.hpp"
 #include "glm_rank_startup.hpp"
 #include "glm/spec/glm_spec_merge.hpp"
 #include "glm/engine/glm_mem.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <barrier>
 #include <cstring>
@@ -67,6 +68,7 @@ bool same_values(const rd::Effective& a, const rd::Effective& b, std::string* wh
     d = diff("xch", a.xch, b.xch) || d;
     d = diff("max-rows", a.max_rows.value, b.max_rows.value) || d;
     d = diff("split-frame", a.split_frame.value, b.split_frame.value) || d;
+    d = diff("spec-arbiter", a.spec_arbiter ? "1" : "0", b.spec_arbiter ? "1" : "0") || d;
     for (const auto& it : rd::env_items()) d = diff(it.env, a.env.at(it.env).value, b.env.at(it.env).value) || d;
     return !d;
 }
@@ -115,9 +117,14 @@ void test_plain_equals_receipt() {
 }
 
 void test_apply_env_default() {
-    CHECK(rd::env_items().size() == 42);  // one item per environment selector
+    CHECK(rd::env_items().size() == 46);  // one item per environment selector
     const auto normal = resolve({}, {});
     const auto baseline = resolve({"--baseline"}, {});
+    for (const auto* key : {"STRIX_GLM_PF_JOINT_MOE", "STRIX_GLM_PF_SHORT_INDEX_QUERY"}) {
+        CHECK(normal.env.at(key).value == "0");
+        CHECK(baseline.env.at(key).value == "0");
+        CHECK(resolve({}, {{key, "1"}}).env.at(key).value == "1");
+    }
     for (const auto& [key, off] : Env{{"STRIX_GLM_PF_SEQPAR", "0"}, {"STRIX_GLM_PF_AUX_COMBINE", "0"},
                                      {"STRIX_GLM_PF_IN_TOKEN", "0"},
                                      {"STRIX_GLM_PF_SCRATCH", "full"}, {"STRIX_GLM_PF_ATTN_QWIN", "0"}}) {
@@ -162,6 +169,10 @@ void test_apply_env_default() {
     CHECK(resolve({"--baseline"}, {}).env.at("STRIX_GLM_PF_MLA_GEMM").value == "2");
     for (const char* v : {"1", "2", "3"})
         CHECK(resolve({}, {{"STRIX_GLM_PF_MLA_GEMM", v}}).env.at("STRIX_GLM_PF_MLA_GEMM").source == "explicit");
+    CHECK(resolve({}, {}).env.at("STRIX_GLM_PF_HC_EXPAND_BW").value == "1");
+    CHECK(resolve({"--baseline"}, {}).env.at("STRIX_GLM_PF_HC_EXPAND_BW").value == "0");
+    for (const char* v : {"0", "1"})
+        CHECK(resolve({}, {{"STRIX_GLM_PF_HC_EXPAND_BW", v}}).env.at("STRIX_GLM_PF_HC_EXPAND_BW").source == "explicit");
     CHECK(resolve({}, {}).env.at("STRIX_GLM_PF_SUMEXP").value == "1");
     CHECK(resolve({"--baseline"}, {}).env.at("STRIX_GLM_PF_SUMEXP").value == "0");
     for (const char* v : {"0", "1"})
@@ -169,6 +180,18 @@ void test_apply_env_default() {
     CHECK(resolve(cat(kDeploy, kDecodeWork), {}).env.at("STRIX_GLM_SPEC_XCH").value == "xfer");
     CHECK(resolve({"--baseline"}, {}).env.at("STRIX_GLM_SPEC_XCH").value == "comm");
     CHECK(resolve({}, {{"STRIX_GLM_SPEC_XCH", "comm"}}).env.at("STRIX_GLM_SPEC_XCH").source == "explicit");
+    // shared Arbiter binding: default on, baseline off, explicit 0 off / 1 on, anything else refused at startup
+    CHECK(resolve(cat(kDeploy, kDecodeWork), {}).spec_arbiter);
+    CHECK(!resolve(cat(kDeploy, kDecodeWork), {{"STRIX_SPEC_ARBITER", "0"}}).spec_arbiter);
+    CHECK(!resolve({"--baseline"}, {}).spec_arbiter);
+    CHECK(resolve(cat(kDeploy, kDecodeWork), {{"STRIX_SPEC_ARBITER", "1"}}).spec_arbiter);
+    CHECK(resolve({"--baseline"}, {{"STRIX_SPEC_ARBITER", "1"}}).spec_arbiter);
+    CHECK(rd::print(resolve({}, {{"STRIX_SPEC_ARBITER", "1"}})).find("STRIX_SPEC_ARBITER=1") != std::string::npos);
+    {
+        bool threw = false;
+        try { (void)resolve({}, {{"STRIX_SPEC_ARBITER", "2"}}); } catch (const std::invalid_argument&) { threw = true; }
+        CHECK(threw);
+    }
     const auto plain = resolve(cat(kDeploy, kDecodeWork), {});
     Env set;
     rd::apply_env(plain, [&](const char* k, const char* v) { set[k] = v; });
@@ -180,8 +203,8 @@ void test_apply_env_default() {
     CHECK(set == merge(kHp, {{"HSA_DISABLE_FRAGMENT_ALLOCATOR", "1"}, {"STRIX_GLM_PF_PIPELINE", "2"},
                               {"STRIX_DIST_ASYNC_START", "1"}, {"STRIX_GLM_SPEC_KDA_TREE", "2"},
                               {"STRIX_GLM_PF_EXACT_X", "auto"}, {"STRIX_GLM_PF_EXACTMOE_V", "auto"},
-                              {"STRIX_GLM_HC_NORM", "1"}, {"STRIX_GLM_PF_HC_EXPAND_ROWS", "2"}}));
-    // = the receipt's optimization env + the prefill overlap + the two-barrier KDA verify tree + the fused HC norm + two-row mHC expand
+                              {"STRIX_GLM_HC_NORM", "1"}}));
+    // = the receipt's optimization env + the prefill overlap + the two-barrier KDA verify tree + the fused HC norm
     // an explicit value is never overwritten
     const auto expl = resolve(cat(kDeploy, kDecodeWork), {{"STRIX_DIST_CRC_PARALLEL", "0"}});
     Env set2;
@@ -222,6 +245,15 @@ void test_item_off_switches() {
         const auto forced = resolve(plain, {{"STRIX_XPORT_SPLIT_ROWS", "1"}});
         CHECK(forced.split_frame.source == "explicit" && forced.split_policy.on(2) && !forced.split_policy.on(1));
         CHECK(resolve(cat(plain, {"--baseline"}), {}).split_policy.mode == strix::xport::SplitFramePolicy::Mode::off);
+        // The engine splits only with the publishing producers on the fused boundary: the receipt follows that gate.
+        for (const char* gate : {"STRIX_GLM_XB_PUBLISH", "STRIX_GLM_BOUNDARY"}) {
+            const auto gated = resolve(plain, {{"STRIX_XPORT_SPLIT_ROWS", "1"}, {gate, "0"}});
+            CHECK(gated.split_policy.mode == strix::xport::SplitFramePolicy::Mode::off && !gated.split_policy.on(2));
+            CHECK(gated.split_frame.source == "needs-boundary-publish");
+        }
+        // Producer publish: engine built-in default (reported, not exported), baseline restores the copy + publish launch.
+        CHECK(sf.env.at("STRIX_GLM_XB_PUBLISH").value == "1" && sf.env.at("STRIX_GLM_XB_PUBLISH").source == "default");
+        CHECK(resolve(cat(plain, {"--baseline"}), {}).env.at("STRIX_GLM_XB_PUBLISH").value == "0");
         bool threw = false;
         try { (void)resolve(plain, {{"STRIX_XPORT_SPLIT_ROWS", "maybe"}}); } catch (const std::invalid_argument&) { threw = true; }
         CHECK(threw);
@@ -229,6 +261,57 @@ void test_item_off_switches() {
         const auto served = rd::resolve_serve(plain, false, none);
         CHECK(served.split_frame.value == sf.split_frame.value && served.split_policy.mode == sf.split_policy.mode &&
               served.split_policy.crossover == sf.split_policy.crossover);
+    }
+    {   // Decode-join wire format and late round retirement (xport/pair_exchange_adapter.hpp): both default to the
+        // incumbent path, print one line each, and resolve alike for CLI and serve.
+        using strix::xport::ExchangeFormat;
+        const auto d = resolve(plain, {});
+        CHECK(!d.decode_wire.packed() && d.decode_wire.identity.empty() && !d.pair_run_ahead.on);
+        CHECK(rd::print(d).find("effective decode-wire=f32 (default (exact FP32 partials))\n") != std::string::npos);
+        CHECK(rd::print(d).find("effective pair-run-ahead=0 (default (every round retired before its result))\n") != std::string::npos);
+        const auto f32 = resolve(plain, {{"STRIX_GLM_XPORT_FMT", "f32"}, {"STRIX_GLM_PAIR_RUN_AHEAD", "0"}});
+        CHECK(!f32.decode_wire.packed() && f32.decode_wire.identity.empty() && !f32.pair_run_ahead.on);
+        const auto refused = [&](const Args& args, const Env& env) {
+            try { (void)resolve(args, env); } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        const Args fast = cat(plain, {"--profile", "fast"}), turbo = cat(plain, {"--profile", "turbo"});
+        const auto bf = resolve(fast, {{"STRIX_GLM_XPORT_FMT", "bf16"}});
+        CHECK(bf.decode_wire.format == ExchangeFormat::bf16 && bf.decode_wire.identity == "glm-xjoin-bf16-rne-v1");
+        CHECK(rd::print(bf).find("effective decode-wire=bf16 (explicit bf16 under fast (bit-changing, gate required); identity "
+                                 "glm-xjoin-bf16-rne-v1)\n") != std::string::npos);
+        CHECK(resolve(turbo, {{"STRIX_GLM_XPORT_FMT", "bf16"}}).decode_wire.format == ExchangeFormat::bf16);
+        CHECK(resolve(turbo, {{"STRIX_GLM_XPORT_FMT", "i8b64"}}).decode_wire.identity == "glm-xjoin-i8b64-maxabs-v1");
+        CHECK(resolve(turbo, {{"STRIX_GLM_XPORT_FMT", "i4b64"}}).decode_wire.format == ExchangeFormat::i4b64);
+        // A bit-changing wire never runs where it was not asked for by tier, under a baseline, or off the Xfer pair route.
+        for (const char* packed : {"bf16", "i8b64", "i4b64"}) {
+            CHECK(refused(plain, {{"STRIX_GLM_XPORT_FMT", packed}}));
+            CHECK(refused(cat(turbo, {"--baseline"}), {{"STRIX_GLM_XPORT_FMT", packed}}));
+            CHECK(refused(turbo, {{"STRIX_GLM_XPORT_FMT", packed}, {"STRIX_GLM_DECODE_XCH", "comm"}}));
+            CHECK(refused(cat(turbo, {"--decode-xch", "comm"}), {{"STRIX_GLM_XPORT_FMT", packed}}));
+        }
+        CHECK(refused(fast, {{"STRIX_GLM_XPORT_FMT", "i8b64"}}) && refused(fast, {{"STRIX_GLM_XPORT_FMT", "i4b64"}}));
+        CHECK(refused(turbo, {{"STRIX_GLM_XPORT_FMT", "f16"}}) && refused(turbo, {{"STRIX_GLM_XPORT_FMT", "i6b64"}}));
+        // Late retirement is an exact schedule: every profile may ask for it; routes that cannot retire late decline
+        // with a reason instead of failing.
+        for (const Args& args : {plain, fast, turbo}) {
+            const auto on = resolve(args, {{"STRIX_GLM_PAIR_RUN_AHEAD", "1"}});
+            CHECK(on.pair_run_ahead.on && !on.decode_wire.packed());
+            CHECK(rd::print(on).find("effective pair-run-ahead=1 (explicit 1") != std::string::npos);
+        }
+        const auto comm = resolve(plain, {{"STRIX_GLM_PAIR_RUN_AHEAD", "1"}, {"STRIX_GLM_DECODE_XCH", "comm"}});
+        CHECK(!comm.pair_run_ahead.on && comm.pair_run_ahead.reason.rfind("declined: ", 0) == 0);
+        const auto eager = resolve(plain, {{"STRIX_GLM_PAIR_RUN_AHEAD", "1"}, {"STRIX_SERVE_PAIR_FORWARD_GRAPH", "0"}});
+        CHECK(!eager.pair_run_ahead.on && eager.pair_run_ahead.reason.find("not recorded rounds") != std::string::npos);
+        const auto digest = resolve(plain, {{"STRIX_GLM_PAIR_RUN_AHEAD", "1"}, {strix::pair::kReplicatedStateEnv, "1"}});
+        CHECK(!digest.pair_run_ahead.on && digest.pair_run_ahead.reason.find("replicated-state") != std::string::npos);
+        CHECK(refused(plain, {{"STRIX_GLM_PAIR_RUN_AHEAD", "yes"}}));
+        const Env both{{"STRIX_GLM_XPORT_FMT", "i8b64"}, {"STRIX_GLM_PAIR_RUN_AHEAD", "1"}};
+        const auto cli = resolve(turbo, both);
+        const auto served = rd::resolve_serve(turbo, false, getter(both));
+        CHECK(cli.decode_wire.packed() && cli.pair_run_ahead.on);
+        CHECK(served.decode_wire.format == cli.decode_wire.format && served.decode_wire.identity == cli.decode_wire.identity &&
+              served.pair_run_ahead.on == cli.pair_run_ahead.on);
     }
     // auto-prefill exclusions (unchanged rules)
     CHECK(resolve(cat(plain, {"--spec", "1"}), {}).prefill == "ref");
@@ -348,7 +431,9 @@ void test_mtp_default() {
     const auto split = names.size() / 2;
     write_shard("indexed.safetensors", 0, split);
     write_shard("mtp.safetensors", split, names.size());
-    CHECK(rd::probe_model_mtp(dir).mtp_complete);
+    const auto split_facts = rd::probe_model_mtp(dir);
+    CHECK(split_facts.mtp_complete);
+    CHECK((split_facts.mtp_files == std::vector<std::filesystem::path>{dir / "indexed.safetensors", dir / "mtp.safetensors"}));
     write_shard("mtp.safetensors", split - 1, names.size());
     facts = rd::probe_model_mtp(dir);
     CHECK(!facts.mtp_complete && facts.reason.find("tensor defined twice") != std::string::npos);
@@ -361,6 +446,11 @@ void test_mtp_default() {
     write(true);
     facts = rd::probe_model_mtp(dir);
     CHECK(facts.mtp_present && facts.mtp_complete);
+    // Discovery records every role tensor's payload span (role order, absolute offsets), still without reading payloads.
+    CHECK(facts.mtp_spans.size() == roles.size() && facts.mtp_spans.front().name == names.front());
+    CHECK(facts.mtp_spans.front().file == dir / "mtp.safetensors" && facts.mtp_spans.front().offset > 8);
+    CHECK(facts.mtp_spans[1].offset == facts.mtp_spans[0].offset + facts.mtp_spans[0].bytes);
+    CHECK(facts.mtp_digest.empty());
     auto resolve_head = [&](const Args& extra, const Env& env = Env{}) {
         return rd::resolve(rd::scan(cat(cat(kDeploy, kDecodeWork), extra)), getter(env), facts);
     };
@@ -368,6 +458,104 @@ void test_mtp_default() {
     CHECK(on.mtp.value == "1" && on.spec.value == "1" && on.mtp_spec.value == "1");
     CHECK(on.prefill == "gemv" && on.kmax == 3 && on.adaptive);
     CHECK(rd::print(on).find("effective mtp-bootstrap=chunked") != std::string::npos);
+    // pf_wmma per prompt (glm_pair_profile_table.hpp): the FAST band row 2,049..8,192 and the TURBO literal row at
+    // 31,258, both for the measured pair execution only (8,192-row chunk, one lane, routed scratch).
+    {
+        struct Work {
+            bool pair = true;
+            std::uint64_t prompt = 8192, capacity = 36864;
+            unsigned rows = rd::kTurboPrefillRows, lanes = 1;
+        };
+        const auto band = [&](const char* profile, Work w, const Args& extra = {}, const Env& env = Env{}) {
+            const auto request = rd::scan(cat(cat(cat(kDeploy, kDecodeWork), {"--profile", profile}), extra));
+            const auto e = rd::resolve(request, getter(env), facts);
+            const rd::PrefillWork work{w.pair, w.prompt, w.capacity, w.rows, w.lanes, rd::kTurboPrefillGenerated, true};
+            return rd::select_prefill_wmma(request, e, getter(env), work);
+        };
+        const auto prompt = [](std::uint64_t n) { Work w; w.prompt = n; return w; };
+        CHECK(!band("fast", prompt(1020)));
+        CHECK(band("fast", prompt(1024)));
+        CHECK(band("fast", prompt(2048)));
+        CHECK(band("fast", prompt(2049)));
+        CHECK(band("fast", prompt(8192)));
+        CHECK(!band("fast", prompt(8193)));
+        CHECK(!band("fast", prompt(31258)));
+        CHECK(!band("exact", prompt(8192)));
+        CHECK(band("turbo", prompt(8192)));
+        CHECK(band("turbo", prompt(31258)));
+        CHECK(!band("turbo", prompt(32768)));
+        CHECK(!band("turbo", prompt(16384)));
+        Work w = prompt(8192);
+        w.pair = false;  // the pair vote folds device, link and layout: any mismatch declines
+        CHECK(!band("fast", w));
+        w = prompt(8192);
+        w.rows = 4096;
+        CHECK(!band("fast", w));
+        w = prompt(8192);
+        w.lanes = 2;
+        CHECK(!band("fast", w));
+        CHECK(!band("fast", prompt(8192), {"--baseline"}));
+        CHECK(!band("fast", prompt(8192), {}, {{"STRIX_GLM_PF_WMMA", "0"}}));
+    }
+    // A real seal supplies the native product, pack, link and scratch used by this test. Before the
+    // seal, spelling the same execution key is available to the campaign and leaves FAST pending.
+    {
+        constexpr std::string_view id = "glm-pair-pf-wmma-long-fast";
+        const auto row = std::find_if(std::begin(rd::product_ladder_rows), std::end(rd::product_ladder_rows),
+                                      [id](const auto& candidate) { return candidate.promotion == id; });
+        const bool sealed = row != std::end(rd::product_ladder_rows);
+        const Env env;
+        CHECK(rd::promotion_key_wanted(getter(env)) == sealed);
+        CHECK(rd::promotion_key_wanted(getter({{"STRIX_PROMOTION_KEY", "1"}})));
+        const auto reference = sealed ? strix::profile::band_reference(row->over) : strix::profile::BandReference{};
+        constexpr std::string_view device_field = " device=";
+        constexpr std::string_view pack_field = " settings=pack=";
+        rd::PrefillWork work = rd::single_lane_prefill(true, 8193, rd::kTurboPrefillCapacity,
+                                                       rd::kTurboPrefillRows, rd::kTurboPrefillGenerated);
+        if (sealed) {
+            const auto device_at = reference.product.find(device_field);
+            const auto pack_at = reference.remainder.find(pack_field);
+            CHECK(device_at != reference.product.npos && pack_at != reference.remainder.npos);
+            if (device_at != reference.product.npos && pack_at != reference.remainder.npos) {
+                work.product = reference.product.substr(device_at + device_field.size());
+                work.scope = {reference.remainder.substr(pack_at + pack_field.size(), 64), "cli", 2};
+            }
+            const auto link = std::find_if(std::begin(rd::kMeasuredPrefillLayouts), std::end(rd::kMeasuredPrefillLayouts),
+                                           [&](std::string_view value) { return reference.remainder.find(value) != reference.remainder.npos; });
+            CHECK(link != std::end(rd::kMeasuredPrefillLayouts));
+            if (link != std::end(rd::kMeasuredPrefillLayouts)) work.link = *link;
+            work.routed_scratch = reference.remainder.find("-pipeline2-routed-") != reference.remainder.npos;
+        } else {
+            work.product = "gfx1151|Radeon 8060S Graphics|cu20|mem64|clk1000|hip7|drv7";
+            work.scope = {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "cli", 2};
+        }
+        const auto select = [&](const char* profile, const rd::PrefillWork& input, const Env& overrides = {}) {
+            const auto request = rd::scan(cat(cat(kDeploy, kDecodeWork), {"--profile", profile}));
+            const auto effective = rd::resolve(request, getter(overrides), facts);
+            return rd::select_prefill_wmma(request, effective, getter(overrides), input);
+        };
+        for (const std::uint64_t prompt : {8193U, 16384U, 32768U}) {
+            work.prompt = prompt;
+            CHECK(select("fast", work) == sealed);
+            CHECK(!select("exact", work));
+            CHECK(!select("fast", work, {{"STRIX_GLM_PF_WMMA", "0"}}));
+        }
+        work.prompt = 32769;
+        CHECK(!select("fast", work));
+        work.prompt = 32768;
+        auto mismatch = work;
+        ++mismatch.capacity;
+        CHECK(!select("fast", mismatch));
+        mismatch = work;
+        --mismatch.generated;
+        CHECK(!select("fast", mismatch));
+        mismatch = work;
+        mismatch.scope.route = "serve";
+        CHECK(!select("fast", mismatch));
+        mismatch = work;
+        mismatch.scope.pack_sha256 = {};
+        CHECK(!select("fast", mismatch));
+    }
     const auto off = resolve_head({"--mtp", "0"});
     std::string why;
     CHECK(same_values(off, resolve(cat(kReceiptD, kDecodeWork), merge(kReceiptEnv, kHp)), &why));
@@ -475,6 +663,43 @@ void test_max_rows_memory() {
     CHECK(printed.find("effective max-rows=8192 (auto-8192)\n") != std::string::npos);
     CHECK(printed.find("startup-admission-and-rank-min") != std::string::npos);
     CHECK(printed.find("MemAvailable") == std::string::npos && printed.find("CmaFree") == std::string::npos);
+}
+
+// r94: the CLI pair votes the MTP drafter payload digest after the eligibility round (one extra paired round).
+void test_drafter_digest_vote() {
+    namespace spec = strix::glm::spec;
+    auto pair = [&](const std::string& a, const std::string& b) {
+        std::barrier barrier(2);
+        spec::MergeRow payload[2];
+        spec::MergeCtl control[2];
+        std::string error[2];
+        unsigned rounds[2] = {0, 0};
+        const std::string digest[] = {a, b};
+        auto rank = [&](unsigned r) {
+            try {
+                rd::agree_drafter_digest(digest[r], true, [&](auto* rows, unsigned n, auto& ctl) {
+                    ++rounds[r];
+                    payload[r] = rows[0];
+                    control[r] = ctl;
+                    barrier.arrive_and_wait();
+                    spec::merge_rank_order({rows, n}, ctl, {&payload[1 - r], n}, control[1 - r], r);
+                    barrier.arrive_and_wait();
+                });
+            } catch (const std::exception& e) { error[r] = e.what(); }
+        };
+        std::thread peer(rank, 1);
+        rank(0);
+        peer.join();
+        CHECK(rounds[0] == 2 && rounds[1] == 2);
+        CHECK(error[0].empty() == error[1].empty());
+        return error[0].empty();
+    };
+    CHECK(pair("sha256:aa11", "sha256:aa11"));
+    CHECK(!pair("sha256:aa11", "sha256:aa12"));
+    CHECK(rd::drafter_digest_hash("sha256:aa11") != rd::drafter_digest_hash("sha256:aa12"));
+    unsigned calls = 0;
+    rd::agree_drafter_digest("x", false, [&](auto*, unsigned, auto&) { ++calls; });
+    CHECK(calls == 0);  // no handshake or no eligible drafter: no round
 }
 
 void test_startup_agreement() {
@@ -624,6 +849,19 @@ void test_startup_agreement() {
     rd::select_max_rows(fallen, [] { return false; });
     rd::select_max_rows(fallen, [] { return true; });
     CHECK(fallen.max_rows.value == "4096");  // no promotion during the final admission recheck
+    // Ladder: the record when it fits, else the largest rung the measured memory admits, the smallest when none does.
+    for (const unsigned limit : {8192U, 4096U, 2048U, 1024U, 512U, 100U}) {
+        auto e = resolve({}, {});
+        std::vector<unsigned> probed;
+        rd::select_max_rows(e, [&](unsigned rows) { probed.push_back(rows); return rows <= limit; });
+        const unsigned want = limit >= 512U ? limit : 512U;
+        CHECK(e.max_rows.value == std::to_string(want));
+        CHECK(e.max_rows.source == (want == 8192U ? std::string("auto-8192") : "auto-" + std::to_string(want) + "-memory"));
+        CHECK(rd::max_rows_auto(e));
+        CHECK(probed.front() == 8192U && probed.size() == (limit >= 512U ? std::size_t(1) + (limit == 8192U ? 0 : limit == 4096U ? 1 : limit == 2048U ? 2 : limit == 1024U ? 3 : 4) : std::size_t(5)));
+        rd::agree_max_rows(e, 1500U);  // the peer admitted less: the largest rung at or below it
+        CHECK(e.max_rows.value == std::to_string(want < 1024U ? want : 1024U));
+    }
     unsigned exchanges = 0;
     CHECK(rd::recheck_rows(4096, false, [&](auto*, unsigned, auto&) { ++exchanges; }) == 4096);
     CHECK(exchanges == 0);
@@ -781,11 +1019,168 @@ void test_pf_variants() {
     CHECK(sb.find("STRIX_GLM_PF_OBAR=2 (baseline, item pf-obar-v10; resolved v2)\n") != std::string::npos);
 }
 
+// Every value --all-on exports for a GLM lever (data/profile/all_on.json, the rows whose engines name glm) must be a
+// value the engine's own resolver accepts: the catalogue once shipped glm_sampled_mtp=1 while the resolver takes
+// 0|coupled|rejection, which stopped every GLM all-on run at start-up. A refusal for another reason (a tier) is fine.
+void test_all_on_values_accepted() {
+    const auto path = std::filesystem::path(__FILE__).parent_path().parent_path() / "data" / "profile" / "all_on.json";
+    std::ifstream in(path);
+    CHECK(in.good());
+    const auto field = [](const std::string& line, const std::string& key) {
+        const std::string tag = "\"" + key + "\":\"";
+        const auto at = line.find(tag);
+        if (at == std::string::npos) return std::string();
+        const auto from = at + tag.size();
+        return line.substr(from, line.find('"', from) - from);
+    };
+    int rows = 0;
+    for (std::string line; std::getline(in, line);) {
+        if (line.find("\"engines\":[") == std::string::npos || line.find("\"glm\"") == std::string::npos) continue;
+        const auto env = field(line, "env"), value = field(line, "value");
+        if (env.empty() || value.empty()) continue;
+        ++rows;
+        try { (void)resolve(cat(kDeploy, kDecodeWork), {{env, value}}); }
+        catch (const std::invalid_argument& x) { CHECK(std::string(x.what()).find("must be") == std::string::npos); }
+    }
+    CHECK(rows >= 1);
+}
+
+// Sampled MTP on the server: one typed row (off / coupled / rejection) resolved by rd::resolve for the command line and
+// the server alike, printed in the effective receipt and admitted by tier there (no private switch). Written against
+// names that existed before the row was resolved here: the receipt line and the refusals below fail on that tree.
+void test_sampled_mtp_admission() {
+    const auto line_of = [](const rd::Effective& e) {
+        const auto s = rd::print(e);
+        const auto at = s.find("effective serve-sampled-mtp=");
+        return at == std::string::npos ? std::string() : s.substr(at, s.find('\n', at) - at);
+    };
+    const auto args = cat(kDeploy, kDecodeWork);
+    const auto refused = [&](const std::vector<std::string>& a, std::map<std::string, std::string> env, const char* needle) {
+        try { (void)resolve(a, env); } catch (const std::invalid_argument& x) { return std::string(x.what()).find(needle) != std::string::npos; }
+        return false;
+    };
+    // Default: coupled, builtin. The rank command line names it inapplicable.
+    const auto def = resolve(args, {});
+    CHECK(def.sampled_mtp.route == rd::SampledMtp::coupled && def.sampled_mtp.source == "builtin" && !def.product);
+    CHECK(line_of(def).rfind("effective serve-sampled-mtp=coupled (builtin, row serve_sampled_mtp, identity glm-sampled-mtp-coupled-v1;", 0) == 0);
+    CHECK(line_of(def).find("inapplicable there") != std::string::npos);
+    CHECK(resolve(args, {{"STRIX_GLM_SERVE_SAMPLED_MTP", "0"}}).sampled_mtp.route == rd::SampledMtp::off);
+    // coupled: any profile, also without one (resolved from the same table for the default column)
+    for (const char* profile : {"", "exact", "quality", "fast", "turbo"}) {
+        auto a = args;
+        if (*profile) a = cat(a, {"--profile", profile});
+        const auto e = resolve(a, {{"STRIX_GLM_SERVE_SAMPLED_MTP", "coupled"}});
+        CHECK(e.sampled_mtp.route == rd::SampledMtp::coupled && e.sampled_mtp.source == "explicit");
+        CHECK(e.sampled_mtp.acceptance() == strix::SampledAcceptance::coupled);
+        CHECK(line_of(e).find("=coupled (explicit, row serve_sampled_mtp, identity glm-sampled-mtp-coupled-v1;") != std::string::npos);
+    }
+    // the previous 0|1 switch and unknown words are refused; the shared acceptance switch may not contradict the row
+    CHECK(refused(args, {{"STRIX_GLM_SERVE_SAMPLED_MTP", "1"}}, "must be 0, coupled or rejection"));
+    CHECK(refused(args, {{"STRIX_GLM_SERVE_SAMPLED_MTP", "yes"}}, "must be 0, coupled or rejection"));
+    CHECK(refused(args, {{"STRIX_GLM_SERVE_SAMPLED_MTP", "coupled"}, {"STRIX_MTP_SAMPLED_ACCEPT", "rejection"}}, "conflicts with"));
+    // rejection: refused without a profile and under exact / quality, admitted by fast / turbo as an engine override
+    CHECK(refused(args, {{"STRIX_GLM_SERVE_SAMPLED_MTP", "rejection"}}, "only --profile fast or turbo"));
+    CHECK(refused(cat(args, {"--profile", "quality"}), {{"STRIX_GLM_SERVE_SAMPLED_MTP", "rejection"}}, "only --profile fast or turbo"));
+    const auto fast = resolve(cat(args, {"--profile", "fast"}), {{"STRIX_GLM_SERVE_SAMPLED_MTP", "rejection"}});
+    CHECK(fast.sampled_mtp.route == rd::SampledMtp::rejection && fast.sampled_mtp.acceptance() == strix::SampledAcceptance::rejection);
+    CHECK(fast.product && fast.product->engine_overrides.size() == 1 &&
+          fast.product->engine_overrides[0] == "STRIX_GLM_SERVE_SAMPLED_MTP=rejection");
+    // all-on record: the route that does not run says why (nullptr: it runs or the row is off)
+    const auto off = resolve(args, {{"STRIX_GLM_SERVE_SAMPLED_MTP", "0"}});
+    CHECK(rd::sampled_mtp_decline(off.sampled_mtp, false, false) == nullptr);
+    const auto coupled = resolve(args, {{"STRIX_GLM_SERVE_SAMPLED_MTP", "coupled"}});
+    CHECK(rd::sampled_mtp_decline(coupled.sampled_mtp, true, true) == nullptr);
+    CHECK(std::string(rd::sampled_mtp_decline(coupled.sampled_mtp, false, true)) == "MTP self-speculation is off in this run");
+    CHECK(std::string(rd::sampled_mtp_decline(coupled.sampled_mtp, true, false)) == "this server does not serve sampled requests");
+    CHECK(line_of(fast).find("identity glm-sampled-mtp-rejection-v1;") != std::string::npos);
+    // the two rules and off are distinct resolution identities; unset keeps the legacy (pre-row) fingerprint
+    const auto fp = [&](const char* v) {
+        std::map<std::string, std::string> env;
+        if (v) env["STRIX_GLM_SERVE_SAMPLED_MTP"] = v;
+        return resolve(cat(args, {"--profile", "fast"}), env).product->fingerprint();
+    };
+    CHECK(fp("coupled") != fp("rejection") && fp("coupled") != fp(nullptr) && fp("rejection") != fp(nullptr));
+    const auto builtin = resolve(cat(args, {"--profile", "fast"}), {});
+    const auto* row = builtin.product->find("serve_sampled_mtp");
+    CHECK(row != nullptr && row->value == "0" && row->lever->omit_builtin_fingerprint);
+    auto legacy = *builtin.product;
+    std::erase_if(legacy.entries, [](const auto& entry) { return entry.lever->name == "serve_sampled_mtp"; });
+    CHECK(legacy.fingerprint() == builtin.product->fingerprint());
+    // the server's resolution path (rd::resolve_serve) resolves the same row
+    const rd::EnvGet coupled_env = [](const char* k) -> const char* {
+        return std::string(k) == "STRIX_GLM_SERVE_SAMPLED_MTP" ? "coupled" : nullptr;
+    };
+    CHECK(rd::resolve_serve(kDeploy, true, coupled_env).sampled_mtp.route == rd::SampledMtp::coupled);
+}
+
 }  // namespace
 
+// r94: the drafter's content identity. Same payload under other file names / offsets -> same digest; one changed payload
+// byte -> another digest; bytes outside the spans do not count; an incomplete inventory has none. The digest is named
+// by the receipt and by the path-free print() the pair identity vote hashes.
+void test_mtp_payload_digest() {
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("glm-mtp-digest-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directory(dir);
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            for (const auto& e : std::filesystem::directory_iterator(dir)) std::filesystem::remove(e.path());
+            std::filesystem::remove(dir);
+        }
+    } cleanup{dir};
+    const auto put = [&](const char* name, const std::string& bytes) {
+        std::ofstream f(dir / name, std::ios::binary);
+        f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    };
+    std::string a(3000, '\0'), b(4000, 'x');
+    for (std::size_t i = 0; i < a.size(); ++i) a[i] = static_cast<char>(i * 37 + 11);
+    for (std::size_t i = 0; i < 3000 - 100; ++i) b[1000 + i] = a[100 + i];  // same span bytes, other file / offset
+    put("a.safetensors", a);
+    put("b.safetensors", b);
+    rd::ModelFacts facts;
+    facts.mtp_present = facts.mtp_complete = true;
+    facts.mtp_spans = {{"t0", dir / "a.safetensors", 100, 1203}, {"t1", dir / "a.safetensors", 1303, 1697}};
+    const auto digest = rd::mtp_payload_digest(facts);
+    CHECK(digest.size() == 16);
+    auto moved = facts;
+    moved.mtp_spans = {{"t0", dir / "b.safetensors", 1000, 1203}, {"t1", dir / "b.safetensors", 2203, 1697}};
+    CHECK(rd::mtp_payload_digest(moved) == digest);
+    auto renamed = facts;
+    renamed.mtp_spans[1].name = "t2";
+    CHECK(rd::mtp_payload_digest(renamed) != digest);
+    b[1000 + 1500] = static_cast<char>(b[1000 + 1500] ^ 1);  // one payload bit inside t1
+    put("b.safetensors", b);
+    CHECK(rd::mtp_payload_digest(moved) != digest);
+    b[1000 + 1500] = static_cast<char>(b[1000 + 1500] ^ 1);
+    b[10] = 'y';  // outside every span
+    put("b.safetensors", b);
+    CHECK(rd::mtp_payload_digest(moved) == digest);
+    auto partial = facts;
+    partial.mtp_complete = false;
+    CHECK(rd::mtp_payload_digest(partial).empty());
+
+    facts.mtp_files = {dir / "a.safetensors"};
+    auto e = rd::resolve(rd::scan(cat(kDeploy, kDecodeWork)), getter(Env{}), facts);
+    CHECK(e.mtp_spec.value == "1");
+    e.head.mtp_digest = digest;
+    CHECK(rd::mtp_decode_line(e).find(" payload=" + digest + "\n") != std::string::npos);
+    auto other = e;
+    other.head.mtp_digest = rd::mtp_payload_digest(renamed);
+    const auto line = std::string("effective mtp-payload=") + digest + "\n";
+    CHECK(rd::print(e, false).find(line) != std::string::npos);
+    CHECK(rd::print(e, false) != rd::print(other, false));  // the identity vote tells the two drafters apart
+    auto plain = rd::resolve(rd::scan(cat(cat(kDeploy, kDecodeWork), {"--mtp", "0"})), getter(Env{}), facts);
+    plain.head.mtp_digest = digest;
+    CHECK(plain.mtp_spec.value == "0" && rd::print(plain, false).find("effective mtp-payload=") == std::string::npos);
+}
+
 int main() {
+    test_sampled_mtp_admission();
+    test_all_on_values_accepted();
     test_pf_variants();
     test_mtp_default();
+    test_mtp_payload_digest();
     test_plain_equals_receipt();
     test_apply_env_default();
     test_item_off_switches();
@@ -793,6 +1188,7 @@ int main() {
     test_scan_and_print();
     test_max_rows_memory();
     test_startup_agreement();
+    test_drafter_digest_vote();
     test_no_handshake_fallback();
     test_effective_config_rows();
     test_reference_prefill_rows();

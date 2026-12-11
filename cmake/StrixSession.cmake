@@ -33,6 +33,7 @@ add_library(strix_session STATIC
     "${_strix_session_root}/src/session/backend_cpu.cpp"
     "${_strix_session_root}/src/session/embed_rows.cpp"
     "${_strix_session_root}/src/session/kv.cpp"
+    "${_strix_session_root}/src/session/kv_capacity.cpp"
     "${_strix_session_root}/src/session/prefix_cache.cpp"
     "${_strix_session_root}/src/session/parallel_job.cpp")
 target_include_directories(strix_session PUBLIC "${_strix_session_root}/include")
@@ -55,7 +56,7 @@ function(strix_session_add_contract_tests)
     if(NOT BUILD_TESTING)
         return()
     endif()
-    foreach(test engine_contract backend kv prefix_cache recurrent fanout parallel_job cache_owner)
+    foreach(test engine_contract backend kv prefix_cache recurrent fanout parallel_job cache_owner kv_page_plan)
         add_executable(session_${test}_tests "${_strix_session_root}/tests/session_${test}_tests.cpp")
         target_link_libraries(session_${test}_tests PRIVATE strix_session)
         strix_session_warnings(session_${test}_tests)
@@ -94,16 +95,32 @@ endfunction()
 # Called once the existing production HTTP and registry targets exist. Keeping
 # this separate leaves the session resources independent of serving/core and
 # keeps the earlier minimal accelerator configure independent of the shell.
+# Serve engine table: an engine adapter contributes one row (key, namespace of its install_session_service)
+# to the shell; the generated serve_engines.inc is the only list run.cpp sees, so it names no model.
+function(strix_serve_register_engine KEY NAMESPACE)
+    set_property(TARGET strix_session_shell APPEND PROPERTY STRIX_SERVE_ENGINES "STRIX_SERVE_ENGINE(${KEY}, ${NAMESPACE})")
+endfunction()
+
 function(strix_session_add_runtime)
-    add_library(strix_qwen_http_session_owner STATIC "${_strix_session_root}/src/qwen/http_session_owner.cpp")
-    target_include_directories(strix_qwen_http_session_owner PUBLIC "${_strix_session_root}/src")
-    target_link_libraries(strix_qwen_http_session_owner PUBLIC strix_session_owner)
-    strix_session_warnings(strix_qwen_http_session_owner)
-    add_library(strix_session_runtime INTERFACE)
-    target_link_libraries(strix_session_runtime INTERFACE strix_session_owner strix_serve strix_model_registry)
+    include("${_strix_session_root}/cmake/StrixModelPreset.cmake")
+    add_library(strix_native_batch_owner STATIC "${_strix_session_root}/src/serve/native_batch_owner.cpp")
+    target_include_directories(strix_native_batch_owner PUBLIC "${_strix_session_root}/include")
+    target_link_libraries(strix_native_batch_owner PUBLIC strix_session_owner)
+    strix_session_warnings(strix_native_batch_owner)
+    # Service adapters use the registry and lifecycle without the CLI shell.
+    add_library(strix_session_runtime STATIC "${_strix_session_root}/src/serve/serve_session.cpp")
+    target_link_libraries(strix_session_runtime PUBLIC strix_session_owner strix_serve strix_model_registry)
+    strix_session_warnings(strix_session_runtime)
     add_library(strix_session_shell STATIC "${_strix_session_root}/src/serve/run.cpp")
-    target_link_libraries(strix_session_shell PUBLIC strix_session_runtime)
+    target_link_libraries(strix_session_shell PUBLIC strix_session_runtime strix_model_preset)
     strix_session_warnings(strix_session_shell)
+    set(_strix_serve_nl "
+")
+    file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/serve-engines/serve_engines.inc"
+        CONTENT "// Generated: engine rows enabled by this build (key, namespace).
+$<JOIN:$<TARGET_PROPERTY:strix_session_shell,STRIX_SERVE_ENGINES>,${_strix_serve_nl}>
+")
+    target_include_directories(strix_session_shell PRIVATE "${CMAKE_BINARY_DIR}/serve-engines")
     add_executable(strix-serve "${_strix_session_root}/apps/strix_serve_main.cpp")
     target_link_libraries(strix-serve PRIVATE strix_session_shell)
     strix_session_warnings(strix-serve)
@@ -139,6 +156,8 @@ endfunction()
 
 # Explicit optional archive reference without a runtime/family dependency cycle.
 function(strix_session_link_services)
+    # Called from other directory scopes (the standalone session projects): resolve the root from this file.
+    get_filename_component(_strix_session_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
     if(TARGET strix_minimax_session)
         set(checkpoint_minimax strix_minimax_session)
     elseif(TARGET minimax_owner_cache)
@@ -172,20 +191,45 @@ function(strix_session_link_services)
         add_test(NAME minimax-shared-api COMMAND minimax_shared_api_tests)
         set_tests_properties(minimax-shared-api PROPERTIES TIMEOUT 120 LABELS "cpu;session;minimax;api")
     endif()
+    include("${_strix_session_root}/cmake/StrixHy4Serve.cmake")
+    if(TARGET strix_hy4_session_service AND TARGET strix_session_shell)
+        strix_serve_register_engine(hy4_flash strix::hy4::serve)
+        target_link_libraries(strix_session_shell PRIVATE strix_hy4_session_service)
+    endif()
+    include("${_strix_session_root}/cmake/StrixErnieServe.cmake")
+    if(TARGET strix_ernie_session_service AND TARGET strix_session_shell)
+        strix_serve_register_engine(ernie strix::ernie::serve_engine)
+        target_link_libraries(strix_session_shell PRIVATE strix_ernie_session_service)
+    endif()
     if(TARGET strix_minimax_session_service AND TARGET strix_session_shell)
-        target_compile_definitions(strix_session_shell PRIVATE STRIX_SERVE_MINIMAX=1)
+        strix_serve_register_engine(minimax strix::minimax::serve)
         target_link_libraries(strix_session_shell PRIVATE strix_minimax_session_service)
         if(TARGET session_registry_tests)
             target_compile_definitions(session_registry_tests PRIVATE STRIX_EXPECT_MINIMAX_SERVICE=1)
         endif()
     endif()
     if(TARGET strix_gemma4_session_service AND TARGET strix_session_shell)
-        target_compile_definitions(strix_session_shell PRIVATE STRIX_SERVE_GEMMA4=1)
+        strix_serve_register_engine(gemma4 strix::gemma4::engine)
         target_link_libraries(strix_session_shell PRIVATE strix_gemma4_session_service)
         if(TARGET session_registry_tests)
             target_compile_definitions(session_registry_tests PRIVATE STRIX_EXPECT_GEMMA4_SERVICE=1)
         endif()
     endif()
+    # Native-loop families: the app main is a library entry (strix::serve::native_entry_factory); strix-serve and the
+    # family binary run the same serve lifecycle.
+    foreach(_row "strix_ds41_serve_entry;deepseek41;strix::deepseek41;DS41" "strix_glm5_serve_entry;glm5;strix::glm::serve;GLM5")
+        list(GET _row 0 _lib)
+        list(GET _row 1 _key)
+        list(GET _row 2 _ns)
+        list(GET _row 3 _tag)
+        if(TARGET ${_lib} AND TARGET strix_session_shell)
+            strix_serve_register_engine(${_key} ${_ns})
+            target_link_libraries(strix_session_shell PRIVATE ${_lib})
+            if(TARGET session_registry_tests)
+                target_compile_definitions(session_registry_tests PRIVATE STRIX_EXPECT_${_tag}_SERVICE=1)
+            endif()
+        endif()
+    endforeach()
     # Explicit native operator target only: no accelerator language is enabled
     # here, no GPU test enters CTest, and ordinary/legacy construction stays OFF.
     if(BUILD_TESTING AND TARGET strix_minimax_engine AND TARGET strix_minimax_session_service)
@@ -199,10 +243,13 @@ function(strix_session_link_services)
     # A device-backed service makes HIP the link language of every shell
     # consumer; these targets were declared before the HIP target list.
     if(STRIX_ENABLE_HIP_RUNTIME AND DEFINED STRIX_HIP_ARCHS
-       AND (TARGET strix_gemma4_session_service OR TARGET strix_minimax_session_service))
+       AND (TARGET strix_gemma4_session_service OR TARGET strix_minimax_session_service
+            OR TARGET strix-hip-decode-token OR TARGET strix_hy4_hip
+            OR TARGET strix_ds41_serve_entry OR TARGET strix_glm5_serve_entry))
         foreach(_t strix_session_shell strix-serve strix-skeleton-serve skeleton_engine_tests
                 session_runtime_tests session_http_replay_tests session_registry_tests session_turn_cache_tests
-                minimax_service_tests minimax_service_compat minimax-native-paired-state)
+                minimax_service_tests minimax_service_compat minimax-native-paired-state
+                hy4_serve_tests strix-qwen-serve-factory-tests)
             if(TARGET ${_t})
                 set_target_properties(${_t} PROPERTIES HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
             endif()

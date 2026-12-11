@@ -5,6 +5,7 @@
 #include "gemma4/engine/session_engine.hpp"
 #include "gemma4/engine/session_service.hpp"
 #include "gemma4/engine/runtime.hpp"
+#include "sampling_oracle.hpp"
 #endif
 #include <algorithm>
 #include <atomic>
@@ -98,17 +99,17 @@ struct Backend final : e::Backend {
     std::size_t prefill_chunk_rows() const override { return 16; }
     bool prefill_matches_decode() const override { return same; }
     bool prefill_batch_supported() const override { return true; }
-    e::PrefillRows prefill_rows(g::KvTxn& transaction, std::span<const std::uint32_t> ids, bool hidden, bool taps) override {
+    e::PrefillRows prefill_rows(g::KvTxn& transaction, std::span<const std::uint32_t> ids, g::HiddenDemand hidden, bool taps) override {
         rendezvous();
         auto& tx=static_cast<Tx&>(transaction); Json tokens=Json::array(); for(auto id:ids) tokens.push(std::uint64_t(id));
         trace.push(Json(Json::Object{{"prefill",tokens},{"position",tx.start},{"same",same}}));
         for(auto id:ids) row(tx,tx.start+tx.rows.size(),id^(same?0U:0x40000000U));
         e::PrefillRows out; out.tap_width=5*c.hidden;
         if(taps) out.taps.assign(ids.size()*out.tap_width,0.5F);
-        if(hidden) out.hidden.assign(ids.size()*c.hidden,0.25F);
+        if(hidden!=g::HiddenDemand::none) out.hidden.assign(ids.size()*c.hidden,0.25F);
         return out;
     }
-    std::vector<e::PrefillRows> prefill_rows_batch(std::span<const e::PrefillItem> items, bool hidden, bool taps) override {
+    std::vector<e::PrefillRows> prefill_rows_batch(std::span<const e::PrefillItem> items, g::HiddenDemand hidden, bool taps) override {
         trace.push(Json(Json::Object{{"prefill_batch",std::uint64_t(items.size())}}));
         std::vector<e::PrefillRows> out;
         for(const auto& item:items) out.push_back(prefill_rows(*item.transaction,item.tokens,hidden,taps)); return out;
@@ -131,7 +132,7 @@ struct Draft final : e::DraftSession {
 Json normalize(const Json& j, const std::string& key={}) {
     // Keep shapes and every scheduler/cache/draft/state value. Only clocks and
     // measured durations are masked, including timing arrays in cost receipts.
-    if(key=="created" || key.ends_with("_ms") || key.find("_ms_")!=std::string::npos) return Json(0);
+    if(key=="created" || key.ends_with("_ms") || key.find("_ms_")!=std::string::npos || key=="decode_tokens_per_second") return Json(0);
     if(key=="id" && j.is_string() && j.as_string().starts_with("chatcmpl-g4-")) return Json("chatcmpl-g4-ID");
     // Host facts (kernel release, driver parameter) exist only on some platforms.
     const auto host_fact=[](const std::string& k){ return k=="kernel" || k=="amdgpu.iommu_perfopt"; };
@@ -187,16 +188,52 @@ Json concurrent_api(const std::shared_ptr<const g::serve::Tokenizer>& tokenizer,
     for(const auto& w:writers)out.push(Json(Json::Object{{"status",w.status},{"wire",normalized_wire(w.body)}}));
     trace=b.trace;env("STRIX_G4_SERVE_SLOTS","1");return out;
 }
+#ifndef G4_CAPTURE_BASELINE
+void check_sampled_replay(const e::Request& request, const e::Result& result) {
+    Backend backend;
+    auto state = backend.create_stream();
+    auto draws = request.sampling.draws;
+    auto token = request.prompt.front();
+    std::vector<std::uint32_t> ids;
+    auto status = e::Status::length;
+    for (std::size_t position = 0; ids.size() < request.max_tokens; ++position) {
+        if (position < request.prompt.size()) token = request.prompt[position];
+        auto tx = state->begin();
+        const g::RowPlan row{0,0,position,token,tx.get(),0,true};
+        const auto output = backend.forward_rows({&row,1});
+        tx->commit(1);
+        if (position+1 < request.prompt.size()) continue;
+        token = gemma4_test::reference_token(output.logits,request.sampling,position+1,draws);
+        ids.push_back(token);
+        if (std::find(request.stop_ids.begin(),request.stop_ids.end(),token) != request.stop_ids.end()) {
+            status = e::Status::stopped;
+            break;
+        }
+    }
+    check(result.ids==ids && result.rng_draws==draws && result.status==status &&
+          result.frontier==state->frontier() && result.digest==state->digest(),
+          "sampled mixed replay differs from the serial sampling-v1 oracle");
+}
+#endif
 Json coordinator_replay(Json& trace) {
     Backend b; auto costs=std::make_shared<e::CostModel>();
     e::Coordinator c(b,[&]{return std::make_unique<Draft>(b);},costs);c.set_prefill_limit(1);c.set_prefill_budget(4);
     Json out=Json::array(); std::vector<std::size_t> slots;
+#ifndef G4_CAPTURE_BASELINE
+    e::Request sampled;
+#endif
     for(unsigned i=0;i<4;++i) { e::Request r;r.prompt.assign(i?7+i*13:2,2100+i);r.max_tokens=12+i;r.stop_ids={106};
         r.dflash=i==0?e::DraftMode::on:e::DraftMode::off;r.draft_k=7;
         if(i==2){r.sampling.temperature=0.7F;r.sampling.seed=11;r.sampling.draws=3;}
+#ifndef G4_CAPTURE_BASELINE
+        if(i==2) sampled=r;
+#endif
         slots.push_back(c.submit(r)); }
     std::size_t tick=0;
     for(bool more=true;more;) { if(tick==3)c.cancel(slots[3]);more=c.step();++tick;check(tick<300,"coordinator stuck"); }
+#ifndef G4_CAPTURE_BASELINE
+    check_sampled_replay(sampled,c.result(slots.at(2)));
+#endif
     for(auto slot:slots) {auto row=normalize(c.receipt(slot));Json ids=Json::array();for(auto id:c.result(slot).ids) ids.push(std::uint64_t(id));row.set("ids",ids);out.push(row);}
     e::Request reused;reused.prompt={2100,2101};reused.max_tokens=3;reused.stop_ids.clear();reused.dflash=e::DraftMode::off;
     auto slot=c.submit(reused);c.run();out.push(normalize(c.receipt(slot)));trace=b.trace;return out;
@@ -304,8 +341,12 @@ void adapter_state_tests() {
 void service_factory_tests(const std::shared_ptr<const g::serve::Tokenizer>& tokenizer,const std::string& tokenizer_path) {
     using namespace strix::serve;
     ServiceFactories factories;std::weak_ptr<Backend> loaded;unsigned loads=0,inspection_loads=0;
+    bool attach_draft = false;
     e::install_session_service(factories,[&](const e::Options& options){auto b=std::make_shared<Backend>();
-        ++loads;inspection_loads+=options.inspect?1:0;loaded=b;return e::SessionAssets{b,b.get(),tokenizer,{}};});
+        ++loads;inspection_loads+=options.inspect?1:0;loaded=b;
+        e::DraftFactory draft;
+        if (attach_draft) draft = [target = b.get()] { return std::make_unique<Draft>(*target); };
+        return e::SessionAssets{b,b.get(),tokenizer,std::move(draft)};});
     const auto invoke=[&](std::vector<std::string> args,const ServeShell& shell=ServeShell{}) {
         std::vector<char*> argv;for(auto& a:args)argv.push_back(a.data());std::ostringstream out,error;
         const auto code=run(int(argv.size()),argv.data(),factories,out,error,shell);
@@ -347,6 +388,49 @@ void service_factory_tests(const std::shared_ptr<const g::serve::Tokenizer>& tok
     const auto plan=strix::serve::parse_json_unique(invoke(args));env("STRIX_DEPLOY_FAKE_MEM_GIB",nullptr);
     check(loads==before_check && plan.find("schema")->as_string()=="strix-deployment-v1",
         "deploy-check sizes headers and exits before loading service assets");
+
+    attach_draft = true;
+    auto nemotron = base;
+    nemotron.back() = "nemotron-3.5-bolt-e4b";
+    nemotron.insert(nemotron.end(), {"--", "synthetic.gguf", "--rope-tables", "tables", "--tokenizer", tokenizer_path});
+    Json capabilities;
+    ServeShell cohort_shell;
+    cohort_shell.serve = [&](const HttpServerConfig&, HttpHandler handler, SessionRuntime&) {
+        Writer writer;
+        HttpRequest request;
+        request.method = "GET";
+        request.path = "/v1/capabilities";
+        handler(request, writer);
+        check(writer.status == 200, "Nemotron cohort capabilities request succeeds");
+        capabilities = parse_json_unique(writer.body);
+    };
+    auto cohort = nemotron;
+    cohort.insert(cohort.end(), {"--serve-route", "cohort"});
+    args = cohort;
+    args.insert(args.end(), {"--dflash", "auto"});
+    (void)invoke(args, cohort_shell);
+    const auto* draft_window = capabilities.find("draft_window_max");
+    check(draft_window && draft_window->as_int() == 7, "explicit Nemotron cohort reaches the attached drafter");
+
+    args = cohort;
+    args.insert(args.end(), {"--dflash", "off"});
+    (void)invoke(args, cohort_shell);
+    check(!capabilities.find("draft_window_max"), "draft-off cohort keeps the plain route");
+
+    const auto refuses = [&](std::vector<std::string> rejected, std::string_view reason) {
+        const auto before = loads;
+        try { (void)invoke(std::move(rejected), cohort_shell); }
+        catch (const std::runtime_error& error) {
+            return loads == before && std::string_view(error.what()).find(reason) != std::string_view::npos;
+        }
+        return false;
+    };
+    args = cohort;
+    args.insert(args.end(), {"--dflash", "on"});
+    check(refuses(args, "requires --dflash auto or off"), "cohort refuses forced drafting before load");
+    args = cohort;
+    args.insert(args.end(), {"--dflash", "auto", "--prompt-u32", "prompt.u32"});
+    check(refuses(args, "requires --serve-route cohort --dflash off"), "token-ID input stays draft-off");
 }
 #endif
 }
@@ -356,6 +440,13 @@ int gemma4_session_replay(int argc,char** argv) {
     env("STRIX_G4_SERVE_PREFIX_MB","0");
     const auto root=std::filesystem::path(G4_SESSION_FIXTURES);
     const auto tokenizer=g::serve::Tokenizer::load(argv[1]);
+#ifndef G4_CAPTURE_BASELINE
+    if (argc == 3 && std::string_view(argv[2]) == "--service-factory") {
+        service_factory_tests(tokenizer, argv[1]);
+        std::cout << "PASS Gemma4/Nemotron service factory\n";
+        return 0;
+    }
+#endif
     Json api_trace,coordinator_trace,concurrent_trace;auto requests=read(root/"requests.json");
     auto actual=api_replay(tokenizer,requests,api_trace);
     auto concurrent=concurrent_api(tokenizer,requests,concurrent_trace);
@@ -370,17 +461,24 @@ int gemma4_session_replay(int argc,char** argv) {
         throw std::runtime_error("capture is disabled after migration");
 #endif
     }
-    if(actual.dump()!=read(root/"legacy_expected.json").dump()) {
+#ifdef G4_CAPTURE_BASELINE
+    const auto* expected_http="legacy_expected.json";
+    const auto* expected_trace="legacy_trace.json";
+#else
+    const auto* expected_http="sampling_v1_expected.json";
+    const auto* expected_trace="sampling_v1_trace.json";
+#endif
+    if(actual.dump()!=read(root/expected_http).dump()) {
         write(std::filesystem::path(argv[1]).parent_path()/"actual_http.json",actual);
         write(std::filesystem::path(argv[1]).parent_path()/"actual_trace.json",traces);
         throw std::runtime_error("HTTP/SSE/receipt oracle mismatch (actual_http.json in build directory)");
     }
-    check(traces.dump()==read(root/"legacy_trace.json").dump(),"grouped row/state/receipt oracle mismatch");
+    check(traces.dump()==read(root/expected_trace).dump(),"grouped row/state/receipt oracle mismatch");
 #ifndef G4_CAPTURE_BASELINE
     Json adopted_trace;const auto adopted=adopted_coordinator_replay(adopted_trace);
-    check(adopted.dump()==coordinator.dump(),"adopted mixed runtime receipts differ from frozen old Coordinator");
-    check(adopted_trace.dump()==coordinator_trace.dump(),"adopted mixed runtime row trace differs from frozen old Coordinator");
-    adapter_state_tests();service_factory_tests(tokenizer,argv[1]);
+    check(adopted.dump()==coordinator.dump(),"adopted mixed runtime receipts differ from standalone Coordinator");
+    check(adopted_trace.dump()==coordinator_trace.dump(),"adopted mixed runtime row trace differs from standalone Coordinator");
+    adapter_state_tests();
 #endif
     std::cout<<"PASS frozen Gemma4 Api/Coordinator replay\n";return 0;
 }

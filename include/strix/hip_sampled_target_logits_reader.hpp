@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strix/compiled_sampled_speculation_backend.hpp"
+#include "strix/spec/verify/compiled_sampled_speculation_backend.hpp"
 
 namespace strix {
 

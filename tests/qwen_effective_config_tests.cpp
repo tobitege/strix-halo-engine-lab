@@ -3,7 +3,7 @@
 #include "../apps/qwen_http_memory.hpp"
 #include "../apps/mtp_asset_verification.hpp"
 #include "../apps/qwen_cache_family_contract.hpp"
-#include "strix/mtp_selection_transaction.hpp"
+#include "strix/spec/verify/mtp_selection_transaction.hpp"
 #include "../apps/qwen_prefill_plan.hpp"
 #include "../apps/prefix_state_cache_identity.hpp"
 #include "qwen_prefill_contract.hpp"
@@ -19,6 +19,9 @@
 #include "qwen_serial_contract.hpp"
 #include "qwen_historical_resolver.hpp"
 #include <algorithm>
+#include <array>
+#include <sstream>
+#include <string>
 #include <iostream>
 #include <fstream>
 #include "strix/prompt_terminal_diagnostics.hpp"
@@ -26,11 +29,42 @@
 #include "../apps/http_slot_capacity.hpp"
 #include "../apps/qwen_tiled_prompt_plan.hpp"
 #include "strix/moe_route_bf16.hpp"
+#include "../src/moe_core/hip_bf16_dot2.hpp"
+#include "strix/dist/communicator.hpp"
+#include "strix/qwen_prefill_pair.hpp"
+#include "strix/serve/deployment.hpp"
+#include "strix/prefill_moe_policy.hpp"
+#include "strix/profile/all_on_engaged.hpp"
 #include <limits>
 #include <set>
-#include "strix/q8_projection_organization.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 #include <filesystem>
 #include <chrono>
+#include <optional>
+#include <tuple>
+#include "strix/levers.hpp"
+#include "strix/device/process_topology.hpp"
+#include "strix/pair/link_flags.hpp"
+#include "../apps/qwen_pair_control.hpp"
+
+// Host inspection exercises the app binding. Opening a live link here is a failure.
+namespace strix::dist {
+std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions&, Usb4Topology*) {
+    throw std::logic_error("host deployment inspection opened USB4");
+}
+std::unique_ptr<Transport> tcp_connect(const std::string&, std::uint16_t, std::chrono::milliseconds) {
+    throw std::logic_error("host deployment inspection connected TCP");
+}
+std::unique_ptr<Transport> tcp_listen(std::uint16_t, std::chrono::milliseconds) {
+    throw std::logic_error("host deployment inspection opened TCP");
+}
+}
+namespace strix::qwen_pp {
+inline std::unique_ptr<dist::Transport> open_pair_control(unsigned) {
+    throw std::logic_error("host deployment inspection opened the pair control link");
+}
+}
+#include "../apps/qwen_deploy.inc"
 
 // POSIX test controls, backed by the MSVC process environment on host builds.
 #ifdef _WIN32
@@ -43,6 +77,12 @@ inline int unsetenv(const char* name) { return _putenv_s(name,""); }
 using namespace strix;
 using namespace strix::decode_cli;
 namespace {
+// The default options as one static object, default-initialised (zero-initialised first, as any static): GCC 15
+// reports the string members of an aggregate-initialised Options{} as maybe uninitialised on its cleanup path.
+const Options& default_options() {
+    static Options defaults;
+    return defaults;
+}
 // Synthetic CPU kernel fixture: compares compiler identities without HIP launchers.
 strix::kernels::KernelVariant config_test_variant(
     std::string id,
@@ -128,7 +168,7 @@ strix::kernels::KernelRegistry config_test_registry(
                 shape,
                 measured_seconds);
         using namespace strix;
-        using namespace q8_projection_organization;
+        using namespace q8_weight_projection_organization;
         if (step.op==SerialOp::gated_delta_net) {
             if(request.wave8_q8_gdn_input) variant.id+=gdn_wave8_marker;
             if(request.wave8_q8_gdn_output) variant.id+=gdn_output_wave8_marker;
@@ -153,10 +193,41 @@ int failures = 0;
 void expect(bool ok, const char* message) {
     if (!ok) { ++failures; std::cerr << message << '\n'; }
 }
+// Fixture speed receipts isolate downstream storage and route-admission tests.
+qwen::profile::Inputs measured_profile(qwen::profile::Inputs inputs = {}) {
+    using strix::profile::LadderRow;
+    using strix::profile::Name;
+    using strix::profile::Phase;
+    static std::array<LadderRow, 3> rows{{
+        {"qsa_budget", "1536", Name::fast, Phase::prefill, "fixture", 1, 1, 1, 1, 1.1, 0.01, "fixture"},
+        {"moe_route_bf16", "1", Name::fast, Phase::prefill, "fixture", 1, 1, 1, 1, 1.1, 0.01, "fixture"},
+        {"gdn_fp16_chunk", "1", Name::fast, Phase::prefill, "fixture", 1, 1, 1, 1, 1.1, 0.01, "fixture"},
+    }};
+    // Each row names the execution it was measured over (LadderArms::over) under these inputs.
+    static std::array<std::string, 3> references{};
+    inputs.regime = {Phase::prefill, 1, 1, "fixture", "fixture-exec"};
+    inputs.ladder = {};
+    const auto unmeasured = qwen::profile::resolve(Name::fast, inputs);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto* entry = unmeasured.find(rows[i].lever);
+        references[i] = entry ? entry->ladder_reference : std::string();
+        rows[i].over = references[i];
+    }
+    inputs.ladder = rows;
+    return inputs;
+}
+
 Options parse(std::vector<std::string> args) {
     std::vector<char*> argv;
     for (auto& arg : args) argv.push_back(arg.data());
-    return parse_options(static_cast<int>(argv.size()), argv.data());
+    auto options = parse_options(static_cast<int>(argv.size()), argv.data());
+    if (options.product_profile_requested == qwen::profile::Name::fast)
+        options.product_profile = qwen::profile::resolve(qwen::profile::Name::fast, measured_profile(options.product_profile_inputs));
+    // The route fixtures of this file cover the automatic FP16 WMMA prefill organization with an empty lever resolution
+    // when they name no profile (no --profile resolves the FAST preset; EXACT, the dense-a8 reference prefill, and the
+    // implicit preset are covered by the tier block of the prompt route below).
+    else if (!options.product_profile_requested) options.product_profile.entries.clear();
+    return options;
 }
 std::vector<std::string> mtp_fixture(){
     const std::string sha(64,'1');
@@ -358,6 +429,176 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         {"--mtp-window-expert-union-bytes","65536"},{"--mtp-target-window-rows-set","2,4,8"},
         {"--mtp-draft-vocab","auto:assets/draft-vocab"},{"--mtp-draft-context-vocab","4096"},
         {"--mtp-spec-min-p","0.7"}}) set(flag,value);
+    {
+        // An omitted --mtp-sample-temperature is greedy whatever filters are given, as an HTTP request without temperature
+        // (main refused these command lines, so no output that ran before changes); only a positive temperature samples.
+        const auto greedy = [](const std::vector<std::string>& cli, const char* message) {
+            try { expect(!mtp_sampling(parse(cli).mtp), message); }
+            catch (const std::invalid_argument& e) { std::cerr << e.what() << '\n'; expect(false, message); }
+        };
+        auto filtered=mtp_fixture();
+        filtered.push_back("--mtp-draft-chain");
+        filtered.insert(filtered.end(),{"--mtp-sample-top-k","2"});
+        greedy(filtered,"Qwen CLI: a filter without a temperature decodes greedy, as HTTP");
+        auto neutral=mtp_fixture();
+        neutral.insert(neutral.end(),{"--mtp-sample-top-p","0.999999999"});
+        greedy(neutral,"Qwen CLI: a top-p without a temperature decodes greedy");
+        auto zero=filtered;
+        zero.insert(zero.end(),{"--mtp-sample-temperature","0"});
+        greedy(zero,"Qwen CLI: an explicit temperature 0 ignores filters");
+        greedy(mtp_fixture(),"Qwen CLI: no sampling option decodes greedy");
+        auto schedule=zero;
+        schedule.insert(schedule.end(),{"--mtp-sample-schedule","adaptive"});
+        bool schedule_refused=false;
+        try { (void)parse(schedule); }
+        catch (const std::invalid_argument& e) { schedule_refused=std::string_view(e.what()).find("above zero")!=std::string_view::npos; }
+        expect(schedule_refused,"Qwen CLI: an adaptive draft schedule still requires a sampled request");
+        for(const char* flag : {"--http-default-temperature","--http-default-top-k","--http-default-top-p","--http-default-min-p"}) {
+            auto retired=args;
+            retired.insert(retired.end(),{flag,"1"});
+            bool refused=false;
+            try { (void)parse(retired); } catch(const std::invalid_argument& e) { refused=std::string(e.what()).find("retired")!=std::string::npos; }
+            expect(refused,"Qwen HTTP server-only sampling default is retired");
+        }
+        auto automatic=args;
+        const auto cap=std::find(automatic.begin(),automatic.end(),"--http-batch");
+        automatic.erase(cap,cap+2);
+        const auto startup=parse(automatic);
+        const HttpServingMemory cost{0,0,10,10};
+        const auto one=resolve_http_bridge_capacity(10,cost,10,30,0,0);
+        const auto two=resolve_http_bridge_capacity(10,cost,30,30,0,0);
+        expect(one.slots==1 && two.slots==2 && !startup.http_batch_explicit,"Qwen HTTP: exercise measured auto capacity");
+        // Both admitted runners honor the default sampling policy.
+        auto auto_two=startup;
+        expect(admit_http_batch_slots(auto_two,two.slots,false)==2 && auto_two.http_sampling_policy=="sample",
+            "Qwen HTTP: automatic startup with two admitted slots samples");
+        auto auto_one=startup;
+        expect(admit_http_batch_slots(auto_one,one.slots,false)==0 && auto_one.http_sampling_policy=="sample",
+            "Qwen HTTP: automatic startup under one-slot pressure starts the single runner");
+        auto pinned=parse(args); // --http-batch 2, --http-sampling omitted
+        expect(admit_http_batch_slots(pinned,two.slots,false)==2 && pinned.http_sampling_policy=="sample",
+            "Qwen HTTP: a fixed cohort with an omitted policy samples");
+        pinned=parse(args);
+        expect(admit_http_batch_slots(pinned,one.slots,false)==0 && pinned.http_sampling_policy=="sample",
+            "Qwen HTTP: a fixed cap under one-slot pressure falls back to the single runner");
+        auto one_cohort=args;
+        *(std::find(one_cohort.begin(),one_cohort.end(),"--http-batch")+1)="1";
+        auto fixed=parse(one_cohort);
+        expect(admit_http_batch_slots(fixed,one.slots,false)==1 && fixed.http_sampling_policy=="sample",
+            "Qwen HTTP: a one-slot cohort samples");
+        // --serve-route auto (the default) serves batched HTTP through the cohort route unless the deployment needs
+        // what only the private route serves; private / cohort pin it.
+        for (const auto* tier : {"exact", "fast", "turbo"}) {
+            auto tier_args = args;
+            tier_args.insert(tier_args.end(), {"--profile", tier});
+            const auto tier_route = parse(tier_args);
+            expect(tier_route.serve_route == "auto" && serve_route_cohort(tier_route),
+                   "Qwen HTTP: each profile keeps the shared route for ordinary batched serving");
+        }
+        auto route=parse(args);
+        expect(route.serve_route=="auto" && serve_route_cohort(route),"Qwen HTTP: the default route of a batched server is the cohort");
+        auto route_pinned=args;
+        route_pinned.insert(route_pinned.end(),{"--serve-route","private"});
+        expect(!serve_route_cohort(parse(route_pinned)),"Qwen HTTP: --serve-route private pins the private route");
+        route_pinned.back()="cohort";
+        expect(serve_route_cohort(parse(route_pinned)),"Qwen HTTP: --serve-route cohort pins the cohort route");
+        auto route_session=route;route_session.session_management_requested=true;
+        auto route_live=route;route_live.session_live_control=true;
+        auto route_build=route;route_build.http_build_slots_at_admission=true;
+        auto route_single=route;route_single.http_batch=0;
+        expect(!serve_route_cohort(route_session) && !serve_route_cohort(route_live) && !serve_route_cohort(route_build) &&
+               !serve_route_cohort(route_single),"Qwen HTTP: auto keeps the private route for session control, slot build and the single runner");
+        // Explicit sampling applies at either admitted capacity.
+        auto explicit_sample=automatic;
+        explicit_sample.insert(explicit_sample.end(),{"--http-sampling","sample"});
+        auto sampling=parse(explicit_sample);
+        expect(sampling.http_sampling_policy=="sample" && admit_http_batch_slots(sampling,two.slots,false)==2,
+            "Qwen HTTP: --http-sampling sample alone admits the automatic cohort");
+        sampling=parse(explicit_sample);
+        expect(admit_http_batch_slots(sampling,one.slots,false)==0 && sampling.http_sampling_policy=="sample",
+            "Qwen HTTP: explicit sampling applies under one-slot pressure");
+        auto capped=args;
+        capped.insert(capped.end(),{"--http-sampling","sample"});
+        auto capped_sampling=parse(capped);
+        expect(admit_http_batch_slots(capped_sampling,one.slots,false)==0 && capped_sampling.http_sampling_policy=="sample",
+            "Qwen HTTP: explicit sampling with a cap survives fallback to the single runner");
+        automatic.insert(automatic.end(),{"--http-sampling","reject"});
+        auto rejecting=parse(automatic);
+        expect(admit_http_batch_slots(rejecting,two.slots,false)==2 && rejecting.http_sampling_policy=="reject",
+            "Qwen HTTP: an explicit reject policy is kept on the automatic cohort");
+        rejecting=parse(automatic);
+        expect(admit_http_batch_slots(rejecting,one.slots,false)==0 && rejecting.http_sampling_policy=="reject",
+            "Qwen HTTP: an explicit reject policy keeps the auto single runner");
+
+        // The production sampler bindings: the command line (decode bridge and cohort: make_mtp_sampler) and the HTTP
+        // cohort (make_http_mtp_sampler) build the same sampler from their parsed options. Drafted rows with the same
+        // logits as the draft separate coupled from rejection acceptance; odd rows carry no draft.
+        auto sampled=mtp_fixture();
+        sampled.push_back("--mtp-draft-chain");
+        sampled.insert(sampled.end(),{"--mtp-sample-temperature","0.8","--mtp-sample-top-k","4"});
+        const auto stream = [](TokenSampler& sampler) {
+            const std::vector<std::uint32_t> ids{0,1,2,3,4,5,6,7};
+            std::vector<std::uint32_t> out;
+            for (std::uint64_t position=0; position<64; ++position) {
+                const float tilt=static_cast<float>(position%5U)*0.1F;
+                const std::vector<float> logits{1.0F+tilt,1.0F,0.9F-tilt,0.8F,0.2F,0.1F,0.0F,-1.0F};
+                if (position%2U==0U) {
+                    const auto draft=sampler.draft(logits,ids,position);
+                    const auto decision=sampler.decide(logits,position,&draft);
+                    out.insert(out.end(),{decision.token,decision.accepted?1U:0U});
+                } else {
+                    out.push_back(sampler.decide(logits,position,nullptr).token);
+                }
+            }
+            return out;
+        };
+        const auto http_job = [](std::optional<std::uint64_t> seed) {
+            serve::SamplingParameters job;
+            job.temperature=0.8; job.top_k=4;
+            // The HTTP API resolves an omitted seed to the command line's default (serve_api_tests).
+            job.seed=seed.value_or(TokenSamplingPolicy{}.seed); job.seeded=true;
+            return job;
+        };
+        for (const std::optional<std::uint64_t> seed : {std::optional<std::uint64_t>{}, std::optional<std::uint64_t>{7}}) {
+            auto cli_args=sampled;
+            if (seed) cli_args.insert(cli_args.end(),{"--mtp-sample-seed",std::to_string(*seed)});
+            const auto cli=parse(cli_args);
+            auto server=parse(args);
+            (void)admit_http_batch_slots(server,two.slots,false);
+            std::string error;
+            const auto http_sampler=make_http_mtp_sampler(http_job(seed),error,server);
+            const auto cli_sampler=make_mtp_sampler(mtp_sampling_policy(cli.mtp),cli.mtp);
+            expect(mtp_sampling(cli.mtp) && http_sampler && error.empty() && cli_sampler->coupled() && http_sampler->coupled(),
+                "Qwen sampler binding: CLI and HTTP build coupled samplers");
+            const auto policy_tuple=[](const TokenSamplingPolicy& p) { return std::tuple(p.temperature,p.top_k,p.top_p,p.min_p,p.seed); };
+            expect(policy_tuple(cli_sampler->policy())==policy_tuple(http_sampler->policy()),
+                "Qwen sampler binding: CLI and HTTP resolve the same policy and seed");
+            const auto cli_ids=stream(*cli_sampler);
+            expect(cli_ids==stream(*http_sampler),"Qwen sampler binding: CLI and HTTP draw the same drafted and plain rows");
+            TokenSampler rejection(cli_sampler->policy(),TokenSamplerOptions{});
+            expect(!rejection.coupled() && stream(rejection)!=cli_ids,
+                "Qwen sampler binding: the fixture separates coupled from rejection acceptance");
+            if (seed) {
+                auto omitted=make_mtp_sampler(mtp_sampling_policy(parse(sampled).mtp),parse(sampled).mtp);
+                expect(stream(*omitted)!=cli_ids,"Qwen sampler binding: an explicit seed changes the stream");
+            }
+            serve::SamplingParameters greedy_job=http_job(seed); greedy_job.temperature=0.0;
+            expect(!make_http_mtp_sampler(greedy_job,error,server) && error.empty(),
+                "Qwen sampler binding: temperature 0 builds no sampler (greedy reference)");
+        }
+        const auto* previous=::strix::levers::raw("STRIX_MTP_SAMPLED_ACCEPT");
+        const auto saved=previous?std::optional<std::string>(previous):std::nullopt;
+        setenv("STRIX_MTP_SAMPLED_ACCEPT","rejection",1);
+        expect(parse(sampled).mtp.sampler_options.acceptance==SampledAcceptance::rejection,
+            "Qwen CLI: explicit rejection reaches the sampler options");
+        auto rejection_server=parse(args);
+        (void)admit_http_batch_slots(rejection_server,two.slots,false);
+        std::string rejection_error;
+        const auto http_rejection=make_http_mtp_sampler(http_job(7U),rejection_error,rejection_server);
+        expect(http_rejection && rejection_error.empty() && !http_rejection->coupled(),
+            "Qwen HTTP: explicit rejection reaches the request sampler");
+        if(saved) setenv("STRIX_MTP_SAMPLED_ACCEPT",saved->c_str(),1); else unsetenv("STRIX_MTP_SAMPLED_ACCEPT");
+    }
     RequestedOptions request{parse(args),{{"STRIX_BATCH_PROMPT_SMALL","0"}}};
     PrefillMemory memory;
     memory.available=131766833152ULL; memory.gtt_limit=125829120000ULL; memory.gtt_used=23539712U;
@@ -368,6 +609,15 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     const auto resolve=[&](const RequestedOptions& r,const PrefillMemory& m) {
         return resolve_effective_config(r,model,{},manifest,validated_model_content_identity,{true,true,true},m);
     };
+    {
+        // A drafter bundle (a file or a registry-discovered drafter) on the HTTP server is not declined as an
+        // explicit route: the server owns its prompt route and runs the bundle on it.
+        auto bundled=parse(args);bundled.mtp_native_bundle=true;bundled.mtp_bundle_path="registry-drafter.bundle";
+        bool declined_for_http=false;
+        try { (void)resolve(RequestedOptions{bundled,{{"STRIX_BATCH_PROMPT_SMALL","0"}}},memory); }
+        catch(const std::invalid_argument& e) { declined_for_http=std::string_view(e.what()).find("declined with the drafter bundle")!=std::string_view::npos; }
+        expect(!declined_for_http,"Qwen HTTP: a drafter bundle is not declined as an explicit route");
+    }
     {
         // qcq: an explicit host budget + strict L0 on the HTTP batch route resolves the solo suffix class (the
         // scheduler the L0 gate below pins by env). No mode, capture, STRIX_BATCH_CACHE_SOLO=0, AUTO and the fixed
@@ -385,6 +635,13 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         const auto kept=resolve({parse(l0),kept_env},memory).options;
         expect(!kept.batch_cache_solo && kept.prefix_batch_cert==1 && kept.batch_cache_solo_reason=="STRIX_BATCH_CACHE_SOLO=0",
             "qcq: STRIX_BATCH_CACHE_SOLO=0 keeps the incumbent scheduler");
+        auto l1=budget; l1.insert(l1.end(),{"--prefix-batch-cert","l1"});
+        const auto l1o=resolve({parse(l1),base},memory).options;
+        expect(!l1o.batch_cache_solo && l1o.batch_cache_l1_nest_off && l1o.prefix_batch_cert==3 &&
+            l1o.batch_cache_solo_reason=="l1-restore-nest-off","explicit budget + L1 keeps groups and windows, nesting off");
+        const auto l1kept=resolve({parse(l1),kept_env},memory).options;
+        expect(!l1kept.batch_cache_l1_nest_off && l1kept.batch_cache_solo_reason=="STRIX_BATCH_CACHE_SOLO=0",
+            "STRIX_BATCH_CACHE_SOLO=0 keeps nesting under L1");
         auto capture=budget; capture.insert(capture.end(),{"--prefix-batch-cert","capture"});
         const auto cap=resolve({parse(capture),base},memory).options;
         expect(!cap.batch_cache_solo && cap.prefix_batch_cert==2 && cap.batch_cache_solo_reason=="no-l0-restore",
@@ -448,9 +705,213 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             {"env:STRIX_INTPREFILL_DENSE_ROWS","organisation of the tiled prefill admitted at serving startup"},
             {"env:STRIX_DISPATCH_FUSE","serial-route dispatch fusion; the tiled serving route does not use it"},
         };
-        const auto report=sp::compare(view(cli),view(served),allowed);
+        // Opt-in strict audit keeps unresolved output differences visible instead of blessing broad allowances.
+        const auto report=sp::compare(view(cli),view(served),allowed,
+            ::strix::levers::raw("STRIX_TEST_SERVE_OUTPUT_PARITY") != nullptr);
         if(!report.ok()) std::cerr<<sp::text("qwen",report);
         expect(report.ok(),"qwen: projected CLI/server route fields and environment match within the listed allowances");
+    }
+    {
+        // Compare the profile consumed by the entry point, including the entire stable lever receipt.
+        // Match the explicit route-prune override on both arms.
+        const auto parsed_options = [](std::vector<std::string> words) {
+            std::vector<char*> pointers;
+            for (auto& word : words) pointers.push_back(word.data());
+            return parse_options(static_cast<int>(pointers.size()), pointers.data(), false, {}, DecodeAssets::defer,
+                                 "gfx1151");
+        };
+        for (const auto* tier : {"exact", "fast", "turbo"}) {
+            // The server arm is this function's serving command line (a server needs its tiled MTP route); the rank
+            // arm is the same words without the serving switches.
+            auto request_words = args;
+            for (const auto& [flag, value] : {std::pair<const char*, const char*>{"--profile", tier},
+                                              {"--prefill-moe-route-prune", "off"}, {"--context", "8192"}}) {
+                const auto it = std::find(request_words.begin(), request_words.end(), flag);
+                if (it == request_words.end()) request_words.insert(request_words.end(), {flag, value});
+                else *(it + 1) = value;
+            }
+            auto cli_words = request_words;
+            std::erase(cli_words, std::string("--http-serve"));
+            if (const auto batch = std::find(cli_words.begin(), cli_words.end(), "--http-batch"); batch != cli_words.end())
+                cli_words.erase(batch, batch + 2);
+            if (std::string_view(tier) == "exact") {
+                // The explicit lossy recipe override is refused by the same startup parser on both arms (CLI and
+                // HTTP server): EXACT keeps the reference recipe of the route.
+                for (auto words : {cli_words, request_words}) {
+                    if (const auto it = std::find(words.begin(), words.end(), "--numerical-profile"); it != words.end())
+                        *(it + 1) = "q51-a8-down-v1";
+                    else words.insert(words.end(), {"--numerical-profile", "q51-a8-down-v1"});
+                    std::string what;
+                    try { (void)parsed_options(std::move(words)); }
+                    catch (const std::invalid_argument& error) { what = error.what(); }
+                    if (what.find("EXACT reference") == std::string::npos) std::cerr << what << '\n';
+                    expect(what.find("EXACT reference") != std::string::npos,
+                        "Qwen HIP: --numerical-profile q51-a8-down-v1 --profile exact is refused at startup");
+                }
+            }
+            auto cli_options = parsed_options(std::move(cli_words));
+            auto serve_options = parsed_options(std::move(request_words));
+            const auto& cli = cli_options.product_profile;
+            const auto& serve = serve_options.product_profile;
+            const auto* route = cli.find("moe_route_prune");
+            expect(route && route->value == "off", "Qwen HIP: explicit route off reaches the resolver");
+            // The ladder text names the regime it was read for: the command line's prompt length, while a server
+            // resolves at start-up (ctx=0) and per request. Every value, status and switch must still be equal.
+            const auto without_regime_length = [](std::string text) {
+                for (auto at = text.find("ctx="); at != std::string::npos; at = text.find("ctx=", at + 4)) {
+                    auto end = at + 4;
+                    while (end < text.size() && text[end] >= '0' && text[end] <= '9') ++end;
+                    text.replace(at + 4, end - (at + 4), "N");
+                }
+                return text;
+            };
+            const auto cli_json = without_regime_length(cli.json()), serve_json = without_regime_length(serve.json());
+            if (cli_json != serve_json)
+                std::cerr << "Qwen HIP " << tier << " CLI profile: " << cli_json << "\nserver profile: " << serve_json << '\n';
+            expect(cli_json == serve_json, "Qwen HIP: rank and serve apply the same explicit route and receipt");
+            // Resolve both parsed entry points with the same request facts, independently
+            // of the process's startup prefill allocation or HTTP concurrency.
+            for (auto* options : {&cli_options, &serve_options}) {
+                options->profile_device_product = "gfx1151-fixture";
+                options->context_tokens = 32768;
+                options->known_prefix_prefill_rows = 4096;
+                options->generate_tokens = 64;
+            }
+            for (const auto prompt : {4096U, 8192U, 8193U, 32768U}) {
+                const auto cli_request = resolve_request_product_profile(cli_options, prompt);
+                const auto http_request = resolve_request_product_profile(serve_options, prompt);
+                expect(cli_request.json() == http_request.json(),
+                       "Qwen HIP matched request facts produce the full same profile receipt");
+            }
+        }
+        // Exercise the HTTP launch policy, including the end of the qualified
+        // FAST band and its first excluded prompt, using actual parsed CLI argv.
+        auto server_words = args;
+        *std::next(std::find(server_words.begin(), server_words.end(), "--context")) = "32768";
+        auto rank_words = server_words;
+        std::erase(rank_words, std::string("--http-serve"));
+        if (const auto batch = std::find(rank_words.begin(), rank_words.end(), "--http-batch"); batch != rank_words.end())
+            rank_words.erase(batch, batch + 2);
+        rank_words.insert(rank_words.end(), {"--known-prefix-window", "--known-prefix-full-rows",
+            "--known-prefix-prefill-rows", "2048", "--known-prefix-workspace-budget-bytes", "8589934592",
+            "--known-prefix-host-metadata-budget-bytes", "1073741824", "--known-prefix-uma-budget-bytes", "128849018880",
+            "--known-prefix-host-headroom-bytes", "4294967296"});
+        auto server = parsed_options(server_words);
+        const auto gdn = prefill_option_bit(PrefillOption::gdn_fp16_chunk);
+        // Simulate an owner that admits every candidate. This fixture isolates
+        // the size policy from pack, writer and GPU admission.
+        const auto admit = [gdn](Options& o) {
+            o.resolved_qsa_prefill_budget = request_prefill_default(o.product_profile, "qsa_budget") ? 1536U : 0U;
+            o.resolved_prefill_option_mask = kPrefillOptionsReady |
+                (request_prefill_default(o.product_profile, "gdn_fp16_chunk") ? gdn : 0U);
+            o.prefill_moe_route_bf16 = request_prefill_default(o.product_profile, "moe_route_bf16");
+        };
+        admit(server);
+        const RequestPrefillPolicy short_policy{kPrefillOptionsReady | gdn, 1536U, true};
+        const RequestPrefillPolicy long_policy{kPrefillOptionsReady, 0U, false};
+        for (const auto rows : {8192U, 8193U, 8192U}) {
+            auto words = rank_words;
+            const auto startup = parsed_options(words).tokens.size();
+            words.insert(words.end(), rows - startup, "1");
+            auto cli = parsed_options(std::move(words));
+            admit(cli);
+            const auto policy = resolve_http_prefill_policy(server, rows);
+            expect(server.context_tokens == 32768U && cli.context_tokens == 32768U && cli.tokens.size() == rows &&
+                policy == admitted_prefill_policy(cli) && policy == (rows == 8192U ? short_policy : long_policy),
+                "HTTP C32768 and CLI select the same QSA, GDN and MoE policy across the 8K boundary");
+            const RequestPrefillScope scope(&policy);
+            expect(qsa_prefill_budget_active() == policy.qsa_budget && prefill_options_active() == policy.option_mask,
+                "the launch readers consume the request policy");
+        }
+        expect(!RequestPrefillScope::get(), "request prefill scopes restore the startup readers");
+        {
+            // The K-quant prompt MoE envelope auto-selected at load against the serving context bound: a request takes
+            // it exactly when the CLI rule selects it for that prompt length; an explicit one is never withdrawn.
+            auto served = server;
+            served.prompt_moe_wmma = served.prompt_moe_wmma_auto_selected = true;
+            for (const auto rows : {1U, 4096U, 8191U, 8192U, 32768U})
+                expect(resolve_http_prefill_policy(served, rows).moe_kquant_wmma == (rows >= 8192U),
+                    "HTTP withdraws the auto-selected MoE envelope below the CLI auto bound only");
+            served.prompt_moe_wmma_auto_selected = false;
+            expect(resolve_http_prefill_policy(served, 4096U).moe_kquant_wmma,
+                "an explicitly requested MoE envelope stays on every request");
+            expect(admitted_prefill_policy(served).moe_kquant_wmma, "the load policy keeps the envelope");
+        }
+        {
+            auto withdrawn = long_policy;
+            withdrawn.moe_kquant_wmma = false;
+            const auto base = prefix_effective_execution_signature("http-prefill-regime", false, false);
+            expect(prefix_request_execution_identity(base, withdrawn) != prefix_request_execution_identity(base, long_policy),
+                "prefix state keys separate requests with and without the MoE envelope");
+        }
+        const auto cache = prefix_effective_execution_signature("http-prefill-regime", false, false);
+        const auto long_key = prefix_request_execution_identity(cache, long_policy);
+        expect(cache != long_key && prefix_request_execution_identity(cache, short_policy) != long_key,
+            "prefix state keys separate the admitted arithmetic of short and long requests");
+        auto overrides = server_words;
+        overrides.insert(overrides.end(), {"--prefill-moe-route-bf16", "on"});
+        auto pinned = parsed_options(std::move(overrides));
+        pinned.product_profile_inputs.env = [](std::string_view key) -> const char* {
+            if (key == "STRIX_QPF2K_QSA_BUDGET") return "0";
+            if (key == "STRIX_QPF2K_GDN_FP16_CHUNK") return "3";
+            return nullptr;
+        };
+        pinned.product_profile_inputs.allow_pending = true;  // GDN rev 3 is a candidate outside the FAST cell
+        pinned.product_profile = resolve_request_product_profile(pinned, 8192U);
+        pinned.resolved_qsa_prefill_budget = 0U;
+        pinned.resolved_prefill_option_mask = kPrefillOptionsReady | gdn | kPrefillGdnChunkRev3;
+        pinned.prefill_moe_route_bf16 = true;
+        expect(resolve_http_prefill_policy(pinned, 8193U) == admitted_prefill_policy(pinned),
+            "HTTP keeps the explicit QSA, GDN revision and MoE settings above the default band");
+        auto c64_args = server_words;
+        c64_args.insert(c64_args.end(), {"--profile", "turbo", "--gdn-fp16-chunk", "4"});
+        {
+            // The shared explicit admission refuses the candidate at startup parsing without pending admission.
+            bool refused = false;
+            try { (void)parsed_options(c64_args); } catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, "C64 stays outside public resolution while its gates are pending (no --allow-pending)");
+        }
+        c64_args.push_back("--allow-pending");
+        const auto c64_server = parsed_options(std::move(c64_args));
+        Environment c64_env;
+        qwen::profile::propose_exports(c64_server.product_profile, [&](const char* key, const char* value) {
+            c64_env[key] = value;
+            return true;
+        });
+        c64_env["STRIX_QWEN_PROFILE_ALLOW_PENDING"] = "1";
+        const auto c64_effective = initialize_prefill_config({c64_server, c64_env});
+        for (const auto length : {8192U, 32768U}) {
+            const auto policy = resolve_http_prefill_policy(c64_effective.options, length);
+            const RequestPrefillScope request_scope{&policy};
+            expect(policy.option_mask == c64_effective.prefill_option_mask && gdn_chunk_revision(prefill_options_active()) == 4U,
+                "explicit C64 survives HTTP prompt resolution and dispatches the same revision as CLI");
+        }
+        server_words.insert(server_words.end(), {"--profile", "exact"});
+        const auto exact = parsed_options(std::move(server_words));
+        expect(!request_prefill_default(exact.product_profile, "qsa_budget") &&
+            !request_prefill_default(exact.product_profile, "gdn_fp16_chunk") &&
+            !request_prefill_default(exact.product_profile, "moe_route_bf16"),
+            "EXACT keeps the three FAST defaults off in the HTTP startup plan");
+        for (const char* revision : {"1", "3", "4"}) {
+            bool refused = false;
+            try {
+                (void)initialize_prefill_config({exact, {{"STRIX_QPF2K_GDN_FP16_CHUNK", revision}}});
+            } catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, "EXACT refuses every explicit chunked GDN revision (bit-changing C32 rev 2 / rev 3, C64)");
+        }
+        const auto exact_off = initialize_prefill_config({exact, {{"STRIX_QPF2K_GDN_FP16_CHUNK", "0"}}});
+        expect(!(exact_off.prefill_option_mask & gdn), "EXACT with the GDN switch at 0 keeps the exact recurrence");
+        expect(!(exact_off.prefill_option_mask & ~kPrefillOptionsReady), "EXACT binds no bit-changing prefill candidate");
+        // Every explicit bit-changing prefill option (PLE FP16 rows first: TURBO-runnable, review 1426b HIGH 1) is
+        // refused under EXACT before CLI or HTTP can bind its mask bit.
+        for (const char* name : {"STRIX_PREFILL_PLE_ROWS_F16", "STRIX_PREFILL_INDEX_SCORE_WMMA",
+                                 "STRIX_PREFILL_INDEX_PROJ_WMMA", "STRIX_PREFILL_QSA_ATTEND_TR8"}) {
+            bool refused = false;
+            try {
+                (void)initialize_prefill_config({exact, {{name, "1"}}});
+            } catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, (std::string("EXACT refuses explicit ") + name + "=1").c_str());
+        }
     }
     {
         // Native joining gate shape: pinned MTP server args (C24576, T8192 serving prefill),
@@ -542,6 +1003,9 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             const auto slot=o.known_prefix_prefill_rows==8192?919596612U:751824452U;
             return HttpServingMemory{2819704288ULL,2775625728ULL,slot,slot};
         };
+        // The served wide copy default adds its 32-row tiled tail owner: +33,873,416 bytes of committed host peak;
+        // T8192 is still admitted at every availability below.
+        constexpr std::uint64_t wide_default_peak=103224760751ULL+33873416ULL;
         for (bool inspect:{false,true}) for (auto available:{130374098944ULL,131955068928ULL,132000509952ULL}) {
             production.options.print_effective_config=inspect;
             observed.available=available;
@@ -549,7 +1013,7 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             validate_effective_startup(admitted);
             expect(admitted.options.known_prefix_prefill_rows==8192 &&
                 admitted.host_compilation.at("target_registered_backing_bytes")==registered &&
-                admitted.host_compilation.at("serve_committed_host_peak_bytes")==103224760751ULL,
+                admitted.host_compilation.at("serve_committed_host_peak_bytes")==wide_default_peak,
                 "native serving committed target backing admits T8192 in startup and inspection");
             const auto& o=admitted.options;
             const auto r=observed.estimate(o); const auto m=observed.serving(o);
@@ -563,10 +1027,10 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             reserved.options.known_prefill_uma_explicit=true;reserved.options.known_prefill_uma_budget=200000000000ULL;
             const auto warm=resolve(reserved,roomy);
             expect(warm.options.known_prefix_prefill_rows==8192 &&
-                warm.host_compilation.at("serve_committed_host_peak_bytes")==103224760751ULL+table,
+                warm.host_compilation.at("serve_committed_host_peak_bytes")==wide_default_peak+table,
                 "HTTP automatic prefill reserves warmed PLE backing exactly once");
             reserved.environment["STRIX_PLE_WARM"]="0";
-            expect(resolve(reserved,roomy).host_compilation.at("serve_committed_host_peak_bytes")==103224760751ULL,
+            expect(resolve(reserved,roomy).host_compilation.at("serve_committed_host_peak_bytes")==wide_default_peak,
                 "PLE warm OFF restores automatic prefill backing total");
             const auto primary=r.model_backing+r.state_d1+r.serial_scratch+r.workspace+r.tails+
                 r.metadata+r.runtime_payload+r.external_host;
@@ -580,6 +1044,111 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             tighter=observed; tighter.gtt_limit=100000000000ULL;
             expect(resolve(production,tighter).options.known_prefix_prefill_rows==4096,
                 "registered target also consumes GTT and still falls back under GTT pressure");
+        }
+        {
+            // Flash HTTP + MTP on one 124 GiB node, using the reported context
+            // and four-slot cap. Bound the case with all target bytes charged.
+            constexpr std::uint64_t row_bytes=998400U, arena_bytes=8192U*row_bytes;
+            auto launch=request;
+            launch.environment.clear();
+            launch.options.context_tokens=33280;
+            launch.options.http_batch=launch.options.http_batch_cap=4;
+            launch.options.tokens.assign(32,1);
+            launch.options.generate_tokens=64;
+            auto node=observed;
+            node.available=node.total=node.gtt_limit=124*gib_bytes;
+            node.gtt_used=0;
+            node.estimate=[&](const Options& o) {
+                auto r=observed.estimate(o);
+                r.model_backing=file_bytes;
+                r.device_base=r.device_base-registered+file_bytes;
+                r.organization.erase("target_file_backed_unregistered_bytes");
+                r.largest_arena_bytes=o.known_prefix_prefill_rows*row_bytes;
+                r.workspace=r.largest_arena_bytes+65552U;
+                return r;
+            };
+            const auto admitted=resolve(launch,node);
+            expect(admitted.options.known_prefix_prefill_rows==8192 &&
+                admitted.options.known_prefill_uma_budget==*node.available &&
+                admitted.options.context_tokens==33280 && admitted.options.http_batch_cap==4,
+                "Flash 124 GiB HTTP+MTP admits automatic T8192 and preserves the 33K context and slot cap");
+            if (admitted.host_compilation.contains("serve_committed_host_peak_bytes")) {
+                const auto committed=admitted.host_compilation.at("serve_committed_host_peak_bytes");
+                expect(committed>120*gib_bytes && committed<=*node.available,
+                    "the full owner sum fits observed UMA and exceeds the old clamp");
+                auto tight=node;
+                tight.available=committed;
+                const auto exact_host=resolve(launch,tight);
+                expect(exact_host.options.known_prefill_workspace_budget==arena_bytes,
+                    "at the host boundary only the primary arena fits alongside every other owner");
+                tight.available=committed-1U;
+                const auto pressure=resolve(launch,tight);
+                expect(pressure.options.known_prefix_prefill_rows==4096 &&
+                    pressure.options.context_tokens==33280 &&
+                    pressure.serve_prefill_notice.find("T8192:memory:host-available")!=std::string::npos,
+                    "one byte below the host boundary retries a smaller chunk at the same context");
+                // Base owner admission is a decision with a receipt: the cache never changes the owner or the slots,
+                // a pinned route that cannot fit is refused (not started) with per-term numbers, and the load peak is a term.
+                // Both arms at the exact OFF boundary (T8192 admitted with nothing to spare): a 20 GiB cache would have
+                // degraded the owner when it was charged to the base fit.
+                auto cached=launch;
+                cached.options.prefix_cache_host_bytes=20*gib_bytes;
+                tight.available=committed;
+                const auto with_cache=resolve(cached,tight);
+                const auto without_cache=resolve(launch,tight);
+                expect(with_cache.options.known_prefix_prefill_rows==without_cache.options.known_prefix_prefill_rows &&
+                    with_cache.options.known_prefill_workspace_budget==without_cache.options.known_prefill_workspace_budget &&
+                    with_cache.host_compilation.at("serve_committed_host_peak_bytes")==
+                        without_cache.host_compilation.at("serve_committed_host_peak_bytes"),
+                    "cache ON and OFF admit the same base owner and the same committed peak");
+                auto squeezed=node;
+                squeezed.available=committed/4;
+                auto pinned_ctx=launch;
+                pinned_ctx.options.context_explicit=true;
+                const auto refused=resolve(pinned_ctx,squeezed);
+                expect(!refused.options.known_prefix_prefill_rows && !refused.serve_prefill_refusal.empty() &&
+                    refused.serve_prefill_refusal.find("is pinned (not degraded)")!=std::string::npos &&
+                    refused.serve_prefill_refusal.find("[owner-fit weights=")!=std::string::npos &&
+                    refused.serve_prefill_refusal.find(" load_peak=")!=std::string::npos &&
+                    refused.serve_prefill_refusal.find(" available="+std::to_string(committed/4))!=std::string::npos,
+                    "a pinned_ctx route that does not fit is refused with the per-term receipt (weights, kv, workspace, staging, load peak)");
+                bool refusal_thrown=false;
+                try { validate_effective_startup(refused); }
+                catch (const std::invalid_argument& e) {
+                    refusal_thrown=std::string(e.what()).find("refused at startup")!=std::string::npos &&
+                        std::string(e.what()).find("tiled MTP route")==std::string::npos;
+                }
+                expect(refusal_thrown,"startup refusal is the receipt, not the generic route requirement");
+            }
+            auto workspace_pin=launch;
+            workspace_pin.options.known_prefill_workspace_explicit=true;
+            workspace_pin.options.known_prefill_workspace_budget=arena_bytes;
+            expect(resolve(workspace_pin,node).options.known_prefix_prefill_rows==8192,
+                "an explicit limit exactly equal to the primary arena admits tails charged to both pools");
+            workspace_pin.options.known_prefill_workspace_budget=4*gib_bytes;
+            const auto chunked=resolve(workspace_pin,node);
+            expect(chunked.options.known_prefix_prefill_rows==4096 &&
+                chunked.options.known_prefill_workspace_budget==4*gib_bytes &&
+                chunked.options.context_tokens==33280 &&
+                numerical_profile_pair(chunked.options)==numerical_profile_pair(admitted.options),
+                "the reported 4 GiB limit works with automatic chunks and preserves the HTTP context");
+            if (chunked.options.known_prefix_prefill_rows==4096) {
+                QwenTiledPlanConfig plan;
+                plan.rows=plan.block.rows=chunked.options.known_prefix_prefill_rows;
+                for(const auto tail:chunked.options.known_prefix_tail_rows)
+                    plan.tails.push_back({tail});
+                QwenPlanCursor cursor;
+                std::uint64_t end=0;
+                unsigned blocks=0;
+                constexpr std::uint64_t prompt_rows=32768U;
+                while (const auto unit=qwen_prompt_next(plan,cursor,end,prompt_rows)) {
+                    expect(unit->begin==end && unit->end>end && unit->end-end<=4096U,
+                        "the fitted prompt schedule advances through bounded chunks");
+                    end=unit->end;
+                    blocks+=unit->t_owner ? 1U : 0U;
+                }
+                expect(end==prompt_rows && blocks==8U,"the fitted T4096 owner consumes a full 32K prompt");
+            }
         }
         // Measured D9 native ledger. A mapping lease is not a physical pin:
         // the shared rule credits only its clean, unregistered file pages.
@@ -651,13 +1220,136 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     }
     // Synthetic verified-asset/owner evidence, deliberately far below ceilings.
     memory.serving=[](const Options&) { return HttpServingMemory{gib_bytes,gib_bytes,gib_bytes,gib_bytes}; };
+    {
+        auto automatic = request;
+        automatic.options.context_explicit = false;
+        automatic.options.unqualified_context = false;
+        automatic.options.supplied_options.erase("--context");
+        automatic.options.supplied_options.erase("--unqualified-context");
+        auto observed = memory;
+        observed.available = 120U * gib_bytes;
+        const auto enough = resolve(automatic, observed);
+        validate_effective_startup(enough);
+        expect(enough.options.context_tokens == 36864U &&
+               enough.options.context_tokens == prompt_context_capacity(model, 32768U, 4096U) &&
+               enough.options.unqualified_context && enough.sources.at("--context") == OptionSource::automatic,
+            "omitted HTTP context reserves a 32K prompt plus generation using the CLI sizing rule");
+        auto short_model = model;
+        short_model.max_position_embeddings = 16384U;
+        const auto capped = resolve_effective_config(automatic, short_model, {}, manifest,
+            validated_model_content_identity, {true,true,true}, observed);
+        expect(capped.options.context_tokens == 16384U && capped.options.known_prefix_prefill_rows,
+            "automatic HTTP capacity honours the native model bound");
+
+        const auto estimate = observed.estimate;
+        observed.estimate = [&](const Options& trial) {
+            auto required = estimate(trial);
+            if (trial.context_tokens > 8192U) required.state_d1 += 32U * gib_bytes;
+            return required;
+        };
+        const auto pressure = resolve(automatic, observed);
+        validate_effective_startup(pressure);
+        expect(pressure.options.context_tokens == 8192U &&
+               pressure.serve_prefill_notice.find("context=36864 declined: ") != std::string::npos,
+            "HTTP memory pressure retries the complete plan at smaller context");
+        auto pinned = automatic;
+        pinned.options.context_explicit = pinned.options.unqualified_context = true;
+        pinned.options.context_tokens = 36864U;
+        const auto refused = resolve(pinned, observed);
+        expect(refused.options.context_tokens == 36864U && !refused.options.known_prefix_prefill_rows,
+            "an explicit HTTP context stays pinned even when it cannot fit");
+    }
+    {
+        // The serving guide uses one dense-A8 target organization for the tiled golden dump and HTTP replay.
+        const auto recipe=read_mtp_bundle(STRIX_QWEN_MTP_RECIPE);
+        std::vector<std::string> target{"decoder","target.gguf"};
+        target.insert(target.end(),32U,"1");
+        target.insert(target.end(),{"--generate","64","--context","33280","--unqualified-context",
+            "--optimization-profile","auto","--numerical-profile",std::string(numerical_profile_name(dense_a8_profile)),
+            "--q51-slot-parallel-down","--batched-moe-activation","--wave8-q8-gdn-input","--wave8-q8-gdn-output",
+            "--wave8-q8-qsa-output","--prefetch-q8-lm-head","--wave8-q8-lm-head"});
+        target.insert(target.end(),recipe.argv.begin(),recipe.argv.end());
+
+        auto dump_args=target;
+        dump_args.insert(dump_args.end(),{"--known-prefix-window","--known-prefix-full-rows",
+            "--known-prefix-prefill-rows","8192","--known-prefix-workspace-budget-bytes","8589934592",
+            "--known-prefix-host-metadata-budget-bytes","2147483648","--known-prefix-uma-budget-bytes","128849018880",
+            "--known-prefix-host-headroom-bytes","4294967296","--mtp-golden-dump","calibration.golden"});
+        const auto dump=resolve({parse(dump_args),{}},memory);
+        validate_effective_startup(dump);
+
+        auto serve_args=target;
+        serve_args.insert(serve_args.end(),{"--http-serve","--http-batch","4","--http-bind","127.0.0.1","--http-port","8082",
+            "--mtp-golden","calibration.golden","--mtp-golden-sha256",std::string(64U,'1')});
+        const Environment serve_env{{"STRIX_SERVE_T16K","0"}};
+        const auto served=resolve({parse(serve_args),serve_env},memory);
+        validate_effective_startup(served);
+        const auto pair=numerical_profile_pair(served.options);
+        expect(mtp_tiled_prompt(dump.options) && dump.options.known_prefix_prefill_rows==8192U &&
+            numerical_profile_pair(dump.options).decode==pair.decode && pair.decode==dense_a8_profile &&
+            mtp_calibration_rows(dump.options)==mtp_calibration_rows(served.options),
+            "distill-g recipe golden and HTTP replay use the same tiled calibration and dense-A8 decode profile");
+        expect(!served.options.mtp_native_bundle && served.options.http_batch==4U &&
+            served.options.automatic_prefill && served.options.known_prefix_prefill_rows==8192U &&
+            served.options.prefill_profile_automatic && pair.prefill==DecodeNumericalProfile::fast_prefill_f16wmma_v1 &&
+            (pair.fast_components & kFastPrefillDense) &&
+            !(served.prefill_option_mask & prefill_option_bit(PrefillOption::hc_output_wmma)),
+            "distill-g recipe admits automatic T8192 FP16 prefill with the governed MTP exclusion");
+        auto exact_env=serve_env;
+        exact_env["STRIX_SERVE_FP16_MTP"]="0";
+        const auto exact=resolve({parse(serve_args),exact_env},memory);
+        validate_effective_startup(exact);
+        expect(exact.options.known_prefix_prefill_rows==8192U &&
+            numerical_profile_pair(exact.options).prefill==dense_a8_profile &&
+            !numerical_profile_pair(exact.options).split(),
+            "distill-g recipe keeps automatic T8192 with dense A8 when FP16 prefill is off");
+    }
     const auto startup=resolve(request,memory);
+    {
+        // A build without the Q4K A8 runtime names the missing configure option instead of a generic refusal.
+        // Either refusal (the A8 numerical profile, or the serve-prefill route) must name the option.
+        bool named=false;
+        try {
+            const auto no_a8=resolve_effective_config(request,model,{},manifest,validated_model_content_identity,{false,true,true},memory);
+            named=!no_a8.options.known_prefix_prefill_rows &&
+                no_a8.serve_prefill_notice.find("-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON")!=std::string::npos;
+        } catch (const std::invalid_argument& e) {
+            named=std::string(e.what()).find("-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON")!=std::string::npos;
+        }
+        expect(named,"serve_prefill: a build without the A8 runtime names its configure option");
+    }
+    {
+        // A different checkpoint is still refused; name both content identities
+        // without weakening the explicit route or missing-runtime precedence.
+        const std::string unknown_content(64, '0');
+        EffectiveConfig mismatch;
+        mismatch.options.http_serve = true;
+        resolve_serve_prefill(mismatch, model, unknown_content, {true,true,true}, memory, {}, {}, manifest);
+        expect(!mismatch.options.known_prefix_prefill_rows && !mismatch.options.automatic_prefill &&
+            mismatch.serve_prefill_notice.find("model content identity " + unknown_content) != std::string::npos &&
+            mismatch.serve_prefill_notice.find(std::string(validated_model_content_identity)) != std::string::npos &&
+            mismatch.serve_prefill_notice.find("explicit tiled configuration required") != std::string::npos,
+            "serve_prefill: unqualified content refuses automatic route and names both identities");
+        EffectiveConfig missing_runtime;
+        missing_runtime.options.http_serve = true;
+        resolve_serve_prefill(missing_runtime, model, unknown_content, {false,true,true}, memory, {}, {}, manifest);
+        expect(missing_runtime.serve_prefill_notice.find("-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON") != std::string::npos,
+            "serve_prefill: missing runtime diagnostic keeps precedence");
+        EffectiveConfig explicit_tile;
+        explicit_tile.options.http_serve = true;
+        explicit_tile.options.known_prefix_prefill_rows = 2048;
+        resolve_serve_prefill(explicit_tile, model, unknown_content, {true,true,true}, memory, {}, {}, manifest);
+        expect(explicit_tile.serve_prefill_notice == "Qwen serve-prefill: explicit T2048\n" &&
+            explicit_tile.options.known_prefix_prefill_rows == 2048,
+            "serve_prefill: explicit tile handling is unchanged by content diagnostic");
+    }
     expect(startup.options.known_prefix_prefill_rows==8192 && startup.options.automatic_prefill,
         "serve_prefill_production_mtp_ceilings: budget ceilings cannot reject the shared tiled owner");
     validate_effective_startup(startup);
     expect(startup.options.known_prefix_window && startup.options.known_prefix_full_rows &&
         startup.options.known_prefix_expert_union && startup.options.known_window_router_rows &&
-        startup.options.known_prefix_tail_rows==std::vector<std::uint32_t>({1024,256,64,16}) &&
+        startup.options.known_prefix_tail_rows==std::vector<std::uint32_t>({1024,256,64,32,16}) &&
+        startup.options.mtp.copy_wide_default && startup.options.known_prefix_wide_only_tail_rows==std::vector<std::uint32_t>({32}) &&
         startup.options.prefix_cache_block_rows==0 &&
         numerical_profile_pair(startup.options).decode==dense_a8_profile,
         "serve_prefill_production_mtp_ceilings: preserve explicit route organizations, tails, cache and decode arithmetic");
@@ -676,6 +1368,7 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             auto fast = request;
             fast.environment[name] = "1";
             fast.environment["STRIX_QPF2K_GDN_FP16_CHUNK"] = "3";
+            fast.environment["STRIX_QWEN_PROFILE_ALLOW_PENDING"] = "1";  // FAST candidates run only under pending admission
             const auto excluded = resolve(fast, memory);
             validate_effective_startup(excluded);
             const auto candidates = prefill_option_bit(PrefillOption::ple_rows_f16) |
@@ -729,6 +1422,42 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     expect(resolve(request,rejected).serve_prefill_notice.find("host-available needs")!=std::string::npos,
         "serve_prefill_rejection_details: name failed memory bound and byte counts");
     {
+        auto eight_k=request;
+        eight_k.options.context_tokens=8192U;
+        eight_k.options.context_explicit=true;
+        auto pressured=memory;
+        pressured.available=pressured.gtt_limit=160*gib_bytes;
+        pressured.estimate=[estimate=memory.estimate](const Options& probe) {
+            if (probe.known_prefix_prefill_rows!=8192U) throw std::invalid_argument("fixture requires T8192");
+            return estimate(probe);
+        };
+        const auto regular=resolve(eight_k,pressured);
+        validate_effective_startup(regular);
+        const auto peak=regular.host_compilation.at("serve_committed_host_peak_bytes");
+        pressured.available=peak-gib_bytes;
+        const auto retry=resolve(eight_k,pressured);
+        validate_effective_startup(retry);
+        expect(!regular.options.serve_prefill_host_pressure && retry.options.serve_prefill_host_pressure &&
+            retry.options.context_tokens==8192U && retry.options.known_prefix_prefill_rows==8192U &&
+            retry.options.known_prefill_host_headroom==serve_prefill_pressure_headroom &&
+            retry.host_compilation.at("serve_committed_host_peak_bytes")<=*pressured.available &&
+            numerical_profile_pair(retry.options)==numerical_profile_pair(regular.options) &&
+            retry.serve_prefill_notice.find("host-available pressure retry")!=std::string::npos,
+            "8K starts with bounded host headroom and the same arithmetic under host pressure");
+        auto explicit_margin=eight_k;
+        explicit_margin.options.known_prefill_headroom_explicit=true;
+        explicit_margin.options.known_prefill_host_headroom=4*gib_bytes;
+        expect(!resolve(explicit_margin,pressured).options.known_prefix_prefill_rows,
+            "8K pressure never borrows explicitly reserved headroom");
+        auto gtt_tight=pressured;
+        gtt_tight.gtt_limit=1U; gtt_tight.gtt_used=0U;
+        expect(!resolve(eight_k,gtt_tight).options.known_prefix_prefill_rows,
+            "8K pressure retry cannot bypass GTT capacity");
+        pressured.available=peak-3*gib_bytes-1U;
+        expect(!resolve(eight_k,pressured).options.known_prefix_prefill_rows,
+            "8K pressure retry refuses before allocation when the bounded owner cannot fit");
+    }
+    {
         auto low_args=args; low_args.emplace_back("--deploy-check");
         const auto low=resolve({parse(low_args),request.environment},rejected);
         expect(low.options.deploy_check && low.options.print_effective_config && low.options.deployment_spec &&
@@ -768,10 +1497,48 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             "elastic session sizing preserves margin, UMA limit, slot policy and cache provenance");
         auto cached=request; cached.options.prefix_cache_host_bytes=gib_bytes;
         const auto with_cache=resolve(cached,observed);
-        expect(with_cache.options.session_ram_bytes==*observed.available-
-            with_cache.host_compilation.at("serve_committed_host_peak_bytes") &&
+        // The owner is admitted on OFF terms (same committed peak); the payload is charged beside the session RAM.
+        expect(with_cache.host_compilation.at("serve_committed_host_peak_bytes")==committed &&
+            with_cache.host_compilation.at("serve_prefix_cache_host_bytes")==gib_bytes &&
+            with_cache.options.session_ram_bytes==*observed.available-committed-gib_bytes &&
             plain.options.session_ram_bytes-with_cache.options.session_ram_bytes==gib_bytes,
             "explicit prefix payload is charged exactly once before elastic session RAM");
+        {   // One ledger (cx-revcache4 H1): resolve_http_session_ram charges qwen_cache_committed_charge, the same terms
+            // as the runtime first-slot cache headroom (hip_decode_token_main.cpp), each once; staging the committed
+            // peak already holds (legacy) is not charged again, contract staging (outside the peak) is charged here.
+            const std::uint64_t reserve=3*gib_bytes,base=50*gib_bytes,budget=100*gib_bytes;
+            const auto ledger=[&](bool contract,bool automatic) {
+                EffectiveConfig e;auto& o=e.options;
+                o.http_serve=true;o.known_prefix_prefill_rows=4096;o.prefix_cache_host_bytes=gib_bytes;
+                o.session_ram_bytes=budget;o.known_prefill_uma_budget=budget;o.prefix_cache_contract=contract;
+                o.cache_activation=std::make_shared<CachePolicyActivation>();o.cache_activation->automatic_path=automatic;
+                const auto in_peak=contract||automatic?UINT64_C(0):reserve;
+                e.host_compilation["serve_committed_host_peak_bytes"]=base+in_peak;
+                e.host_compilation["serve_batch_staging_bytes"]=in_peak;
+                e.host_compilation["serve_prefix_cache_staging_reserve_bytes"]=automatic?UINT64_C(0):reserve;
+                PrefillMemory m;m.available=budget;
+                resolve_http_session_ram(e,m);
+                return e;
+            };
+            for(bool contract:{false,true}) {
+                const auto e=ledger(contract,false);
+                const auto runtime=qwen_cache_committed_charge(e.options,reserve);
+                expect(e.error.empty() && runtime.payload==gib_bytes && runtime.staging==reserve &&
+                    e.host_compilation.at("serve_prefix_cache_host_bytes")==runtime.payload &&
+                    e.host_compilation.at("serve_prefix_cache_staging_bytes")==runtime.staging &&
+                    e.options.session_ram_bytes==budget-base-runtime.total(),
+                    "inspection session RAM and the runtime first-slot headroom charge the cache payload and staging once");
+            }
+            const auto a=ledger(false,true);
+            const auto none=qwen_cache_committed_charge(a.options,reserve);
+            expect(a.error.empty() && !none.payload && !none.staging && !none.total() &&
+                a.host_compilation.at("serve_prefix_cache_host_bytes")==0 && a.options.session_ram_bytes==budget-base,
+                "an automatic cache charges nothing at the first slot: B and S are fitted after residency");
+            QwenCacheCommittedCharge huge{UINT64_MAX,1};
+            bool overflow=false;
+            try {(void)huge.total();} catch(const std::overflow_error&) {overflow=true;}
+            expect(overflow,"cache committed charge overflow is refused");
+        }
         auto exact=observed; exact.available=committed;
         const auto zero=resolve(request,exact);
         validate_effective_startup(zero);
@@ -864,7 +1631,8 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         }
     }
     for (const char* name : {"STRIX_SERVE_PREFILL","STRIX_KNOWN_PREFIX_WINDOW","STRIX_KNOWN_PREFIX_FULL_ROWS",
-            "STRIX_KNOWN_PREFIX_EXPERT_UNION","STRIX_KNOWN_WINDOW_ROUTER_ROWS","STRIX_KNOWN_PREFIX_PREFILL_ROWS"}) {
+            "STRIX_KNOWN_PREFIX_EXPERT_UNION","STRIX_KNOWN_WINDOW_ROUTER_ROWS","STRIX_KNOWN_PREFIX_PREFILL_ROWS",
+            "STRIX_QPF2K_DEFAULTS","STRIX_PREFILL_F16"}) {
         auto off=request; off.environment[name]="0";
         expect(!resolve(off,memory).options.known_prefix_prefill_rows,
             "serve_prefill_production_guards: every off switch wins");
@@ -883,10 +1651,11 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     expect(explicit_config.options.known_prefix_prefill_rows==2048 &&
         explicit_config.options.known_prefill_workspace_budget==8*gib_bytes &&
         explicit_config.options.known_prefill_metadata_budget==startup.options.known_prefill_metadata_budget &&
-        explicit_config.options.known_prefill_uma_budget==startup.options.known_prefill_uma_budget &&
+        explicit_config.options.known_prefill_uma_budget==120*gib_bytes &&
         explicit_config.options.known_prefill_host_headroom==startup.options.known_prefill_host_headroom &&
-        explicit_config.options.known_prefix_tail_rows==startup.options.known_prefix_tail_rows,
-        "serve_prefill_production_guards: explicit T/budgets win");
+        explicit_config.options.known_prefix_tail_rows==std::vector<std::uint32_t>({1024,256,64,16}) &&
+        !explicit_config.options.mtp.copy_wide_default && explicit_config.options.mtp.copy_wide_rows.empty(),
+        "serve_prefill_production_guards: explicit T/budgets win (explicit tails without 32 withdraw the wide default)");
     expect(numerical_profile_pair(explicit_config.options).decode==numerical_profile_pair(startup.options).decode &&
         numerical_profile_pair(explicit_config.options).prefill==dense_a8_profile && !explicit_config.options.prefill_profile_automatic,
         "serve_prefill_production_guards: an explicit tiled configuration keeps its resolved arithmetic");
@@ -934,7 +1703,7 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             if (mode==0) copied.options.residency=HipModelResidencyMode::resident_copy;
             if (mode==1) copied.options.model_copy_tier=HipModelCopyTier::normalization;
             if (mode==2) copied.environment["STRIX_MODEL_COPY_ALL"]="1";
-            copied.options.numerical_profile=Options{}.numerical_profile;
+            copied.options.numerical_profile=default_options().numerical_profile;
             copied.options.prefill_numerical_profile.reset();
             copied.options.model_copy_payload_bytes=mode==1?std::optional<std::uint64_t>(1):std::nullopt;
             copied.options.model_retained_budget=128*gib_bytes;
@@ -993,6 +1762,17 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     const auto copied_sidecar=http_mtp_memory(geometric,model,{},manifest,{},2*gib_bytes,gib_bytes,4096);
     expect(copied_sidecar.shared_host==mapped.shared_host+gib_bytes && copied_sidecar.slot_host==mapped.slot_host,
         "sidecar residency setup peak is shared once, independent of per-slot geometry");
+    {
+        // Census terms are a pure readout: same charge, and the named terms sum to it.
+        std::string terms;
+        const auto named=http_mtp_memory(geometric,model,{},manifest,{},gib_bytes,gib_bytes,4096,&terms);
+        expect(named.slot_host==mapped.slot_host && named.slot_device==mapped.slot_device &&
+               named.shared_host==mapped.shared_host, "census terms leave the per-slot charge unchanged");
+        std::uint64_t sum=0;
+        for (std::size_t at=terms.find('='); at!=std::string::npos; at=terms.find('=',at+1))
+            sum+=std::stoull(terms.substr(at+1));
+        expect(!terms.empty() && sum==mapped.slot_host, "census terms sum to the per-slot charge");
+    }
     const auto calibration=http_mtp_memory(geometric,model,{},manifest,{},gib_bytes,gib_bytes,8192);
     expect(calibration.shared_host==mapped.shared_host+4U*4096U && calibration.shared_device==mapped.shared_device,
         "verified calibration size changes host peak, not GTT sidecar backing");
@@ -1048,6 +1828,10 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     auto no_union=owners; no_union.known_prefix_expert_union=false;
     const auto no_csr=qwen_prefill_external_memory(no_union,model);
     expect(!no_csr.csr_fixed && !no_csr.csr_variants,"non-union owner has no CSR allocation");
+    auto grouped=owners; grouped.prompt_grouped_moe=true;
+    const auto grouped_external=qwen_prefill_external_memory(grouped,model);
+    expect(!grouped_external.csr_fixed && !grouped_external.csr_variants && grouped_external.host==no_csr.host,
+        "exact grouped MoE lists are charged in the physical arena only");
     auto small_owners=owners; small_owners.known_prefix_prefill_rows=4096;
     expect(qwen_prefill_external_memory(small_owners,model).host<with_tails.host,
         "smaller T reduces actual owner storage");
@@ -1099,8 +1883,9 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             o.prefix_cache_host_bytes=r.options.prefix_cache_host_bytes;
             o.prefix_cache_staging_bytes=r.options.prefix_cache_staging_bytes;
             const auto e=qwen_prefill_external_memory(o,model);
+            // The cache payload is not a base-owner term (cache ON == OFF owner); its certified staging is.
             return (device?7*gib_bytes:8*gib_bytes+8192U)+(device?e.device:e.host)+
-                o.prefix_cache_host_bytes+qwen_http_batch_staging_reserve(o,model,layout);
+                qwen_http_batch_staging_reserve(o,model,layout);
         };
         const auto boundary=need(4096,gtt)+(need(8192,gtt)-need(4096,gtt))/2U;
         real_memory.available=gtt?128*gib_bytes:boundary;
@@ -1110,6 +1895,9 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         validate_effective_startup(fit);
         expect(fit.host_compilation.at("serve_batch_staging_bytes")==
             qwen_http_batch_staging_reserve(fit.options,model,layout),"inspection records the runtime shared staging reserve");
+        expect(fit.host_compilation.at("serve_prefix_cache_staging_reserve_bytes")==
+            qwen_cache_committed_charge(fit.options,qwen_http_batch_staging_reserve(fit.options,model,layout)).staging,
+            "inspection records the staging term of the runtime first-slot cache charge");
         real_memory.available=1;
         const auto fail=resolve(r,real_memory);
         bool refused_all=false;
@@ -1292,7 +2080,7 @@ void yarn_owner_inventory_regression(RequestedOptions request, const gguf::FileI
     for(const auto context:{262144U,1048576U}) for(const bool mtp:{false,true}) {
         auto candidate=request;
         if(!mtp) {
-            candidate.options=Options{};
+            candidate.options=default_options();
             candidate.options.context_explicit=true;
             candidate.options.generate_tokens=128U;
         }
@@ -1535,6 +2323,9 @@ void yarn_lever_admission_tests(const gguf::FileInfo& info, const ModelManifest&
             yarn_mtp_environment_refusal(mtp, Environment{}).empty(), "YaRN device handoff is inert off MTP and admitted off");
         expect(yarn_mtp_environment_refusal(mtp, on).find("STRIX_MTP_DEVICE_HANDOFF=1") != std::string::npos,
             "YaRN MTP refuses the unaudited device handoff by name");
+        const Environment fixed{{"STRIX_MTP_DEPTH_POLICY", "fixed:3"}};
+        expect(yarn_mtp_environment_refusal(mtp, fixed).empty(),
+            "YaRN MTP admits the unset handoff: the deferred default is off under YaRN");
     }
     {
         // STRIX_QPF2K_T16K=1 on plain YaRN prefill: T16384 first with the native fallback to T8192, budgets taken from the plan.
@@ -1693,7 +2484,7 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
         const auto off = resolve(plain,memory);
         expect(off.admitted && !off.options.prefill_moe_route_bf16,"YaRN long prompt candidate defaults off");
         auto fast = plain;
-        fast.options.product_profile = qwen::profile::resolve(qwen::profile::Name::fast, {});
+        fast.options.product_profile = qwen::profile::resolve(qwen::profile::Name::fast, measured_profile());
         const auto fast_config = resolve(fast, memory);
         Environment exported;
         qwen::profile::apply(fast_config.options.product_profile, [&](const char* name, const char* value) {
@@ -1806,8 +2597,27 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
             std::string yarn_error,native_error;
             resolve_moe_route_bf16(yarn,env,route==8U,route!=9U,yarn_error);
             resolve_moe_route_bf16(native,env,route==8U,route!=9U,native_error);
+            if(route==8U) {
+                expect(yarn.prefill_moe_route_bf16 && native.prefill_moe_route_bf16 && yarn_error.empty() && native_error.empty() &&
+                    yarn.prefill_moe_route_bf16_reason.find("GSQ FP16 WMMA down")!=std::string_view::npos,
+                    "GSQ owners admit BF16 route storage on the GSQ FP16 down");
+                continue;
+            }
             expect(!yarn.prefill_moe_route_bf16 && !yarn_error.empty() && yarn_error==native_error,
-                "YaRN unsupported controllers, tails, GSQ and backend keep native decline reasons");
+                "YaRN unsupported controllers, tails and backend keep native decline reasons");
+        }
+        // GSQ: the A8 forms (STRIX_GSQ_PREFILL_F16=0) and the I8 plane have no GSQ writer; pruning stays DA16-only.
+        for (const auto& [name,value] : Environment{{"STRIX_GSQ_PREFILL_F16","0"},{"STRIX_PREFILL_MOE_ROUTE_I8","1"}}) {
+            auto env=off.environment; env[key]="1"; env[name]=value;
+            auto gsq=off.options; std::string error;
+            resolve_moe_route_bf16(gsq,env,true,true,error);
+            expect(!gsq.prefill_moe_route_bf16 && error.find("GSQ route storage")!=std::string::npos,
+                "GSQ route storage declines the A8 forms and the I8 plane");
+        }
+        {
+            auto env=off.environment; env[key]="1";
+            expect(moe_da16_route_refusal(off.options,env,true,true)=="GSQ writers are unsupported",
+                "GSQ owners keep the DA16-only pruning refusal");
         }
     }
     {
@@ -1849,7 +2659,7 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
             compact.tails = 200000000U;
             const YarnPrefillOwnerGeometry geometry{true,671088640U,993280U,decode,672081920U};
             append_yarn_owner_requirements(sized,model,state,compact.model_backing,compact,geometry);
-            expect(compact.owners.at("qsa_selection_maxima")==0 &&
+            expect(compact.owners.at("sparse_key_selection_maxima")==0 &&
                 compact.owners.at("qsa_batch_maxima_growth_peak")==0,
                 "compact YaRN removes embedded maxima owners");
             expect(compact.owners.at("qsa_score_ring")+compact.owners.at("terminal_logits_stripes")+
@@ -1962,7 +2772,7 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
             expect(resolve(forbidden,memory).error=="YaRN MTP cohort/wide/sampling/metadata routes are not supported",
                 "cert control preserves the bounded explicit MTP route refusal");
             forbidden=cli; forbidden.options.http_serve=true;
-            expect(resolve(forbidden,memory).error=="YaRN on HTTP serving not supported","cert control preserves named HTTP refusal");
+            expect(resolve(forbidden,memory).error=="YaRN HTTP serving requires the MTP route","cert control preserves named HTTP refusal");
             forbidden=cli; forbidden.options.prefix_cache_roundtrip=true;
             expect(resolve(forbidden,memory).error=="YaRN requires plain serial CLI without cache, replay or recording","cert control preserves named cache refusal");
         }
@@ -2039,44 +2849,25 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
         expect(plain.admitted && plain.environment.at("STRIX_QPF2K_SCHED") == "12",
             "YaRN with the default schedule resolves to 12, not the native default 14");
     }
-    // The recorded startup environment as a restarted image sees it: eager code loading re-executes the process
-    // before undo_pre_injected, so the new image inherits every injected value. The startup marker hands their
-    // provenance over; the binary's capture still excludes them and YaRN resolves the defaulted schedule to 12.
+    // A restarted image binds the native defaults from the original user
+    // environment. YaRN still resolves its own automatic schedule.
     {
-        const auto saved_injected = qpf2k::pre_injected, saved_defaulted = qpf2k::defaulted_items;
-        const auto saved_marker = qpf2k::pre_injected_moe_marker;
-        const auto get_in = [](const Environment& env) {
-            return [&env](const char* name) -> const char* {
-                const auto it = env.find(name);
-                return it == env.end() ? nullptr : it->second.c_str();
-            };
+        const auto get = [&](const char* name) -> const char* {
+            const auto it = request.environment.find(name);
+            return it == request.environment.end() ? nullptr : it->second.c_str();
         };
-        const auto put_in = [](Environment& env) {
-            return [&env](const char* name, const char* value) { return env.emplace(name,value).second; };
-        };
-        auto parent = request.environment;
-        qpf2k::pre_injected = qpf2k::defaulted_items = 0U; qpf2k::pre_injected_moe_marker = false;
-        qpf2k::initialize_before_main(get_in(parent),put_in(parent));
-        const auto parent_injected = qpf2k::pre_injected;
-        auto child = parent; // execv hands the environment over unchanged
-        qpf2k::pre_injected = qpf2k::defaulted_items = 0U; qpf2k::pre_injected_moe_marker = false;
-        qpf2k::initialize_before_main(get_in(child),put_in(child));
-        expect(child == parent && qpf2k::pre_injected == parent_injected && qpf2k::pre_injected_moe_marker &&
-            (qpf2k::pre_injected & qpf2k::bit(qpf2k::Item::sched)) && qpf2k::defaulted_items == parent_injected,
-            "restarted image keeps the startup injections as defaulted");
+        const auto startup_values = qpf2k::resolve_startup(get);
+        const qpf2k::ResolvedLeversScope startup_binding(startup_values);
         auto restarted = startup;
-        restarted.environment = requested_prefill_environment(get_in(child));
+        restarted.environment = requested_prefill_environment(get);
         expect(!restarted.environment.contains("STRIX_QPF2K_SCHED") &&
-            !restarted.environment.contains("STRIX_QPF2K_MOE_DEFAULTED") &&
-            !restarted.environment.contains(qpf2k::pre_injected_env), "restarted capture excludes startup injections");
+            !restarted.environment.contains("STRIX_QPF2K_MOE_DEFAULTED"), "restarted capture excludes startup injections");
         const auto resolved = resolve(restarted,memory);
         expect(resolved.admitted && !resolved.admission.empty() &&
             resolved.environment.at("STRIX_QPF2K_SCHED") == "12" &&
             resolved.sources.at("STRIX_QPF2K_SCHED") == OptionSource::automatic &&
             resolved.sources.at("STRIX_QPF2K_MOE_DEFAULTED") == OptionSource::automatic,
             "YaRN after an image restart resolves the defaulted schedule to 12, not a refusal");
-        qpf2k::pre_injected = saved_injected; qpf2k::defaulted_items = saved_defaulted;
-        qpf2k::pre_injected_moe_marker = saved_marker;
     }
     // An explicit 14 (the native default's value, requested by name) is still refused, as before.
     {
@@ -2108,7 +2899,7 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
     }
     for (const auto* knob : {"STRIX_PLE_ROLLING_POSITIONS","STRIX_PLE_ROLLING_CAP_BYTES",
             "STRIX_PLE_RECLAIM_DECODE_BYTES","STRIX_PLE_RECLAIM_AHEAD_ROWS",
-            "STRIX_PLE_RECLAIM_STRICT","STRIX_PLE_STAGE_PREFETCH","STRIX_PLE_ROLLING_STATS",
+            "STRIX_PLE_RECLAIM_STRICT","STRIX_PLE_PREPARED_ROWS_PREFETCH","STRIX_PLE_ROLLING_STATS",
             "STRIX_PLE_DIRECT_IO","STRIX_PLE_DIRECT_IO_STATS"}) {
         auto controls=request.environment; controls[knob]="1";
         expect(yarn_environment_refusal(controls,2).empty(),"YaRN classifies documented PLE controls as no rotary");
@@ -2253,21 +3044,54 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
         auto bad = request;
         const char* reason = nullptr;
         if (route == 0) { bad.options.mtp.enabled = true; bad.options.mtp.sample_options=true; reason = "YaRN MTP cohort/wide/sampling/metadata routes are not supported"; }
-        if (route == 1) { bad.options.http_serve = true; reason = "YaRN on HTTP serving not supported"; }
+        if (route == 1) { bad.options.http_serve = true; reason = "YaRN HTTP serving requires the MTP route"; }
         if (route == 2) { bad.options.teacher_forced_score = true; reason = "YaRN with teacher scoring not yet qualified"; }
         if (route == 3) { bad.options.gdn_islands = true; reason = "YaRN graph capture path not yet qualified"; }
         if (route == 4) { bad.options.session_save = "checkpoint"; reason = "YaRN with session save/restore not yet qualified"; }
-        if (route == 5) { bad.options.prefix_cache_host_bytes = 4096; reason = "YaRN with prefix state cache not yet qualified"; }
+        if (route == 5) { bad.options.prefix_cache_dir = "cache"; reason = "YaRN prefix state cache requires an explicit --prefix-cache-host-bytes"; }
         expect(resolve(bad,memory).error == reason,"YaRN named route refusal");
+    }
+    {
+        // QFN-3: YaRN serving opt-in. The single greedy HTTP MTP route with an explicit prefix budget is admitted by
+        // the shared refusal; batch/cohort, sampling and unaudited HTTP controls keep named refusals. The rotary
+        // descriptor itself is bound by the cache identities (prefix_dma_tests, session_state_cache_tests).
+        Options serve;
+        serve.rotary = RotaryDescriptor::yarn(2); serve.context_tokens = 524288U; serve.context_explicit = true;
+        serve.mtp.enabled = true; serve.http_serve = true; serve.http_batch_explicit = true;
+        serve.prefix_cache_host_bytes = UINT64_C(8) << 30U;
+        serve.supplied_options = {"--rope-yarn","--context","--http-serve","--http-batch","--http-port","--prefix-cache-host-bytes"};
+        expect(yarn_route_refusal(serve).empty(), "YaRN single HTTP MTP route with explicit prefix budget is admitted");
+        auto batch = serve; batch.http_batch_explicit = false;
+        expect(yarn_route_refusal(batch).find("--http-batch 0") != std::string::npos, "YaRN HTTP needs the explicit single route");
+        auto capped = serve; capped.http_batch = capped.http_batch_cap = 2U;
+        expect(yarn_route_refusal(capped).find("--http-batch 0") != std::string::npos, "YaRN HTTP batch slots refuse");
+        auto sampled = serve; sampled.http_sampling = "sample";
+        expect(yarn_route_refusal(sampled) == "YaRN HTTP sampling not supported (greedy only)", "YaRN HTTP sampling refuses");
+        auto fast = serve; fast.supplied_options.insert("--http-selection-fast");
+        expect(yarn_route_refusal(fast) == "YaRN MTP explicit target override not supported: --http-selection-fast",
+            "unaudited HTTP selection control refuses by name");
+        auto implicit = serve; implicit.prefix_cache_host_bytes = 0; implicit.prefix_cache_dir = "cache";
+        expect(yarn_route_refusal(implicit) == "YaRN prefix state cache requires an explicit --prefix-cache-host-bytes",
+            "YaRN cache budget is explicit only");
+        auto band = serve; band.context_tokens = 600000U;
+        expect(yarn_route_refusal(band) == "YaRN MTP requires f2 at C<=524288 and f4 at C<=1048576", "factor band unchanged");
+        // One resolver: the same request on the CLI and on the single HTTP route takes the same QSA MTP pool decision.
+        auto cli = serve; cli.http_serve = false; cli.http_batch_explicit = false; cli.prefix_cache_host_bytes = 0;
+        auto http = serve; http.prefix_cache_host_bytes = 0;
+        const char* cli_pool = qsa_mtp_pool_decline(cli);
+        const char* http_pool = qsa_mtp_pool_decline(http);
+        expect((cli_pool == nullptr) == (http_pool == nullptr) &&
+            (!cli_pool || std::string_view(cli_pool) == std::string_view(http_pool)), "YaRN CLI and HTTP single resolve the same pool route");
     }
     {
         auto unknown = request; unknown.environment["STRIX_QPF2K_SHADOW_MAX_TOKENS"] = "300000";
         expect(resolve(unknown,memory).error.find("YaRN execution environment not supported") != std::string::npos,
             "YaRN unbounded alternate launcher controls refuse");
         for (const char* name : {"STRIX_QPF2K_T16K", "STRIX_QSA_DECODE_POOL", "STRIX_QSA_DECODE_POOL_CHECK", "STRIX_QSA_DECODE_POOL_BF16", "STRIX_QSA_DECODE_SELECT",
-                "STRIX_QSA_DECODE_FUSED_MAXIMA", "STRIX_QSA_DECODE_ATTN_V2", "STRIX_QSA_DECODE_VALUE_V2", "STRIX_MOE_R1_GLUE_FUSE"})
+                "STRIX_QSA_DECODE_FUSED_MAXIMA", "STRIX_QSA_DECODE_ATTN_V2", "STRIX_QSA_DECODE_VALUE_V2", "STRIX_MOE_R1_GLUE_FUSE",
+                "STRIX_MOE_WAVE_AHEAD"})
             expect(yarn_environment_refusal({{name, "0"}}, 2).empty(), "YaRN accepts the audited serial decode pool controls");
-        for (const char* name : {"STRIX_QPF2K_COMPACT_IMAGES", "STRIX_CTX_EXACT_MEMORY", "STRIX_QSA_SCORE_RING", "STRIX_QSA_SCORE_RING_ROWS", "STRIX_TERMINAL_LOGITS_ARENA"})
+        for (const char* name : {"STRIX_QPF2K_COMPACT_IMAGES", "STRIX_QPF2K_COMPACT_INPUTS", "STRIX_CTX_EXACT_MEMORY", "STRIX_QSA_SCORE_RING", "STRIX_QSA_SCORE_RING_ROWS", "STRIX_TERMINAL_LOGITS_ARENA"})
             expect(yarn_environment_refusal({{name, "0"}}, 2).empty(), "YaRN accepts the compact-memory controls");
         for (const char* value : {"0", "1"})
             expect(yarn_environment_refusal({{"STRIX_QSA_CACHE_ONLY", value}}, 2).empty(), "YaRN accepts the cache-only QSA switch");
@@ -2371,6 +3195,18 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
     yarn_owner_inventory_regression(mtp,info,manifest);
     expect(ym.admitted && ym.admission.at("mtp_enabled")==1,"explicit YaRN MTP admitted after resolved target organization");
     {
+        auto candidate = mtp;
+        candidate.environment["STRIX_MTP_CONTROLLER"] = "depth";
+        candidate.environment["STRIX_SERVE_RECEIPT"] = "1";
+        candidate.environment["STRIX_MTP_VERIFY_LOG"] = "1";
+        const auto measured = resolve(candidate, memory);
+        expect(measured.admitted && measured.error.empty() &&
+            numerical_profile_pair(measured.options) == numerical_profile_pair(ym.options),
+            "YaRN admits adaptive MTP and verify diagnostics with the same numerical profiles");
+        candidate.options.product_profile = parse({"decoder","MODEL","1","--profile","exact"}).product_profile;
+        expect(!resolve(candidate, memory).admitted, "YaRN EXACT keeps its original MTP controller");
+    }
+    {
         constexpr auto key = "STRIX_QPF2K_MOE_ROUTE_BF16";
         auto fast = mtp;
         fast.options.product_profile = parse({"decoder","MODEL","1","--profile","fast"}).product_profile;
@@ -2392,12 +3228,12 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
             numerical_profile_pair(got.options) == numerical_profile_pair(ym.options),
             "fast YaRN MTP decline preserves FP32 storage admission and identity");
         fast.options.prefill_moe_route_bf16_requested = true;
-        const auto explicit_on = resolve(fast,memory);
-        expect(!explicit_on.admitted && !explicit_on.options.prefill_moe_route_bf16 &&
-            explicit_on.error == "MoE route BF16 candidate declined: MTP, nested, serving, cache and session routes are unsupported",
-            "explicit YaRN MTP BF16 request keeps hard refusal under fast profile");
         fast.options.supplied_options.insert("--prefill-moe-route-bf16");
-        expect(!resolve(fast,memory).error.empty(), "explicit YaRN MTP BF16 CLI keeps route refusal under fast profile");
+        const auto explicit_on = resolve(fast,memory);
+        expect(explicit_on.admitted && explicit_on.error.empty() && explicit_on.options.prefill_moe_route_bf16 &&
+            (numerical_profile_pair(explicit_on.options).fast_components & kFastPrefillMoeRouteBF16) != 0U &&
+            numerical_profile_pair(explicit_on.options).decode == numerical_profile_pair(ym.options).decode,
+            "explicit YaRN MTP route BF16 selects only the prefill storage");
         fast.options.supplied_options.erase("--prefill-moe-route-bf16");
         fast.options.prefill_moe_route_bf16_requested = false;
         fast.options.product_profile = parse({"decoder","MODEL","1","--profile","fast",
@@ -2421,8 +3257,8 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
         for (const bool on : {false,true}) {
             candidate.options.prefill_moe_route_bf16_requested=on;
             candidate.options.supplied_options.insert("--prefill-moe-route-bf16");
-            expect(yarn_route_refusal(candidate.options)=="YaRN MTP explicit target override not supported: --prefill-moe-route-bf16",
-                "YaRN MTP closed explicit organization unchanged for candidate flag");
+            expect(yarn_route_refusal(candidate.options).empty(),
+                "YaRN MTP accepts the BF16 storage switch before storage-specific admission");
         }
     }
     for(const auto c:{32768U,131072U,262144U,393216U,524288U}) {
@@ -2582,6 +3418,76 @@ void t16k_admission_tests(const RequestedOptions& original, const ModelContract&
         return r;
     };
     const auto estimate = memory.estimate;
+    {
+        const auto costs = parse_prompt_call_costs(R"([
+            {"prompt_rows":32768,"call_rows":16384,"prefill_us":20000},
+            {"prompt_rows":32768,"call_rows":32768,"prefill_us":18000},
+            {"prompt_rows":32768,"call_rows":8192,"prefill_us":19000},
+            {"prompt_rows":32768,"call_rows":4096,"prefill_us":19000},
+            {"prompt_rows":32768,"call_rows":2048,"prefill_us":20000},
+            {"prompt_rows":65536,"call_rows":32768,"prefill_us":16000}
+        ])");
+        expect(strix::prefill::faster_measured_calls(costs, 33280U, 16384U) ==
+            std::vector<std::uint32_t>{32768U, 4096U, 8192U}, "cost ranking uses one prompt shape and breaks ties by rows");
+        expect(strix::prefill::faster_measured_calls(costs, 65536U, 16384U).empty() &&
+            strix::prefill::faster_measured_calls(costs, 32767U, 8192U).empty(),
+            "cost ranking requires a matching incumbent and never borrows a larger prompt");
+        for (const auto invalid : {
+                R"([{"prompt_rows":65536,"call_rows":65536,"prefill_us":100}])",
+                R"([{"prompt_rows":16384,"call_rows":32768,"prefill_us":100}])",
+                R"([{"prompt_rows":32768,"call_rows":32768,"prefill_us":0}])",
+                R"([{"prompt_rows":32768,"call_rows":32768,"prefill_us":100},{"prompt_rows":32768,"call_rows":32768,"prefill_us":101}])"}) {
+            bool rejected = false;
+            try { (void)parse_prompt_call_costs(invalid); }
+            catch (const std::invalid_argument&) { rejected = true; }
+            expect(rejected, "invalid or duplicate measured calls are rejected");
+        }
+        const auto path = std::filesystem::temp_directory_path() / ("strix-prefill-call-costs-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json");
+        {
+            std::ofstream file(path);
+            file << R"([{"prompt_rows":32768,"call_rows":16384,"prefill_us":20000},
+                        {"prompt_rows":32768,"call_rows":32768,"prefill_us":18000}])";
+        }
+        auto prompt = original;
+        prompt.environment.erase("STRIX_QPF2K_T16K");
+        prompt.environment["STRIX_QPF2K_CALL_COSTS"] = path.string();
+        prompt.options.tokens.resize(32768U, 1U);
+        prompt.options.generate_tokens = 1U;
+        auto server = prompt;
+        server.options.tokens.clear();
+        server.options.http_serve = server.options.route_owned = true;
+        server.options.context_tokens = 33280U;
+        server.options.context_explicit = server.options.unqualified_context = true;
+        auto measured_memory = memory;
+        measured_memory.estimate = [&](const Options& options) {
+            auto required = estimate(options);
+            if (options.known_prefix_prefill_rows == 32768U) required.workspace = 16U * gib_bytes;
+            return required;
+        };
+        const auto cli = resolve(prompt, measured_memory);
+        const auto http = resolve(server, measured_memory);
+        expect(cli.admitted && cli.options.known_prefix_prefill_rows == 32768U &&
+            cli.reason == "measured-prefill-call-cost", "CLI admits measured T32768");
+        expect(http.options.known_prefix_prefill_rows == 32768U &&
+            http.serve_prefill_notice.find("measured-prefill-call-cost") != std::string::npos &&
+            numerical_profile_pair(http.options).prefill == numerical_profile_pair(cli.options).prefill,
+            "HTTP admits measured T32768 with the same prefill arithmetic");
+        measured_memory.estimate = [&](const Options& options) {
+            auto required = estimate(options);
+            if (options.known_prefix_prefill_rows == 32768U) required.workspace = 128U * gib_bytes;
+            return required;
+        };
+        const auto cli_fallback = resolve(prompt, measured_memory);
+        const auto http_fallback = resolve(server, measured_memory);
+        expect(cli_fallback.options.known_prefix_prefill_rows == 16384U &&
+            cli_fallback.tile_fallback.find("T32768:insufficient-memory") != std::string::npos,
+            "CLI retains T16384 under T32768 memory pressure");
+        expect(http_fallback.options.known_prefix_prefill_rows == 16384U &&
+            http_fallback.serve_prefill_notice.find("T32768:memory") != std::string::npos,
+            "HTTP retains T16384 under T32768 memory pressure");
+        std::filesystem::remove(path);
+    }
     for (const auto count : {32767U,32768U,65535U,65536U,131072U,262143U}) {
         auto request = original;
         request.options.tokens.resize(count,1U); request.options.generate_tokens = 1U;
@@ -2800,7 +3706,7 @@ void t16k_admission_tests(const RequestedOptions& original, const ModelContract&
 }
 void long_context_admission_tests(const RequestedOptions& original, const ModelContract& model,
     const gguf::FileInfo& info, ModelManifest manifest, const PrefillCapabilities& capabilities) {
-    const auto contract = build_ple_hash_contract(model);
+    const auto contract = build_ple_history_hash_contract(model);
     ManifestTensor table;
     table.name = "ple.ngram_table.weight";
     table.role = TensorRole::ngram_table;
@@ -2832,6 +3738,57 @@ void long_context_admission_tests(const RequestedOptions& original, const ModelC
         return resolve_w7_case(request,model,info,manifest,validated_model_content_identity,capabilities,memory);
     };
     {
+        auto bundled = original;
+        // Bind the same MTP options as bundle expansion without loading device assets.
+        bundled.options.mtp = parse(documented_mtp_argv()).mtp;
+        bundled.options.mtp_native_bundle = true;
+        bundled.options.mtp_bundle_path = "fixture.bundle";
+        bundled.options.generate_tokens = 128U;
+        for (const auto* tier : {"exact", "fast"}) {
+            bundled.options.product_profile_requested = parse({"decoder","MODEL","1","--profile",tier}).product_profile_requested;
+            for (const auto rows : {2048U, 4096U, 4097U, 8192U}) {
+                bundled.options.tokens.resize(rows, 1U);
+                bundled.options.product_profile = resolve_request_product_profile(bundled.options, rows);
+                const auto plan = resolve(bundled, observed);
+                const bool short_prompt = rows <= 4096U;
+                const auto tile = rows == 4097U ? 4096U : rows;
+                expect(plan.admitted && plan.options.mtp.enabled && plan.options.known_prefix_prefill_rows == tile &&
+                    numerical_profile_pair(plan.options).split() == (std::string_view(tier) == "fast"),
+                    "native MTP CLI resolves the requested tier and expected tile");
+                expect(short_prompt ? plan.ple_rolling_h == 0U && plan.ple_reclaim_credit == 0U &&
+                        plan.options.mtp.copy_wide_rows == std::vector<std::uint32_t>{32U} :
+                    plan.ple_rolling_h == 1024U && plan.ple_reclaim_credit > 0U &&
+                        plan.options.mtp.copy_wide_rows.empty(),
+                    "native MTP CLI uses resident PLE through 4096 rows and rolling PLE above it");
+            }
+        }
+        bundled.options.tokens.resize(2048U);
+        auto without_wide = bundled;
+        without_wide.environment["STRIX_MTP_SERVE_WIDE"] = "0";
+        const auto resident = resolve(without_wide, observed);
+        expect(resident.admitted && resident.options.mtp.copy_wide_rows.empty() &&
+            resident.ple_rolling_h == 0U && resident.ple_reclaim_credit == 0U &&
+            ple_reclaim_inactive_reason(resident.options, {}, false, true) == "short-native-mtp-prompt",
+            "turning off the wide verifier does not enable short-prompt rolling PLE");
+        auto forced = bundled;
+        forced.environment["STRIX_PLE_ROLLING"] = "1";
+        const auto rolling = resolve(forced, observed);
+        expect(rolling.admitted && rolling.options.mtp.copy_wide_rows.empty() &&
+            rolling.ple_rolling_h == 1024U && rolling.ple_reclaim_credit > 0U,
+            "explicit rolling PLE supersedes the short CLI automatic wide verifier");
+        forced.environment["STRIX_CTX_EXACT_MEMORY"] = "0";
+        const auto master_off = resolve(forced, observed);
+        expect(master_off.admitted && master_off.options.mtp.copy_wide_default &&
+            master_off.ple_rolling_h == 0U && master_off.ple_reclaim_credit == 0U,
+            "the exact-memory master switch takes precedence over explicit rolling PLE");
+        bundled.options.tokens.resize(8192U, 1U);
+        bundled.environment["STRIX_PLE_ROLLING"] = "0";
+        const auto long_off = resolve(bundled, observed);
+        expect(long_off.admitted && long_off.options.mtp.copy_wide_rows.empty() &&
+            long_off.ple_rolling_h == 0U && long_off.ple_reclaim_credit == 0U,
+            "the rolling off switch preserves the long CLI wide-copy selection");
+    }
+    {
         ple_reclaim::Config config;
         config.page = 4096U;
         config.table_offset = table.absolute_offset;
@@ -2843,7 +3800,7 @@ void long_context_admission_tests(const RequestedOptions& original, const ModelC
             {{config.table_offset + 4096U,config.table_offset + 8192U}});
         const auto plan = ple_reclaim::plan_prompt(config,contract,original.options.tokens);
         std::set<std::uint64_t> touched;
-        std::array<std::uint32_t,PleHashContract::maximum_ngram - 1U> previous{};
+        std::array<std::uint32_t,PleHistoryHashContract::maximum_ngram - 1U> previous{};
         const auto count = contract.ngram_size - 1U;
         std::fill_n(previous.begin(),count,contract.eos_token_id);
         std::size_t row_index = 0;
@@ -3266,7 +4223,7 @@ void prefill_identity_plumbing_tests() {
         return resolve_effective_config({std::move(parsed), std::move(env)},
             ModelContract::qwen38_flash_next(), {}, {}, "", {}, {});
     };
-    const char* old_env = std::getenv("STRIX_PREFILL_HC_OUTPUT_WMMA");
+    const char* old_env = ::strix::levers::raw("STRIX_PREFILL_HC_OUTPUT_WMMA");
     const std::optional<std::string> saved_env = old_env ? std::optional<std::string>(old_env) : std::nullopt;
     const auto set_option_env = [](const char* value) {
 #ifdef _WIN32
@@ -3374,7 +4331,8 @@ void prefill_identity_plumbing_tests() {
     for (const char* name : {"STRIX_PREFILL_PLE_ROWS_F16", "STRIX_PREFILL_GDN_GATES_F16"}) {
         for (const bool chunk_off : {false, true}) {
             auto requested = plain_options;
-            Environment env{{name, "1"}, {"STRIX_QPF2K_GDN_FP16_CHUNK", chunk_off ? "3" : "0"}};
+            Environment env{{name, "1"}, {"STRIX_QPF2K_GDN_FP16_CHUNK", chunk_off ? "3" : "0"},
+                {"STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"}};
             if (chunk_off) requested.prefill_disabled = prefill_option_bit(PrefillOption::gdn_fp16_chunk);
             const auto inspected = resolved(requested, env);
             expect(!(inspected.prefill_option_mask & (prefill_option_bit(PrefillOption::gdn_fp16_chunk) |
@@ -3389,7 +4347,7 @@ void prefill_identity_plumbing_tests() {
                 requested.rotary = RotaryDescriptor::yarn(2U);
             }
             const auto inspected = initialize_prefill_config({requested,
-                {{name, "1"}, {"STRIX_QPF2K_GDN_FP16_CHUNK", "3"}}});
+                {{name, "1"}, {"STRIX_QPF2K_GDN_FP16_CHUNK", "3"}, {"STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"}}});
             const auto candidates = prefill_option_bit(PrefillOption::ple_rows_f16) |
                 prefill_option_bit(PrefillOption::gdn_gates_f16);
             expect(inspected.prefill_option_mask == 0U &&
@@ -3451,7 +4409,198 @@ void prefill_identity_equivalence_tests() {
         "the session identity follows the executed arithmetic, not the declared name");
 }
 
+void pair_deploy_context_tests(const ModelContract& model, const gguf::FileInfo& info,
+    const ModelManifest& manifest) {
+    auto memory = ample_memory();
+    auto handoff = parse({"decoder", "MODEL", "1", "--generate", "32"});
+    handoff.tokens.resize(16384U, 1U);
+    // Simulate the native bundle expansion on the ticket's ordinary CLI arguments.
+    handoff.mtp = parse(documented_mtp_argv()).mtp;
+    handoff.mtp_native_bundle = true;
+    handoff.mtp_bundle_path = "fixture.bundle";
+    handoff.product_profile = resolve_request_product_profile(handoff, handoff.tokens.size());
+    expect(!mtp_tiled_prompt(handoff), "automatic pair MTP has no tile at CLI entry");
+    validate_mtp_pair_handoff_request(handoff);
+    const auto resolved_handoff = resolve_effective_config({handoff, {}, true, true}, model, info, manifest,
+        validated_model_content_identity, {true, true, true}, memory);
+    expect(resolved_handoff.admitted && mtp_tiled_prompt(resolved_handoff.options),
+        "automatic pair MTP has a tiled prompt after resolution");
+    auto sampled_handoff = handoff;
+    sampled_handoff.mtp.sample_temperature = 1.0;
+    bool sampled_refused = false;
+    try { validate_mtp_pair_handoff_request(sampled_handoff); }
+    catch (const std::invalid_argument&) { sampled_refused = true; }
+    expect(sampled_refused, "automatic pair MTP still refuses sampling before resolution");
+
+    const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto path = std::filesystem::temp_directory_path() / ("strix-qwen-pair-deploy-" + suffix + ".toml");
+    struct Cleanup {
+        const std::filesystem::path& path;
+        ~Cleanup() { std::error_code error; std::filesystem::remove(path, error); }
+    } cleanup{path};
+    setenv("STRIX_QWEN_PF_PIPE", "1", 1);
+    setenv("STRIX_QWEN_PF_PIPE_TRANSPORT", "usb4auto", 1);
+    setenv("STRIX_DEPLOY_FAKE_MEM_GIB", "117.2", 1);
+    constexpr auto measured_bytes = 1172U * gib_bytes / 10U;
+    const auto rank_facts = [&](std::uint64_t free, std::string_view source) {
+        return "{gfx_target = \"gfx1151\", cu_count = 40, unified = true, mem_total_bytes = " +
+            std::to_string(measured_bytes) + ", mem_free_bytes = " + std::to_string(free) +
+            ", source = \"" + std::string(source) + "\"}";
+    };
+    for (const auto* mode : {"pipeline", "disaggregated"}) {
+        for (const auto context : {8192U, 32768U, 34816U, 131072U}) {
+            {
+                std::ofstream spec(path);
+                spec << "schema = \"strix-deploy-v1\"\ndevices = [" << rank_facts(measured_bytes, "rank 0 fixture")
+                     << ", " << rank_facts(measured_bytes, "rank 1 fixture") << "]\n"
+                     << "[hardware]\nnodes = 2\nlink = \"usb4auto\"\n"
+                     << "[topology]\nmode = \"" << mode << "\"\n[memory]\nslots = 1\ncontext = " << context << '\n';
+                if (!spec) throw std::runtime_error("cannot write Qwen deployment test spec");
+            }
+            for (const auto* tier : {"exact", "fast"}) {
+                std::vector<std::string> args{"decoder", "MODEL", "--profile", tier, "--generate", "1",
+                    "--no-mtp", "--deploy", path.string(), "--deploy-check"};
+                args.insert(args.end(), context == 34816U ? 32768U : context - 16U, "1");
+                std::vector<char*> argv;
+                for (auto& arg : args) argv.push_back(arg.data());
+                auto options = parse_options(static_cast<int>(argv.size()), argv.data(), true, {}, DecodeAssets::defer,
+                    "gfx1151");
+                auto config = resolve_effective_config({options, {}, true, true}, model, info, manifest,
+                    validated_model_content_identity, {true, true, true}, memory);
+                const auto& active = config.options;
+                const auto label = std::string(mode) + " " + tier + " " + std::to_string(context);
+                const bool tiled = active.context_tokens == context && config.admitted && active.known_prefix_prefill_rows;
+                if (!tiled) std::cerr << label << ": " << config.reason << ' ' << config.error << '\n';
+                expect(tiled, "pair context pin reaches the tiled owner");
+                auto reference = options;
+                reference.deployment_spec.reset();
+                reference.unqualified_context = context != 8192U; // existing CLI --unqualified-context route
+                const auto legacy = resolve_effective_config({reference, {}, true, true}, model, info, manifest,
+                    validated_model_content_identity, {true, true, true}, memory);
+                expect(legacy.admitted && effective_prefill_argv(active) == effective_prefill_argv(legacy.options) &&
+                    numerical_profile_pair_identity(numerical_profile_pair(active)) ==
+                    numerical_profile_pair_identity(numerical_profile_pair(legacy.options)),
+                    "deployment keeps the existing tiled CLI recipe and numerical identity");
+
+                constexpr auto weight_bytes = 80U * gib_bytes;
+                unsigned compilations = 0;
+                const auto compiler = [&](const Options& candidate) {
+                    ++compilations;
+                    expect(candidate.known_prefix_prefill_rows && candidate.context_tokens == context,
+                        "deployment binds the admitted tile and the pinned capacity to the compiler");
+                    auto req = memory.estimate(candidate);
+                    SerialSessionStateLayoutRequest state;
+                    state.context_tokens = candidate.context_tokens;
+                    const auto layout = build_serial_session_state_layout(model, state);
+                    req.owners = {{"model_backing", weight_bytes},
+                        {"target_kv", layout.host_total_bytes + layout.device_total_bytes},
+                        {"prefill_workspace_and_status", req.workspace}};
+                    req.organization = {{"serial_execution_identity", 1}, {"serial_kernel_plan_identity", 2},
+                        {"prefill_execution_identity", 3}, {"prefill_kernel_plan_identity", 4}};
+                    return req;
+                };
+                QwenDeployment deployment;
+                deployment.resolve(config, model, manifest, memory, compiler);
+                const auto& plan = *deployment.plan;
+                expect(!plan.refused && plan.chosen.ranks == 2 && plan.chosen.topology == mode,
+                    "shared deployment resolves the pair owner inventory");
+                const auto staging = (32ULL << 20) + 2ULL * active.known_prefix_prefill_rows * strix::qwen_pp::SeamGeometry::flash_next().row_bytes();
+                expect(!plan.refused && plan.ranks[0].footprint.staging == staging &&
+                    plan.ranks[1].footprint.weights == weight_bytes && compilations == 1U,
+                    "both ranks retain the full handoff envelope from one owner inventory");
+                auto tight = *options.deployment_spec;
+                tight.devices[1].mem_free_bytes = weight_bytes;
+                config.options.deployment_spec = std::make_shared<const deploy::Spec>(std::move(tight));
+                deployment.resolve(config, model, manifest, memory, compiler);
+                expect(deployment.plan->refused,
+                    "the peer must independently fit the complete handoff envelope");
+                if (std::string_view(mode) == "pipeline" && context == 8192U && std::string_view(tier) == "exact") {
+                    auto tp = *options.deployment_spec;
+                    tp.topology = "tp2";
+                    config.options.deployment_spec = std::make_shared<const deploy::Spec>(std::move(tp));
+                    const auto before_tp = compilations;
+                    deployment.resolve(config, model, manifest, memory, compiler);
+                    expect(deployment.plan->refused && deployment.plan->requested.topology == "tp2" &&
+                        deployment.plan->refusal.find("no TP2 executor") != std::string::npos &&
+                        compilations == before_tp && !deployment.pair_link,
+                        "Flash TP2 is refused before sizing an unrelated prefill route");
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char** arguments) {
+    {
+        Options cli;
+        cli.mtp.enabled = cli.mtp.draft_chain = cli.mtp.window_prefix = true;
+        cli.mtp.window_rows = 8U;
+        cli.product_profile.profile = strix::qwen::profile::Name::fast;
+        Options http = cli;
+        http.http_serve = true;
+        using strix::lookup::HistoryCopyAdmission;
+        using strix::lookup::HistoryCopyMode;
+        expect(cli.mtp.history_copy==HistoryCopyMode::off && mtp_history_copy_admission(cli)==HistoryCopyAdmission::off &&
+            mtp_history_copy_policy(cli).dump()==mtp_history_copy_policy(http).dump(),
+            "MTP history copy defaults off and states the same record in CLI and HTTP");
+        cli.mtp.history_copy = http.mtp.history_copy = HistoryCopyMode::gpu;
+        expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::gpu &&
+            mtp_history_copy_policy(cli).dump()==mtp_history_copy_policy(http).dump(),
+            "explicit MTP history copy resolves the same model, profile and lever in CLI and HTTP");
+        const auto tier = cli.product_profile.profile;
+        cli.product_profile.profile = strix::qwen::profile::Name::standard;
+        expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::tier, "MTP history copy declines EXACT");
+        cli.product_profile.profile = strix::qwen::profile::Name::quality;
+        expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::tier, "MTP history copy declines QUALITY loops");
+        cli.product_profile.profile = tier;
+        cli.baseline = true;
+        expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::route, "baseline restores the incumbent drafter");
+        cli.baseline = false;
+        cli.mtp.history_copy = http.mtp.history_copy = HistoryCopyMode::off;
+        expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::off &&
+            mtp_history_copy_policy(cli).dump()==mtp_history_copy_policy(http).dump(),
+            "STRIX_MTP_HISTORY_COPY=off is the off switch in CLI and HTTP");
+        cli.mtp.history_copy = http.mtp.history_copy = HistoryCopyMode::gpu;
+        http.mtp.sample_temperature = 0.8;
+        expect(mtp_history_copy_admission(http)==HistoryCopyAdmission::selection, "MTP history copy declines sampling");
+    }
+    {   // all-on record: routed-MoE organisations declined by route control / route I8 / tune / alignment
+        setenv("STRIX_ALL_ON_LEVERS", "qwen_moe_tiers:STRIX_QPF2K_MOE_TIERS,qwen_moe_down_lds_epilogue:STRIX_QPF2K_MOE_DOWN_LDS_EPI", 1);
+        const auto policy = [](bool ctrl, const char* tiers, const char* lds) {
+            return PrefillMoePolicy::resolve([&](const char* name) -> const char* {
+                const std::string_view n(name);
+                if (n == "STRIX_QPF2K_MOE_ROUTE_CTRL") return ctrl ? "1" : nullptr;
+                if (n == "STRIX_QPF2K_MOE_TIERS") return tiers;
+                if (n == "STRIX_QPF2K_MOE_DOWN_LDS_EPI") return lds;
+                return nullptr;
+            });
+        };
+        const auto record = [](const char* tiers_why, const char* lds_why) {
+            std::ostringstream out;
+            strix::profile::all_on::engaged("STRIX_QPF2K_MOE_TIERS", tiers_why == nullptr, tiers_why ? tiers_why : "", out);
+            strix::profile::all_on::engaged("STRIX_QPF2K_MOE_DOWN_LDS_EPI", lds_why == nullptr, lds_why ? lds_why : "", out);
+            return out.str();
+        };
+        const auto control = policy(true, "1", "1");
+        expect(record(moe_tiers_decline(control, false, 82U), moe_down_lds_decline(control, false, 64U, 64U)) ==
+            std::string("all-on: lever qwen_moe_tiers source=all-on applied=no reason=route-control rounding has its own down kernel\n") + "all-on: lever qwen_moe_down_lds_epilogue source=all-on applied=no reason=route-control rounding has its own down kernel\n",
+            "route control declines the tier split and the LDS epilogue with an applied=no line each");
+        const auto plain = policy(false, "1", "1");
+        expect(record(moe_tiers_decline(plain, false, 82U), moe_down_lds_decline(plain, false, 64U, 64U)).empty(),
+            "admitted tier split and LDS epilogue print nothing");
+        expect(record(moe_tiers_decline(plain, true, 82U), moe_down_lds_decline(plain, true, 64U, 64U)) ==
+            std::string("all-on: lever qwen_moe_tiers source=all-on applied=no reason=route I8 plane is written by the certificate down kernel only\n") + "all-on: lever qwen_moe_down_lds_epilogue source=all-on applied=no reason=route I8 plane is written by the certificate down kernel only\n",
+            "route I8 declines both organisations");
+        expect(record(moe_tiers_decline(plain, false, 80U), moe_down_lds_decline(plain, false, 72U, 64U)) ==
+            std::string("all-on: lever qwen_moe_tiers source=all-on applied=no reason=tier split needs tune 82\n") + "all-on: lever qwen_moe_down_lds_epilogue source=all-on applied=no reason=raw-dot view is not 16-byte aligned\n",
+            "tune and view alignment decline the tier split and the LDS epilogue");
+        expect(moe_tiers_decline(policy(false, "3", nullptr), false, 82U) != nullptr &&
+            moe_down_lds_decline(policy(false, nullptr, nullptr), false, 64U, 64U) != nullptr,
+            "unset or invalid switch values are not admitted");
+        unsetenv("STRIX_ALL_ON_LEVERS");
+        expect(record(moe_tiers_decline(control, false, 82U), moe_down_lds_decline(control, false, 64U, 64U)).empty(),
+            "a switch that --all-on did not export prints no line");
+    }
     {
         const auto island_gate = parse({"decoder", "MODEL", "1", "--context", "33280", "--unqualified-context",
             "--generate", "256", "--optimization-profile", "manual", "--gdn-islands", "--deferred-moe-status",
@@ -3518,8 +4667,13 @@ int main(int argc, char** arguments) {
     manifest.tensors.back().name = "output_hc_up.weight";
     manifest.tensors.back().layer.reset();
     manifest.layout_identity = model_manifest_layout_identity(manifest);
+    if (argc == 2 && std::string_view(arguments[1]) == "--pair-deploy-context") {
+        pair_deploy_context_tests(model, info, manifest);
+        return failures ? 1 : 0;
+    }
     if (argc==2 && std::string_view(arguments[1])=="--serve-prefill-admission") {
-        serve_prefill_admission_tests(model,manifest);
+        try { serve_prefill_admission_tests(model,manifest); }
+        catch (const std::exception& e) { std::cerr << "serve prefill admission: " << e.what() << '\n'; return 1; }
         return failures ? 1 : 0;
     }
     if (argc==2 && std::string_view(arguments[1])=="--yarn-owner-inventory") {
@@ -3560,6 +4714,162 @@ int main(int argc, char** arguments) {
         return resolve_w7_case(value,model,info,manifest,validated_model_content_identity,capabilities,observation);
     };
     {
+        auto paged = request;
+        paged.environment[ple_paged_switch] = "1";
+        const auto config = resolve(paged, memory);
+        expect(config.options.ple_paged && config.ple_reclaim_credit == 0 &&
+            !config.options.ple_rolling_explicit_opt_in, "paged PLE excludes rolling credit");
+        auto sized = config.options;
+        sized.known_prefix_prefill_rows = 2048U;
+        sized.known_prefix_tail_rows.clear();
+        const auto compact = prefill_native_pools(sized, model).bytes.at("native_ple_staging");
+        sized.ple_paged = false;
+        const auto incumbent = prefill_native_pools(sized, model).bytes.at("native_ple_staging");
+        expect(compact == 2U * 2048U * model.ple_embed_dim * model.bytes_bf16 && compact < incumbent,
+            "paged PLE prices both compact device-visible slots in prefill admission");
+
+        paged.environment["STRIX_PLE_RECLAIMABLE"] = "1";
+        bool rejected = false;
+        try { (void)resolve(paged, memory); } catch (const std::invalid_argument&) { rejected = true; }
+        expect(rejected, "the CLI rolling reclaimer and paged route are mutually exclusive");
+        paged.options.http_serve = true;
+        paged.environment.erase(ple_paged_switch);
+        auto resident = resolve_paged_ple(paged);
+        expect(resident.enabled && resident.resident_reclaim && resident.inflight_ios == ple_paged_max_readers,
+            "explicit resident reclamation admits paging with the direct reader limit");
+        paged.options.supplied_options.emplace("--ple-max-inflight-ios");
+        paged.options.ple_max_inflight_ios = 12U;
+        resident = resolve_paged_ple(paged);
+        expect(resident.inflight_ios == 12U, "resident paging uses the requested cap");
+        paged.environment["STRIX_PLE_RECLAIMABLE"] = "auto";
+        resident = resolve_paged_ple(paged);
+        expect(!resident.enabled && !resident.resident_reclaim, "automatic resident reclaim keeps resident backing");
+        paged.environment["STRIX_PLE_RECLAIMABLE"] = "1";
+        paged.environment[ple_paged_switch] = "0";
+        rejected = false;
+        try { (void)resolve_paged_ple(paged); } catch (const std::invalid_argument&) { rejected = true; }
+        expect(rejected, "required resident reclaim refuses explicit paging off");
+    }
+    {
+        namespace p = strix::profile;
+        namespace q = strix::qwen::profile;
+        constexpr auto key = "STRIX_QPF2K_MOE_ROUTE_PRUNE";
+        constexpr auto owned = "STRIX_QWEN_PROFILE_OWNED_moe_route_prune";
+        // Exercise route admission even while the shipped candidate has no promotion evidence.
+        auto rows = std::vector(q::levers().begin(), q::levers().end());
+        for (auto& row : rows) if (row.name == "moe_route_prune") row.ready[3] = true;
+        q::Inputs inputs;
+        inputs.env = [](const char*) -> const char* { return nullptr; };
+        inputs.regime = {p::Phase::prefill, 8192U, 1U, "fixture", "fixture-exec"};
+        const auto unpriced = q::resolve(q::Name::turbo, inputs, rows);
+        const auto* pending = unpriced.find("moe_route_prune");
+        expect(pending && !pending->ladder_reference.empty(), "cap9 fixture has a bound execution");
+        p::LadderRow receipt{"moe_route_prune", "cap9", p::Name::turbo, p::Phase::prefill,
+            "fixture", 8192U, 8192U, 1U, 1U, 1.1, 0.01, "host fixture"};
+        if (pending) receipt.over = pending->ladder_reference;
+        inputs.ladder = std::span(&receipt, 1);
+        auto selected = request;
+        selected.options.tokens.resize(8192U);
+        selected.options.product_profile = q::resolve(q::Name::turbo, inputs, rows);
+        const auto admitted = resolve(selected, memory);
+        const auto* kept = admitted.options.product_profile.find("moe_route_prune");
+        expect(admitted.admitted && admitted.environment.contains(key) && kept &&
+            p::applied(kept->status) && kept->value == "cap9", "eligible route retains a qualified cap9 proposal");
+        auto without_receipt = inputs;
+        without_receipt.ladder = {};
+        const auto without_prune = [&](RequestedOptions control) {
+            control.options.product_profile = q::resolve(q::Name::turbo, without_receipt, rows);
+            return control;
+        };
+        const auto expect_decline = [&](const EffectiveConfig& got, const EffectiveConfig& control,
+                                        std::string_view reason) {
+            const auto* row = got.options.product_profile.find("moe_route_prune");
+            Environment exported, inherited{{key, "cap9"}, {owned, q::marker(p::Name::turbo, p::Status::set, "cap9")}};
+            q::apply(got.options.product_profile, [&](const char* name, const char* value) {
+                exported[name] = value; return true;
+            });
+            q::withdraw_declined(got.options.product_profile, [&](const char* name) -> const char* {
+                const auto it = inherited.find(name); return it == inherited.end() ? nullptr : it->second.c_str();
+            }, [&](const char* name) { return inherited.erase(name) != 0U; });
+            expect(got.admitted == control.admitted && got.error == control.error &&
+                row && row->status == p::Status::pending &&
+                row->value == "off" && row->reason.find(reason) != std::string::npos &&
+                !got.environment.contains(key) && !exported.contains(key) && !exported.contains(owned) && inherited.empty(),
+                "incompatible automatic cap9 falls back with a reason and withdraws its export");
+        };
+        for (const auto* setting : {"STRIX_QPF2K_MOE_MC", "STRIX_QPF2K_MOE_DA16", "STRIX_QPF2K_MOE_ROUTE"}) {
+            auto incompatible = selected;
+            incompatible.environment[setting] = "0";
+            const auto control = resolve(without_prune(incompatible), memory);
+            const bool mc = std::string_view(setting) == "STRIX_QPF2K_MOE_MC";
+            if (mc) expect(control.admitted && control.error.empty(), "the base route still runs with MC=0");
+            expect_decline(resolve(incompatible, memory), control,
+                mc ? "requires DA16=1, ROUTE=14, MC=1" : "full-row known-prefix fast FP16 MoE prefill required");
+        }
+        auto paired = selected;
+        paired.paired_prefill = true;
+        expect_decline(resolve(paired, memory), resolve(without_prune(paired), memory), "pair prefill is unsupported");
+        auto wrong_format = manifest;
+        ManifestTensor expert_down;
+        expert_down.name = "blk.0.ffn_down_exps.weight";
+        expert_down.ggml_type = 14U;
+        wrong_format.tensors.push_back(expert_down);
+        expect(!moe_da16_writer_supported(model, wrong_format), "the K-quant down writer cannot certify pruning");
+        expect_decline(resolve_w7_case(selected, model, info, wrong_format, validated_model_content_identity, capabilities, memory),
+            resolve_w7_case(without_prune(selected), model, info, wrong_format, validated_model_content_identity, capabilities, memory),
+            "full-row known-prefix fast FP16 MoE prefill required");
+        auto unmeasured = selected;
+        unmeasured.environment[key] = "cap9";
+        expect(!resolve(without_prune(unmeasured), memory).environment.contains(key), "pending cap9 clears a staged inherited export");
+
+        auto explicit_prune = selected;
+        explicit_prune.environment["STRIX_QPF2K_MOE_MC"] = "0";
+        inputs.cli = {{"moe_route_prune", "cap9"}};
+        explicit_prune.options.product_profile = q::resolve(q::Name::turbo, inputs, rows);
+        const auto explicit_config = resolve(explicit_prune, memory);
+        const auto* cli = explicit_config.options.product_profile.find("moe_route_prune");
+        expect(cli && cli->status == p::Status::explicit_cli && cli->value == "cap9" &&
+            explicit_config.environment.contains(key), "explicit cap9 still reaches the launcher's hard refusal");
+    }
+    {
+        static_assert(moe_core::pack_bf16_pair(0x3f80U, 0xbf80U) == 0xbf803f80U);
+        constexpr auto dot2_key = "STRIX_MOE_DECODE_DOT2";
+        for (const auto tier : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+            for (const bool on : {false, true}) {
+                qwen::profile::Inputs inputs;
+                inputs.env = [=](const char* name) -> const char* {
+                    return std::string_view(name) == dot2_key ? (on ? "1" : "0") : nullptr;
+                };
+                // An explicit =1 is a candidate: EXACT refuses it, FAST / TURBO run it under pending admission.
+                if (on) {
+                    bool refused = false;
+                    try { (void)qwen::profile::resolve(tier, inputs); } catch (const std::invalid_argument&) { refused = true; }
+                    expect(refused, "decode DOT2 =1 is refused under EXACT and without pending admission");
+                    if (tier == profile::Name::standard) continue;
+                    inputs.allow_pending = true;
+                }
+                auto cli = request.options;
+                cli.product_profile = qwen::profile::resolve(tier, inputs);
+                cli.moe_wave_rows = true;
+                auto http = cli;
+                http.http_serve = http.http_batch_explicit = true;
+                std::string cli_error, http_error;
+                resolve_moe_decode_dot2(cli, true, false, cli_error);
+                resolve_moe_decode_dot2(http, true, false, http_error);
+                const bool admitted = on && tier != profile::Name::standard;
+                expect(cli.moe_decode_dot2 == admitted && http.moe_decode_dot2 == admitted &&
+                    cli_error == http_error, "decode DOT2 tier, override and single CLI/HTTP parity");
+                if (!admitted) continue;
+                resolve_moe_decode_dot2(http, false, false, http_error);
+                expect(!http.moe_decode_dot2 && !http_error.empty(), "DOT2 requires a gfx1151 binding");
+                http_error.clear();
+                http.mtp.enabled = true;
+                resolve_moe_decode_dot2(http, true, false, http_error);
+                expect(!http.moe_decode_dot2 && !http_error.empty(), "DOT2 refuses speculative verify");
+            }
+        }
+    }
+    {
         constexpr auto candidate_key = "STRIX_QPF2K_MOE_ROUTE_BF16";
         const auto base = resolve(request,memory);
         expect(!base.options.prefill_moe_route_bf16 && base.error.empty(),"route BF16 default off");
@@ -3569,44 +4879,52 @@ int main(int argc, char** arguments) {
                 qwen::profile::Inputs inputs;
                 inputs.env = [](const char*) -> const char* { return nullptr; };
                 inputs.allow_pending = allow;
-                selected.options.product_profile = qwen::profile::resolve(profile, inputs);
+                selected.options.product_profile = qwen::profile::resolve(profile, measured_profile(inputs));
+                selected.options.product_profile_inputs.allow_pending = allow;
                 const auto got = resolve(selected, memory);
                 const bool enabled = profile == qwen::profile::Name::fast;
+                // The prompt packet's FAST cell is pending its promotion entry: --allow-pending runs it as unqualified.
+                const unsigned pkt = enabled && allow ? prefill_option_bit(PrefillOption::prompt_packet) : 0U;
                 Environment exported;
                 qwen::profile::apply(got.options.product_profile, [&](const char* key, const char* value) {
                     exported[key] = value; return true;
                 });
                 expect(enabled ? exported.at(candidate_key) == "1" &&
-                    exported.at("STRIX_QWEN_PROFILE_OWNED_moe_route_bf16") == "fast:provisional:1" : exported.empty(),
+                    exported.at("STRIX_QWEN_PROFILE_OWNED_moe_route_bf16") == "fast:provisional:1" :
+                    exported.size() == 2U && exported.at("STRIX_PREFILL_HC_OUTPUT_WMMA") == "0",
                     "native CLI exports storage only after route admission");
                 expect(got.error.empty() && got.options.prefill_moe_route_bf16 == enabled,
                     "fast profile applies provisional storage through native resolver without permission");
                 expect(moe_prefill_storage_name(got.options.prefill_moe_route_bf16) ==
                     std::string_view(enabled ? "fp16-v1+moeroute16" : "fp16-v1") &&
                     got.options.product_profile.qualification() == (enabled ?
-                        "qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk"
-                        : "qualified"),
+                        std::string("qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk") +
+                            (pkt ? "; unqualified: prompt_packet" : "") : std::string("qualified")),
                     "product receipt and actual storage identity agree");
                 const auto pair = numerical_profile_pair(got.options);
                 // fast also runs the provisional GDN chunk candidate.
                 const unsigned gdn = enabled ? prefill_option_bit(PrefillOption::gdn_fp16_chunk) : 0U;
-                expect(got.prefill_option_mask == (kPrefillOptionsReady | gdn),
+                // EXACT and quality switch the HC output WMMA off (the reference prefill); FAST keeps the governed default.
+                const unsigned hc_bit = enabled ? 0U : prefill_option_bit(PrefillOption::hc_output_wmma);
+                expect(got.prefill_option_mask == ((kPrefillOptionsReady | gdn | pkt) & ~hc_bit),
                     "every product profile retains the governed HC default");
                 const auto composed = prefill_arithmetic_identity(pair, got.prefill_option_mask, false);
                 for (const bool master : {false, true}) {
+                    if (!enabled && !master) continue;  // the HC restriction is already part of the EXACT resolution
                     auto restricted = selected;
                     if (master) restricted.options.prefill_exact_fp16 = true;
                     else restricted.options.prefill_disabled = prefill_option_bit(PrefillOption::hc_output_wmma);
                     const auto off = resolve(restricted, memory);
-                    expect(off.error.empty() && off.prefill_option_mask == (master ? 0U : gdn) &&
+                    expect(off.error.empty() && off.prefill_option_mask == (master ? 0U : gdn | pkt) &&
                         off.options.product_profile.json() == got.options.product_profile.json() &&
                         numerical_profile_pair(off.options) == pair,
                         "HC restriction preserves product profile and BF16 route admission");
-                    expect(prefill_arithmetic_identity(pair, off.prefill_option_mask, false) != composed,
+                    expect(!enabled || prefill_arithmetic_identity(pair, off.prefill_option_mask, false) != composed,
                         "HC restriction changes composed arithmetic identity independently of BF16 storage");
                     const auto report = serve::parse_json(effective_config_json(off));
                     expect(report.find("prefill_identity")->as_string() == (master ? "fp16-v1" :
-                        std::string(gdn ? "fp16-v1+gdnchunk16" : "fp16-v1") + (enabled ? "+qsab1536" : "")) &&
+                        std::string(gdn ? "fp16-v1+gdnchunk16" : "fp16-v1") + (pkt ? "+pkt-v1" : "") +
+                        (enabled ? "+qsab1536" : "")) &&
                         report.find("prefill_moe_route_bf16")->as_bool() == enabled,
                         "inspection reports independent HC and BF16 controls");
                 }
@@ -3626,6 +4944,30 @@ int main(int argc, char** arguments) {
                 moe_prefill_storage_identity(true) != moe_prefill_storage_identity(false),"route BF16 distinct composed identity");
             expect(effective_config_json(got).find("\"prefill_moe_route_bf16\":true") != std::string::npos &&
                 effective_config_json(got).find("needs qualification") != std::string::npos,"candidate inspection disclosure");
+        }
+        expect(moe_route_row_bytes(2560U, 10U, true) * 2U == moe_route_row_bytes(2560U, 10U, false) &&
+            moe_route_row_bytes(1536U, 16U, true) == 49152U, "BF16 slot pitch is descriptor-sized");
+        for (const auto tier : {qwen::profile::Name::fast, qwen::profile::Name::turbo}) {
+            qwen::profile::Inputs inputs;
+            inputs.env = [](const char*) -> const char* { return nullptr; };
+            auto cli = base.options;
+            cli.product_profile_requested = tier;
+            cli.product_profile = qwen::profile::resolve(tier, measured_profile(inputs));
+            auto http = cli;
+            http.http_serve = http.http_batch_explicit = true;
+            http.known_prefix_output_policy = KnownWindowOutputPolicy::terminal_row;
+            http.prefix_cache = false;
+            http.prefix_batch_cert = false;
+            auto env = base.environment;
+            env[candidate_key] = "1";
+            std::string cli_error, http_error;
+            resolve_moe_route_bf16(cli, env, false, true, cli_error);
+            resolve_moe_route_bf16(http, env, false, true, http_error);
+            expect(cli_error.empty() && http_error.empty() && cli.prefill_moe_route_bf16 && http.prefill_moe_route_bf16 &&
+                numerical_profile_pair(cli) == numerical_profile_pair(http), "single CLI and HTTP use the same tier slot image");
+            http.product_profile_requested = qwen::profile::Name::standard;
+            resolve_moe_route_bf16(http, env, false, true, http_error);
+            expect(!http.prefill_moe_route_bf16, "EXACT keeps FP32 raw dots even with explicit storage request");
         }
         for (const char* off : {"0","0anything"}) {
             auto r=request; r.environment[candidate_key]=off; const auto got=resolve(r,memory);
@@ -3681,10 +5023,31 @@ int main(int argc, char** arguments) {
             if(route==4U)o.prefill_fast_components=kFastPrefillDense;
             if(route==5U)o.serving_concurrency=2;
             resolve_moe_route_bf16(o,env,route==6U,route!=7U,error);
+            if(route==6U) { // GSQ owner: BF16 storage on the GSQ FP16 down; pruning stays DA16-only
+                expect(o.prefill_moe_route_bf16 && error.empty(),"GSQ owner admits BF16 route storage");
+                continue;
+            }
             expect(!o.prefill_moe_route_bf16 && !error.empty(),"excluded controller/writer/backend declines");
         }
-        auto caps=serve::Json::object();moe_route_bf16_capabilities(caps);
-        expect(!caps.find("prefill_moe_route_bf16")->find("supported")->as_bool(),"HTTP capability refuses candidate");
+        {
+            auto o = base.options;
+            o.mtp.enabled = o.http_serve = o.http_batch_explicit = true;
+            o.known_prefix_output_policy = KnownWindowOutputPolicy::terminal_row;
+            o.prefix_cache = false;
+            o.prefill_moe_route_bf16_requested = true;
+            std::string error;
+            resolve_moe_route_bf16(o, base.environment, false, true, error);
+            auto caps = serve::Json::object();
+            moe_route_bf16_capabilities(caps, o);
+            expect(error.empty() && o.prefill_moe_route_bf16 &&
+                caps.find("prefill_moe_route_bf16")->find("effective")->as_bool(),
+                "standalone served MTP can select the candidate prefill storage");
+            expect(!moe_da16_route_refusal(o, base.environment, false, true).empty(),
+                "route pruning retains its original MTP admission");
+            o.prefix_cache = true;
+            resolve_moe_route_bf16(o, base.environment, false, true, error);
+            expect(!o.prefill_moe_route_bf16 && !error.empty(), "served prefix reuse declines the candidate");
+        }
         {
             const char* key = "STRIX_QPF2K_MOE_ROUTE_BF16";
             const char* old = std::getenv(key);
@@ -3712,6 +5075,18 @@ int main(int argc, char** arguments) {
             {0x00008000U,0U},{0x00018000U,2U},{0x80000000U,0x8000U},{0x7f800000U,0x7f80U},
             {0xff800000U,0xff80U},{0x7f800001U,0x7fc0U},{0x7fffffffU,0x7fffU},{0xffffffffU,0xffffU}})
             expect(moe_route_bf16_bits(bits)==expected,"route BF16 RNE / nonfinite / denormal bits");
+    }
+    {
+        // A2: route I8 must decline every down organisation that writes BF16 route words the I8 merge cannot read: the tier
+        // split, the LDS epilogue and the TILE64 down.
+        for (const bool tiers : {false,true}) for (const bool lds : {false,true}) for (const bool t64 : {false,true}) {
+            const auto i8=moe_route_organizations(true,tiers,lds,t64);
+            const auto bf=moe_route_organizations(false,tiers,lds,t64);
+            expect(!i8.tiers && !i8.lds_epilogue && !i8.tile64_down && i8.declined==(tiers||lds||t64),
+                "route I8 declines tiers, LDS epilogue and TILE64 down");
+            expect(bf.tiers==tiers && bf.lds_epilogue==lds && bf.tile64_down==t64 && !bf.declined,
+                "route BF16 keeps tiers, LDS epilogue and TILE64 down");
+        }
     }
     {
         auto argv=mtp_fixture(); argv.insert(argv.begin()+5,13,"1");
@@ -3742,7 +5117,11 @@ int main(int argc, char** arguments) {
             const auto reason = got.options.prefill_moe_route_bf16_reason;
             expect(row && row->status == qwen::profile::Status::pending && row->value == "0" &&
                 row->reason == reason && !reason.empty() && reason != "off" &&
-                got.options.product_profile.qualification() == "qualification in progress: qsa_budget,gdn_fp16_chunk",
+                // Short prompt / default serving context: inside the qualified regime (qwen_profile_table.hpp fast_regimes).
+                // The served cohort union is the builtin exact schedule in every tier, so nothing is provisional.
+                got.options.product_profile.qualification() == "qualified" &&
+                got.options.product_profile.find("qsa_budget")->status == qwen::profile::Status::set &&
+                got.options.product_profile.find("gdn_fp16_chunk")->status == qwen::profile::Status::set,
                 "declined row reports builtin, pending and the storage decline reason");
             Environment exported;
             qwen::profile::apply(got.options.product_profile, [&](const char* key, const char* value) {
@@ -3759,7 +5138,10 @@ int main(int argc, char** arguments) {
                 "inspection profile reports the final route admission");
             unsigned notices = 0;
             for (const auto& notice : got.options.product_profile.notices())
-                if (notice.find("moe_route_bf16") != std::string::npos) {
+                if (notice.starts_with("strix-ladder/v1 moe_route_bf16")) {
+                    expect(notice.find(reason) != std::string::npos && notice.ends_with("-> default=0"),
+                           "ladder receipt includes the actual route decline");
+                } else if (notice.find("moe_route_bf16") != std::string::npos) {
                     ++notices;
                     expect(notice.find(" pending ") != std::string::npos && notice.find(reason) != std::string::npos &&
                         notice.find("is bit-changing") == std::string::npos,
@@ -3863,6 +5245,157 @@ int main(int argc, char** arguments) {
                     automatic_owner.t16k_policy_source==automatic_prompt.t16k_policy_source,
                     "automatic T16384 threshold is one rule for both callers");
             }
+            // Opt-in single-pass T=16384 ceiling for 8192 < M <= 16384 (STRIX_QPF2K_T16K_SINGLE_PASS=1).
+            {
+                const Environment single_pass_env{{"STRIX_QPF2K_T16K_SINGLE_PASS", "1"}};
+                Options opt_in_11k = http.options, default_11k = http.options, opt_in_16k = http.options,
+                    opt_in_8k = http.options, blocked_off = http.options, blocked_serve = http.options;
+                const auto r_opt_11k = resolve_prompt_route(opt_in_11k, single_pass_env, capabilities, PromptRouteShape{11664U});
+                const auto r_def_11k = resolve_prompt_route(default_11k, Environment{}, capabilities, PromptRouteShape{11664U});
+                const auto r_opt_16k = resolve_prompt_route(opt_in_16k, single_pass_env, capabilities, PromptRouteShape{16384U});
+                const auto r_opt_8k = resolve_prompt_route(opt_in_8k, single_pass_env, capabilities, PromptRouteShape{8192U});
+                const auto r_off = resolve_prompt_route(blocked_off,
+                    Environment{{"STRIX_QPF2K_T16K_SINGLE_PASS", "1"}, {"STRIX_QPF2K_T16K", "0"}},
+                    capabilities, PromptRouteShape{11664U});
+                PromptRouteShape no_serve_t16k{11664U};
+                no_serve_t16k.t16k_allowed = false;
+                const auto r_no_serve = resolve_prompt_route(blocked_serve, single_pass_env, capabilities, no_serve_t16k);
+                expect(r_opt_11k.primary_rows == 16384U && r_opt_11k.t16k_policy_source == OptionSource::explicit_value,
+                    "STRIX_QPF2K_T16K_SINGLE_PASS=1 admits single-pass T16384 at 11664 rows");
+                expect(r_def_11k.primary_rows == 8192U && !r_def_11k.t16k_policy_source.has_value(),
+                    "default policy keeps T8192 at 11664 rows");
+                expect(r_opt_16k.primary_rows == 16384U && r_opt_16k.t16k_policy_source == OptionSource::explicit_value,
+                    "STRIX_QPF2K_T16K_SINGLE_PASS=1 admits T16384 at 16384 rows");
+                expect(r_opt_8k.primary_rows == 8192U && !r_opt_8k.t16k_policy_source.has_value(),
+                    "STRIX_QPF2K_T16K_SINGLE_PASS=1 keeps T8192 when prompt already fits in one 8K pass");
+                expect(r_off.primary_rows == 8192U && r_no_serve.primary_rows == 8192U,
+                    "STRIX_QPF2K_T16K=0 and STRIX_SERVE_T16K=0 override STRIX_QPF2K_T16K_SINGLE_PASS=1");
+                expect(r_opt_11k.t16k_single_pass && r_opt_16k.t16k_single_pass && !r_def_11k.t16k_single_pass &&
+                    !r_opt_8k.t16k_single_pass && !r_off.t16k_single_pass && !r_no_serve.t16k_single_pass,
+                    "the route records when the single-pass switch selected T16384");
+                // Above 16384 rows the switch selects nothing: the automatic rule and its source are unchanged, so
+                // serving keeps the file-backed table reservation of the automatic wide owner.
+                Options wide_opt_in = http.options, wide_default = http.options, mid_opt_in = http.options;
+                const auto r_wide_opt = resolve_prompt_route(wide_opt_in, single_pass_env, capabilities, PromptRouteShape{33280U});
+                const auto r_wide_def = resolve_prompt_route(wide_default, Environment{}, capabilities, PromptRouteShape{33280U});
+                const auto r_mid_opt = resolve_prompt_route(mid_opt_in, single_pass_env, capabilities, PromptRouteShape{20000U});
+                expect(!r_wide_opt.t16k_single_pass && r_wide_opt.primary_rows == r_wide_def.primary_rows &&
+                    r_wide_opt.primary_rows == 16384U && r_wide_opt.t16k_policy_source == OptionSource::automatic &&
+                    r_wide_def.t16k_policy_source == OptionSource::automatic,
+                    "STRIX_QPF2K_T16K_SINGLE_PASS=1 leaves the automatic wide owner automatic");
+                expect(!r_mid_opt.t16k_single_pass && r_mid_opt.primary_rows == 8192U,
+                    "STRIX_QPF2K_T16K_SINGLE_PASS=1 selects nothing between 16384 and the automatic threshold");
+                // The baseline and STRIX_QPF2K_DEFAULTS=0 keep the single-pass tile off like every exact organisation item.
+                Options base_env = http.options, base_option = http.options, defaults_off = http.options;
+                base_option.baseline = true;
+                const auto r_base_env = resolve_prompt_route(base_env,
+                    Environment{{"STRIX_QPF2K_T16K_SINGLE_PASS", "1"}, {"STRIX_BASELINE", "1"}}, capabilities, PromptRouteShape{11664U});
+                const auto r_base_option = resolve_prompt_route(base_option, single_pass_env, capabilities, PromptRouteShape{11664U});
+                const auto r_defaults_off = resolve_prompt_route(defaults_off,
+                    Environment{{"STRIX_QPF2K_T16K_SINGLE_PASS", "1"}, {"STRIX_QPF2K_DEFAULTS", "0"}}, capabilities, PromptRouteShape{11664U});
+                expect(r_base_env.primary_rows == 8192U && r_base_option.primary_rows == 8192U &&
+                    r_defaults_off.primary_rows == 8192U && !r_base_env.t16k_single_pass &&
+                    !r_base_option.t16k_single_pass && !r_defaults_off.t16k_single_pass,
+                    "baseline and STRIX_QPF2K_DEFAULTS=0 override STRIX_QPF2K_T16K_SINGLE_PASS=1");
+            }
+            for (const bool grouped : {false, true}) {
+                Options cli, server;
+                cli.lever_capability_applied = server.lever_capability_applied = true;
+                cli.prompt_grouped_moe = server.prompt_grouped_moe = grouped;
+                (void)resolve_prompt_route(cli, Environment{}, capabilities, PromptRouteShape{1024U});
+                (void)resolve_prompt_route(server, Environment{}, capabilities, PromptRouteShape{1024U, true});
+                expect(cli.known_prefix_expert_union == grouped && server.known_prefix_expert_union == grouped &&
+                    numerical_profile_pair(cli) == numerical_profile_pair(server),
+                    "capability prompt routes use the same explicit grouped MoE policy and arithmetic");
+            }
+            // CLI sizes the primary tile for this prompt. A server sizes its owner for its capacity.
+            for (const auto& [rows, tile] : std::array<std::pair<std::uint32_t, std::uint32_t>, 5>{{
+                     {128U, 64U}, {512U, 256U}, {1024U, 1024U}, {2048U, 2048U}, {4096U, 4096U}}}) {
+                Options cli = request.options, matched = http.options, owner = http.options;
+                matched.numerical_profile = owner.numerical_profile = dense_a8_profile;
+                const auto single = resolve_prompt_route(cli, Environment{}, capabilities, PromptRouteShape{rows});
+                const auto same_shape = resolve_prompt_route(matched, Environment{}, capabilities, PromptRouteShape{rows, true});
+                const auto server = resolve_prompt_route(owner, Environment{}, capabilities, PromptRouteShape{8192U, true});
+                expect(single.primary_rows == tile && same_shape.primary_rows == tile && same_identity(cli, matched),
+                       "short prompt route agrees for matched CLI and HTTP owners");
+                expect(server.primary_rows == 8192U && same_identity(cli, owner),
+                       "short prompt route preserves arithmetic with a larger resident HTTP owner");
+                for (const bool http_plan : {false, true}) {
+                    QwenTiledPlanConfig plan;
+                    plan.rows = http_plan ? server.primary_rows : single.primary_rows;
+                    plan.block.rows = plan.rows;
+                    plan.schedule = qwen_bridge_plan_schedule("14");
+                    for (const auto tail : default_known_prefill_tail_rows)
+                        if (tail < plan.rows) plan.tails.push_back({tail});
+                    QwenPlanCursor cursor;
+                    std::vector<std::uint64_t> blocks;
+                    std::uint64_t position = 0;
+                    while (const auto unit = qwen_prompt_next(plan, cursor, position, rows)) {
+                        blocks.push_back(unit->end - unit->begin);
+                        position = unit->end;
+                    }
+                    const auto expected = http_plan && rows >= 512U ? std::vector<std::uint64_t>{rows} :
+                        std::vector<std::uint64_t>(rows / tile, tile);
+                    expect(blocks == expected, http_plan ? "short prompt HTTP blocks" : "short prompt CLI blocks");
+                }
+            }
+            // Pin the 32K record's route independently of the resolver constants.
+            // At the boundary, the explicit switch restores the 8192-row owner.
+            for (const std::size_t rows : {32767U, 32768U}) {
+                for (const bool disable : {false, true}) {
+                    Environment env;
+                    if (disable) env.emplace("STRIX_QPF2K_T16K", "0");
+                    Options prompt = http.options, owner = http.options;
+                    const auto single = resolve_prompt_route(prompt, env, capabilities, PromptRouteShape{rows});
+                    const auto server = resolve_prompt_route(owner, env, capabilities, PromptRouteShape{rows, true});
+                    const auto expected = rows == 32768U && !disable ? 16384U : 8192U;
+                    expect(single.primary_rows == expected && server.primary_rows == expected,
+                        "Qwen record tile and its off switch resolve identically for CLI and server");
+                }
+            }
+            // Early setup is resolved before the synthetic fixture's memory admission.
+            for (const bool disable : {false, true}) {
+                auto prompt = request;
+                auto owner = http;
+                prompt.environment.erase("STRIX_QPF2K_EARLY_SETUP");
+                owner.environment.erase("STRIX_QPF2K_EARLY_SETUP");
+                if (disable) {
+                    prompt.environment["STRIX_QPF2K_EARLY_SETUP"] = "0";
+                    owner.environment["STRIX_QPF2K_EARLY_SETUP"] = "0";
+                }
+                const auto single = initialize_prefill_config(prompt);
+                const auto server = initialize_prefill_config(owner);
+                expect(single.options.early_setup == !disable && server.options.early_setup == !disable,
+                    "Qwen record early setup and its off switch");
+            }
+            {   // EXACT keeps the tiled organization and runs the dense-a8 reference prefill; FAST and TURBO run FP16 WMMA
+                // (TIER-02): one rule for the single-request route and the server.
+                // No --profile (nullopt) resolves the implicit FAST preset through the same reader as a named tier.
+                for (const auto tier : {std::optional{qwen::profile::Name::standard},
+                                        std::optional{qwen::profile::Name::quality},
+                                        std::optional{qwen::profile::Name::fast},
+                                        std::optional<qwen::profile::Name>{}}) {
+                    qwen::profile::Inputs inputs;
+                    inputs.env = [](const char*) -> const char* { return nullptr; };
+                    const bool exact = tier && *tier != qwen::profile::Name::fast;
+                    auto cli=request; cli.options.tokens.assign(8192,request.options.tokens.front());
+                    cli.options.product_profile = qwen::profile::resolve_requested(tier, measured_profile(inputs));
+                    auto shaped=http; shaped.options.context_tokens=resolve(cli,memory).options.context_tokens;
+                    shaped.options.product_profile = cli.options.product_profile;
+                    shaped.environment=cli.environment;
+                    for (const auto* config : {&cli, &shaped}) {
+                        const auto got=resolve(*config,memory);
+                        expect(got.options.known_prefix_window,"the tier keeps the known-prefix window organization");
+                        expect(got.options.known_prefix_prefill_rows==8192U,"the tier keeps the T8192 tile");
+                        expect(exact ? !got.options.prefill_numerical_profile && !got.options.prefill_profile_automatic &&
+                                got.options.numerical_profile==dense_a8_profile &&
+                                !(got.prefill_option_mask & prefill_option_bit(PrefillOption::hc_output_wmma))
+                            : got.options.prefill_numerical_profile==DecodeNumericalProfile::fast_prefill_f16wmma_v1 &&
+                                (got.prefill_option_mask & prefill_option_bit(PrefillOption::hc_output_wmma)) != 0U,
+                            "EXACT resolves the dense-a8 reference prefill; FAST keeps FP16 WMMA with HC output WMMA");
+                    }
+                }
+            }
             auto wide=http; wide.options.context_tokens=40960; wide.environment["STRIX_QPF2K_T16K"]="1";
             auto pinned=wide; pinned.environment["STRIX_SERVE_T16K"]="0";
             const auto t8=resolve(pinned,memory);
@@ -3924,22 +5457,29 @@ int main(int argc, char** arguments) {
                     startup_only.serve_prefill_notice.find("prefill organization startup items only")!=std::string::npos,
                     "server organisation off switch keeps the startup items only");
                 expect(organised(legacy,false),"earlier server rule takes no organisation item");
-                off=http; off.environment["STRIX_QSA_NORM_GROUP"]="0"; off.environment["STRIX_PREFILL_PIPE"]="2";
+                off=http; off.environment["STRIX_QSA_NORM_GROUP"]="0";
+                off.environment["STRIX_PREFILL_PIPE"]="2";
                 const auto item_off=resolve(off,memory);
-                expect(item_off.environment.at("STRIX_QSA_NORM_GROUP")=="0" && item_off.environment.at("STRIX_PREFILL_PIPE")=="2" &&
-                    item_off.sources.at("STRIX_QSA_NORM_GROUP")==OptionSource::explicit_value &&
-                    item_off.sources.at("STRIX_PREFILL_PIPE")==OptionSource::explicit_value &&
-                    item_off.environment.at("STRIX_QSA_ATTEND_BATCH")=="1" &&
-                    item_off.serve_prefill_notice.find("(11 items automatic, row pipeline 2)")!=std::string::npos,
-                    "explicit item values survive the shared organisation");
+                expect(!item_off.options.known_prefix_prefill_rows &&
+                    item_off.environment.at("STRIX_QSA_NORM_GROUP")=="0" &&
+                    item_off.environment.at("STRIX_PREFILL_PIPE")=="2" &&
+                    item_off.serve_prefill_notice.find("off (STRIX_QSA_NORM_GROUP)")!=std::string::npos,
+                    "a required feature off declines automatic serving just like CLI and keeps explicit values");
+                off.environment.erase("STRIX_QSA_NORM_GROUP");
+                const auto configured=resolve(off,memory);
+                expect(configured.options.known_prefix_prefill_rows &&
+                    configured.environment.at("STRIX_PREFILL_PIPE")=="2" &&
+                    configured.sources.at("STRIX_PREFILL_PIPE")==OptionSource::explicit_value &&
+                    configured.environment.at("STRIX_QSA_ATTEND_BATCH")=="1",
+                    "a compatible explicit pipeline value survives the shared organisation");
                 off=http; off.environment["STRIX_QPF2K_DEFAULTS"]="0";
                 expect(organised(resolve(off,memory),false),"defaults off switch also suppresses the server organisation");
             }
             pinned=http; pinned.environment["STRIX_PREFILL_F16"]="0";
             const auto no_f16=resolve(pinned,memory);
-            expect(!no_f16.options.prefill_numerical_profile &&
-                no_f16.serve_prefill_notice.find("automatic fp16 declined: STRIX_PREFILL_F16=0")!=std::string::npos,
-                "server prints why the automatic arithmetic is declined");
+            expect(!no_f16.options.known_prefix_prefill_rows && !no_f16.options.prefill_numerical_profile &&
+                no_f16.serve_prefill_notice.find("off (STRIX_PREFILL_F16)")!=std::string::npos,
+                "server honours the CLI's automatic prefill opt-out and names it");
             auto slots=memory;
             slots.estimate=[&](const Options& o) {
                 auto r=memory.estimate(o); if(o.known_prefix_prefill_rows==16384) r.workspace=128*gib_bytes; return r;
@@ -4026,10 +5566,21 @@ int main(int argc, char** arguments) {
                 "window hyper-mix without the HC organization is refused at resolution, naming the flags");
             organized.insert(organized.end(),{"--parallel-hyper-mix","--staged-hyper-projections","--fused-staged-hyper-mix",
                 "--typed-fused-hyper-projections","--prefetch-typed-hyper-rows","--prefetch-q8-hyper-output"});
+            // Unset STRIX_MTP_GREEDY_ROWS is automatic: without the virtual Q8 LM head (a K-quant head) the windows keep the
+            // per-row selectors (same tokens) and the route is admitted; an explicit greedy-rows request is refused at
+            // resolution, naming the flags.
+            const auto greedy_rows=[](const char* value) {
+                if(value) ::setenv("STRIX_MTP_GREEDY_ROWS",value,1); else ::unsetenv("STRIX_MTP_GREEDY_ROWS");
+            };
+            greedy_rows(nullptr);
+            const auto served_selectors=resolve(RequestedOptions{parse(organized),{}},memory);
+            expect(served_selectors.serve_prefill_notice.find("MTP target windows require resolved --virtual-q8-lm-head")==std::string::npos,
+                "a route without the virtual Q8 LM head keeps the per-row selectors under the automatic greedy-rows policy");
+            greedy_rows("1");
             const auto served_without_head=resolve(RequestedOptions{parse(organized),{}},memory);
             expect(!served_without_head.options.known_prefix_prefill_rows &&
                 served_without_head.serve_prefill_notice.find("MTP target windows require resolved --virtual-q8-lm-head")!=std::string::npos,
-                "greedy window rows without the virtual Q8 LM head are refused at resolution, naming the flags");
+                "explicit greedy window rows without the virtual Q8 LM head are refused at resolution, naming the flags");
             // With the virtual Q8 LM head the shared route adds its prefetch/wave8 pair; the explicit organization keeps
             // the QSA input, shared-expert and lane-chain organizations off.
             organized.emplace_back("--virtual-q8-lm-head");
@@ -4037,8 +5588,9 @@ int main(int argc, char** arguments) {
             expect(served_organized.error.empty() && served_organized.options.known_prefix_prefill_rows==8192 &&
                 served_organized.options.automatic_prefill && mtp_tiled_prompt(served_organized.options) &&
                 served_organized.options.prefetch_q8_lm_head && served_organized.options.wave8_q8_lm_head &&
-                served_organized.options.wave8_q8_gdn_input,
-                "minimal MTP-window organization server admits automatic T8192");
+                served_organized.options.wave8_q8_gdn_input && !served_organized.options.prefill_numerical_profile &&
+                served_organized.arithmetic_fallback=="decode-profile-not-dense-a8",
+                "minimal MTP-window organization server admits automatic T8192 with its original arithmetic");
             validate_http_serve(served_organized.options);
             {
                 // An explicit T keeps the user's organization (no shared prompt overlay): the window head also needs
@@ -4056,6 +5608,7 @@ int main(int argc, char** arguments) {
                 const auto missing=outcome(explicit_t);
                 expect(missing.first.find("MTP target windows require resolved --virtual-q8-lm-head --prefetch-q8-lm-head")!=
                     std::string::npos, "explicit-T server without LM-head prefetch is refused at resolution, naming the flag");
+                greedy_rows(nullptr);
                 explicit_t.emplace_back("--prefetch-q8-lm-head");
                 const auto admitted=outcome(explicit_t);
                 expect(admitted.first.empty() && admitted.second==8192U,
@@ -4099,20 +5652,20 @@ int main(int argc, char** arguments) {
             auto drafted=sidecar_argv;
             drafted.insert(drafted.end(),{"--mtp-draft-chain","--mtp-spec-min-p","0.7","--mtp-draft-q4",
                 "--mtp-draft-vocab","auto:draft-vocab","--mtp-draft-context-vocab","4096","--context","33280"});
-            // Without that organization the server takes the decode profile, which is qualified at context 8192;
-            // any other explicit context needs --unqualified-context, the same rule as the single-request command.
-            const auto served_drafted=resolve(RequestedOptions{parse(drafted),{}},memory);
-            expect(!served_drafted.options.known_prefix_prefill_rows &&
-                served_drafted.serve_prefill_notice.find("explicit tiled configuration required")!=std::string::npos &&
-                served_drafted.serve_prefill_notice.find("decode profile not adopted: context-not-qualified "
-                    "(context 33280 needs --unqualified-context)")!=std::string::npos,
-                "recipe server without organization flags at context 33280 names --unqualified-context in its notice");
-            drafted.emplace_back("--unqualified-context");
-            const auto served_unqualified=resolve(RequestedOptions{parse(drafted),{}},memory);
-            expect(served_unqualified.options.known_prefix_prefill_rows==8192 && served_unqualified.options.automatic_prefill &&
-                served_unqualified.options.numerical_profile==dense_a8_profile && served_unqualified.options.virtual_q8_lm_head &&
-                served_unqualified.options.prefetch_q8_lm_head,
-                "recipe server with --unqualified-context adopts the decode profile and admits automatic T8192");
+            // Without that organization the server takes the decode profile, which is qualified at context 8192. The
+            // served form has no known prompt to size a context from, so an explicit capacity other than 8192 implies
+            // --unqualified-context (served_context_implies_unqualified): the server keeps the decode profile, with and
+            // without the explicit flag.
+            for (const bool explicit_flag : {false, true}) {
+                if (explicit_flag) drafted.emplace_back("--unqualified-context");
+                const auto served_unqualified=resolve(RequestedOptions{parse(drafted),{}},memory);
+                expect(served_unqualified.options.unqualified_context &&
+                    served_unqualified.options.known_prefix_prefill_rows==8192 && served_unqualified.options.automatic_prefill &&
+                    served_unqualified.options.numerical_profile==dense_a8_profile && served_unqualified.options.virtual_q8_lm_head &&
+                    served_unqualified.options.prefetch_q8_lm_head,
+                    explicit_flag ? "recipe server with --unqualified-context adopts the decode profile and admits automatic T8192"
+                                  : "recipe server at context 33280 implies --unqualified-context and adopts the decode profile");
+            }
         }
         expect(fast.options.known_prefix_tail_rows==std::vector<std::uint32_t>({1024,256,64,16}),
             "HTTP keeps all tail owners for future requests");
@@ -4155,8 +5708,14 @@ int main(int argc, char** arguments) {
         explicit_t.options.known_prefix_tail_rows.clear();
         explicit_t.options.prefix_cache_host_bytes=gib_bytes;
         const auto cached=resolve(explicit_t,memory);
-        expect(cached.options.known_prefix_prefill_rows==2048 && cached.options.prefix_cache_block_rows==1024,
-            "explicit T wins and configured cache defaults to 1024 checkpoints");
+        // The single MTP route keeps row-class checkpoints on the 128-row class grid; other routes keep 1024.
+        const bool row_class=!cached.options.http_batch && cached.options.mtp.enabled;
+        expect(cached.options.known_prefix_prefill_rows==2048 &&
+            cached.options.prefix_cache_block_rows==(row_class?qwen_row_class_grid:std::uint64_t{1024}),
+            "explicit T wins and configured cache defaults to class-grid (single MTP route) or 1024 checkpoints");
+        auto no_class=explicit_t;no_class.environment["STRIX_PREFIX_CACHE_ROW_CLASS"]="0";
+        expect(resolve(no_class,memory).options.prefix_cache_block_rows==1024,
+            "STRIX_PREFIX_CACHE_ROW_CLASS=0 keeps the 1024-row checkpoint default");
         explicit_t.options.prefix_cache_block_rows_explicit=true;
         explicit_t.options.prefix_cache_block_rows=0;
         expect(resolve(explicit_t,memory).options.prefix_cache_block_rows==0,"explicit zero restores T checkpoints");
@@ -4165,7 +5724,7 @@ int main(int argc, char** arguments) {
         auto no_cache=http; no_cache.environment["STRIX_PREFIX_CACHE"]="0";
         expect(resolve(no_cache,memory).options.prefix_cache_block_rows==0,"disabled cache gets no checkpoint default");
         auto cli=fast.options; cli.http_serve=false;
-        const char* prior_small=std::getenv("STRIX_BATCH_PROMPT_SMALL");
+        const char* prior_small=::strix::levers::raw("STRIX_BATCH_PROMPT_SMALL");
         const auto saved=prior_small ? std::optional<std::string>(prior_small) : std::nullopt;
         unsetenv("STRIX_BATCH_PROMPT_SMALL");
         expect(!batch_prompt_small(fast.options) && !batch_prompt_small(cli),"SMALL is opt-in for HTTP and CLI");
@@ -4245,7 +5804,7 @@ int main(int argc, char** arguments) {
             launch.environment=requested_prefill_environment();
             const auto report=serve::parse_json(effective_config_json(resolve(launch,memory)));
             const auto* policy=report.find("gdn_core_launch");
-            const bool present=std::getenv("STRIX_QPF2K_GDN_COOP_LAUNCH")!=nullptr;
+            const bool present=::strix::levers::raw("STRIX_QPF2K_GDN_COOP_LAUNCH")!=nullptr;
             expect(policy && (present ? policy->find("requested")->as_string()==value : policy->find("requested")->is_null()) &&
                 policy->find("effective")->as_string()==(value && value[0]=='1'?"cooperative":"plain") &&
                 policy->find("read_once_per_process")->as_bool(),
@@ -4283,21 +5842,21 @@ int main(int argc, char** arguments) {
         set_measurement("STRIX_BITCALC_LOGITS_OUT",saved_out?saved_out->c_str():nullptr);
         set_measurement("STRIX_BITCALC_FORCE_TOKENS",saved_force?saved_force->c_str():nullptr);
     }
-    // Model the runtime TU's pre-main environment before exercising the same
-    // capture/resolver and baseline cleanup used by decode-token.
+    // Model the runtime TU's pre-main policy before exercising the same
+    // capture/resolver and baseline resolution used by decode-token.
     {
         Environment startup{{"STRIX_QPF2K_DENSE", "0"}, {"STRIX_QPF2K_GDN", "1"}};
         const auto get = [&](const char* name) -> const char* {
             const auto it = startup.find(name);
             return it == startup.end() ? nullptr : it->second.c_str();
         };
-        const auto put = [&](const char* name, const char* value) { return startup.emplace(name,value).second; };
-        qpf2k::initialize_before_main(get,put);
-        expect((qpf2k::pre_injected & qpf2k::bit(qpf2k::Item::sched)) != 0U &&
-            qpf2k::defaulted_items == qpf2k::pre_injected, "runtime startup restores shared default provenance");
+        const auto startup_values = qpf2k::resolve_startup(get);
+        const qpf2k::ResolvedLeversScope startup_binding(startup_values);
+        expect((startup_values.defaulted & qpf2k::bit(qpf2k::Item::sched)) != 0U &&
+            qpf2k::defaulted_items == startup_values.defaulted, "runtime startup resolves shared default provenance");
         for (const auto& entry : qpf2k::defaults)
             if (static_cast<unsigned>(entry.item) > static_cast<unsigned>(qpf2k::Item::ple_reclaim))
-                expect(!startup.contains(entry.name), "non-decoder startup injects none of the new wrapper settings");
+                expect(!startup_values.values.get(entry.name), "non-decoder startup only binds startup settings");
         auto captured = request;
         captured.environment = requested_prefill_environment(get);
         expect(!captured.environment.contains("STRIX_QPF2K_SCHED") &&
@@ -4312,14 +5871,12 @@ int main(int argc, char** arguments) {
             "explicit value equal to the default stays explicit");
         captured.options.baseline = true;
         expect(resolve(captured,memory).reason == "baseline", "CLI baseline dominates startup defaults");
-        qpf2k::undo_pre_injected([&](const char* name) { startup.erase(name); });
-        expect(startup == Environment{{"STRIX_QPF2K_DENSE", "0"}, {"STRIX_QPF2K_GDN", "1"}} && qpf2k::baseline &&
-            qpf2k::defaulted_items == 0U && qpf2k::pre_injected == 0U, "baseline unsets exactly its startup injections and clears provenance");
-        qpf2k::baseline = false;
+        expect(startup == Environment{{"STRIX_QPF2K_DENSE", "0"}, {"STRIX_QPF2K_GDN", "1"}},
+            "baseline leaves the user's requested settings in place");
         for (const auto* disable : {"STRIX_QPF2K_DEFAULTS", "STRIX_BASELINE"}) {
             startup = {{disable, std::string_view(disable) == "STRIX_BASELINE" ? "1" : "0"}};
-            qpf2k::initialize_before_main(get,put);
-            expect(startup.size() == 1U && qpf2k::pre_injected == 0U && qpf2k::defaulted_items == 0U,
+            const auto disabled_startup = qpf2k::resolve_startup(get);
+            expect(disabled_startup.values.entries.empty() && disabled_startup.defaulted == 0U,
                 "startup honors defaults-off and baseline environment");
             if (std::string_view(disable) == "STRIX_QPF2K_DEFAULTS") {
                 captured = request; captured.environment = requested_prefill_environment(get);
@@ -4476,6 +6033,8 @@ int main(int argc, char** arguments) {
             "complete fallback resolution equals the frozen historical resolver");
         Environment expected_env = input.environment;
         if (master_off) expected_env["STRIX_QPF2K_COMPACT_IMAGES"] = "0";
+        if (master_off && expected_env.contains("STRIX_QPF2K_COMPACT_INPUTS"))
+            expected_env["STRIX_QPF2K_COMPACT_INPUTS"] = "0";
         if (!master_off && input.options.eager_code_load && !env_is(input.environment,"STRIX_EAGER_CODE_LOAD","0") &&
             !expected_env.contains("HIP_ENABLE_DEFERRED_LOADING")) expected_env["HIP_ENABLE_DEFERRED_LOADING"] = "0";
         const bool baseline = input.options.baseline || env_is(input.environment,"STRIX_BASELINE","1");
@@ -4508,6 +6067,22 @@ int main(int argc, char** arguments) {
         } else historical_equal(off,config);
         expect(config.environment.at(entry.name) == "0" && config.sources.at(entry.name) == OptionSource::explicit_value,
             "every feature off switch preserves explicit zero");
+    }
+    {
+        auto compact = request;
+        compact.environment["STRIX_QPF2K_COMPACT_INPUTS"] = "1";
+        const auto enabled = resolve(compact, memory);
+        expect(enabled.environment.at("STRIX_QPF2K_COMPACT_INPUTS") == "1" &&
+            effective_config_json(enabled).find("\"compact_qsa_inputs_requested\":true") != std::string::npos,
+            "explicit QSA input storage reaches the shared resolver and receipt");
+        expect(effective_config_json(enabled).find(std::string("\"compact_qsa_inputs_admission\":\"") +
+                (strix::kCompactPrefillStorage ? "admitted" : "refused_build") + '"') != std::string::npos,
+            "the receipt publishes the plan-time admission of the explicit request against this build");
+        compact.environment["STRIX_QPF2K_DEFAULTS"] = "0";
+        const auto disabled = resolve(compact, memory);
+        expect(disabled.environment.at("STRIX_QPF2K_COMPACT_INPUTS") == "0" &&
+            effective_config_json(disabled).find("\"compact_qsa_inputs_requested\"") == std::string::npos,
+            "the exact organization master restores legacy QSA input storage and receipt fields");
     }
     for (const auto* flag : {"--known-prefix-window", "--known-prefix-full-rows", "--known-prefix-expert-union",
             "--known-window-router-rows", "--known-prefix-prefill-rows"}) {
@@ -5075,6 +6650,15 @@ int main(int argc, char** arguments) {
         mtp_pool.context_tokens=262144;
         expect(qsa_mtp_pool_route(mtp_pool),"MTP shared pool defaults ON on converted route");
         expect(qsa_mtp_pool_bytes(mtp_pool,ModelContract::qwen38_flash_next())==218644480,"one thirteen-role pool plus shared K1 scratch");
+        // Qwen4 (10 QSA layers, same indexer geometry) takes the same service: it was refused by a fixed '== 12' layer count.
+        expect(ModelContract::qwen4_35b_a3b().full_attention_layers==10U &&
+            qsa_mtp_pool_bytes(mtp_pool,ModelContract::qwen4_35b_a3b())==218644480,"Qwen4 MTP builds the committed QSA pool");
+        {
+            auto thirteen=ModelContract::qwen38_flash_next();thirteen.full_attention_layers=13;
+            auto none=thirteen;none.full_attention_layers=0;
+            expect(qsa_mtp_pool_bytes(mtp_pool,thirteen)==0 && qsa_mtp_pool_bytes(mtp_pool,none)==0,
+                "more QSA layers than target roles, or none, keep the historical key path");
+        }
         expect(!qsa_mtp_pool_route(mtp_pool,true),"GSQ suppresses MTP shared pool");
         for(const char* name:{"STRIX_QSA_MTP_POOL","STRIX_QSA_DECODE_POOL_BF16","STRIX_QPF2K_DEFAULTS"}) {
             ::setenv(name,"0",1);expect(!qsa_mtp_pool_route(mtp_pool),"off switches keep historical MTP route");::unsetenv(name);
@@ -5091,7 +6675,7 @@ int main(int argc, char** arguments) {
         expect(requested_prefill_environment()==prior_image,"MTP OFF preserves historical printed environment bytes");
         expect(qsa_mtp_pool_bytes(mtp_pool,ModelContract::qwen38_flash_next())==0,"MTP OFF has no extra admission bytes");
         ::unsetenv("STRIX_QSA_MTP_POOL");
-        for(unsigned route=0;route<15U;++route) {
+        for(unsigned route=0;route<18U;++route) {
             auto draft=mtp_pool;
             if(route==0) draft.http_serve=true;
             if(route==1) { draft.http_serve=true;draft.http_batch=8; }
@@ -5107,10 +6691,13 @@ int main(int argc, char** arguments) {
             if(route==11) { draft.http_serve=true;draft.session_mtp_fixed=true; }
             if(route==12) { draft.http_serve=true;draft.session_management_requested=true; }
             if(route==13) { draft.http_serve=true;draft.rtx_state_import=true; }
-            if(route==14) { draft.http_serve=true;draft.qsa_mtp_pool_fallback_unfit=true; }
-            expect(qsa_mtp_pool_route(draft)==(route==0 || route==7 || route==9),
-                "single HTTP (with RAM prefix cache) and YaRN f4 CLI default on; slots, sessions, disk restore and import stay opt-in");
-            expect(qsa_mtp_pool_single_fallback_pending(draft)==(route==1),"only AUTO/capped batch has a pending single fallback");
+            if(route==14) { draft.http_serve=true;draft.http_batch=4;draft.session_live_control=true; }
+            if(route==15) { draft.http_serve=true;draft.http_batch=3;draft.prefix_cache_host_bytes=1; }
+            if(route==16) { draft.http_serve=true;draft.http_batch=1;draft.http_batch_explicit=true;draft.http_batch_cap=1; }
+            if(route==17) { draft.http_serve=true;draft.http_batch=3;draft.prefix_cache_dir="DIR"; }
+            expect(qsa_mtp_pool_route(draft)==(route==0 || route==1 || route==7 || route==9 || route==15 || route==16),
+                "HTTP single and batch slots (with RAM prefix cache) and YaRN f4 CLI default on; nested scheduling, sessions, "
+                "disk restore and import stay opt-in");
             ::setenv("STRIX_QSA_MTP_POOL","1",1);
             expect(qsa_mtp_pool_route(draft),"explicit env enables unqualified M1 route when supported");
             ::setenv("STRIX_QPF2K_DEFAULTS","0",1);
@@ -5128,40 +6715,45 @@ int main(int argc, char** arguments) {
         ::unsetenv("STRIX_PLE_ROLLING");
         {
             auto single=mtp_pool;single.http_serve=true;
-            auto fallback=single;fallback.http_batch=1;
-            auto unfit=single;unfit.qsa_mtp_pool_fallback_unfit=true;
+            auto batch=single;batch.http_batch=3;
             expect(qsa_mtp_pool_bytes(single,ModelContract::qwen38_flash_next())==218644480 &&
-                qsa_mtp_pool_bytes(fallback,ModelContract::qwen38_flash_next())==0 &&
-                qsa_mtp_pool_bytes(unfit,ModelContract::qwen38_flash_next())==0,
-                "batch sizing excludes the pool; an unfit one-slot fallback keeps it out of admission");
-            expect(std::string_view(qsa_mtp_pool_decline(unfit))=="single-fallback-does-not-fit","unfit fallback names its decline");
-            auto cap_one=fallback;cap_one.http_batch_explicit=true;cap_one.http_batch_cap=1;
-            expect(!qsa_mtp_pool_single_fallback_pending(cap_one),"explicit cap 1 keeps the batch runner");
+                qsa_mtp_pool_bytes(batch,ModelContract::qwen38_flash_next())==218644480,
+                "every HTTP slot (single runner or batch) is charged one pool in the capacity fit");
             auto yarn_http=single;yarn_http.rotary=RotaryDescriptor::yarn(2);yarn_http.context_tokens=262144;
-            expect(!qsa_mtp_pool_route(yarn_http),"YaRN HTTP stays closed by default");
+            // QFN-3: the single YaRN HTTP route takes the CLI factor band (one resolver); outside it, closed.
+            auto yarn_cli=yarn_http;yarn_cli.http_serve=false;
+            expect(qsa_mtp_pool_route(yarn_http)==qsa_mtp_pool_route(yarn_cli) && qsa_mtp_pool_route(yarn_http),
+                "YaRN single HTTP route resolves the CLI pool decision");
+            auto yarn_out=yarn_http;yarn_out.context_tokens=600000;
+            expect(!qsa_mtp_pool_route(yarn_out),"YaRN HTTP outside the factor band stays closed");
+            auto yarn_batch=batch;yarn_batch.rotary=yarn_http.rotary;yarn_batch.context_tokens=262144;
+            expect(!qsa_mtp_pool_route(yarn_batch),"YaRN HTTP batch slots stay closed by default");
             for(const auto name:{qwen::profile::Name::standard,qwen::profile::Name::fast,qwen::profile::Name::quality}) {
                 auto profiled=single;profiled.product_profile=qwen::profile::resolve(name,{});
-                auto profiled_fallback=fallback;profiled_fallback.product_profile=profiled.product_profile;
-                expect(qsa_mtp_pool_route(profiled) && qsa_mtp_pool_single_fallback_pending(profiled_fallback),
-                    "product profiles carry no pool lever: the single HTTP decision is profile independent");
+                auto profiled_batch=batch;profiled_batch.product_profile=profiled.product_profile;
+                expect(qsa_mtp_pool_route(profiled) && qsa_mtp_pool_route(profiled_batch),
+                    "product profiles carry no pool lever: the HTTP decision is profile independent");
             }
             const auto pool_json=[](const Options& o) { EffectiveConfig c;c.options=o;return effective_config_json(c); };
             expect(pool_json(single).find("\"qsa_mtp_pool\":{\"requested\":true,\"effective\":\"runtime-admission-required\",\"route\":\"http-single\",\"source\":\"default\"")!=std::string::npos,
                 "inspection reports the default single HTTP pool");
-            expect(pool_json(fallback).find("\"effective\":\"single-fallback-only\",\"route\":\"http-batch\"")!=std::string::npos &&
-                pool_json(fallback).find("\"reserved_bytes\":218644480")!=std::string::npos,
-                "inspection reports the pool the one-slot fallback may admit");
+            expect(pool_json(batch).find("\"qsa_mtp_pool\":{\"requested\":true,\"effective\":\"runtime-admission-required\",\"route\":\"http-batch\",\"source\":\"default\"")!=std::string::npos &&
+                pool_json(batch).find("\"reserved_bytes\":218644480")!=std::string::npos,
+                "inspection reports the default per-slot batch pool");
             for(const char* name:{"STRIX_QSA_MTP_POOL","STRIX_QPF2K_DEFAULTS"}) {
                 ::setenv(name,"0",1);
-                expect(!qsa_mtp_pool_route(single) && !qsa_mtp_pool_single_fallback_pending(fallback) &&
-                    pool_json(single).find("qsa_mtp_pool")==std::string::npos && pool_json(fallback).find("qsa_mtp_pool")==std::string::npos,
-                    "off switches remove the single HTTP pool, its fallback and its inspection object");
+                expect(!qsa_mtp_pool_route(single) && !qsa_mtp_pool_route(batch) &&
+                    pool_json(single).find("qsa_mtp_pool")==std::string::npos && pool_json(batch).find("qsa_mtp_pool")==std::string::npos,
+                    "off switches remove the HTTP pool and its inspection object");
                 ::unsetenv(name);
             }
         }
         mtp_pool.http_serve=true;mtp_pool.qsa_mtp_pool_explicit_opt_in=true;
-        mtp_pool.mtp.copy_wide_rows={32};expect(!qsa_mtp_pool_route(mtp_pool),"wide writers decline before allocation");
-        mtp_pool.mtp.copy_wide_rows.clear();mtp_pool.baseline=true;expect(!qsa_mtp_pool_route(mtp_pool),"baseline retains historical MTP");
+        mtp_pool.mtp.copy_wide_rows={32,16};
+        expect(qsa_mtp_pool_route(mtp_pool) && qsa_mtp_pool_decline(mtp_pool)==nullptr,"wide copy rows keep the pool");
+        mtp_pool.mtp.cohort.resize(1);
+        expect(std::string_view(qsa_mtp_pool_decline(mtp_pool))=="unconverted-writer-span","the CLI cohort still declines");
+        mtp_pool.mtp.cohort.clear();mtp_pool.mtp.copy_wide_rows.clear();mtp_pool.baseline=true;expect(!qsa_mtp_pool_route(mtp_pool),"baseline retains historical MTP");
         // Serial decode pool route: plain append-only CLI only; every multi-request or rewriting route is excluded.
         const auto route = [&](std::vector<std::string> extra) {
             std::vector<std::string> args{"decoder","target.gguf","1","2","3","--generate","4"};
@@ -6075,6 +7667,12 @@ int main(int argc, char** arguments) {
         {auto o=candidate();o.mtp.target_capture_bytes=o.mtp.target_capture_bytes+1;reject_mtp(o);}
         {auto o=candidate();o.mtp.window_rows_set={2,4};reject_mtp(o);}
         {auto o=candidate();o.mtp.copy_wide_rows={16};reject_mtp(o);}
+        {   // the served wide copy default is part of the bound command; the same fields typed explicitly are not
+            auto o=candidate();o.mtp.copy_wide_rows={32};o.mtp.ngram_context=o.mtp.ngram_copy_edit=o.mtp.ngram_wide_only=true;
+            o.mtp.copy_wide_auto=true;reject_mtp(o);
+            o.mtp.copy_wide_default=true;
+            expect(cache_mtp_contract_qualified(o),"the served wide copy default keeps the bound production MTP contract");
+            o.mtp.ngram_draft=true;reject_mtp(o);}
         {auto o=candidate();o.mtp.draft_vocab="other.bin";reject_mtp(o);}
         {auto o=candidate();o.mtp.draft_profile="base";reject_mtp(o);}
         {auto o=candidate();o.mtp.cohort_mode="sequential";reject_mtp(o);}
@@ -6113,13 +7711,261 @@ int main(int argc, char** arguments) {
             expect(!apply_automatic_cache_fit(o,fit),"no other runner admits even the exact single identity");
         }
         {
+            const auto parsed=parse({"decoder","MODEL","1","--prefix-cache","contract"});
+            expect(parsed.prefix_cache_contract && parsed.prefix_cache && !parsed.route_owned,
+                "contract mode is operational, not a numerical route selector");
+            for (const auto runner : {CacheRunner::single_mtp, CacheRunner::batch_mtp, CacheRunner::cli}) {
+                for (const auto context : {1024U,2048U,4096U,8192U,16384U,32768U,65536U,131072U,262144U,524288U}) {
+                    auto o=candidate();
+                    o.context_tokens=context;
+                    o.prefix_cache_contract=true;
+                    o.known_prefix_window=o.known_prefix_full_rows=true;
+                    o.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+                    o.generate_tokens=1;
+                    o.supplied_options.insert("--prefix-cache");
+                    if (runner==CacheRunner::cli) {o.http_serve=false; o.prefix_cache_dir="fixture";}
+                    const auto slots=runner==CacheRunner::batch_mtp?4U:1U;
+                    resolve_session_defaults(o,model,{},128*gib_bytes);
+                    resolve_prefix_defaults(o,model,{},128*gib_bytes);
+                    finalize_cache_family(o,runner,slots);
+                    expect(o.cache_activation->contract_admitted && !o.cache_activation->automatic_qualified &&
+                        !o.cache_activation->prefix && o.cache_activation->context_off==context &&
+                        o.cache_activation->slots_off==slots,"route admission is independent of context and release rows");
+                    expect(o.cache_activation->chain_floor && o.prefix_cache_block_rows==qwen_row_class_grid,
+                        "contract fits one full chain and resolves the sub-T grid on every tiled MTP runner");
+                    auto observed=fit;
+                    observed.context_off=observed.context=context;
+                    observed.slots_off=observed.slots=slots;
+                    expect(apply_automatic_cache_fit(o,observed) &&
+                        o.cache_activation->cert_effective==(runner==CacheRunner::batch_mtp?1U:0U),
+                        "contract mode uses the post-residency fit and only enables the L0 proof");
+                }
+            }
+            // Explicit L1 under the contract: admitted on the batch runner, kept through the post-residency fit and
+            // executed as L1 (grouped / cohort suffix restore) with the prompt-group scheduler kept; capture-only stays a
+            // cold diagnostic route.
+            for (const unsigned cert : {3U, 2U}) {
+                auto o=candidate();
+                o.context_tokens=8192;
+                o.prefix_cache_contract=true;
+                o.known_prefix_window=o.known_prefix_full_rows=true;
+                o.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+                o.generate_tokens=1;
+                o.supplied_options.insert("--prefix-cache");
+                o.supplied_options.insert("--prefix-batch-cert");
+                o.prefix_batch_cert=cert;
+                resolve_session_defaults(o,model,{},128*gib_bytes);
+                resolve_prefix_defaults(o,model,{},128*gib_bytes);
+                finalize_cache_family(o,CacheRunner::batch_mtp,4);
+                if (cert==2U) {
+                    expect(!o.cache_activation->contract_admitted && o.cache_activation->reason=="cache-batch-mode-unavailable",
+                        "contract capture-only remains a cold path");
+                    continue;
+                }
+                expect(o.cache_activation->contract_admitted && o.cache_activation->cert_requested==3U && !o.batch_cache_solo,
+                    "contract admits explicit L1 and keeps the prompt-group scheduler");
+                auto observed=fit;
+                observed.context_off=observed.context=8192;
+                observed.slots_off=observed.slots=4;
+                auto refused=o;
+                refused.cache_activation=std::make_shared<CachePolicyActivation>(*o.cache_activation);
+                auto pressure=observed;pressure.A=0;
+                expect(!apply_automatic_cache_fit(refused,pressure) && !refused.cache_activation->cert_effective &&
+                    !prefix_batch_cert_execution_mode(refused),"a budget refusal leaves no L1 execution");
+                expect(apply_automatic_cache_fit(o,observed) && o.cache_activation->cert_effective==3U &&
+                    prefix_batch_cert_execution_mode(o)==3U && std::string(prefix_batch_cert_mode_name(o))=="l1",
+                    "contract + l1 executes L1 after the shared fit");
+            }
+            for (const auto tier : {qwen::profile::Name::standard, qwen::profile::Name::fast, qwen::profile::Name::turbo}) {
+                auto adaptive=candidate();
+                adaptive.product_profile.profile=tier;
+                adaptive.prefix_cache_contract=true;
+                adaptive.known_prefix_window=adaptive.known_prefix_full_rows=true;
+                adaptive.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+                adaptive.generate_tokens=1;
+                adaptive.mtp.draft_vocab="distill-g-subset";
+                adaptive.mtp.draft_context_vocab=0;
+                adaptive.mtp.draft_q4=false;
+                adaptive.session_cache=true;
+                adaptive.supplied_options.insert("--prefix-cache");
+                resolve_session_defaults(adaptive,model,{},128*gib_bytes);
+                resolve_prefix_defaults(adaptive,model,{},128*gib_bytes);
+                finalize_cache_family(adaptive,CacheRunner::single_mtp,1);
+                auto pressure=fit;pressure.A=0;
+                expect(full_history_cache_sessions(adaptive) && !adaptive.session_management_requested &&
+                    !adaptive.session_mtp_fixed && adaptive.mtp.candidate_depth==7 && adaptive.cache_activation->contract_admitted,
+                    "named full-history turns use the ordinary reduced-vocabulary MTP owner in every tier");
+                expect(!apply_automatic_cache_fit(adaptive,pressure) && full_history_cache_sessions(adaptive) &&
+                    cache_contract_miss_reason(adaptive)=="insufficient-host-headroom",
+                    "a named turn still runs cold after a budget refusal");
+                resolve_session_defaults(adaptive,model,{{"STRIX_SESSION_CACHE","0"}},128*gib_bytes);
+                expect(!full_history_cache_sessions(adaptive),"the session OFF control wins in contract mode");
+            }
+        }
+        {
+            // One resolver: the CLI MTP contract owner resolves exactly the activation HTTP single MTP does.
+            const auto contract=[&](CacheRunner runner) {
+                auto o=candidate();
+                o.prefix_cache_contract=true;
+                o.known_prefix_window=o.known_prefix_full_rows=true;
+                o.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+                o.generate_tokens=1;
+                o.supplied_options.insert("--prefix-cache");
+                if(runner==CacheRunner::cli) {o.http_serve=false; o.prefix_cache_dir="fixture";}
+                resolve_session_defaults(o,model,{},128*gib_bytes);
+                resolve_prefix_defaults(o,model,{},128*gib_bytes);
+                finalize_cache_family(o,runner,1);
+                return o;
+            };
+            const auto http=contract(CacheRunner::single_mtp), cli=contract(CacheRunner::cli);
+            expect(http.cache_activation->contract_admitted && cli.cache_activation->contract_admitted &&
+                http.cache_activation->source==cli.cache_activation->source &&
+                http.cache_activation->family==cli.cache_activation->family &&
+                http.cache_activation->reason==cli.cache_activation->reason &&
+                http.prefix_cache_block_rows==cli.prefix_cache_block_rows,
+                "CLI MTP contract resolves the same activation as HTTP single MTP");
+            // T=2048: the sub-T row class gives a boundary strictly before the end of a 2048-row prompt.
+            expect(http.known_prefix_prefill_rows==2048U && http.prefix_cache_block_rows==qwen_row_class_grid &&
+                http.prefix_cache_block_rows<http.known_prefix_prefill_rows,
+                "contract T2048 uses the 128-row class so a boundary exists strictly before the end");
+            {   // Batch runner: contract binds the same 128-row class grid and the long-chain floor (opt-in only).
+                const auto batch=contract(CacheRunner::batch_mtp);
+                expect(batch.cache_activation->contract_admitted && batch.known_prefix_prefill_rows==2048U &&
+                    batch.prefix_cache_block_rows==qwen_row_class_grid && batch.cache_activation->chain_floor,
+                    "contract+batch at T2048 resolves block_rows 128 and the chain floor without explicit grid/bytes");
+                expect(http.cache_activation->chain_floor && cli.cache_activation->chain_floor,
+                    "every contract runner requests the long-chain floor");
+                // Explicit negatives stay explicit: an explicit grid is never overridden.
+                auto keep=candidate();
+                keep.prefix_cache_contract=true; keep.prefix_cache_block_rows=1024; keep.prefix_cache_block_rows_explicit=true;
+                keep.known_prefix_window=keep.known_prefix_full_rows=true;
+                keep.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+                keep.generate_tokens=1; keep.supplied_options.insert("--prefix-cache");
+                resolve_session_defaults(keep,model,{},128*gib_bytes);
+                resolve_prefix_defaults(keep,model,{},128*gib_bytes);
+                finalize_cache_family(keep,CacheRunner::batch_mtp,1);
+                expect(keep.prefix_cache_block_rows==1024,"explicit block rows win over the contract class grid");
+                // Pure rules: a T that is not a grid multiple, or no MTP, binds nothing.
+                expect(contract_class_grid_rows(true,false,2048,128)==128 && contract_class_grid_rows(true,false,2000,128)==0 &&
+                    contract_class_grid_rows(false,false,2048,128)==0 && contract_class_grid_rows(true,true,2048,128)==0,
+                    "contract grid binds only for MTP, non-explicit rows and a T on the grid");
+                // Legacy byte budget (1024 unit) keeps the class grid whenever the route can use it; plain batch refuses by unit.
+                expect(legacy_budget_block_rows(true,true,true,false,128)==128 && legacy_budget_block_rows(false,false,true,false,128)==128 &&
+                    legacy_budget_block_rows(true,false,true,false,128)==1024 && legacy_budget_block_rows(false,true,true,true,128)==1024,
+                    "legacy-budget unit keeps intermediate class points for contract/solo routes");
+                // Long chain receipt: retained when memory allows, named otherwise, explicit bytes never raised.
+                constexpr std::uint64_t chain=UINT64_C(8161)<<20; // ~7.97 GiB (256K chain)
+                expect(std::string(cache_chain_reason(chain,chain,false))=="chain-retained" &&
+                    std::string(cache_chain_reason(chain,UINT64_C(4)<<30,false))=="chain-exceeds-memory-fit" &&
+                    std::string(cache_chain_reason(chain,UINT64_C(1)<<30,true))=="chain-explicit-budget" &&
+                    std::string(cache_chain_reason(0,0,false)).empty(),"chain-floor receipt names its outcome");
+                expect(serve::automatic_cache_budget({},UINT64_C(64)<<30,UINT64_C(8)<<30,chain)==chain &&
+                    serve::automatic_cache_budget({},UINT64_C(64)<<30,UINT64_C(8)<<30,0)==(UINT64_C(4)<<30),
+                    "contract default budget retains the whole chain when memory fits; legacy 4 GiB without it");
+                // Session adaptive with an ID has no production owner: no row is qualified, the contract names its refusal.
+                for(const auto& qrow:automatic_session_route_qualifications)
+                    if(qrow.evidence_id=="QSC-ADAPTIVE-v1") expect(!qrow.qualified(),"QSC-ADAPTIVE-v1 stays an unqualified data row");
+                expect(!http.cache_activation->session && http.cache_activation->session_reason=="session-owner-unavailable",
+                    "contract session stays refused with a named reason (needs QSC receipts)");
+            }
+            // CLI MTP with the serial follow-up prompt list has no executor: it recomputes with a printed reason.
+            auto then=candidate();
+            then.http_serve=false; then.prefix_cache_contract=true; then.prefix_cache_then_prompts={"a.txt"};
+            then.known_prefix_window=then.known_prefix_full_rows=true;
+            then.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+            then.generate_tokens=1; then.supplied_options.insert("--prefix-cache");
+            resolve_session_defaults(then,model,{},128*gib_bytes);
+            resolve_prefix_defaults(then,model,{},128*gib_bytes);
+            finalize_cache_family(then,CacheRunner::cli,1);
+            // CLI MTP follow-ups run through the HTTP single runner's per-request path: same activation as HTTP.
+            expect(then.cache_activation->contract_admitted &&
+                then.cache_activation->source==http.cache_activation->source &&
+                then.cache_activation->family==http.cache_activation->family &&
+                then.cache_activation->reason==http.cache_activation->reason &&
+                then.prefix_cache_block_rows==http.prefix_cache_block_rows,
+                "CLI MTP then-prompt resolves the same activation as HTTP single MTP");
+            auto cold=then;
+            cold.prefix_cache_contract=false;
+            cold.prefix_cache=false;
+            apply_prefix_cache_environment(cold,[](const char*) { return std::optional<std::string_view>{}; });
+            validate_prefix_state_cache(cold);
+            expect(mtp_cli_cache_followups(cold) && !cold.prefix_cache_host_bytes && !cold.prefix_cache_inflight,
+                "CLI MTP cache OFF keeps the same follow-up loop without capture or restore");
+            {
+                auto then_http=then; then_http.http_serve=true;
+                bool refused=false;
+                try { validate_prefix_state_cache(then_http); } catch(const std::invalid_argument&) { refused=true; }
+                expect(refused,"MTP then-prompt stays a CLI single-request route (HTTP refuses it)");
+                auto then_cli=then; bool ok=true;
+                try { validate_prefix_state_cache(then_cli); } catch(const std::invalid_argument&) { ok=false; }
+                expect(ok,"CLI MTP then-prompt validates");
+            }
+            // Named but unqualified long-context rows decline with their evidence id and the kit command.
+            for(const auto& [tile,id]:{std::pair{8192U,"QPC-SINGLE-T8K-v1"},std::pair{16384U,"QPC-SINGLE-T16K-v1"}}) {
+                auto o=candidate();
+                o.context_tokens=65536; o.known_prefix_prefill_rows=tile;
+                resolve_session_defaults(o,model,{},128*gib_bytes);
+                resolve_prefix_defaults(o,model,{},128*gib_bytes);
+                finalize_cache_family(o,CacheRunner::single_mtp,1,row.identity);
+                const auto report=cache_activation_json(o);
+                expect(!o.cache_activation->automatic_qualified && o.cache_activation->evidence_id==id &&
+                    report.find("qualification_kit")!=nullptr &&
+                    report.find("qualification_kit")->as_string().find(id)!=std::string::npos &&
+                    report.find("qualification_kit")->as_string().find("long-cache-qual.sh")!=std::string::npos,
+                    "unqualified T8K/T16K rows decline naming evidence id and kit");
+            }
+        }
+        {
             auto o=candidate();o.tokens={1};
             auto batch=candidate(8);batch.tokens={1};
-            expect(qsa_mtp_pool_decline(o)==nullptr &&
-                std::string_view(qsa_mtp_pool_decline(batch))=="unqualified-route-requires-STRIX_QSA_MTP_POOL=1" &&
+            expect(qsa_mtp_pool_decline(o)==nullptr && qsa_mtp_pool_decline(batch)==nullptr &&
                 ple_reclaim_inactive_reason(o,HipModelResidencyPolicy{},false)=="http-serving" &&
                 !mtp_prompt_phase_separation(o),
-                "QSA pool defaults on for single HTTP only; rolling PLE and phase retirement exclude default HTTP");
+                "QSA pool defaults on for single and batch HTTP; rolling PLE and phase retirement exclude default HTTP");
+        }
+        {
+            // CLI then-prompt turn loop == HTTP single MTP request: one QSA pool resolution, one sampler construction.
+            auto http_o=candidate();http_o.tokens={1};
+            auto cli_o=http_o;cli_o.http_serve=false;cli_o.http_batch_explicit=false;cli_o.prefix_cache_then_prompts={"a.txt"};
+            const char* http_pool=qsa_mtp_pool_decline(http_o);
+            const char* cli_pool=qsa_mtp_pool_decline(cli_o);
+            expect((http_pool==nullptr)==(cli_pool==nullptr) &&
+                (!http_pool || std::string_view(http_pool)==std::string_view(cli_pool)),
+                "CLI then-prompt loop resolves the same QSA MTP pool as HTTP single");
+            auto disk_o=cli_o;disk_o.prefix_cache_dir="cache";
+            expect(qsa_mtp_pool_decline(disk_o)!=nullptr,"disk prefix restore keeps the explicit pool opt-in");
+            auto sampled=cli_o;
+            sampled.mtp.sample_temperature=0.7;sampled.mtp.sample_top_p=0.9;sampled.mtp.sample_top_k=40;
+            sampled.mtp.sample_min_p=0.05;sampled.mtp.sample_seed=1234;
+            std::string cli_error,http_error;
+            const auto turn_a=make_cli_turn_sampler(sampled,cli_error);
+            const auto turn_b=make_cli_turn_sampler(sampled,cli_error);
+            serve::SamplingParameters wire;
+            wire.temperature=0.7;wire.top_p=0.9;wire.top_k=40;wire.min_p=0.05;wire.seed=1234;wire.seeded=true;
+            const auto served=make_http_mtp_sampler(wire,http_error,http_o);
+            expect(turn_a && turn_b && served && cli_error.empty() && http_error.empty() && turn_a!=turn_b,
+                "each CLI turn builds its own sampler object");
+            const auto same_policy=[](const TokenSampler& x,const TokenSampler& y) {
+                return x.policy().temperature==y.policy().temperature && x.policy().top_p==y.policy().top_p &&
+                    x.policy().top_k==y.policy().top_k && x.policy().min_p==y.policy().min_p &&
+                    x.policy().seed==y.policy().seed && x.policy().identity==y.policy().identity &&
+                    x.coupled()==y.coupled() && x.options().request_identity==y.options().request_identity;
+            };
+            expect(same_policy(*turn_a,*served) && same_policy(*turn_b,*served) && turn_a->policy().seed==1234U &&
+                turn_a->policy().top_k==40U,"CLI turn and HTTP single request build the identical sampler config");
+            auto greedy=cli_o;
+            expect(!make_cli_turn_sampler(greedy,cli_error) && cli_error.empty(),"temperature 0 builds no sampler");
+            // OFF control: an MTP run keeps its turns without a store; other routes drop them as before.
+            for(const bool mtp:{true,false}) {
+                auto off=cli_o;off.mtp.enabled=mtp;off.prefix_cache_then_prompts={"a.txt","b.txt"};
+                off.supplied_options.insert("--prefix-cache");
+                apply_prefix_cache_environment(off,[](const char*)->std::optional<std::string_view>{return std::nullopt;});
+                off.prefix_cache=false;off.prefix_cache_host_bytes=1U<<20U;
+                apply_prefix_cache_environment(off,[](const char*)->std::optional<std::string_view>{return std::nullopt;});
+                expect((off.prefix_cache_then_prompts.size()==(mtp?2U:0U)) && !prefix_state_cache_requested(off) &&
+                    off.prefix_cache_source=="off" && !off.prefix_cache_host_bytes,
+                    "OFF keeps the MTP turn count and requests no store");
+            }
         }
         for(const bool bundle_selected:{false,true}) {
             auto o=candidate();o.rotary=validate_qwen_rotary_request(2,true,524288,false);

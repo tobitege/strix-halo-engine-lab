@@ -3,35 +3,77 @@
 #include "channel.hpp"
 
 #if defined(__HIPCC__)
+#include <hip/hip_runtime.h>
+#include "strix/pair/producer_publish_hip.hpp"
+#include "channel_wait.hpp"
 namespace strix::xport {
 
 __device__ __forceinline__ void publish(const ProducerTarget& t, unsigned blocks) {
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
-    __syncthreads();
-    if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
-        const auto old = __hip_atomic_fetch_add(t.counter, 1U, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-        if (old + 1U == blocks) {
-            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-            __hip_atomic_store(t.counter, 0U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            __hip_atomic_store(t.flag, t.sequence, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        }
-    }
+    pair::producer_publish(t, blocks);
 }
 
-// Consumer side of recv_view(): ALL threads of EVERY block of the first kernel that reads the payload call this before
-// reading it. One lane per block polls the RX flag with a system-scope acquire (s_sleep between polls); the barrier
-// publishes the result to the block. A failed exchange releases the flag with ~0, so the kernel never hangs.
+// Shader cycles a bounded wait has spent (RxView::budget unit): clock64() deltas summed once per poll, each taken modulo
+// 2^20. RDNA's clock64() is the 20-bit SHADER_CYCLES register (a plain s_getreg); one poll is far below 2^20 cycles, so
+// a wider counter loses nothing and a longer gap (the wave descheduled) only makes the backstop later. No message is
+// sent inside the poll loop: the former meter read the wall clock there (wall_clock64 = s_sendmsg_rtn REALTIME on RDNA 3)
+// and that bounded form hung the GLM TP2 MTP verify consumer on gfx1151 even with a budget it could not reach.
+inline constexpr std::uint32_t kWaitCycleMask = (1U << 20) - 1U;
+struct WaitMeter {
+    std::uint64_t spent = 0;
+    std::uint32_t last = 0;
+    bool bounded = false;
+    __device__ __forceinline__ explicit WaitMeter(const RxView& v) : bounded(v.budget != 0 && v.abort != nullptr) {
+        if (bounded) last = static_cast<std::uint32_t>(clock64());
+    }
+    // True once a bounded view's budget has run out; an unbounded view never expires (and never reads the clock).
+    __device__ __forceinline__ bool expired(const RxView& v) {
+        if (!bounded) return false;
+        const auto now = static_cast<std::uint32_t>(clock64());
+        spent += (now - last) & kWaitCycleMask;
+        last = now;
+        return spent > v.budget;
+    }
+};
+struct DeviceRxPoll {
+    const RxView& view;
+    WaitMeter meter{view};
+
+    __device__ __forceinline__ std::uint64_t load_rx() const {
+        return __hip_atomic_load(view.flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    __device__ __forceinline__ std::uint64_t load_gate() const {
+        return __hip_atomic_load(view.gate, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __device__ __forceinline__ bool aborted() const {
+        return view.abort && __hip_atomic_load(view.abort, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0;
+    }
+    __device__ __forceinline__ void release_gate(std::uint64_t seen) const {
+        __hip_atomic_store(view.gate, seen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __device__ __forceinline__ bool expired() { return meter.expired(view); }
+    __device__ __forceinline__ void record_abort(std::uint64_t sequence) const {
+        // Keep the first device expiry for the host progress thread.
+        std::uint64_t expected = 0;
+        (void)__hip_atomic_compare_exchange_strong(view.abort, &expected, sequence, __ATOMIC_RELAXED,
+                                                   __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    __device__ __forceinline__ void pause_rx() const { __builtin_amdgcn_s_sleep(2); }
+    __device__ __forceinline__ void pause_gate() const { __builtin_amdgcn_s_sleep(1); }
+};
+
+// All threads of the first consumer kernel call this before reading the payload.
+// One lane per block acquires the RX release via the gate or the system-scope
+// flag, then shares the result at the block barrier. Terminal RX or an expired
+// wait traps before the block can read its payload.
 __device__ __forceinline__ void wait_view(const RxView& v) {
+    __shared__ bool block_failed;
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
-        const bool poller = v.gate == nullptr || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0);
-        if (poller) {
-            while (__hip_atomic_load(v.flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < v.sequence) __builtin_amdgcn_s_sleep(2);
-            if (v.gate != nullptr) __hip_atomic_store(v.gate, v.sequence, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-        } else {  // block 0 is dispatched first and never waits on another block: no deadlock
-            while (__hip_atomic_load(v.gate, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < v.sequence) __builtin_amdgcn_s_sleep(1);
-        }
+        const bool first_block = blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0;
+        DeviceRxPoll poll{v};
+        block_failed = !wait_rx_lane(pair::device_sequence(v.sequence, v.sequence_base), v.gate != nullptr, first_block, poll);
     }
     __syncthreads();
+    if (block_failed) __builtin_trap();
 }
 
 }  // namespace strix::xport

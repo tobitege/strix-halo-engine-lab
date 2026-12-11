@@ -1,4 +1,4 @@
-#include "strix/mtp_draft_cycle_input.hpp"
+#include "strix/spec/mtp/mtp_draft_cycle_input.hpp"
 #include "rotary_mock.hpp"
 
 #include <iostream>

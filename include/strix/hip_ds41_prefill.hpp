@@ -3,7 +3,7 @@
 // Device side of the deepseek41 prefill experts (gfx1151, wave32, v_wmma_i32_16x16x16_iu8).
 //
 // Routes are built on the device from the router's ids (ds41_prefill.hpp layout, bit-identical to
-// build_prefill_routes). The gate/up and down kernels take one batch of up to 16 or 32 entries of one
+// build_prefill_expert_assignments). The gate/up and down kernels take one batch of up to 16 or 32 entries of one
 // expert per workgroup: batches of 16 run the class-split kernels (each wave owns four lane classes,
 // so weight rows are read block by block in address order), batches of 32 the stage kernels (two
 // 16-row tiles per wave); STRIX_DS41_PREFILL_STAGE=1 sends batches of 16 to the stage kernels too
@@ -28,7 +28,7 @@
 namespace strix::ds41 {
 
 // Routes on the device, sized by the bounds of prefill_max_batches.
-struct PrefillRoutesView {
+struct PrefillExpertAssignmentsView {
     const std::uint32_t* begins = nullptr;        // [experts + 1]
     const std::uint32_t* entry_rows = nullptr;    // [rows * top_k]
     const std::uint32_t* entry_slots = nullptr;   // [rows * top_k]
@@ -39,7 +39,7 @@ struct PrefillRoutesView {
     std::uint32_t max_batches = 0;
     std::uint32_t batch_rows = 32;                // 16 or 32
 };
-struct PrefillRoutesBuffers {
+struct PrefillExpertAssignmentsBuffers {
     std::uint32_t* counts = nullptr;              // [experts] scratch
     // batch_begin holds max_batches + 1 entries: batch_begin[batch_total] = the entry count, so the
     // batches are also window routes of at most batch_rows entries each.
@@ -64,14 +64,14 @@ struct PrefillRoutesBuffers {
 // ids[row * top_k + k]; experts <= 1024, top_k <= 16. With an expert range [first, end) (end 0: all)
 // only those experts get entries and batches, numbered from first (a rank that keeps only its slice
 // of the expert tensors indexes them from its own base); order and low_counts cover every slot.
-void enqueue_build_prefill_routes(const std::uint32_t* ids, std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts,
-                                  std::uint32_t split, std::uint32_t batch_rows, const PrefillRoutesBuffers& out, void* stream,
+void enqueue_build_prefill_expert_assignments(const std::uint32_t* ids, std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts,
+                                  std::uint32_t split, std::uint32_t batch_rows, const PrefillExpertAssignmentsBuffers& out, void* stream,
                                   std::uint32_t first = 0, std::uint32_t end = 0);
 
 // Router of T rows (any count): the decode router's declared arithmetic per row (RouterView of
 // hip_ds41_formats.hpp: scores, ids and weights of every row equal enqueue_router's bitwise).
 void enqueue_prefill_router(const RouterView& view, void* stream);
-[[nodiscard]] PrefillRoutesView prefill_routes_view(const PrefillRoutesBuffers& buffers, std::uint32_t rows, std::uint32_t top_k,
+[[nodiscard]] PrefillExpertAssignmentsView prefill_expert_assignments_view(const PrefillExpertAssignmentsBuffers& buffers, std::uint32_t rows, std::uint32_t top_k,
                                                     std::uint32_t experts, std::uint32_t batch_rows);
 
 // Gate/up of every entry: activation row entry_rows[i] (codes[row * hidden], deltas[row * hidden /
@@ -86,7 +86,7 @@ struct PrefillGateUpView {
     std::uint64_t row_bytes = 0;
     std::uint32_t hidden = 0;
     std::uint32_t inter = 0;
-    PrefillRoutesView routes;
+    PrefillExpertAssignmentsView routes;
     const std::int8_t* codes = nullptr;
     const float* deltas = nullptr;
     float limit = 10.0F;
@@ -141,7 +141,7 @@ struct PrefillDownView {
     std::uint64_t row_bytes = 0;
     std::uint32_t width = 0;
     std::uint32_t outputs = 0;
-    PrefillRoutesView routes;
+    PrefillExpertAssignmentsView routes;
     const std::int8_t* codes = nullptr;
     const float* deltas = nullptr;
     float* out = nullptr;
@@ -189,6 +189,11 @@ public:
     // Routes, gate/up and down of chunk c (the owned experts), then y = (shared + low) + high of its
     // rows (requires every expert) ...
     void enqueue_combine(const PrefillMoeInputs& in, std::uint32_t chunk, float* y, void* stream);
+    // The slot rows of a routed pass that is not this class's own (the shared W4A4 body, STRIX_MOE_EXPERT_GEMM=w4a4): they are
+    // written to raw_slots() (row * top_k + slot, `hidden` floats each, at most chunk_rows rows, unweighted); this builds the
+    // routes' combine order for `in` (rows <= chunk_rows, a view of one chunk) and runs the same combine on them. Every expert.
+    [[nodiscard]] float* raw_slots() noexcept { return raw_; }
+    void enqueue_combine_slots(const PrefillMoeInputs& in, float* y, void* stream);
     // ... or the half sum of its rows (requires the owned range to be exactly that half).
     void enqueue_half(const PrefillMoeInputs& in, std::uint32_t chunk, std::uint32_t half, float* out, void* stream);
     // Joint form for the two-rank row split: the rows of `peer` (the other rank's output rows) and of `own` as one row
@@ -226,7 +231,7 @@ private:
     double window_mean_ = 5.0;
     bool select_hist_ = true;
     void* memory_ = nullptr;
-    PrefillRoutesBuffers routes_{};
+    PrefillExpertAssignmentsBuffers routes_{};
     std::int8_t* act_codes_ = nullptr;
     float* act_deltas_ = nullptr;
     std::int32_t* act_sums_ = nullptr;

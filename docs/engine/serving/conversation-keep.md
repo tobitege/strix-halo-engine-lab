@@ -18,6 +18,19 @@ The budget is a capacity term: `keep_budget_grant` / `with_keep_budget` in `incl
 grant what is left after headroom and the live slots, and the slot report charges the grant before it counts
 slots (`keep=` / `keep_bytes`). A smaller grant shrinks the cache, never the slots.
 
+## Paged prefix home (shared)
+
+`ConversationLaneCache` with paged storage (`include/strix/serve/conversation_lane_cache.hpp`) is the home that
+`CohortDecoder` binds for a backend with 16-row KV pages and no lane store. It keeps page references of complete
+nonterminal prompt slices. At a clean finish it also keeps the decode end (prompt ++ reply, the lane's committed
+rows) under the same rule as `CohortLaneStore::retire`. The backend must certify that decode-written rows equal
+prefill-written rows (`CohortBackend::decode_rows_reusable`), and the frontier must be a multiple of the page and
+of `lane_restore_alignment()`. A follow-up restores a kept end past its own prompt checkpoint only on that
+alignment, so its IDs equal the cold run. A request with `retain_resident_reply = false` keeps prompt slices only.
+Without the certificate, the home keeps prompt slices only, as before. The resident decoder does not certify its
+decode rows today: its decode-only weight images write different rows. A follow-up on that backend still restores
+prompt slices only.
+
 ## GLM
 
 The prompt snapshot cache (`--prefix-cache-gib`, default 4 GiB per rank) is an adapter over the shared policy.
@@ -28,14 +41,22 @@ would exceed it, without evicting existing entries. Preparation allocates all no
 commit transfers their ownership without allocation, and abort destroys the pending payload. When the lead observes host memory pressure at admission, kept entries are evicted before a
 request or its snapshot is refused.
 
-A follow-up turn hits only if its prompt extends the kept key. With MTP the key is the prompt plus the first
-generated token, and the chat template opens the reasoning block in the generation prompt, so:
-
-- a client that returns the reasoning of earlier turns (`reasoning_content`, with `preserve_thinking: true`) hits;
-- a client that drops it renders `<think></think>` in the history and misses under MTP (it hits with `--mtp-spec 0`).
+A follow-up turn hits only if its prompt extends the kept key. The prompt-end key is the prompt itself, with or
+without MTP, so a client that drops the reasoning of earlier turns (the history renders `<think></think>`) hits as
+well as one that returns it (`reasoning_content`, with `preserve_thinking: true`). Under MTP the snapshot's last MTP
+row was paired with the first generated token rather than the follow-up's next token; that only changes drafts,
+which are always verified, the same as at every chunk boundary of a chunked MTP prefill.
 
 `STRIX_GLM_SERVE_REPLY_KEEP=1` (opt-in, plain decode only) also snapshots the end of a reply. Its follow-up is
 not always token-identical to a cold prefill, so it stays off.
+
+Root entry (default on, `STRIX_GLM_SERVE_PREFIX_ROOT=0` turns it off): when a chat starts with system messages
+(the request's stable prefix), the prefill call ends at the deepest multiple of 1,024 rows strictly inside them and
+the pair keeps that state too, under the key of those ids. Another conversation with the same system prompt and a
+different user turn restores it. The KDA state cannot be cut from a longer entry, so this state is kept on the way
+through the prefill; the rows each call computes are unchanged. Measured on a served pair, one run per arm, a
+3,263-token producer and a 3,270-token sibling chat sharing one system prompt (root 3,072 rows): sibling
+TTFT 6.88 s -> 1.18 s, producer 6.02 s -> 6.38 s (one more prefill call), answers identical in both arms.
 
 Measured on a served pair, three-turn conversation, 48 generated tokens per turn, follow-up turns:
 
@@ -46,6 +67,15 @@ Measured on a served pair, three-turn conversation, 48 generated tokens per turn
 | 2K context, four conversations at once | 10.6-15.4 s -> 1.1-1.2 s | 1.2-2.0 -> 7.6-10.0 per conversation | as above |
 
 Reply text is identical with the cache on and off in every turn of these runs (one and four conversations).
+
+## Qwen (RTX)
+
+`strix-cuda-qwen-serve --reply-cache on` keeps the whole lane at the end of a finished reply (rows of the prompt and
+every emitted token but the last, plus the recurrent and conv state) as a `reply_end` entry keyed by prompt + reply.
+The prompt-end checkpoints stay in the block-aligned prefix state cache; a request first looks for a reply end, then
+for a block checkpoint. The key includes the last emitted token, so under MTP the restored boundary pair always
+belongs to the follow-up. Off until `qwen_reply_end_e2e` passes on the bound device (decoded state and follow-up
+ids/logits equal to a cold prefill), see `docs/models/qwen3.8/rtx-serve.md`.
 
 ## MiniMax
 

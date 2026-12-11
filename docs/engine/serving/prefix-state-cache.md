@@ -18,6 +18,37 @@ to cache-off execution under the same configuration, as required by the qualific
 Other automatic configurations decline with a named reason and execute exactly as with
 the cache off. Explicit `--prefix-cache-host-bytes N` retains its existing behavior.
 
+### Opt-in Qwen runtime contract
+
+`--prefix-cache contract` (or `STRIX_PREFIX_CACHE=contract`) tries the existing
+tiled cache on the resolved runner. The same setting works with the CLI and
+`--http-serve`. For CLI reuse across invocations, give both runs the same
+`--prefix-cache-dir DIR` and execution configuration. Tiled CLI supports
+`--prefix-cache-then-prompt FILE` for another prompt in the same process. With
+MTP, the follow-up loop also accepts `--prefix-cache off` for a cold comparison.
+The contract fit can retain a full-context chain when available memory covers
+the chain and the native owners. Use `--prefix-cache-host-bytes N` to request
+a specific budget for that fit.
+
+The runtime key binds loaded model and pack bytes, effective arithmetic, state
+geometry, tier and runner. The MTP binding adds predictor state and its
+numerical identity. Each candidate still needs the producer and continuation
+proof for the actual prompt. A miss runs the cold plan. A recoverable restore
+submission failure drains the submitted DMA and resets the lane before cold
+prefill. Startup and per-request receipts expose the refusal.
+
+Tiled MTP uses a 128-row checkpoint grid in contract mode when it divides T.
+Sub-T reuse requires a certified boundary strictly before the consumer's last
+prompt row. Batch attempts retain the L0 solo-suffix restriction and the existing
+scheduler. The certified AUTO row still controls the default.
+
+A server using the opt-in contract accepts `session` as a retention key for
+requests carrying their full conversation history. The ordinary MTP path keeps
+its configured vocabulary and adaptive draft policy. `/v1/capabilities` reports
+`session_resume_mode` as `full-history-prefix`. Use `--session-cache off` to
+disable named turns. Named turns recompute from the submitted history if no
+compatible checkpoint fits.
+
 It runs on the tiled known-prefix prefill
 (`--known-prefix-window --known-prefix-full-rows --known-prefix-prefill-rows T`), with serial
 greedy decode or with MTP decode (see [MTP](#mtp)). Every other route rejects the options.
@@ -46,7 +77,8 @@ copy and widen replay cones; admission and in-run capture are not free on misses
 | `--no-prefix-before-tail` | Disable the optional edited-tail checkpoint. |
 | `--no-prefix-session-snapshots` | Disable captures during decode. |
 | `--no-prefix-inrun-snapshots` | Disable in-run captures; with retention enabled the explicit legacy piece planner may add splits. |
-| `--prefix-cache-mb M`, `--prefix-reserve-mb M`, `--prefix-block B` | Explicit host ceiling, reserve and token block size. |
+| `--prefix-cache-mb M`, `--prefix-reserve-mb M`, `--prefix-block B` | Explicit host ceiling, reserve and token block size. The size is reserved in full or startup fails with the reason (the lease line on stderr names the grant); it is never reduced. |
+| `--prefix-cache-ceiling-mb M` | Host cache this user's servers on one host may reserve together. Omitted: 1024 MiB, or `--prefix-cache-mb` when that is larger. Two ranks on one host that each want M MiB need a ceiling of at least 2 M. |
 | `--prefix-inrun-reach N` | Explicit distance limit; 0 never adds reach splits. Nonzero values keep legacy reach behavior. |
 | `--prefix-cache-dir DIR` | Explicit disk opt-in. No directory means no writer or startup scan. |
 | `--prefix-cache-disk-mb M` | Explicit per-tier ceiling; **0 means unlimited per tier**, never disk OFF. Without a directory, this explicit opt-in resolves `$STRIX_DS41_PREFIX_DIR`, then `$HOME/.cache/strix/ds41-prefix`. |
@@ -375,6 +407,26 @@ The next selected checkpoint reuses these charged row leases. This preserves bot
 the checkpoint cadence and the one-block staging default. A delayed/busy descriptor
 can prevent that preparation; missing slices exceeding the cap still skip.
 
+The HIP Qwen route also publishes the request's root mark off cadence: the deepest
+full-T boundary strictly inside its repeated system + tools prefix
+(`GenerationJob::stable_prefix`, `session::root_mark` on the T grid, at most n - 2).
+That boundary is already a certified full-T continuation, so no plan, certificate or
+row changes; another conversation with the same prefix restores there instead of
+at the cadence boundary below it. Both capture paths read the requested set through
+`prefix_capture_boundary_selected` (`include/strix/qwen/cache_admission.hpp`).
+
+The unit after the root mark is usually a tail owner (a short user turn follows the
+prefix), which writes the recurrent and fixed state on its own stream. An async
+capture is normally admitted only when the same T owner runs next on the producer
+stream. A requested boundary is the exception, and its capture is fenced
+(`prefix_capture_fence`). The target snapshot is the existing device-to-device copy
+into staging. The next owner's stream waits on that snapshot's event before its
+first write, and nothing is copied twice. When the next owner's stream is unknown
+(window or serial rows), the host waits once. The predictor must stay on the shared
+stream. While a fenced capture is pending, the writer tripwire orders any other
+writer after the snapshot instead of dropping the capture. Cadence boundaries keep
+the same-owner rule.
+
 Certified checkpoints use the existing v1 store with a tagged certificate envelope
 in its opaque metadata section when a disk directory is explicitly configured.
 Existing segment files and baseline capture/priming behavior remain unchanged.
@@ -444,6 +496,16 @@ availability A, the shared host budget is:
 ```text
 B = align_down(min(4 GiB, floor(A / 16), saturating_sub(A, reserve)), 4096)
 ```
+
+B never sits below one full-context chain C (the per-position rows times the context plus the
+fixed state of two checkpoints), bounded by what is left after the reserve:
+`B = align_down(max(rule, min(C, saturating_sub(A, reserve))), 4096)`. A smaller B could never hold
+the deepest boundaries of a context-length prompt (at 256K, C is about 7.6 GiB on Qwen3.8 FAST + MTP;
+the 4 GiB rule keeps at most about 139K positions). Where C fits under the rule nothing changes.
+This only changes retention, never a result. The single tiled-MTP families the plain server resolves
+at long context (T8192, and automatic T16384 from 32,768 rows) are pending rows
+(`QPC-SINGLE-T8K-v1`, `QPC-SINGLE-T16K-v1`, contexts up to 262,144): they decline as
+`family-unqualified` and name the candidate until their node receipt qualifies them.
 
 The reserve covers protected host headroom, remaining cache-off commitments (including
 lazy slots), bounded metadata/uncertainty and device snapshot staging. Fit also checks
@@ -633,9 +695,57 @@ that access does not qualify automatic reuse. `--prefix-batch-cert off` (or `0`)
 `--baseline` suppresses automatic admission.
 
 Explicit `--prefix-batch-cert l0` retains strict diagnostic L0 capture/restore;
-`capture` collects without restoring, and `l1` currently also captures only. These
-explicit modes require the existing resolved RAM budget. L1 and automatic batch
-qualification remain false; no batch family is promoted by single-runner qualification.
+`capture` collects without restoring. Explicit `l1` captures as L0 does and also
+restores a slot whose suffix the scheduler may group (prompt groups) or cohort
+(prompt windows): the resumed plan from the checkpoint must issue exactly the units
+of that slot's cold plan (`qwen_l1_batch_suffix`), and the scheduler runs a grouped
+unit with the per-row arithmetic of the unit alone, so grouping is scheduling only.
+A nested suffix is still refused. `lane_prompt_group` cohorts admit their L1 restores
+through the one-fence cohort restore (`cohort_restore_allowed`); in-flight joining
+stays strict L0. `--prefix-cache contract` accepts `l0` (default) and `l1`. These
+explicit modes require the existing resolved RAM budget.
+
+Explicit L1 (host budget or contract) keeps prompt groups and window cohorts but
+resolves nested prompts off (`batch_cache_l1_nest_off`, reason `l1-restore-nest-off`),
+because nesting is outside the L1 contract. With the default 2048 nest rows, a T8192
+suffix could otherwise never capture or restore. `STRIX_BATCH_CACHE_SOLO=0` keeps the
+incumbent scheduler.
+
+An L1 request without intermediate marks requests its publication endpoint, the last
+full-T boundary below the prompt end. When the next unit there belongs to another owner
+(tail, window or serial rows), a producer whose units below the boundary ran alone on
+its own T owner (`qwen_l1_cross_owner_capture_eligible`) takes the fenced cross-owner
+capture. The next owner waits on the snapshot, and every other writer of that prompt
+waits in `before_writer`. A grouped producer unit or a nested suffix is never captured
+this way.
+
+The cohort restore receives each request's cancel signal through
+`CohortPrompt::cancelled`. A member cancelled before its copies are issued writes nothing.
+A member cancelled after issue rolls back alone after the shared fence. The decoder ends
+that member as `cancelled` and the other members continue. The grouped prompt loop
+(`serve::run_group_prompts`) applies the same rule to a cancel that reaches a member
+while its native unit runs alone: the unit's cancel point ends that member at its
+boundary, as on the single-request route, and the pass continues with its peers.
+A failed cohort fence retires every poisoned member slot after the device drain proof
+(or a fail-stop that retains the owners). Retirement has two phases
+(`serve::retire_failed_slots`): every affected slot is first marked retired and drained
+without allocation, then each request is ended with its error. A failure while
+reporting one slot, such as running out of memory while formatting the error, leaves
+every affected slot retired and still reports the others. Each such request still
+ends as a failure (`serve::end_failed_request`): its result is marked failed without
+allocation before the error is formatted, and the HTTP completion
+(`serve::completion_error`) answers status 500 with `execution_failure` and a fixed
+error when the detailed one could not be written, never as a success.
+`CohortBackend::lane_retired` keeps admission off retired lanes. When every lane
+is retired, waiting requests end with the named error
+`admit: no usable lane (every lane is retired)`. The session publication of a restore
+moves its prepared metadata inside the restore transaction, and the cohort commit
+handler allocates nothing. A memory failure there still rolls back both owners and
+leaves the recompute receipt.
+
+L1 and automatic batch
+qualification remain false (automatic selection keeps L0); no batch family is
+promoted by single-runner qualification.
 
 `cache_policy.batch_certification` in inspection, startup and runtime metadata reports
 requested `policy`, `effective`, `reason`, `l1_qualified` and `automatic_qualified`.
@@ -696,7 +806,61 @@ in the request's `cache_refusal` and the cache's `certificate_declines` counters
 Service-mode admissions report `prefix-restore-disabled`. Missing/incompatible
 certificates, producer-plan mismatch, failed metadata preflight and unsupported
 continuations have separate named counters; a lookup without a matching candidate
-reports `prefix-no-compatible-checkpoint`. A completed certified snapshot remains
+reports `prefix-no-compatible-checkpoint`. A stored disk candidate that is passed
+over is named instead, both on a miss and when a shorter checkpoint wins (the
+request restores less): `prefix-disk-headroom` (the memory guard refused the
+read), `prefix-disk-budget` (the checkpoint's size, read credit or host
+reservation exceeds the current budget, for example a checkpoint persisted under a
+larger quota), `prefix-disk-read-failed` (an existing file could not be opened or
+read, or did not verify; also a path whose status cannot be read, for example a
+directory without search permission or an I/O error, and a checkpoint header with a
+malformed marker) or `prefix-disk-allocation-failed` (host memory for the read).
+Only a missing file is an ordinary miss, including one removed between the probe and the read. The
+longest refused candidate is named.
+A selected checkpoint the request does not capture is named in its own receipt
+field, `capture_refusal` (HTTP `strix.state_cache_capture_refusal`), first reason
+wins, without replacing the lookup refusal: `prefix-capture-staging-busy`,
+`prefix-capture-pool-poisoned`, `prefix-capture-staging-cap`,
+`prefix-capture-unfenced` (the next writer cannot be fenced, for example a
+cross-owner boundary that is not an eligible requested boundary),
+`prefix-capture-budget` (also a publication the host budget refuses),
+`prefix-capture-allocation-failed` (pinned, staging, stream or event allocation, or
+host memory for publishing a completed capture),
+`prefix-capture-headroom` (the memory guard refused a synchronous capture
+allocation), `prefix-capture-writer-tripwire` (another writer reached the state
+before the snapshot read it), `prefix-capture-frontier-incomplete` (the target or
+predictor frontier was not complete at the boundary) and
+`prefix-capture-boundary-uncertified` (the session was not at a certifiable state
+for the boundary). Each name also counts in `certificate_declines`. The names are
+set without allocating. A capture refusal never fails the request: after a
+proven drain of the capture copies, generation continues without the checkpoint
+and produces the same tokens as with the cache off; only a failed drain is fatal.
+A publication refused after the request's prompt completed (an asynchronous copy
+still in flight then) is named on that request's response: when the request ends,
+its own capture is resolved first (a copy still in flight is waited for on that
+capture's completion event), so no refusal of a selected checkpoint is decided
+after the response. Every runner reads the receipt there: the HTTP batch, the
+single tiled-MTP HTTP runner and the command-line follow-up requests, so a copy
+still pending at prompt end (a one-token reply) or one refused by a later decode
+step is named. A selected capture cancelled at its commit with no earlier
+refusal is `prefix-capture-frontier-incomplete`. Every HTTP
+request ends exactly once: a completion whose receipt cannot be built (host
+memory) ends with a failure reserved at admission, HTTP 500 with the fixed error
+`execution failure (completion receipt unavailable)`, never as a success without
+its receipt. The shared session runtime also reserves each request's failure text
+at admission, so a failure whose message cannot be allocated (a throwing receipt
+hook, a failed release that quarantines the slot) still ends as a failure.
+The cohort owner allocates a request's copy, its reserved completion and its
+result slot before the request holds a lane. If host memory runs out at any later
+point of its admission, or while the decoder retires it, only that request ends,
+as a named failure; the owner and its other requests continue.
+A finished request is delivered in the same owner turn that released its lane,
+before any admission can give that lane to another request, so its response
+carries its own lane's cache receipt (refusal names, restored rows, state digest).
+The completion drain allocates nothing: the storage for every result is reserved
+when the request is submitted.
+An unselected boundary only prefetches rows, and a boundary already stored loses
+nothing, so their skips are counted and are not refusals. A completed certified snapshot remains
 valid after its producer is cancelled; cancellation of a later unit does not
 invalidate the owned snapshot. Reuse still requires a certified consumer suffix.
 `tests/cancelled_prefix_retry_gpu_gate.py` checks a 4096 checkpoint surviving a
@@ -780,6 +944,11 @@ metadata (0) from certificate plus metadata (1). The section checksum covers bot
 segments, digest chains, paths and store are unchanged. A certified disk candidate
 must pass the same certificate, token, complete-state and cold-cursor preflight as
 RAM before hit credit or device copies. Legacy and certified reads never cross.
+A legacy read holds no quota reservation; it holds a credit for the whole read instead.
+It claims its bytes, then asks the physical headroom guard once for every byte that legacy
+reads in flight have claimed, before its first pinned allocation. Each segment's size is
+checked again at its read, and a file replaced after the size check is refused before its
+allocation (the request recomputes).
 An invalid candidate misses or falls back to a shorter checkpoint. Restart uses
 the same binary, model, runtime, capacity, execution signature and scheduler
 namespace. Named session envelopes are a separate continuation protocol.

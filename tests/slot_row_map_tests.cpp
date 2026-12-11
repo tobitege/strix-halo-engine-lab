@@ -1,0 +1,58 @@
+// Host test of the shared row map of a multi-slot batch (strix/session/slot_row_map.hpp): every row gets its group, its
+// position in its slot and its slot's first cache row; groups keep their rows; bad layouts are refused before any work.
+#include "strix/session/slot_row_map.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <stdexcept>
+
+namespace ss = strix::session;
+
+#define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #c); std::exit(1); } } while (0)
+
+template <class F> bool throws(F f) {
+    try { f(); } catch (const std::exception&) { return true; }
+    return false;
+}
+
+int main() {
+    ss::SlotBook b;
+    b.configure(4, 100, 16);
+    b.set_committed(2, 7);
+    b.set_committed(3, 40);
+    const ss::SlotRows g[] = {{2, 3}, {0, 1}, {3, 2}};
+    const auto& plan = b.plan(g, 3);
+    const auto m = ss::make_row_slot_map(plan, 4, 100);
+    CHECK(m.rows == 6 && m.groups == 3);
+    // rows 0..2: slot 2 at 7, 8, 9; row 3: slot 0 at 0; rows 4, 5: slot 3 at 40, 41
+    const unsigned pos[] = {7, 8, 9, 0, 40, 41}, base[] = {200, 200, 200, 0, 300, 300}, grp[] = {0, 0, 0, 1, 2, 2};
+    for (unsigned r = 0; r < 6; ++r) CHECK(m.pos[r] == pos[r] && m.cache_row0[r] == base[r] && m.group_of[r] == grp[r]);
+    CHECK(m.row0[0] == 0 && m.count[0] == 3 && m.slot[0] == 2);
+    CHECK(m.row0[1] == 3 && m.count[1] == 1 && m.slot[1] == 0);
+    CHECK(m.row0[2] == 4 && m.count[2] == 2 && m.slot[2] == 3);
+    // Row r of the batch reads cache row cache_row0[r] + k for key k <= pos[r]: the lone slot's rows, offset by the slot.
+    for (unsigned r = 0; r < 6; ++r) CHECK(m.cache_row0[r] == m.slot[m.group_of[r]] * 100U);
+    b.finish(false);
+
+    using G = ss::SlotBook::Group;
+    CHECK(throws([] { (void)ss::make_row_slot_map({}, 4, 100); }));                                   // empty batch
+    CHECK(throws([] { (void)ss::make_row_slot_map({G{4, 1, 0, 0}}, 4, 100); }));                     // slot range
+    CHECK(throws([] { (void)ss::make_row_slot_map({G{1, 1, 0, 0}, G{1, 1, 1, 0}}, 4, 100); }));      // repeated slot
+    CHECK(throws([] { (void)ss::make_row_slot_map({G{0, 2, 0, 0}, G{1, 1, 3, 0}}, 4, 100); }));      // row gap
+    CHECK(throws([] { (void)ss::make_row_slot_map({G{0, 0, 0, 0}}, 4, 100); }));                     // empty group
+    CHECK(throws([] { (void)ss::make_row_slot_map({G{0, 2, 0, 99}}, 4, 100); }));                    // past capacity
+    CHECK(throws([] { (void)ss::make_row_slot_map({G{0, 9, 0, 0}, G{1, 8, 9, 0}}, 4, 100); }));      // 17 rows
+    CHECK(throws([] { (void)ss::make_row_slot_map({G{0, 1, 0, 0}}, 65536, 65536); }));               // 32-bit cache rows
+    CHECK(ss::make_row_slot_map({G{0, 1, 0, 0}}, 65535, 65536).cache_row0[0] == 0U);
+    CHECK(throws([] { (void)ss::make_row_slot_map(nullptr, 1, 4, 100); }));
+    constexpr auto max_u32 = std::numeric_limits<std::uint32_t>::max();
+    CHECK(throws([=] { (void)ss::make_row_slot_map({G{0, 1, 0, 0}, G{1, max_u32, 1, 0}}, 2, 100); }));
+    // A sparse, very large cache does not require a per-slot allocation.
+    const auto sparse = ss::make_row_slot_map({G{max_u32 - 1U, 1, 0, 0}}, max_u32, 1);
+    CHECK(sparse.rows == 1 && sparse.groups == 1 && sparse.cache_row0[0] == max_u32 - 1U);
+    const auto full = ss::make_row_slot_map({G{0, 8, 0, 0}, G{1, 8, 8, 0}}, 2, 8);
+    CHECK(full.rows == 16 && full.groups == 2 && full.pos[15] == 7 && full.cache_row0[15] == 8);
+    std::puts("slot_row_map_tests: OK");
+    return 0;
+}

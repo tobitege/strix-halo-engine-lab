@@ -20,42 +20,97 @@ You only need this page to inspect a path, to debug, or to move the engine to di
 - A missing precondition (pack, library, memory) drops its item and prints one line on stderr.
 - Pair apps need the same value on both ranks.
 
-## Profiles: exact vs FAST
+<a id="profiles-exact-vs-fast"></a>
 
-| Profile | What it does |
-|---|---|
-| `--profile default` | Current production path; exports no profile overrides. This is the default. |
-| `--profile fast` | Adds only qualified bit-changing options. Rows that are not qualified yet stay off (see `--allow-pending`). |
-| `--profile quality` | A higher-precision pack where one exists (Nemotron EXL3). Otherwise equal to `default`. |
+## Lever registry
 
-Named profiles exist for Qwen, the DeepSeek pair, Gemma4/Nemotron and `strix-glm5-rank`.
-MiniMax has no named product profile: `--profile NAME:PROMPT.u32:STEPS` runs a timed session.
-GLM rank accepts `--profile default|fast|quality` (also `--profile=NAME`); its bare `--profile` still enables kernel timing
-and can be combined with a named profile. GLM `fast` sets only `STRIX_GLM_PF_WMMA=1`; an explicit environment
-value wins, and `--baseline` / `STRIX_GLM_BASELINE=1` vetoes the profile addition. `quality` uses default settings
-with a notice. Both ranks must agree on the effective WMMA setting; existing startup guards still apply.
+The [generated lever reference](levers/README.md) inventories `STRIX_*` switches
+with their types, recorded defaults or owning sites, tier metadata and documentation.
+`tools/levers_registry_gen.py` updates it and the compiled `levers_registry.inc`
+from the switch census. Change the owning declaration and regenerate both.
+The inventory records switch metadata. Profile rows govern qualification,
+admission and tier defaults. CLI and serving publish the resolved values through
+`strix::levers`. Use `levers::raw()` or governed `envcfg` accessors in consumers and
+inspect `--print-effective-config` to check which values the route applied.
 
-See the [Qwen profiles](optimizations.md#qwen-product-profiles),
-[DeepSeek pair profiles](optimizations.md#product-profiles-pair) and [GLM FAST row](optimizations.md#glm-pf-wmma-x).
-FAST changes the numerics. Use it when throughput matters more than bit-identical output.
+## Profiles and automatic admission
 
-| Switch | Engine | Default | What it does |
-|---|---|---|---|
-| `STRIX_QPF2K_MOE_ROUTE_BF16=1`, `--prefill-moe-route-bf16` | qwen | off (on in `fast`) | BF16 MoE routing in prefill. |
-| `STRIX_QPF2K_GDN_FP16_CHUNK=1`, `--gdn-fp16-chunk` | qwen | off (on in `fast`) | FP16 GDN chunk in prefill. |
-| `STRIX_RECURRENT_STATE=f32\|f16\|bf16` | qwen | `f32` | FAST, opt-in: storage type of the Gated DeltaNet state matrix (see below). |
-| `--prefill-exact-fp16` | qwen | off | Forces the exact FP16 prefill path. |
-| `STRIX_DS41_FAST_MOE=1` | deepseek | off (`fast`) | Relaxed MoE epilogue. |
-| `STRIX_DS41_FAST_PREFILL=1` | deepseek | off | Opt-in. Profile `ds41-fast-pf-v1` (one resolver, `include/strix/ds41_fast_profile.hpp`): `STRIX_DS41_FAST_ATTN=2` + `STRIX_DS41_FAST_MOE=1` + `STRIX_DS41_FAST_DENSE=1`; a lever variable that is set wins. Changes logits. Pair gate against exact (1,280 teacher-forced rows, 20 prompts, true next-token labels, both ranks equal): pooled KL 0.0108, top-1 97.7 %, dNLL +0.0049: passes KL <= 0.02, top-1 >= 93 % and the floor-relative dNLL limit +0.0155 (mean + 2 sd of three one-ulp layer-0 null arms on the same binary, `strix-gate --dnll-rule floor`; see [tools/strix-gate](../tools/strix-gate/README.md)). Warm pair prefill, engine, fresh process: 2,952 / 8,192 / 11,594 / 32,768 tokens 893 -> 1,037, 1,165 -> 1,377, 1,203 -> 1,425, 1,285 -> 1,546 tok/s; GPU clocks per token at 8K 2.17 M -> 1.89 M. Serve keeps its prefix and session caches off while `STRIX_DS41_FAST_ATTN=2` or `STRIX_DS41_FAST_DENSE=1` is in effect (`prefix_continuation_decline()`: flash runs only from position 0 and the FAST dense route follows the rows of each piece, so a restored state would continue on other arithmetic); the reason is printed at start and in `prefix_cache_declined`. |
-| `STRIX_DS41_FAST_ATTN=2` | deepseek | off | Opt-in. BF16 one-pass sparse attention on the shared flash core (`ds41-attn-bf16flash-v1`; `1` = the older f16 WMMA form, slower than exact). Gate alone (1,280 rows): KL 0.0108, top-1 97.2 %, dNLL +0.0120: passes the floor-relative limit +0.0155, fails the fixed 0.01 dNLL limit. |
-| `STRIX_DS41_FAST_DENSE=1` | deepseek | off | Opt-in. Dense Q8_0 x A8 products (q_b, o_a, o_b; calls of at least `STRIX_DS41_FAST_DENSE_MIN_ROWS`, default 128) in one FP16 WMMA chain on the shared dense core, policy `dense-q8a8-f16-v1` (`src/core/f16_dense_q8a8.hpp`; `STRIX_F16_Q8A8_WAVES=8\|16` forces the CTA height, same bits). Gate alone (1,280 rows): KL 0.0100, top-1 98.1 %, dNLL +0.0146: passes the floor-relative limit +0.0155, fails the fixed 0.01 dNLL limit. |
-| `STRIX_DS41_FAST_ENGRAM=1` | deepseek | off | Opt-in, explicit (not a member of `STRIX_DS41_FAST_PREFILL`). Policy `ds41-engram-f16wmma-v1`: the Engram KV projection (layers 1 and 14, x [rows][6144] x W FP16 [25600][6144]) on the shared dense FP16 WMMA core (`src/core/f16_dense_tall.hpp`) instead of the exact FP32 FMA chain; x rounded to FP16, a device scan sends views with \|x\| >= 2^16, Inf or NaN to the exact kernel. Pair, FAST + bounded replay R=256, warm: 2,952 tokens 2,238 -> 2,085 ms, 8,192 tokens 5,223 -> 4,784 ms. Gate (20 prompts x 65 rows, with FAST + R=256): KL 0.0109, top-1 96.6 %, dNLL -0.0019 (floor limit +0.0099): PASS. |
-| `STRIX_DS41_FAST_SHARED=1` | deepseek | off | Opt-in, explicit (not a member of `STRIX_DS41_FAST_PREFILL`). Policy `ds41-shared-f16-v1`: the prefill shared expert's gate, up and down (Q8_0 x A8) on the FAST dense core (`dense-q8a8-f16-v1`, FP16 WMMA) with the exact `swiglu_a8` epilogue between them, as the CUDA FAST shared expert. Calls under `STRIX_DS41_FAST_DENSE_MIN_ROWS` keep the exact kernels. Changes logits (FAST gate). |
-| `STRIX_DS41_FAST_MOE_F16=1` | deepseek | off | Opt-in, explicit, acts with `STRIX_DS41_FAST_MOE` (relaxed routed experts). Policy `ds41-moe-f16wmma-v1`: the relaxed kernels in their FP16-operand form (A8 rows times an exact per-row power of two and decoded weights each rounded once to FP16, `v_wmma_f32_16x16x16_f16`, FP32 accumulation over the whole K, no per-group epilogue). Changes logits (FAST gate). |
-| `STRIX_F16_Q8A8_WPACK=0` | shared (DeepSeek binds it) | on | Weight decode of policy `dense-q8a8-f16-v1`: on = two Q8_0 weights per packed FP16 operation (perm, packed subtract, packed multiply); `0` = one FP32 product per weight, the previous form. Same bits (all 65,536 scales x 256 codes through the stager, plus every DS41 shape); DS41 rank-0 dense at 11.6K about -1.2 % (1,024-row chunks) to -3.3 % (680-row tail). Kit: `ds41/dense-forms` (docs/benchmarking.md). |
-| `STRIX_GLM_PF_WMMA=1` | glm | off (on in rank `--profile fast`) | WMMA prefill. Opt-in FAST identity; `=0` disables even in `fast`. |
+`--profile exact|fast|turbo` sets the requested tier. EXACT (also spelled `default` where
+supported) preserves the engine's declared reference identity. FAST enables qualified
+arithmetic in the regimes covered by its receipts. TURBO is opt-in and inherits eligible
+FAST rows. A TURBO addition needs evidence of a gain over FAST in that regime. The model's
+omitted-profile preset is separate from the explicit `default` alias. Some backends project
+TURBO onto their FAST column. The model manifests and native profile tables define the
+effective defaults. Select tiers and levers at runtime from one build. Each lever's own
+switch restores its incumbent in the selected tier. See the route notes for switches
+read at process start and the conditions under which a lower-tier choice is used.
 
-`STRIX_RECURRENT_STATE` (FAST, opt-in, never part of a profile) stores the GDN recurrent state matrix as `f16` or `bf16` instead of `f32`: kernels widen each element, update in f32 and narrow on store (round to nearest even), so outputs differ from the f32 run. Equal storage types alone do not establish equality across routes with different rounding boundaries. One resolver (`strix::recurrent_state_policy()`) sets `ModelContract::recurrent_state`, the single source for HIP dispatch, matrix sizing (half the bytes) and session layout identity. Shared session restore rejects cross-type layouts. CUDA application startup currently refuses typed state until prefill rounding is independent of scheduling and prefix history; low-level typed CUDA kernels remain experimental. RTX handoff/import also refuses typed state on both ends until the wire protocol negotiates a producer state contract; equal f16/bf16 byte counts and an echoed consumer identity are insufficient. F32 behavior and identities are unchanged. Routes that still read the state as f32 refuse a 16-bit type through `recurrent_state_route_refusal`. Kernel-level ABAB of the storage types: `scripts/bench/gdn-state/run.sh BIN OUT` (fixture `bench-state16`); these measurements do not qualify application performance or model fidelity.
+| Model | Omitted profile in model data | Tier and backend details |
+|---|---|---|
+| Qwen3.8-Flash-Next | FAST | [HIP and CUDA](models/qwen3.8/README.md#tier-defaults) |
+| Qwen3.8-27B | FAST | [HIP and CUDA](models/qwen3.8-27b/README.md#tier-defaults) |
+| DeepSeek V4.1 Flash | FAST | [HIP pair and CUDA](models/deepseek-v4.1/production-defaults.md#product-profiles) |
+| GLM-5.3 Flash | FAST | [HIP pair and CUDA](models/glm-5.3/README.md#tier-defaults) |
+| MiniMax M3.1 Flash | FAST | [HIP pair](models/minimax-m3.1/README.md#tier-defaults) |
+| Hy4-flash | FAST | [HIP](models/hy4-flash/README.md#tier-defaults) |
+| Inkling 2 Mini | EXACT | [HIP and CUDA](models/inkling2-mini/README.md#tier-defaults) |
+| Nemotron 3.5 Bolt E4B | FAST | [Gemma4-family HIP](models/nemotron-3.5-bolt-e4b/README.md#profiles) |
+| ERNIE 5.5 Flash Preview | EXACT | [Inventory and host binding](models/ernie-5.5-flash-preview/engine-bind.md#tier-defaults) |
+
+### Inspect the effective configuration
+
+Use `--print-effective-config` with the same model, backend, tier and flags as the intended
+launch. It reports the decision with the information known at inspection time. Unknown
+prompt lengths, live lanes and load-time memory may leave entries pending. A pack can be kept
+resident for eligible requests across the instance's capacity, while each request selects it
+only inside its own measured band.
+
+A requested lever that falls back records one `strix-decline/v1` line with the lever,
+requested and effective values, origin, regime and reason. Origins include resolution,
+load, request, memory, conflict and backend. The profile receipt includes `declined` when
+populated. Where the serving adapter exposes the record, check `/v1/capabilities` for startup
+decisions and the response's `strix` object for the applied request policy.
+
+### Promotion manifest
+
+New sealed promotion rows pair held-out quality evidence with an interleaved timing receipt.
+The resolver matches the lever and identity to the tier and execution regime, including the
+device product, pack content identity, route and rank count. A row applies only when that key
+and its measured band match. The checked-in
+[promotion manifest](../data/profile/promotion-receipts.json) currently has an empty
+`promotions` array. Existing admitted rows come from the recorded profile tables.
+
+## All-on: `--all-on` (`STRIX_ALL_ON=1`)
+
+`strix run|serve ... --all-on` and `strix-serve --all-on` turn on every lever of the catalogue that is qualified for
+the resolved tier, the regime band and the backend but is still an explicit option. It is one shared resolver
+(`strix/profile/all_on.hpp`) fed by the `all_on` objects of [optimizations.json](optimizations.json).
+
+- EXACT: exact levers only, the result stays bit-exact. FAST: exact levers plus lossy levers whose gate v2 verdict is
+  pass. TURBO: everything, each lossy line with its stated quality. A lever of a looser tier is never switched on.
+- The all-on bundle leaves KV precision to the route's tier policy or explicit `--kv`
+  setting. See [KV formats and defaults](architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
+- Output: `all-on: tier=... backend=... levers=N`, then one line per lever,
+  `lever NAME source=default|all-on|refused [reason=...]`. `refused` carries the reason: incompatible with another
+  lever, a missing requirement, a band the lever is not qualified for, a failed or pending gate, an unmet
+  precondition, a measured losing regime, or `unclassified` (a catalogue row without a complete classification; it
+  stays off).
+- Preconditions: every classified lever states them (`needs`, `[]` for none): entries that must all hold, each a list
+  of alternatives `env:NAME`, `env:NAME=VALUE`, `arg:FLAG` (an engine argument of the launch) or `model:KEY=VALUE`
+  (the model description). An unmet one refuses the lever with `reason=precondition ... unmet: WHY`, so the switch
+  never asks the engine for something the launch cannot run (for example low-bit arithmetic without resident q4 / q6
+  weights).
+- Losing regimes: a lever measured slower than without it in a phase / length band (`slower`, with its receipt) is
+  not turned on there. A launch without a band covers every phase and length, so such a lever is refused unless
+  `--all-on-band` names a regime outside the losing one.
+- EXACT means bit identity: under `--profile exact`, an exact-class lever whose device identity is not yet receipted
+  (`identity: pending`) is refused with `reason=identity pending`; FAST and TURBO take it, marked `identity=pending`.
+- One record with the engine: the switches the resolver exported are listed in `STRIX_ALL_ON_LEVERS` (`LEVER:ENV`, or
+  `LEVER:--flag` for an argument lever); an engine whose own admission does not engage one prints
+  `all-on: lever NAME source=all-on applied=no reason=...`.
+- `--all-on-band any|prefill[:N]|decode[:N]` (env `STRIX_ALL_ON_BAND`) states the regime; band-limited levers need it.
+- An environment variable you set always wins (`source=default reason=explicit setting kept`).
+- `--dry-run` prints the lines and the lever arguments without exporting anything.
 
 ## The regime rule
 
@@ -95,6 +150,7 @@ The tables below list the curated flags. The full list of environment variables 
 | `--known-prefix-*` | qwen | auto | Budgets for the known-prefix cache. | Lower with less memory. |
 | `--prefix-cache on\|off` | qwen-rtx | on | Prefix cache. | Off when VRAM is tight. |
 | `--no-prefix-cache`, `--no-prefix-disk`, `--prefix-cache-mb`, `--prefix-cache-dir` | deepseek serve | on | Prefix cache in RAM and on disk. | Smaller `--prefix-cache-mb` with less memory; move `--prefix-cache-dir` to fast storage. |
+| `--prefix-cache-ceiling-mb` | deepseek serve | 1024 MiB or `--prefix-cache-mb` | Host cache all servers of one user on a host may reserve; a request that does not fit fails at startup. | Raise it when two ranks share one host (at least twice `--prefix-cache-mb`). |
 | `--capacity`, `--slots` | minimax / deepseek serve | per model | Context per slot and number of slots. | Fewer slots or less capacity with less memory. |
 | `--prefill-rows auto\|N` | deepseek serve | `auto` | Prefill piece size that fits both ranks after weights and drafter. | Set `N` when auto refuses, or to trade memory for prefill speed. |
 
@@ -103,9 +159,14 @@ The tables below list the curated flags. The full list of environment variables 
 | Flag | Engine | Default | What it does | When other hardware wants it |
 |---|---|---|---|---|
 | `--block-schedule default\|tail-large` | qwen-rtx | `tail-large` | Order of blocks in the large kernels. | `default` on GPUs with a different CU count. |
+| `--prefill-tile-feed bulk\|lsu` | qwen-rtx (dense 27B decode CLI, FAST4 prefill) | `lsu` | Stage feed of the FAST4 tile GEMMs: `bulk` = a producer warpgroup with bulk copies (opt-in), `lsu` = incumbent per-thread copies + one CTA barrier per stage. Same bits in the operator fixture. [Details](optimizations.md#qwen-dense-cuda-fast4-tile-bulk-feed) | Keep `lsu` until end-to-end prefill qualification. |
 | `--prefill auto` | glm | `auto` | Picks the prefill path. | - |
 | `--prefill-chunk N` | glm | 512 | Prefill chunk size in rows. | Larger with more compute; smaller with less memory. |
+| `--prefill-route windows\|large`, `--prefill-chunk N` | qwen-rtx (27B spec CLI) | `windows` | `large`: the prompt goes through the decode CLI's large prefill (`--prefill-chunk N` rows per chunk; 0 = engine default) and its rows feed the MTP chain. Opt-in, not yet measured against `windows`. | - |
 | `--prefill-path device` | deepseek serve | `device` | Prefill on the GPU. | - |
+| `--wide-exact N` | qwen (27B HIP decode app) | off (16-row windows) | EXACT prefill windows of N rows, every row bitwise the 16-row result; only when every large dense projection is IU4 (other formats resolve to 16 rows). `--wide N` (> 16) is the FAST wide class. [Details](optimizations.md#qwen27-hip-decode-step). | 64 measured best on Strix (exact attention costs more per row in wider grids). |
+| `--prefill-rows N`, `--prefill-exact` | qwen (27B HIP spec app) | 64-row EXACT windows (IU4 dense projections; 16 rows otherwise) | `--prefill-rows 16` = 16-row windows; N > 16 = the FAST wide class unless `--prefill-exact` is given. [Details](optimizations.md#qwen27-hip-decode-step). | - |
+| `--profile exact\|fast` | qwen (27B HIP decode and spec apps) | `exact` (= `default`) | Tier word; `exact` changes nothing. `fast` selects 64-row FAST wide prefill windows once its composite gate passes; until then it is pending (reported, not applied) unless `--allow-pending`. `--wide N` / `--prefill-rows N` win over the word. | Pair app: not bound (its `--wide 512` is already the FAST class). |
 | `--vision FILE` | deepseek serve (rank 0) | off | Image input: loads the vision GGUF and accepts `image_url` parts. Needs `--prefill-path device`. [Image input](engine/vision.md). | - |
 | `STRIX_VISION_RESIDENT` | deepseek serve | 1 | `1`: the image tower is uploaded at start; `0`: on the first image. | `0` to keep the memory free until an image arrives. |
 | `STRIX_VISION_CACHE_MIB` | deepseek serve | 256 | Size of the image embed cache in MiB; `0` disables storing. | Larger when the same images repeat. |
@@ -115,6 +176,9 @@ The tables below list the curated flags. The full list of environment variables 
 | Flag | Engine | Default | What it does | When other hardware wants it |
 |---|---|---|---|---|
 | `--mtp-bundle`, `--rope-yarn 2\|4 --context C` | qwen | - | MTP draft bundle; YaRN for long context. | - |
+| `--scl off\|on\|on:k=v,...` | shared | `off` | Optional quality lever outside the tiers ([SCL](optimizations/scl.md)). | - |
+| `--prelaunch 0\|1` | qwen-rtx (dense 27B spec CLI) | `0` | Launches the verify behind the device-fed MTP draft (same ids). | - |
+| `--mtp-catchup kv\|full` | qwen-rtx (27B spec CLI) | `kv` | K/V-only MTP catch-up: catch-up chunks whose outputs nobody reads write only the MTP K/V (same K/V, same drafts). `full` = the full MTP pass (off switch). [Details](optimizations.md#qwen27-cuda-mtp-kv-catchup) | - |
 | `--mtp 0\|1` | glm | resolved (see `--print-effective-config`) | Turns the MTP draft off or on. | `0` when memory is short. |
 | `--identity r1b\|r1` | glm | `r1b` | Decode identity. | `r1` to compare. |
 | `--dspark`, `--no-dspark`, `--dspark-vocab auto\|full` | deepseek | on when the draft is found | DSpark speculative draft. | `--no-dspark` when memory is short. |
@@ -134,6 +198,11 @@ The tables below list the curated flags. The full list of environment variables 
 | `--engram-direct`, `--engram-mapped` | deepseek | `direct` | Engram table access. | `mapped` when memory is short. |
 | `--decode-xch xfer\|comm`, `STRIX_GLM_DECODE_XCH` | glm | `xfer` (`comm` in baseline) | Decode exchange mode. | Compare both on a different interconnect. |
 | `--wb-defer`, `--wb-stream`, `--ce-pacing` (`--no-*`) | deepseek-rtx | on | Write-back and copy-engine pacing. Also `STRIX_DS41_WB_STREAM`, `STRIX_DS41_CE_PACING`. | Off on links where the copy engine is not the bottleneck. |
+| `--tp-rank 0\|1`, `--tp-transport`, `--tp-rates A,B`, `--tp-trip-us`, `--tp-gap-us`, `--tp-force` | qwen dense decode (HIP) | off (one node) | Exact tensor-parallel decode over two ranks: column / head shares, exact gathers. Placement by the shared planner from the one-node pass measured at start-up and the probed trip (`plan:` line; a losing plan decodes one node on both ranks). `--tp-rates` (GB/s per rank) overrides the topology rates, `--tp-trip-us` the measured trip latency, `--tp-gap-us` gives the measured host gap per join of the staged route (unknown = the split is refused), `--tp-force` keeps the group when the planner says it loses. [Entry](optimizations.md#qwen-27b-exact-tensor-parallel-decode-over-two-nodes). | Per-rank rates come from the topology declaration; a same-box pair measures its own trip at start-up. |
+| `--topology FILE --node ID`, `STRIX_TOPOLOGY` | qwen dense decode (HIP) | none | Topology declaration read for the tensor-parallel rates (`memory_gbytes_ps` of both nodes). | Declare each node's measured memory rate. |
+| `STRIX_PAIR_DECODE_RELAY=0` | qwen pair prefill (HIP) | on | After the layered prefill, moves each stage's layer state once to a node that holds the whole model and decodes there (exact; decode +5.7 % at 8K); `=0` keeps the layer-owned decode. [Entry](optimizations.md#qwen-27b-pair-prefill-decode-relay-to-one-node). | When one node holds the whole model and the layer split serialises decode. |
+| `STRIX_TP_CHANNEL=0` | qwen dense decode + `strix-hy4-rank` (HIP, `--tp-rank`) | on | `=0` restores the staged route (host wait per gather). On: carries the tensor-parallel gathers on the shared device-waited channel: no host wait per gather; the last messages are checked at the end of the run. Same bytes, same slots, same join kernels. [Entry](optimizations.md#qwen-27b-exact-tensor-parallel-decode-over-two-nodes). | Any pair whose host wait per gather costs more than the channel's progress thread. |
+| `STRIX_TP_XPORT_DEPTH`, `_FOLD`, `_PUBLISH`, `_CRC` (`0\|1\|deferred`), `_TX_MEM`, `_RX_MEM`, `_PROGRESS_CPU`, `_CRC_CPU`, `_IDLE_SPIN_US`, `_TIMEOUT_MS`, `_TEST_CORRUPT`, `_EAGER` | qwen dense decode (HIP, channel route) | channel defaults (deferred CRC above 1 KB) | Settings of the channel the gathers ride: ring depth, publication, integrity check, buffer memory, progress / CRC CPUs, idle spin, peer timeout; `_TEST_CORRUPT` injects a corrupt message (tests only). Both ranks must agree. | Pin the progress CPU away from the engine's host thread on busy hosts. |
 | `STRIX_DS41_OB_SPLIT=K` | deepseek | off | Splits the o_b exchange into K chunks that overlap compute. Exact. Slower on the host path. | Try on a faster interconnect or with GPU-direct. |
 
 Pair setup: [pair-setup.md](pair-setup.md).
@@ -142,7 +211,7 @@ Pair setup: [pair-setup.md](pair-setup.md).
 
 | Flag | Engine | Default | What it does |
 |---|---|---|---|
-| `--profile default\|fast\|quality` | qwen, deepseek pair, gemma4/nemotron, glm rank | `default` | See [Profiles](#profiles-exact-vs-fast). |
+| `--profile exact\|default\|fast\|quality` | qwen, deepseek pair, gemma4/nemotron, glm rank | `exact` (= `default`) | See [Profiles](#profiles-exact-vs-fast). |
 | `--profile` (bare) | glm rank | off | Kernel timing; preserved alongside named profiles. |
 | `--profile NAME:PROMPT.u32:STEPS` | minimax rank | off | Timed session, not a product profile. |
 | `--allow-pending` | pair apps | off | Lets `fast` apply rows that are not qualified yet. |
@@ -158,8 +227,8 @@ the shared tiled core (`src/core`) landed, with the same bits.
 |---|---|---|---|
 | `STRIX_DS41_PF_CORE=0\|moe\|dense\|1` | deepseek | per form | Which prefill products run on the shared tiled core instead of the DeepSeek kernels: `moe` = expert gate/up and down, `dense` = the dense Q8_0 x A8 products, `1` = both, `0` = none. Same bits either way. Unset: the shared core where the rank fixture measures it faster, the Q8_0 gate/up (-0.6..-2.2 %) and down (-6.0..-7.2 %) of the shared expert (-2.8..-3.9 % for both), and only in 16-row batches with `STRIX_DS41_FAST_MOE` off and `STRIX_DS41_PREFILL_STAGE` not `1`, and the routed IQ2_XXS gate/up for hidden widths that are a multiple of 1024 (-7.1..-8.2 % at 2048 / 4096 / 8192 rows; other widths keep the DeepSeek kernels) and Q2_K down (-2.4..-3.4 %), which run there without the LDS weight tile so that two workgroups share a WGP; the dense products stay on the DeepSeek kernels. Resolved once per run; any other value, the empty one included, is rejected. |
 | `STRIX_DS41_FAST_I4=1` | deepseek | off | Draft lossy prefill: GGUF expert weights decoded in the kernel to INT4, A8 input requantized to A4. Runs on the shared core. `STRIX_DS41_FAST_I4_SCOPE=all\|gu` picks gate/up/down (default) or gate/up only. Not quality-qualified. |
-| `STRIX_GLM_MODEL_FORMAT=fast_i4` | glm | `exl3` | Lossy format: the routed gate/up experts of the late MoE layers are stored as INT4 (W4A4 prefill, W4A16 decode), their EXL3 copy is released. Refuses the exact identities. Against FAST on the pair: prefill logits KL 0.0145, top-1 95.4 %, NLL -0.002 (gate 0.02 / 93 % / +0.01); teacher-forced decode tokens KL 0.0098, top-1 94.8 %; prefill 8K -2.0 %, 32K -3.2 %; plain and MTP decode speed unchanged. |
-| `STRIX_GLM_FAST_I4_EXL3_LAYERS=<list>` | glm | `0-14` | With `fast_i4`: MoE layers (ordinals, ranges `a-b`, or `none`) that keep the EXL3 routed experts. An early INT4 layer costs a saturating quality step, late layers are cheap; INT4 on every layer does not pass the quality gate. |
+| `STRIX_GLM_MODEL_FORMAT=fast_i4` | glm | `exl3` | Lossy format: the routed gate/up experts of the late MoE layers are stored as INT4 (W4A4 prefill, W4A16 decode), their EXL3 copy is released. Refuses the exact identities and runs only on top of the FAST prefill (`STRIX_GLM_PF_WMMA=1`). Not a qualified FAST lever: FAST gate v2 against the exact reference (4 windows x 255 rows of 2K-token prompts, one-FP16-ulp null) fails the pooled bars for every arm, the exact null included (null KL 0.141), so no GLM prefill lever can pass it as written. With the former 27-layer set (ordinals 15-41) two windows fail beyond 1.5 x the null and pooled top-1 drops to 0.898; with the default 17-layer set (ordinals 25-41) every window passes that FAST alone passes (pooled KL 0.132, top-1 0.926, FAST alone 0.130 / 0.931). Earlier v1 receipt of the 27-layer set against FAST: prefill logits KL 0.0145, top-1 95.4 %, NLL -0.002; teacher-forced decode tokens KL 0.0098, top-1 94.8 %; prefill 8K -2.0 %, 32K -3.2 %; plain and MTP decode speed unchanged. The 17-layer set's prefill speed is not measured. |
+| `STRIX_GLM_FAST_I4_EXL3_LAYERS=<list>` | glm | `0-24` | With `fast_i4`: MoE layers (ordinals, ranges `a-b`, or `none`) that keep the EXL3 routed experts. An early INT4 layer costs a saturating quality step, late layers are cheap. `0-24` (INT4 on ordinals 25-41) passes every FAST gate v2 window; `0-14` fails two windows; INT4 on every layer fails. |
 | `STRIX_GLM_FAST_I4_SCOPE=gate_up\|all` | glm | `gate_up` | With `fast_i4`: which routed matrices are INT4. `all` adds the down projection (8K warm prefill -3.6 % against FAST; thinner quality margin). |
 | `STRIX_GLM_FAST_I4_SCALE=fast_full\|legacy` | glm | `fast_full` | With `fast_i4`: weight scale rule of the load-time conversion. `fast_full` uses the full nibble range [-8, 7] at 0.9 of the non-clipping scale (weight error 0.0095 against 0.0115 for `legacy`, same conversion time). |
 | `STRIX_GLM_FAST_I4_PAIRED=0` | glm | on | With `fast_i4` and scope `gate_up`: turns off the paired gate/up kernel (one kernel reads the gate and up INT4 weights and its SwiGLU epilogue writes the down input) and runs the separate gate, up and activation calls. Same output bits either way. |
@@ -167,7 +236,9 @@ the shared tiled core (`src/core`) landed, with the same bits.
 | `STRIX_GLM_PF_SCORE_SEQ=1`, `STRIX_GLM_PF_SCORE_BLOCK=<1..8>` | glm | off, `1` | Quality harness (`STRIX_GLM_PF_SCORE_LAST`): one score file per prefill call, and rows per head call. Measurement only. |
 | `STRIX_GLM_PF_STREAMS=1` | glm | off | Single compute stream for the seqpar TP2 prefill schedule. Same bits; not faster in the first samples. |
 | `STRIX_MMX_MODEL_FORMAT=fast_i4` | minimax | `exl3` | Draft lossy prefill: each MoE layer is converted to INT4 during prefill in two reusable buffers (+3.6 GiB); decode stays on EXL3. See [MiniMax grouped prefill](minimax-grouped-prefill.md#draft-fast_i4). |
+| `STRIX_MM_IU4_LAYERS` | minimax | unset | Explicit absolute MoE layers for transient IU4 prefill, for example `38-59`. This selection overrides `STRIX_MMX_FAST_I4_EXL3_LAYERS`. `none` disables IU4. An explicit `STRIX_MMX_MODEL_FORMAT=exl3` takes precedence. |
 | `STRIX_DS41_PREFILL_LEASE=1`, `STRIX_DS41_ENGRAM_DEVICE_READY=1`, `STRIX_DS41_SEED_EARLY=1` | deepseek | off | Prefill structure options (lease-fenced exchange, per-layer Engram readiness, early draft seed). Same bits; no gain measured yet. |
+| `STRIX_DS41_PREFILL_LEASE_PERSIST=1` | deepseek | off | With `STRIX_DS41_PREFILL_LEASE=1`: the lease's Channel stays resident between prefill runs (drained and idle while the communicator owns the transport) instead of one Channel per run; a run that ends without a drain discards it. Each leased run first exchanges one control message in which the ranks pair their Channels (generation, persist flag): a resident Channel is reused only when both ranks offer the same generation on the same transport, stream and rank, otherwise both start a fresh one (a one-sided failure or release never leaves the peer waiting on a stale Channel); `DevicePrefill::release_lease()` drops it. Same payload exchanges and bits; ownership rules in `strix/deepseek41_prefill_lease.hpp` (`strix-deepseek41-prefill-lease-tests`). Not device-qualified. |
 
 ### Debug only
 
@@ -194,7 +265,7 @@ Environment variables whose names contain `TRACE`, `DUMP`, `DEBUG`, `LOG`, `PROB
 | `STRIX_FAMILY_GEMMA4` | OFF | Builds the Nemotron 3.5 Bolt family. | - |
 | `STRIX_FAMILY_H3` | OFF | Builds the H3 family. | - |
 | `STRIX_DS41_TRELLIS`, `STRIX_DS41_TRELLIS_LIBRARY`, `STRIX_DS41_TRELLIS_INCLUDE_DIR` | OFF | Links the trellis library for DeepSeek dense packs. Without it the packs are skipped. | Most useful when bandwidth limits decode. |
-| `STRIX_DS41_PREFILL_FP16_LT` | OFF | Dense FP16 prefill backend (with `STRIX_DS41_PREFILL_FP16_DENSE=1`). | GPUs with fast FP16 matrix cores. |
+| `STRIX_DS41_PREFILL_FP16_DENSE` | OFF | Dense FP16 prefill when the hipBLASLt backend is available. | GPUs with fast FP16 matrix cores. |
 | `STRIX_DPP_REDUCE` | OFF | Exact DPP exchanges in guarded Qwen reductions. | Try ON on RDNA GPUs with DPP; leave OFF elsewhere. |
 | `STRIX_MINIMAX_GU4_SCALAR` | ON | Exact MiniMax gu4 MoE expert addressing. OFF builds the former reader. | - |
 
@@ -204,7 +275,7 @@ Generated from [optimizations.json](optimizations.json). The area is inferred fr
 "Kernel paths" are per-kernel choices: each one has an exact default and an `=0` off switch.
 Follow the link for the gain, preconditions and off switch. Defaults are shortened; the link has the full text.
 
-### Memory and KV (12)
+### Memory and KV (13)
 
 | Toggle | Engine | Default | Details |
 |---|---|---|---|
@@ -213,6 +284,10 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_PREFIX_CACHE` | qwen | ON on the qualified single tiled-MTP ... | [certified-mtp-subset](engine/serving/prefix-state-cache.md#certified-mtp-subset) |
 | `STRIX_PREFIX_QUEUE_PROTECT` | qwen | off | A waiting request holds a reference on the longest compatible host-tier prefix state; eviction skips it until the request is admitted, cancelled or refused (byte cap). |
 | `STRIX_SERVE_STARTUP_OVERLAP` | shared serve (bound: minimax) | on | Server start: host-only start work that does not depend on the model weights (the MiniMax drafter file) is read on its own thread beside the weight load and collected where it was read before. Same bytes; `0` keeps the serial start. |
+| `STRIX_SERVE_WARMUP` | shared serve (bound: qwen HIP batched serve; DS41 keeps its own `STRIX_DS41_SERVE_WARM`) | on (`0` keeps the lazy start) | Server start: one synthetic prompt of the serve's prefill tile T plus one token runs through the engine's own request path before the server listens (no prefix store, no drafting), so the first-use device scratch of the T row class is allocated at start instead of on the first request. Later requests run the same arithmetic (ids unchanged); costs one T-row prompt at start. Growth that depends on context positions beyond T, and file-backed per-token rows that do not fit in memory, are not covered. If the warm-up request fails (the runner reports it like any failed request), the server still starts, lazily, and the start line says FAILED; an engine fault during it still stops the start. On by default; `0` keeps the lazy start. |
+| `STRIX_SERVE_COHORT_WARMUP` | shared serve | on (`0` keeps tile warm-up only) | After a successful tile warm-up, runs short synthetic prompts through up to eight built slots before releasing their decode. The requests use the usual per-slot draft chain and do not store prefixes. |
+| `STRIX_SERVE_ROUND_CLASS_PRICE` | shared serve | on (`0` = draft to the structural room, buy rows after drafting, step budget) | A post-draft priced greedy cohort round drafts only the depth class priced from lane acceptance and measured round walls and verifies every drafted row; the HIP MTP binding's FAST/TURBO budget becomes the joint 32 rows. Scheduling only, ids unchanged ([cohort](engine/scheduling/multi-request-cohort.md#pricing-the-draft-depth-before-drafting)). |
+| `STRIX_SERVE_LAZY_CONTEXT_DRAFT` | shared cohort | on | Build the context drafter's prompt index at its first round. A greedy request capped at one output skips its draft scratch. Set to `0` before startup to prepare both at admission. |
 | `STRIX_PREFIX_CACHE_DISK` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
 | `STRIX_PREFIX_CACHE_DURABLE` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
 | `STRIX_PREFIX_CACHE_INFLIGHT` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
@@ -225,7 +300,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_HOST_WAIT` | qwen | block | [host-wait-policy](optimizations.md#host-wait-policy) |
 | `STRIX_SESSION_CACHE` | minimax | on (two-node serve route) | [mm-sessions](optimizations.md#mm-sessions) |
 
-### Prefill (97)
+### Prefill (98)
 
 | Toggle | Engine | Default | Details |
 |---|---|---|---|
@@ -246,7 +321,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_GLM_PF_AUX_COMBINE` | glm | 1 | [glm-pf-aux-combine](optimizations.md#glm-pf-aux-combine) |
 | `STRIX_GLM_PF_DENSE_FORM` | glm | automatic (0) | [glm-pf-dense-rows-v4](optimizations.md#glm-pf-dense-rows-v4) |
 | `STRIX_GLM_PF_DENSE_ROWS` | glm | 4 | [glm-pf-dense-rows-v4](optimizations.md#glm-pf-dense-rows-v4) |
-| `STRIX_GLM_PF_HC_EXPAND_ROWS` | glm | 2 | [glm-pf-hc-expand-rows](optimizations.md#glm-pf-hc-expand-rows) |
+| `STRIX_GLM_PF_HC_EXPAND_BW` | glm | 1 | [glm-pf-hc-expand-bw](optimizations.md#glm-pf-hc-expand-bw) |
 | `STRIX_GLM_PF_HC_FUSE` | glm | 1 | [glm-pf-hc-fuse](optimizations.md#glm-pf-hc-fuse) |
 | `STRIX_GLM_PF_HC_HOIST` | glm | 1, 1 | [glm-pf-sumexp](optimizations.md#glm-pf-sumexp) |
 | `STRIX_GLM_PF_IDX` | glm | 3 / 2 | [glm-pf-indexer-v2](optimizations.md#glm-pf-indexer-v2) |
@@ -254,11 +329,12 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_GLM_PF_KDA_PACK` | glm | 0 | [glm-pf-kda-pack](optimizations.md#glm-pf-kda-pack) |
 | `STRIX_GLM_PF_KDA_WMMA` | glm | on in FAST prefill (STRIX_GLM_PF_WMMA=1); off in exact mode | [glm-pf-kda-wmma](optimizations.md#glm-pf-kda-wmma) |
 | `STRIX_GLM_PF_ROUTER_WMMA=1` | glm | off | Opt-in FAST `glm-pf-router-wmma-v1`: prefill router logits (288 x 4096) on the shared dense FP16 WMMA core, D::route unchanged. Gate vs exact passes (8K chat/code/json KL 0.0041 / 0.0003 / 0.0002) but there is no wall gain in the TP2 pair: the router runs during the hidden-state exchange (trace: fully overlapped by `copy_publish_kernel` / stream waits), so it stays off. Both ranks must agree. |
+| `STRIX_GLM_PF_KV_TILE` | glm | off | [glm-pf-kv-tile](optimizations.md#glm-pf-kv-tile) |
 | `STRIX_GLM_PF_MLA_WMMA` | glm | on in FAST prefill (STRIX_GLM_PF_WMMA=1); off in exact mode | [glm-pf-mla-wmma](optimizations.md#glm-pf-mla-wmma) |
 | `STRIX_GLM_PF_MLA_OB16` | glm | on when the MLA WMMA out GEMM runs (same bits); 0 = FP32 o-bar | [glm-pf-mla-wmma](optimizations.md#glm-pf-mla-wmma) |
 | `STRIX_GLM_PF_TOPK_OVERLAP` | glm | off; 1 = diagnostic: per FAST flash call, top-k list sizes vs union sizes of aligned row pairs / quads / octets (dense prefix and sparse rows), syncs the stream (not for timing), bits unchanged | [glm-pf-mla-wmma](optimizations.md#glm-pf-mla-wmma) |
 | `STRIX_GLM_PF_MLA_GEMM_HEADS` | glm | on (exact and FAST; same bits); 0 = rows-then-head CTA order | [glm-pf-mla-gemm-heads](optimizations.md#glm-pf-mla-gemm-heads) |
-| `STRIX_GLM_PF_KDA_SCAN` | glm | 5 | [glm-pf-kda-scan-v5](optimizations.md#glm-pf-kda-scan-v5) |
+| `STRIX_GLM_PF_KDA_SCAN` | glm | 6 | [glm-pf-kda-scan-v6](optimizations.md#glm-pf-kda-scan-v6) |
 | `STRIX_GLM_PF_MIXNORM` | glm | 1 | [glm-pf-mixnorm](optimizations.md#glm-pf-mixnorm) |
 | `STRIX_GLM_PF_MLA_GEMM` | glm | 3 (v3); 2 selects v2 | [glm-pf-mla-gemm-v2](optimizations.md#glm-pf-mla-gemm-v2) |
 | `STRIX_GLM_PF_OBAR` | glm | 10 | [glm-pf-obar-v5](optimizations.md#glm-pf-obar-v5) |
@@ -269,9 +345,10 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_GLM_PF_SEQPAR` | glm | auto | [glm-pf-seqpar](optimizations.md#glm-pf-seqpar) |
 | `STRIX_GLM_PF_STAGED` | glm | 1 | [glm-pf-staged](optimizations.md#glm-pf-staged) |
 | `STRIX_GLM_PF_SUMEXP` | glm | 1, 1 | [glm-pf-sumexp](optimizations.md#glm-pf-sumexp) |
-| `STRIX_GLM_PF_WMMA` | glm | off (opt-in FAST identity) | [glm-pf-wmma-x](optimizations.md#glm-pf-wmma-x) |
+| `STRIX_GLM_PF_WMMA` | glm | on in eligible FAST and TURBO bands | [glm-pf-wmma-x](optimizations.md#glm-pf-wmma-x) |
 | `STRIX_GLM_PF_WMMA_LIVE_FRAG` | glm | 1 | [glm-pf-wmma-live-fragments](optimizations.md#glm-pf-wmma-live-fragments) |
 | `STRIX_GLM_PF_WMMA_SHARED128` | glm | 1 | [glm-pf-wmma-shared128](optimizations.md#glm-pf-wmma-shared128) |
+| `STRIX_HY4_PF_STORE_EPILOGUE` | hy4 | on | [hy4-pf-store-epilogue](optimizations.md#hy4-pf-store-epilogue) |
 | `STRIX_INTPREFILL_DENSE_ROWS` | qwen | 512 | [qwen-intprefill-dense-rows](optimizations.md#qwen-intprefill-dense-rows) |
 | `STRIX_MMX_PREFILL_GATHER_TOK` | minimax | 1 | [mm-pf-gather-tok](optimizations.md#mm-pf-gather-tok) |
 | `STRIX_MMX_PREFILL_MTFIT` | minimax | 1 | [mm-pf-mtfit](optimizations.md#mm-pf-mtfit) |
@@ -310,7 +387,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_PREFILL_PIPE` | qwen | 255 | [qwen-prefill-pipe](optimizations.md#qwen-prefill-pipe) |
 | `STRIX_PREFILL_PLE_BATCH` | qwen | 1 | [qwen-ple-batch](optimizations.md#qwen-ple-batch) |
 | `STRIX_PREFILL_ROUTER_SELECT` | qwen | ON | [qwen-router](optimizations.md#qwen-router) |
-| `STRIX_QPF2K_COMPACT_IMAGES` | qwen | ON for eligible full-T score-ring owners | [exact-compact-qsa-attention-output](optimizations.md#exact-compact-qsa-attention-output) |
+| `STRIX_QPF2K_COMPACT_IMAGES` | qwen | ON for eligible full-T score-ring owners | [exact-compact-indexed-key-attention-output](optimizations.md#exact-compact-indexed-key-attention-output) |
 | `STRIX_QPF2K_DEFAULTS` | qwen | ON | [qwen-defaults](optimizations.md#qwen-defaults) |
 | `STRIX_QPF2K_DENSE` | qwen | 1 | [qwen-dense](optimizations.md#qwen-dense) |
 | `STRIX_QPF2K_EARLY_SETUP` | qwen | ON for eligible fresh plain-command f... | [early-tiled-prefill-geometry-setup](optimizations.md#early-tiled-prefill-geometry-setup) |
@@ -346,15 +423,24 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_SERVE_PREFILL` | qwen | ON: admitted T8192; configured prefix... | [default-prompt-prefill](engine/serving/serving.md#default-prompt-prefill) |
 | `STRIX_SERVE_ROUTE` | qwen | ON: server tile and prefill arithmetic from the single-request route rule; `0` restores T8192 with the resolved arithmetic | [default-prompt-prefill](engine/serving/serving.md#default-prompt-prefill) |
 | `STRIX_SERVE_PREFILL_ORG` | qwen | ON: an admitted server owner takes the prefill organization of the single-request route (row-loop, attention stage, table and expert header/merge batching); `0` keeps the startup items only | [default-prompt-prefill](engine/serving/serving.md#default-prompt-prefill) |
-| `STRIX_SERVE_PREFILL_GROUP` | deepseek (pair) | auto | several short prompts admitted together share one device prefill pass; `0` = one pass per prompt; `STRIX_SERVE_PREFILL_GROUP_MEMBERS` (2..64) caps a group; [DeepSeek page](models/deepseek-v4.1/README.md) |
+| `STRIX_SERVE_PREFILL_GROUP` | deepseek (pair), inkling2-mini (HIP server) | auto | several waiting prompts admitted together share one device prefill pass (inkling2-mini: whole prompts of up to one chunk, EXACT BF16 rows, up to eight chunks of rows per group, one pass per chunk while no lane decodes); `0` = one pass per prompt; `STRIX_SERVE_PREFILL_GROUP_MEMBERS` (2..64) caps a group; [DeepSeek page](models/deepseek-v4.1/README.md) |
+| `STRIX_RESIDUAL_CONTROLLER_FUSED` | inkling2-mini (HIP) | on | decode, verify and cohort rows of 1..16 run each low-rank controller as the shared fused controller (a down launch and a gate launch, same bits as the launches); `0` keeps the launches at every row count |
+| `STRIX_INK_PREPARED_ROUND_FOLD` | inkling2-mini (HIP) | on in every profile | the prepared attention stage folds its plain BF16 rounds into their producers (same bits, fewer launches); `0` keeps the separate rounds. The CUDA route declines it at run time |
+| `STRIX_INKLING_HIP_TIGHT_GROUP` | inkling2-mini (HIP) | on | the decode attention projections run as one wide group (same bits as the narrower groups, fewer launches per visit); `0` keeps the narrower groups |
+| `STRIX_INKLING_VERIFY16` | inkling2-mini | off | `1` raises the verify limit from 8 to 16 rows for a drafter wider than 8; both served drafters propose at most 8 rows, so today it only reserves memory (RTX receipt: no gain, ids equal) |
+| `STRIX_MTP_DEFER_PRIME` | qwen (HIP, MTP) | on | the last prompt block's MTP predictor rows run after the first token, before the first draft (same ids); `0` keeps them inside the prompt |
 | `STRIX_SERVE_T16K` | qwen | ON: T16384 owner when the context admits a 32,768-token request and every resident slot fits; `0` keeps T8192 | [default-prompt-prefill](engine/serving/serving.md#default-prompt-prefill) |
 | `STRIX_SERVE_FP16_MTP` | qwen | ON: explicit-sidecar MTP servers keep the automatic FP16 prefill arithmetic with the unqualified fast options off; `0` declines it | [default-prompt-prefill](engine/serving/serving.md#default-prompt-prefill) |
+| `STRIX_QRTX_PLE_A8` | qwen-rtx | off (opt-in under `--profile fast`, FAST gate pending) | [qwen-rtx-ple-a8](optimizations.md#qwen-rtx-ple-a8) |
 
-### Decode, MTP and DSpark (22)
+### Decode, MTP and DSpark (27)
 
 | Toggle | Engine | Default | Details |
 |---|---|---|---|
 | `STRIX_BATCH_TOOL_DRAFT` | qwen | ON (batched decoding) | [qwen-tool-draft](optimizations.md#qwen-tool-draft) |
+| `STRIX_DECODE_ATTN_ROW_SHARE` | qwen (27B HIP) | 1 | [qwen27-hip-decode-attn-row-share](optimizations.md#qwen27-hip-decode-attn-row-share) |
+| `STRIX_DECODE_ATTN_ROW_SHARE` | qwen (27B CUDA) | 1 | [qwen27-cuda-decode-attn-row-share](optimizations.md#qwen27-cuda-decode-attn-row-share) |
+| `STRIX_DECODE_FUSE` | qwen (27B HIP) | 1 | [qwen27-hip-decode-step](optimizations.md#qwen27-hip-decode-step) |
 | `STRIX_DS41_DECODE_PREFETCH` | deepseek | auto | [ds-prefetch](optimizations.md#ds-prefetch) |
 | `STRIX_DS41_DEFER_DECODER` | deepseek | on | [ds-defer-decoder](optimizations.md#ds-defer-decoder) |
 | `STRIX_DS41_DSPARK_CALIB` | deepseek | auto | [ds-warm](optimizations.md#ds-warm) |
@@ -362,12 +448,14 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_GLM_R1B_DENSE` | glm | 7 | [glm-r1b-dense-auto](optimizations.md#glm-r1b-dense-auto) |
 | `STRIX_GLM_R1B_HC` | glm | 4 | [glm-r1b-hc-v4](optimizations.md#glm-r1b-hc-v4) |
 | `STRIX_GLM_SPEC_KDA_TREE` | glm | on (Xfer verify exchange, KDA tree 2,... | [glm-mtp-spec](optimizations.md#glm-mtp-spec) |
+| `STRIX_HY4_ROWS_EXPERT_UNION` | hy4 | on | [hy4-rows-expert-union](optimizations.md#hy4-rows-expert-union) |
 | `STRIX_MM_ATTEND4_DECODE` | minimax | 1 | [mm-attend4-decode](optimizations.md#mm-attend4-decode) |
 | `STRIX_MM_DRAFT_LIN` | minimax | opt | [mm-draft-lin](optimizations.md#mm-draft-lin) |
 | `STRIX_MM_DSPARK_ATTN` | minimax | 2 | [mm-dspark-attn](optimizations.md#mm-dspark-attn) |
 | `STRIX_MM_SERVE_DSPARK` | minimax | auto | [mm-serve-dspark](optimizations.md#mm-serve-dspark) |
 | `STRIX_MM_SERVE_DSPARK_STAGE` | minimax | 1 | [mm-serve-dspark-stage](optimizations.md#mm-serve-dspark-stage) |
 | `STRIX_MOE_R1_GLUE_FUSE` | qwen | 1 (eager plain one-row decode) | [qwen-plain-decode-step](optimizations.md#qwen-plain-decode-step) |
+| `STRIX_MOE_R1_TAIL_FOLD` | qwen | 1 (eager plain one-row decode, with `STRIX_MOE_R1_GLUE_FUSE`) | [qwen-plain-decode-step](optimizations.md#qwen-plain-decode-step) |
 | `STRIX_QSA_DECODE_ATTN_V2` | qwen | 1 (eager plain one-row decode) | [qwen-plain-decode-step](optimizations.md#qwen-plain-decode-step) |
 | `STRIX_QSA_DECODE_FUSED_MAXIMA` | qwen | 1 (eager plain one-row decode) | [qwen-plain-decode-step](optimizations.md#qwen-plain-decode-step) |
 | `STRIX_QSA_DECODE_POOL` | qwen | 1 (plain append-only serial decode) | [qwen-qsa-decode-pool](optimizations.md#qwen-qsa-decode-pool) |
@@ -375,7 +463,10 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_QSA_DECODE_VALUE_V2` | qwen | 1 (eager plain one-row decode) | [qwen-plain-decode-step](optimizations.md#qwen-plain-decode-step) |
 | `STRIX_QWEN_DECODE_FUSE` | qwen | ON (code default; STRIX_QWEN_DECODE_FUSE=0 restores the three-launch sequence) | [qwen-decode-fuse](optimizations.md#qwen-decode-fuse) |
 | `STRIX_QWEN_YARN_MTP` | qwen | table-backed QSA MTP pool and rolling... | [qwen-yarn-mtp](optimizations.md#qwen-yarn-mtp) |
+| `STRIX_SCL` | shared | off | [scl-selective-contrastive-lookahead-quality-option](optimizations.md#scl-selective-contrastive-lookahead-quality-option) |
 | `STRIX_TOOL_DRAFT_PREFIX_GATE` | qwen | ON (batched decoding) | [qwen-tool-draft](optimizations.md#qwen-tool-draft) |
+| `STRIX_QRTX_COMMIT_ASYNC` | qwen-rtx | off | [qwen-rtx-commit-async](optimizations.md#qwen-rtx-commit-async) |
+| `STRIX_DISPATCH_KEEPALIVE_US` | deepseek, qwen HIP plain C1 request (any HIP engine whose step arms `strix/device/hip_dispatch_keepalive.hpp` or the SDK-free `strix/device/dispatch_keepalive_owner.hpp`) | 40 | While a step the host enqueued ahead is in flight, a host thread launches one empty workgroup on a private stream every N us: the dependent dispatch after a kernel longer than about 50 us then starts at the dispatch floor instead of 4.5-9 us later (gfx1151 no-model bench: 6.1 -> 1.6 us per wait). Scheduling only, same bits. `=0` off, `=N` period in us (1..1000). Per-regime lever: an engine arms it only on routes where it measured a win; the value decides on those routes. Qwen (gfx1151 Q4_K C1 256 tokens, ABBA, same ids): plain request on in every profile (EXACT -0.94, FAST -1.36, TURBO -1.50 ms/token); not armed on MTP CLI (neutral) or served cohort steps (C1 -8 %, C4 -2.6 % when armed). Qwen prints `qwen dispatch keepalive: ...` per plain request. |
 
 ### Pair transport (25)
 
@@ -389,6 +480,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_DIST_STAGED_READY_BYTES` | deepseek | auto | [ds-ready](optimizations.md#ds-ready) |
 | `STRIX_DIST_STAGING` | deepseek | auto | [ds-transport](optimizations.md#ds-transport) |
 | `STRIX_DIST_USB4_EAGER` | deepseek | auto | [ds-transport](optimizations.md#ds-transport) |
+| `STRIX_XPORT_DECODE_EAGER` | deepseek (decode Channel; any engine whose decode Channel binds `xport/decode_eager.hpp`) | on | Decode Channel frames (up to the Channel capacity, transport cap 1 MiB) move on the USB4 transport's eager loop instead of its stream threads; exact (same bytes and order). `=0` restores the 64 KiB limit; `STRIX_DIST_USB4_EAGER=0` still turns every eager move off. |
 | `STRIX_DS41_CE_PACING` | deepseek-rtx | ON | [rtx-ce-pacing](optimizations.md#rtx-ce-pacing) |
 | `STRIX_DS41_ENGRAM_TP` | deepseek | on for steps of up to 8 rows | [ds-engram-tp](optimizations.md#ds-engram-tp) |
 | `STRIX_DS41_ENGRAM_FROM_LEAD` | deepseek | on | [ds-engram-tp](optimizations.md#ds-engram-tp) |
@@ -400,17 +492,19 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_DS41_WB_STREAM` | deepseek-rtx | ON | [rtx-wb-stream](optimizations.md#rtx-wb-stream) |
 | `STRIX_GLM_MTP_SPEC` | glm | on (Xfer verify exchange, KDA tree 2,... | [glm-mtp-spec](optimizations.md#glm-mtp-spec) |
 | `STRIX_GLM_SPEC_XCH` | glm | on (Xfer verify exchange, KDA tree 2,... | [glm-mtp-spec](optimizations.md#glm-mtp-spec) |
-| `STRIX_HTTP_EAGER_SLOTS` | qwen | AUTO capacity; at most 4 eager slots;... | [batched-decoding](engine/serving/serving.md#batched-decoding) |
+| `STRIX_SPEC_ARBITER` | glm | on (shared Arbiter chooses plain / MTP chain / prompt lookup per cycle; tokens unchanged; `=0` = MTP chain alone) | [glm-mtp-spec](optimizations.md#glm-mtp-spec) |
+| `STRIX_HTTP_EAGER_SLOTS` | qwen | AUTO capacity; every slot built at start (0);... | [batched-decoding](engine/serving/serving.md#batched-decoding) |
 | `STRIX_MMX_LINEAR_V11` | minimax | 1 | [mm-linear-v11](optimizations.md#mm-linear-v11) |
 | `STRIX_MMX_PREFILL_PIPE_PAIR` | minimax | auto | [mm-pf-pipe-pair](optimizations.md#mm-pf-pipe-pair) |
 | `STRIX_MM_XFER` | minimax | XFER on, PFX loaded, interleave on | [mm-routes](optimizations.md#mm-routes) |
 | `STRIX_MTP_JOINT_PLAN` | qwen | calibrated-c3 when STRIX_MTP_BATCH_JO... | [joint-plan-rule](engine/scheduling/joint-serving-windows.md#joint-plan-rule) |
 | `STRIX_MTP_JOINT_RULE_FILE` | qwen | calibrated-c3 when STRIX_MTP_BATCH_JO... | [joint-plan-rule](engine/scheduling/joint-serving-windows.md#joint-plan-rule) |
 | `STRIX_MTP_PRIME_BATCH` | qwen | 64 rows (clamped to 8..128; 8 restores original batches) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
+| `STRIX_MTP_PRIME_PROJ_ROWS` | qwen | 4 output rows per wave (1: one row per wave) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
 | `STRIX_MTP_PRIME_ROWS` | qwen | ON (STRIX_MTP_PRIME_ROWS=0: disable) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
-| `STRIX_QSA_MTP_POOL` | qwen | 1 (eligible native MTP CLI, the singl... | [qwen-qsa-mtp-pool](optimizations.md#qwen-qsa-mtp-pool) |
+| `STRIX_QSA_MTP_POOL` | qwen | 1 (eligible native MTP CLI, HTTP serv... | [qwen-qsa-mtp-pool](optimizations.md#qwen-qsa-mtp-pool) |
 
-### Exact vs FAST (9)
+### Exact vs FAST (10)
 
 | Toggle | Engine | Default | Details |
 |---|---|---|---|
@@ -421,10 +515,11 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_GLM_PF_EXACTMOE_V` | glm | auto | [glm-pf-exact-moe-auto](optimizations.md#glm-pf-exact-moe-auto) |
 | `STRIX_GLM_PF_EXACT_X` | glm | auto | [glm-pf-exact-x](optimizations.md#glm-pf-exact-x) |
 | `STRIX_QPF2K_MOE_ROUTE_BF16` | qwen | OFF | [qwen-moe-route-bf16](optimizations.md#qwen-moe-route-bf16) |
+| `STRIX_QRTX_EXPERT_TURBO_ROWS` | qwen-rtx | 512 under `--profile turbo` only (`off` = int8 in every MoE call) | [qwen-rtx-turbo-experts](optimizations.md#qwen-rtx-turbo-experts) |
 | `STRIX_QSA_DECODE_POOL_BF16` | qwen | 1 (plain append-only serial decode un... | [qwen-qsa-decode-pool](optimizations.md#qwen-qsa-decode-pool) |
-| `STRIX_QWEN_ROUTER_BF16` | qwen | OFF (opt-in: STRIX_QWEN_ROUTER_BF16=1) | [qwen-exact-bf16-router-weights](optimizations.md#qwen-exact-bf16-router-weights) |
+| `STRIX_QWEN_ROUTER_BF16` | qwen | ON under the exact defaults, except Flash Next (hidden 2560) and prompts >= 262,143 rows, where =1 opts in (opt-out: STRIX_QWEN_ROUTER_BF16=0) | [qwen-exact-bf16-router-weights](optimizations.md#qwen-exact-bf16-router-weights) |
 
-### Kernel paths (121)
+### Kernel paths (123)
 
 | Toggle | Engine | Default | Details |
 |---|---|---|---|
@@ -492,9 +587,11 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_GLM_MOE` | glm | fast | [glm-moe-fast](optimizations.md#glm-moe-fast) |
 | `STRIX_GLM_POST` | glm | fast | [glm-post-exchange-fast](optimizations.md#glm-post-exchange-fast) |
 | `STRIX_GLM_SERVE_G2` | glm | on (with MTP) | [glm-serve-g2](optimizations.md#glm-serve-g2) |
+| `STRIX_GLM_SERVE_SAMPLED_MTP` | glm | off | [glm-serve-sampled-mtp](optimizations.md#glm-serve-sampled-mtp) |
 | `STRIX_GLM_SERVE_PREFILL_UNITS` | glm | 1 | a long prompt admitted under load is cut into layer units, not token chunks; `0` = token chunks; [GLM page](models/glm-5.3/README.md) |
 | `STRIX_GLM_STEP_FLAG` | glm | 1 (engine default) | [glm-step-flag](optimizations.md#glm-step-flag) |
 | `STRIX_GLM_TIERB` | glm | fused | [glm-attn-tierb-fused](optimizations.md#glm-attn-tierb-fused) |
+| `STRIX_IU4_ONE_SWEEP` | qwen (27B HIP) | 1 | [qwen27-hip-decode-step](optimizations.md#qwen27-hip-decode-step) |
 | `STRIX_LM_HEAD_COHORT_LEAN` | qwen | 1 | [qwen-lm-head-cohort-lean](optimizations.md#qwen-lm-head-cohort-lean) |
 | `STRIX_LM_HEAD_ROWS_LEAN` | qwen | 2 | [qwen-lm-head-rows-lean](optimizations.md#qwen-lm-head-rows-lean) |
 | `STRIX_MINIMAX_GU4_SCALAR` | minimax | ON (build time) | [mm-gu4](optimizations.md#mm-gu4) |
@@ -526,12 +623,14 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_MM_XB_WAIT` | minimax | 1 | [mm-xb-wait](optimizations.md#mm-xb-wait) |
 | `STRIX_MM_XB_WARM` | minimax | 8 | [mm-xb-warm](optimizations.md#mm-xb-warm) |
 | `STRIX_MM_XB_WARM_O` | minimax | 8 | [mm-xb-warm-o](optimizations.md#mm-xb-warm-o) |
+| `STRIX_MODEL_PREFAULT` | qwen | ON | [registration-prefault](optimizations.md#registration-prefault) |
+| `STRIX_MODEL_COPY_REGISTERED` | qwen | AUTO | [resident-copy-registered-source](optimizations.md#resident-copy-registered-source) |
 | `STRIX_MODEL_REGISTER_MLOCK` | qwen | ON when RLIMIT_MEMLOCK covers the reg... | [registered-page-lock](optimizations.md#registered-page-lock) |
 | `STRIX_PLE_PREISSUE` | qwen | ON | [qwen-ple-preissue](optimizations.md#qwen-ple-preissue) |
 | `STRIX_PLE_RECLAIMABLE` | qwen | auto | [qwen-l1](optimizations.md#qwen-l1) |
 | `STRIX_PLE_REWARM` | qwen | ON (bounded) | [serving-ple-table-re-warm](optimizations.md#serving-ple-table-re-warm) |
 | `STRIX_PLE_ROLLING` | qwen | table-backed QSA MTP pool and rolling... | [qwen-yarn-mtp](optimizations.md#qwen-yarn-mtp) |
-| `STRIX_PLE_STAGE_SERVE` | qwen | ON | [prompt-group-ple-gather-staging](optimizations.md#prompt-group-ple-gather-staging) |
+| `STRIX_PLE_PREPARED_ROWS_SERVE` | qwen | ON | [prompt-group-ple-gather-staging](optimizations.md#prompt-group-ple-gather-staging) |
 | `STRIX_PLE_WARM_PARALLEL` | qwen | ON | [qwen-ple-warm-parallel](optimizations.md#qwen-ple-warm-parallel) |
 | `STRIX_PLE_WINDOW_WARM` | qwen | ON | [qwen-ple-warm](optimizations.md#qwen-ple-warm) |
 | `STRIX_PREFLIGHT` | qwen | ON | [operations/startup-preflight.md](operations/startup-preflight.md) |
@@ -545,13 +644,15 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_QSA_UNION_MERGE` | qwen | 1 (from 49,152 blocks; range form below) | [qwen-qsa-union-merge](optimizations.md#qwen-qsa-union-merge) |
 | `STRIX_QSA_WINDOW_ATTN_V2` | qwen | 1 | [qwen-qsa-window-grouped-score](optimizations.md#qwen-qsa-window-grouped-score) |
 | `STRIX_QWEN_ALLON` | qwen | OFF (opt-in: STRIX_QWEN_ALLON=1 / exa... | [qwen-all-on-composition-profile](optimizations.md#qwen-all-on-composition-profile) |
+| `STRIX_QWEN_LEVER_EXT` | qwen | ON (unset = all; STRIX_QWEN_LEVER_EXT=0 restores the incumbent kernels) | [qwen-lever-ext](optimizations.md#qwen-lever-ext) |
 | `STRIX_QWEN_TAIL_LARGE` | qwen | tail-large | [qwen-rtx-tail-large](optimizations.md#qwen-rtx-tail-large) |
 | `STRIX_RELEASE_EVENTS` | qwen | ON | [operations/startup-preflight.md](operations/startup-preflight.md) |
 | `STRIX_ROUTER_STAGE_ACT` | qwen | ON | [qwen-router](optimizations.md#qwen-router) |
 | `STRIX_SERVE_HEALTH_RECORD` | qwen | ON | [operations/service-health.md](operations/service-health.md) |
 | `STRIX_SERVE_OBSERVE_EXPIRY_S` | deepseek | 60 seconds | [ds-observation](optimizations.md#ds-observation) |
+| `STRIX_QRTX_EXPERT_WIDE_TILE` | qwen-rtx | off (`1` = on with the builtin threshold, `N` = on from N rows per expert) | [qwen-rtx-expert-wide-tile](optimizations.md#qwen-rtx-expert-wide-tile) |
 
-### Debug only (3)
+### Debug only (7)
 
 | Toggle | Engine | Default | Details |
 |---|---|---|---|
@@ -559,3 +660,6 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_ROUTE_RECEIPT` | platform | ON | [platform-route-receipt](optimizations.md#platform-route-receipt) |
 | `STRIX_DS41_OB_READY_EPILOGUE` | deepseek | auto | [ds-ready](optimizations.md#ds-ready) |
 | `STRIX_SERVE_BACKEND_PROBE` | qwen | ON | [operations/service-health.md](operations/service-health.md) |
+| `STRIX_MOE_ROUTES_OUT` | qwen-rtx (shared MoE route tap) | off | FAST gate: record every router call's expert ids and weights to FILE; [route tap](../include/strix/moe/route_file.hpp) |
+| `STRIX_MOE_ROUTES_IN` | qwen-rtx (shared MoE route tap) | off | FAST gate: replay recorded ids and weights call by call (layer, rows, top-k must match); [route tap](../include/strix/moe/route_file.hpp) |
+| `STRIX_MOE_ROUTE_NULL` | qwen-rtx (shared MoE route tap) | off | FAST gate null control `LAYER[:SEED]`: layer's selected weights move by one FP32 ulp; [route tap](../include/strix/moe/route_file.hpp) |

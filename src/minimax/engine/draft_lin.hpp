@@ -13,7 +13,7 @@
 #include "mm_common.hpp"
 #include "minimax/moe/mmx_moe.hpp"
 
-#include <strix_trellis.h>
+#include "strix/core/trellis_sdk.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -51,7 +51,7 @@ public:
     void run_group(unsigned layer, const std::uint32_t* kinds, unsigned count, const float* x, std::size_t rows, float* const* outs,
                    hipStream_t stream);
     // One call of every shape the drafter uses (the first library call of a context pays its setup), synchronises.
-    void warm_up();
+    void warm_up(bool packed_blocks = false);
 
 private:
     struct Dim {

@@ -37,11 +37,14 @@ def _arrays(rows, fields):
     return {k: np.asarray([r[k] for r in rows], dtype=np.int64 if k in INT_FIELDS else np.float64) for k in fields}
 
 
-def reduce_pair(ref_path, cand_path, fmt="steps"):
+def reduce_pair(ref_path, cand_path, fmt="steps", **reader_kw):
+    """reader_kw: the format's extra inputs (``head``: ids=, rows=), the same for both files."""
     read = reader(fmt)
     rows, labels, identical, vocab = [], [], True, None
+    unscored_nonfinite = {}
+    first_position = None
     h_ref, h_cand = hashlib.sha256(), hashlib.sha256()     # digests of the bytes actually reduced
-    ref_iter, cand_iter = read(ref_path, h_ref), read(cand_path, h_cand)
+    ref_iter, cand_iter = read(ref_path, h_ref, **reader_kw), read(cand_path, h_cand, **reader_kw)
     while True:
         a = next(ref_iter, None)
         b = next(cand_iter, None)
@@ -54,6 +57,12 @@ def reduce_pair(ref_path, cand_path, fmt="steps"):
                                   f"{(a.step, a.position, a.label, a.logits.size)} vs "
                                   f"{(b.step, b.position, b.label, b.logits.size)}")
         vocab = a.logits.size
+        if first_position is None:
+            first_position = a.position
+        if fmt == "head" and a.label == -1:
+            unscored_nonfinite = {"ref_unscored_nonfinite": not bool(np.isfinite(a.logits).all()),
+                                  "cand_unscored_nonfinite": not bool(np.isfinite(b.logits).all())}
+            continue
         identical = identical and a.argmax == b.argmax and a.logits.tobytes() == b.logits.tobytes()
         rows.append(compare(a.logits, b.logits, a.label))
         labels.append(a.label)
@@ -61,8 +70,9 @@ def reduce_pair(ref_path, cand_path, fmt="steps"):
         raise HistoryMismatch("no rows")
     arrays = _arrays(rows, FIELDS)
     arrays["label"] = np.asarray(labels, dtype=np.int64)
-    info = {"rows": len(rows), "vocab": vocab, "format": fmt, "ref_sha256": h_ref.hexdigest(),
-            "cand_sha256": h_cand.hexdigest(), "bitwise_identical": bool(identical)}
+    info = {"rows": len(rows), "vocab": vocab, "format": fmt, "first_position": first_position,
+            "ref_sha256": h_ref.hexdigest(),
+            "cand_sha256": h_cand.hexdigest(), "bitwise_identical": bool(identical), **unscored_nonfinite}
     return arrays, info
 
 

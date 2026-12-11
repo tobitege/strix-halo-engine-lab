@@ -21,15 +21,17 @@ add_subdirectory("${REPO_ROOT}/tests/session_runtime" shared)
 add_library(gemma4_session_family STATIC)
 foreach(source engine/coordinator engine/auto_policy engine/chat_runner engine/api
         serve/tokenizer serve/chat serve/parse serve/adapter features/features features/npz
-        dflash/host ref/target ref/npz model/manifest model/safetensors exl3/host)
+        dflash/assets ref/target ref/npz model/manifest model/safetensors)
     if(GEMMA4_SESSION_BASELINE AND source MATCHES "^engine/(coordinator|chat_runner|api)$")
         target_sources(gemma4_session_family PRIVATE "${GEMMA4_BASELINE_SOURCE_ROOT}/src/gemma4/${source}.cpp")
     else()
         target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gemma4/${source}.cpp")
     endif()
 endforeach()
+# EXL3 host sources live in src/weight/exl3.
 target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gguf_reader.cpp"
-    )
+    "${REPO_ROOT}/src/gemma4/exl3/host.cpp" "${REPO_ROOT}/src/spec/dflash/f32_host.cpp"
+    "${REPO_ROOT}/src/token_sampling.cpp")
 target_include_directories(gemma4_session_family PUBLIC "${REPO_ROOT}/src" "${REPO_ROOT}/include")
 if(GEMMA4_SESSION_BASELINE)
     target_include_directories(gemma4_session_family BEFORE PUBLIC "${GEMMA4_BASELINE_SOURCE_ROOT}/src")
@@ -40,17 +42,20 @@ target_compile_features(gemma4_session_family PUBLIC cxx_std_20)
 target_compile_definitions(gemma4_session_family PRIVATE STRIX_G4_FEATURE_TEMPLATE_HASH="synthetic-host-template")
 if(NOT GEMMA4_SESSION_BASELINE)
     add_executable(gemma4_native_memory_tests native_memory_tests.cpp)
-    target_include_directories(gemma4_native_memory_tests PRIVATE "${REPO_ROOT}/src")
+    target_include_directories(gemma4_native_memory_tests PRIVATE "${REPO_ROOT}/src" "${REPO_ROOT}/include")
     target_compile_features(gemma4_native_memory_tests PRIVATE cxx_std_20)
     add_test(NAME gemma4-session-native-memory COMMAND gemma4_native_memory_tests)
     set_tests_properties(gemma4-session-native-memory PROPERTIES LABELS "cpu;gemma4;session" TIMEOUT 60)
     target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gemma4/engine/session_engine.cpp")
     foreach(source engine/runtime engine/host_backend engine/profile engine/lookup_session
-            model/gguf model/description exl3/pack eagle/host eagle/session eagle/mtp/host eagle/mtp/session)
+            model/gguf model/description eagle/assets eagle/session eagle/mtp/assets eagle/mtp/session)
         target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gemma4/${source}.cpp")
     endforeach()
-    target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/lookup/index.cpp"
-        "${REPO_ROOT}/src/spec/drafting.cpp" "${REPO_ROOT}/src/gemma4/engine/deployment.cpp"
+    # The shared speculative hosts live under src/spec (the model keeps only its asset loaders).
+    target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gemma4/exl3/pack.cpp"
+        "${REPO_ROOT}/src/spec/eagle/host.cpp" "${REPO_ROOT}/src/spec/mtp/assistant/host.cpp")
+    target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/spec/lookup/index.cpp"
+        "${REPO_ROOT}/src/spec/selector/drafting.cpp" "${REPO_ROOT}/src/spec/lookup/context_proposer.cpp" "${REPO_ROOT}/src/gemma4/engine/deployment.cpp"
         "${REPO_ROOT}/src/deploy/device.cpp" "${REPO_ROOT}/src/deploy/spec.cpp" "${REPO_ROOT}/src/deploy/plan.cpp")
     add_library(strix_gemma4_session_service STATIC "${REPO_ROOT}/src/gemma4/engine/session_service.cpp")
     target_link_libraries(strix_gemma4_session_service PUBLIC gemma4_session_family)

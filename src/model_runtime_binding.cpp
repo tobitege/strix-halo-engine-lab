@@ -84,6 +84,15 @@ void validate_model_runtime_binding(
             throw std::invalid_argument(
                 "model runtime tensor owner does not match placement");
         }
+        if (runtime.q8_planes4_address &&
+            (runtime.storage != RuntimeTensorStorage::resident ||
+             tensor.source_q8_layout != q8_decode::Layout::planes4 || tensor.ggml_type != 8U ||
+             runtime.q8_planes4_address % q8_decode::Matrix::codes_per_block ||
+             (runtime.q8_planes4_address > runtime.address
+                 ? runtime.q8_planes4_address - runtime.address : runtime.address - runtime.q8_planes4_address) < tensor.byte_size ||
+             tensor.byte_size > std::numeric_limits<std::uintptr_t>::max() - runtime.q8_planes4_address)) {
+            throw std::invalid_argument("invalid resident Q8 planes4 view");
+        }
 
         if (runtime_remote) {
             if (runtime.address != 0) {

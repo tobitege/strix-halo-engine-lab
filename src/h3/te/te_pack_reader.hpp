@@ -5,8 +5,9 @@
 // dtype size, offsets inside the data section, no overlaps, data section = file size); every read
 // is checked against the caller's expected dtype and shape before any allocation or upload.
 
+#include "strix/weight/admission.hpp"
+
 #include <cstdint>
-#include <cstdio>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -18,7 +19,7 @@ namespace strix::h3::te {
 struct TensorInfo {
     std::string dtype;                 // "U8", "I8", "BF16", "F16", "F32", ...
     std::vector<std::int64_t> shape;
-    std::uint64_t begin = 0, end = 0;  // byte range inside the data section
+    std::uint64_t begin = 0, end = 0;  // absolute source byte range
     [[nodiscard]] std::uint64_t bytes() const { return end - begin; }
     [[nodiscard]] std::int64_t elements() const;
 };
@@ -60,10 +61,8 @@ public:
     [[nodiscard]] const std::string& path() const { return path_; }
 
 private:
-    struct Closer { void operator()(std::FILE* f) const { if (f) std::fclose(f); } };
     std::string path_;
-    std::unique_ptr<std::FILE, Closer> file_;
-    std::uint64_t data_offset_ = 0;
+    std::shared_ptr<const weight::Source> source_;
     std::map<std::string, TensorInfo> tensors_;
 };
 

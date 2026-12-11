@@ -21,8 +21,11 @@ def source(path):
     return (root / path).read_text(encoding="utf-8")
 
 
+ADMISSION = "        options.deployment_spec = std::make_shared<const strix::deploy::Spec>"
 options = source("apps/hip_decode_options.hpp")
-start = options.index("        options.deployment_spec = std::make_shared<const strix::deploy::Spec>")
+if ADMISSION not in options:  # the parser body is its own translation unit; older revisions kept it in the header
+    options = source("apps/hip_decode_options.cpp")
+start = options.index(ADMISSION)
 start = options.index("\n    }", start) + len("\n    }")
 end = options.index("    options.mtp_native_bundle =", start)
 out.joinpath("admission.inc").write_text(options[start:end], encoding="utf-8")

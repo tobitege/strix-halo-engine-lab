@@ -38,7 +38,8 @@ private:
 };
 // Chat jobs that decode together in serve: STRIX_G4_SERVE_SLOTS (1..8, default 8), or 1 with
 // STRIX_G4_SERVE_BATCH=0 (one chat job at a time). Api's `slots` argument (a deployment plan's) replaces the variable.
-[[nodiscard]] std::size_t serve_slots(std::size_t requested = 0);
+[[nodiscard]] std::size_t serve_slots(std::size_t requested = 0, bool single_pass = false);
+[[nodiscard]] std::size_t serve_slots(std::size_t requested, const Backend& backend, bool has_drafts);
 ChatRequest parse_chat_request(const strix::serve::Json& json, DraftMode default_mode = DraftMode::automatic,
     const Request& defaults = {});
 

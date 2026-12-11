@@ -5,6 +5,7 @@
 // counts[1] = the most entries of one expert. Only the reductions that thread 0 did alone over all
 // entries (and over all entries per leader) are done by every thread with LDS atomics.
 
+#include "strix/ds41_exact_flags.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip_ds41_routes_fast.hpp"
 #include "hip_ds41_routes_fast_body.hpp"
@@ -134,7 +135,7 @@ void enqueue_build_routes_wide_serial(const BuildRoutesView& view, void* stream)
 }
 
 bool routes_fast_enabled() {
-    static strix::lever_cache<bool> on{[] { return strix::envcfg::flag("STRIX_DS41_ROUTES_FAST", true); }};
+    static strix::lever_cache<bool> on{[] { return strix::ds41::routes_fast_default(); }};
     return on.get();
 }
 

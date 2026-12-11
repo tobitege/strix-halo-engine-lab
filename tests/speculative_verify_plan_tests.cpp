@@ -1,4 +1,4 @@
-#include "strix/speculative_verify_plan.hpp"
+#include "strix/spec/verify/speculative_verify_plan.hpp"
 
 #include <iostream>
 #include <stdexcept>

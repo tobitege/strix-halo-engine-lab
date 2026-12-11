@@ -89,7 +89,7 @@ ninja -C build strix-hip-decode-token
 | Option | Default | Purpose |
 |---|---|---|
 | `STRIX_ENABLE_HIP_RUNTIME` | OFF | Build the HIP runtime and the GPU executables, including `strix-hip-decode-token`. Without it only the host tools build. |
-| `STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME` | OFF | Native Q4K/Q5K A8G32 MoE gate/up integration used by the A8 numerical profiles. |
+| `STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME` | OFF | Default of the run-time switch of the same name (`0`/`1` at launch) that selects the native Q4K/Q5K A8G32 MoE gate/up integration used by the A8 numerical profiles; the kernels are in every HIP runtime build. |
 | `STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE` | OFF | Standalone Q4K A8G32 HIP probe and its tests. |
 | `STRIX_USE_OPENSSL_SHA256` | OFF | Use OpenSSL for full-file SHA-256 verification. |
 | `STRIX_WARNINGS_AS_ERRORS` | ON | Treat compiler warnings as errors. |
@@ -100,10 +100,17 @@ ninja -C build strix-hip-decode-token
 
 ## Command line
 
-TURBO (`--profile turbo`, opt-in by name, never a default) is shared by Qwen,
-DS41 pair, GLM pair and MiniMax pair ([turbo.hpp](../../include/strix/turbo.hpp)):
-versioned names `qwen-turbo-v1`, `ds41-turbo-v1`, `glm-turbo-v1`,
-`minimax-turbo-v1`; an empty turbo cell takes the lever's fast cell; every lever
+FAST is the default profile. EXACT is bit-exact to the engine reference.
+Under `--profile turbo`, qualified TURBO levers turn on automatically in
+regimes where they beat FAST. Qwen, DS41 pair, GLM pair and MiniMax pair use
+the [shared resolver](../../include/strix/turbo.hpp) with versioned names
+`qwen-turbo-v1`, `ds41-turbo-v1`, `glm-turbo-v1`,
+`minimax-turbo-v1`; an empty turbo cell takes the lever's fast cell. TURBO nests
+FAST in every engine and entry point: a lever FAST runs keeps its FAST value under
+TURBO unless TURBO admits a replacement, a TURBO timing row of that regime selects
+the builtin, or an explicit setting chooses its value; a pending, unrunnable or
+refused TURBO cell keeps the FAST value and the receipt names the decline. MiniMax
+keeps its FAST prefill bundle under TURBO on the IU4 expert base. Every lever
 keeps its own on/off switch (CLI > environment > profile > builtin). The weight
 toggle `--turbo-weights native|onfly|converted` (`--turbo-weight-bits`,
 `--turbo-weights-pack`, or `STRIX_TURBO_WEIGHTS*`) is printed requested/effective
@@ -111,12 +118,42 @@ with its reason, and a request the build cannot load refuses the run. TURBO
 states use their own cache namespace (`STRIX_TURBO_CACHE_NS`, exported by the
 profile) even with every lever off, and ranks must agree on it. MiniMax rank's
 per-phase timing session is now `--timing-profile NAME:PROMPT.u32:STEPS` (the
-old `--profile NAME:PROMPT.u32:STEPS` still works, with a notice). Quality bar:
-`tools/strix-gate/fast_logit_gate.py compare --mode turbo` (see its README).
+old `--profile NAME:PROMPT.u32:STEPS` still works, with a notice).
+The [TURBO quality gate](../../tools/strix-gate/README.md#turbo-tier-qual---tier-turbo)
+uses `gate_v2.py qual --tier turbo`.
+
+For Qwen4 single-request HIP decode, `STRIX_QWEN_DECODE_IU4=1` selects an
+opt-in candidate under `--profile turbo` or `--profile fast`. It repacks eligible
+native Q8_0 GDN, QSA and shared-expert dense projections at load into tiled
+IU4 g64 with FP16 scales selected by a per-group squared-error search. The
+plain one-row decode step and native MTP verification both use the shared
+W4A16 row kernels with canonical reductions, so a token computes the same bits
+in either path (identity suffix `-r1`). The original weights supply prompt
+processing. Use the same GGUF
+in both arms and `--turbo-weights native` to disable any other TURBO weight
+overlay. The profile entry and `turbo_weights` in `--print-effective-config`
+identify the selected contract. Both tiers require gate v2 and device timing
+before preset admission.
+
+KV precision uses the shared `--kv PRECISION` resolver on routes that expose it.
+The serving configuration key is `kv`. EXACT requires the route's native precision.
+An explicit supported value wins over FAST and TURBO tier defaults. The resolver
+names its supported values when it refuses a request. Inspect `kv` in the receipt
+or effective configuration, or the `strix-kv` startup line.
+
+| Route | Native | Other formats |
+|---|---|---|
+| Qwen Flash Next HIP | bf16 | Explicit token-scaled INT8 (`kv-int8-tok-v1`) via `--attention-kv-storage` on admitted serial routes |
+| Qwen3.8-27B HIP decode and speculative CLI | bf16 | Int8G16 by default in FAST and TURBO on main. READY adds `--kv int4` and selects it in TURBO |
+| Qwen3.8-27B CUDA | bf16 | E4M3 shadow on admitted routes. READY adds explicit `--kv nvfp4`. The separate READY CUDA change adds explicit `--kv int4` |
+| DeepSeek pair / RTX | model-defined FP8 and FP4 | Native storage in every tier |
+| GLM and MiniMax pair | bf16 | Native storage |
+
+[KV policy and runtime overrides](../architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 
 Qwen on CUDA (sm_120, `strix-cuda-qwen-serve` and the other entries through the shared option resolver
 [cuda/qwen_options.hpp](../../include/strix/cuda/qwen_options.hpp), which binds
-[cuda/qwen_turbo.hpp](../../include/strix/cuda/qwen_turbo.hpp); no lever rows under turbo): `--profile turbo
+[cuda/qwen_turbo.hpp](../../include/strix/cuda/qwen_turbo.hpp); the turbo column of the CUDA lever table): `--profile turbo
 --turbo-weights onfly` converts the dense Q8_0 projections (GDN in/out, QSA q/k/v/o,
 shared expert) once at load to NVFP4 (identity `onfly-nvfp4-rtn-g16`, about +1.6 GB
 beside the pack) and decode windows read them through the shared
@@ -124,6 +161,15 @@ beside the pack) and decode windows read them through the shared
 activations as the exact route; prefill blocks, routed experts, the LM head and the
 MTP draft keep the pack. `--print-effective-config` adds a `turbo_weights` object (onfly, namespace, decode
 arithmetic) beside the resolution's weights; 3-bit or `converted` requests refuse the start.
+On the Qwen MoE GSQ pack, `--profile turbo` runs every lever of `--profile fast` (BF16 tensor-core experts, HC and QSA
+tensor-core forms, deferred prompt MTP rows) plus the int8 tensor-core experts (`gsq-iq-i8mma-turbo-cuda-v1`) in their
+regime only: prefill blocks of at least `--expert-turbo-rows N` rows (`STRIX_QRTX_EXPERT_TURBO_ROWS`, default 512;
+`off` = int8 in every MoE call); decode and verify windows and smaller blocks keep the FAST experts, so TURBO decode is
+FAST decode. The rule is in the arithmetic contract (`+experts[prefill_rows>=N:...,else:...]`) and in the effective
+config (`expert_regime`); `--expert-turbo off` gives FAST. Lower precision than FAST. 32K logit gate, 4 prompts x 128
+rows: the regime (`--profile turbo`, default rows) KL 0.00906, top-1 0.9844, dNLL +0.00102; int8 in every MoE call
+(`--expert-turbo-rows off`) KL 0.00948, top-1 0.9785, dNLL +0.00543. The reported bundle needs qualification
+for automatic selection via the model preset.
 
 Qwen accepts `--profile default|fast|quality|turbo` for CLI decode, `--http-serve`,
 MTP and the MTP qualification runner. Omission means `default`: it exports no
@@ -147,10 +193,13 @@ explicit or off; explicit off prevents profile application. An explicit request
 for unavailable code is refused. `--allow-pending` (or
 `STRIX_QWEN_PROFILE_ALLOW_PENDING=1`) is for benchmarking: only runnable genuinely
 pending rows execute, with `unqualified: <rows>` in the qualification stamp and
-an `unqualified` list. If both types apply, the stamp lists qualification in
-progress first, then `; unqualified: <rows>`. The three pending rows currently
-remain pending even with this flag. The existing `--prefill-moe-route-bf16 on|off`
-contract is unchanged. On YaRN, proposed exports are checked against rotary
+an `unqualified` list. The default admits a lossy cell in a regime where a timing
+row shows a gain over the tier below or an incumbent grant covers settings used
+before the ladder rule. The FAST benchmark opt-in can also run a build-supported
+candidate before timing or quality evidence exists. Its receipt marks that
+selection unqualified. A server that resolves at startup uses an unknown prompt
+length and declines prompt-banded timing rows until it can select per request.
+On YaRN, proposed exports are checked against rotary
 admission first: a refused row stays pending with the admission reason, is not
 exported, and is not stamped as applied. Explicit switches retain their existing
 admission contracts.
@@ -186,6 +235,13 @@ Add `--print-effective-config` to print deterministic resolution JSON and exit *
 It includes effective arguments, environment values and their provenance, T, context, budgets and profile pair.
 `--baseline` / `STRIX_BASELINE=1` restores the previous minimal resolution of the same arguments.
 Registered mmap residency (`--residency register`) is the default on UMA; it avoids a second full model copy.
+
+On HIP, `--residency copy --q8-decode-layout planes4` retains a packed device bank of the Qwen4
+GDN projections labeled GGUF type 202. Eligible narrow decode projections read the packed view.
+Tiled prefill, wide windows and cohorts, and consumers with their own prepared layouts use the native
+Q8 view. The extra bank counts against the retained and setup budgets. The default `native`
+uses the native view throughout. For a comparison, use the same labeled GGUF for both settings.
+Device identity and timing qualification are pending.
 
 For the pinned, content-verified Qwen checkpoint on a qualified Strix Halo target with the A8 runtime built,
 at least 16 prompt tokens and positive generation, the resolver selects eager known-prefix full-row tiling,
@@ -275,6 +331,11 @@ Off switches:
 - `STRIX_PLE_RECLAIMABLE=0`: keep the original warm PLE pages; `auto` has its own route/setup admission.
 - `STRIX_PLE_WINDOW_WARM=0`: stop loading the next MTP verify window's PLE pages during the draft phase
   (default on with rolling residency; never changes bytes, see [PLE verify-window warming](../optimizations.md#qwen-ple-warm)).
+- `STRIX_PLE_DEVICE=1`: run the PLE hash and gather of a captured serial step on the device (resident BF16, Q8_0
+  or Q5_1 table, n-gram history kept in a device buffer); the host lookup stays as the eager fallback. Default
+  off; same bytes as the host lookup. `STRIX_PLE_DEVICE_CACHE_MB` sizes its hot row cache (default 64, `0` = none).
+- `STRIX_PLE_L0_OVERLAP=1`: with `STRIX_PLE_DEVICE=1`, run that lookup on a second stream joined by an event
+  before its first consumer, so it overlaps the first layer's work. Default off; never changes bytes.
 - `--known-prefix-window=0`: disable automatic tiling. The full-rows, expert-union, router-rows and prefill-rows
   route flags also accept `=0`.
 
@@ -459,11 +520,12 @@ protocols. Compare completed captures with `tools/bitcalc_cmp.py`.
 | `STRIX_MTP_DRAFT_VOCAB=2` | Draft vocabulary policy 2 with `--mtp-draft-vocab auto:DIR` (opt-in, D-043): the chosen language pack comes from `pack2-<lang>.bin` (no rows repeated from the core; 32k rows for Chinese) and a prompt without a pack gets `core64k.bin`. Tokens are unchanged. |
 | `STRIX_MTP_DRAFT_CORE=<N>k` | With `auto:DIR`: use `core<N>k.bin` (32k, 48k, 64k ship) as the core. |
 | `STRIX_MTP_DRAFT_WORTH=0` | Draft up to `--mtp-spec-min-p` only, without asking the window cost model before each extra step. |
-| `STRIX_MTP_DRAFT_Q4_ALL=0` | Disable Q4_0 copies of the MTP draft projections. |
+| `STRIX_MTP_DRAFT_Q4_ALL=0\|1` | Storage the one-token MTP draft chain reads: `0` the loaded Q8_0, `1` Q4_0 copies (the batched prompt-priming and served draft-batch launchers always read the copies). Unset: the drafter target's measured choice (Qwen4-35B-A3B: loaded Q8_0; other drafters: Q4_0 copies). Proposals only. |
+| `STRIX_MTP_PROFILE_MIN_P=P` | Registry-synthesized bundle: replace the profile's HIP min-p with `P` in `[0, 1]` (A/B of the threshold; `0` = no confidence cut). Proposals only; the value enters the bundle identity. |
 | `STRIX_ANYORDER=0` | Disable any-order launches of independent kernels. |
 | `STRIX_PLE_WARM=0` | Skip prefetching the file-backed PLE table after registration. |
 | `STRIX_PLE_WARM_PARALLEL=0` | Skip the parallel prefault of the PLE table that runs before the random-access warm (default: up to 16 threads read it in 64 MiB chunks; best effort, not with `STRIX_PLE_WARM=0`, `STRIX_MODEL_COPY_ALL` or an admitted PLE reclaim). Measured on a cold page cache: 137.8 s to listening without it, 87.5 s with it. |
-| `STRIX_MTP_GREEDY_ROWS=0` | Use per-row selectors instead of on-stream argmax of all window rows. |
+| `STRIX_MTP_GREEDY_ROWS=0` | Use per-row selectors instead of on-stream argmax of all window rows. Unset is automatic: windows with the multi-row virtual Q8 head take the on-stream argmax, and the others (a K-quant head such as Q6_K) keep the per-row selectors, which produce the same tokens. Any other value requires the on-stream argmax and refuses a head that cannot serve it. |
 | `STRIX_CYCLE_TIMING=1` | Print host phase timings per MTP cycle. |
 | `STRIX_CYCLE_LOG=1` | Print each MTP cycle's window rows and wall time (with the survival controller also the draft chain's wall time and steps). |
 | `STRIX_MTP_TILED_START=0` | Tiled MTP prompt: run the last prompt row serially instead of starting decode from the last row of a prefill block that ends there. |
@@ -474,15 +536,20 @@ protocols. Compare completed captures with `tools/bitcalc_cmp.py`.
 | `STRIX_MTP_SURVIVAL_ADAPT=0` | With the survival controller: keep the offline calibration fixed (default adapts its bias online). |
 | `STRIX_MTP_DRAFT_LOG=1` | Print every draft proposal (chain start, step, token, probability and runner-up probability bits) and each cycle's outcome (window rows, drafts, accepted, emitted ids). |
 | `STRIX_MTP_DRAFT_TOP2=1` | Diagnostic: the draft head also reduces the runner-up probability (always on with the survival controller); with `STRIX_MTP_DRAFT_LOG=1` each step's logits are also copied to host and the runner-up token is printed. Selection is unchanged. |
+| `STRIX_MTP_DEPTH_POLICY=fixed:N` | Opt-in, `N` 1 to 8 (default `adaptive`): greedy MTP cycles draft exactly `N` predictor steps (capped by the existing limits) with no wait between steps. The CLI and the HTTP server refuse it at startup together with `STRIX_MTP_DRAFT_TOP2` or `STRIX_MTP_DRAFT_BATCH_VERIFY=1\|2`; the message names each explicit value. A sampled CLI run keeps the adaptive chain. |
 | `STRIX_MTP_DIAG_FULL_CHAIN=1` | Diagnostic, never timed: every cycle drafts the full depth and verifies one serial row, so every emitted position starts a complete draft chain. |
 | `STRIX_WINDOW_ROUTE_LOG=1` | Diagnostic, never timed: after every router step of a verify window, the routed expert ids of each row (`route pos= rows= row= layer= ids=` on stderr); synchronizes the device per layer. With `--mtp-spec-min-p 0` every cycle is an R8 window, which gives the routing of all eight rows. |
-| `STRIX_GDN_WINDOW_TILED=1` | Window GDN recurrence with one block per (value head, 32 value columns): the state slice is read and written with coalesced loads through LDS and each wave runs `STRIX_GDN_WINDOW_COLUMNS` (2, 4 or 8; default 8) columns, so the per-row dependent chain is shorter. Key-value storage, head dim 128. Same arithmetic per column; bit-identical outputs and state. Off by default. |
-| `STRIX_GDN_WINDOW_PREPARE_GATES=1` | Window GDN prepare with the beta/gate scalar transforms spread over (value head, row) pairs instead of a serial row loop per head (that block was the longest one of the prepare at R4/R8). Same per-element arithmetic; bit-identical. Off by default. |
+| `STRIX_GDN_ROW_SPAN_TILED=1` | Window GDN recurrence with one block per (value head, 32 value columns): the state slice is read and written with coalesced loads through LDS and each wave runs `STRIX_GDN_ROW_SPAN_COLUMNS` (2, 4 or 8; default 8) columns, so the per-row dependent chain is shorter. Key-value storage, head dim 128. Same arithmetic per column; bit-identical outputs and state. Off by default. |
+| `STRIX_GDN_ROW_SPAN_PREPARE_GATES=1` | Window GDN prepare with the beta/gate scalar transforms spread over (value head, row) pairs instead of a serial row loop per head (that block was the longest one of the prepare at R4/R8). Same per-element arithmetic; bit-identical. Off by default. |
+| `STRIX_GDN_COMMIT_SPANS=1` | Deferred GDN commit as one persistent launch per group of layers: up to 48 (layer, session) spans per launch, every session of as many whole layers as fit that table, or of `STRIX_GDN_COMMIT_SPANS_LAYERS` layers when set and fewer. The launch has one work group per compute unit the runtime reports for its device (no count is compiled in), or `STRIX_GDN_COMMIT_SPANS_GROUPS` work groups (1 to 1024) when set, never more than its units need. Each (value head, 8-column) state tile and each 32-channel conv group is run by exactly one wave through the per-layer commit's own tile and conv bodies, so state and conv history are bit-identical. `STRIX_GDN_COMMIT_SPANS_CHECK=1` also runs the per-layer launches on the same inputs and compares every state byte; under `STRIX_RECURRENT_STATE_ACCUM=window` it has no per-layer reference, does not run and prints one `SKIPPED` line. Off by default pending the device check; the per-layer commit stays the fallback for geometries the plan does not admit. |
+| `STRIX_QPF2K_GDN_OUT_PROLOGUE=1` | FP16 chunk prefill, head dim 128, with `STRIX_QPF2K_GDN_OUT_PROLOGUE_BYTES` declared: the q/k/v projection (with its conv, SiLU and L2 tile epilogue) and the z projection launch separately, z on a second stream; the scan stores the raw recurrence outputs in spans of whole chunks into one scratch of the declared size, and after each span a launch applies the gated RMS norm (4 lanes per row and head, two register exchange strides) from that scratch into the output projection's operand. Same expression and reduction tree as the fused epilogue. `STRIX_QPF2K_GDN_OUT_PROLOGUE_BYTES` (suffix K/M/G/T) is the scratch for the FP32 raw rows; unset or 0, or smaller than one scan chunk of rows, refuses the route with one notice and the fused epilogue runs. No size is compiled in. Against the fused epilogue the route adds one FP32 store and one FP32 load per channel and row through that scratch, and one state store and load per span boundary: no extra memory traffic if the scratch stays in the device's cache, 8 bytes per channel and row if it does not; this is not measured. `STRIX_QPF2K_GDN_OUT_PROLOGUE_CHECK=1` compares on the device (1) every byte the decoupled projections write against the coupled q, k, v, z launch and (2) the operand rows and recurrent state against the fused epilogue. Off by default pending the device check and a measured gain. |
 | `STRIX_LM_HEAD_ROWS_LEAN=2` | Verify windows of 5-8 rows: lean rows LM head. Inputs staged in LDS and read as 16-byte words, two logits per wave sharing them, and the lane and local reduction trees evaluated two partial sums per register (each add keeps its operand pair). The greedy partials of every row are computed in the same kernel, so the separate pass over the logits disappears (`STRIX_LM_HEAD_ROWS_GREEDY=0` keeps it). `=1` is the one-logit-per-wave form (slower). Logits bit-identical to the R1 head; same greedy replies. Defaulted for admitted plain CLI auto-prefill; MTP/serving routes retain their previous setting. |
 | `STRIX_QSA_WINDOW_POOLED=1` | Verify windows of 2/4/8 rows score the indexer blocks as prefill groups do: one pass forms every complete block's pooled, normalised and rotated key, then the pooled scoring kernel reads them (instead of pooling and reducing inside the per-block kernel with LDS trees). The block scores are bitwise the same (`STRIX_QSA_POOLED_CHECK=1` compares them). Off by default. |
 | `STRIX_QSA_WINDOW_GROUPED=1` | Verify windows of 2/4/8 rows score attention with the prefill groups' KV-head-grouped kernel: each key row is read once per group of query heads. Same products and reduction order per (row, head, slot); bitwise the same scores. `STRIX_QSA_WINDOW_SLOTS=4\|8\|16` slots per wave (default 8). Off by default. |
 | `STRIX_QSA_WINDOW_ATTN_V2=0` | Turns off the grouped QSA attention score of single-session MTP verify windows and the MTP draft step (on by default; `off` / `false` also accepted; off under `--baseline` and `STRIX_QPF2K_DEFAULTS=0`). When on, BF16 windows of 2/4/8 rows (head_dim 256, a multiple of 12 query heads per KV head) score with one wave per KV-head group, each key row read once per group; the draft step uses four heads per wave where it runs the one-block score kernel. Prefill, multi-session cohort windows, softmax and value/gate are unchanged; an explicit `STRIX_QSA_WINDOW_GROUPED=1` or `STRIX_QSA_SCORE_SLOTS` other than 4 keeps the selected kernel. Operand order pinned to the replaced kernels: byte-identical scores, probabilities and outputs, NaN results included (`strix-hip-qsa-window-attn-v2-tests`). |
 | `STRIX_HC_LANE_SPLIT=0` | 8-row verify windows keep the LDS form of the lane-chain HC output instead of the row-split form (D-049); `=2`, `4` or `8` forces that many wave groups (also at 4 rows). Same bits. |
+| `STRIX_HC_SPLITK_ROW_SPLIT=0` | 16-row split-K cohort pieces (C8 verify) keep the one-accumulator lane-chain HC output instead of the row-split form with 4 wave groups that the 16-row exact pieces already run (same low table, same chains; same bits). In-process A/B: `STRIX_COHORT_AB=1 STRIX_COHORT_AB_OFF=hcrowsplit`. |
+| `STRIX_HC_ROWS_SPLITK_OUTPUTS=1\|2\|4\|8` | Outputs per block of the multi-row split-K HC projection. Default 4 from 16 rows (half the normalized-row rereads at equal FMA work), 2 below; `=2` restores 2 at every row count. Only regroups independent output chains; same bits. In-process A/B: `STRIX_COHORT_AB_OFF=hcsplitk4`. |
 | `STRIX_Q6P=0` | With `--dense-q6p-pack`, every launcher keeps its Q8_0 kernel on the emulated checkpoint (A/B on one file, D-048). |
 | `STRIX_SAMPLE_PATH=host\|device\|auto` | Sampled decisions on the host or the device (default auto = device, D-050); `STRIX_SAMPLE_DRAFT_HOST=1` keeps only the draft chain on the host. Same tokens. |
 | `STRIX_WINDOW_TIMING=1` | Print host-side phase totals of every known window at exit. |
@@ -490,6 +557,9 @@ protocols. Compare completed captures with `tools/bitcalc_cmp.py`.
 
 Opt-in experiments that were measured and not adopted: `STRIX_WEIGHTS_COARSE_GRAINED=1`,
 `STRIX_HC_ROWS_FUSED_NORM=1`, `STRIX_LM_HEAD_ROWS_WIDE=w16|direct`, `STRIX_MOE_GATEUP_CHUNK=5`.
+Cohort LM head pieces whose staged input copy exceeds the 48 KiB shared-memory budget (13..16 rows at hidden 2048)
+run as staged lean pieces of one window (8 rows), bit-identical to R1 (`include/strix/lm_head_rows_form.hpp`);
+rollback `STRIX_LM_HEAD_COHORT_WINDOW_PIECES=0` (incumbent unstaged body), in-process A/B `STRIX_COHORT_AB_OFF=headpieces`.
 Kernel-level fallbacks for the newest prefill kernels (`STRIX_HC_WIDE_PROJECTION_KERNEL=0`,
 `STRIX_HC_WIDE_OUTPUT_KERNEL=0`, `STRIX_DENSE_A8_LDS=0|2`, `STRIX_GDN_FUSED_A8=0`, `STRIX_PREFILL_PLE_WIDE=0`)
 select the previous bit-identical kernels; they exist for A/B checks.

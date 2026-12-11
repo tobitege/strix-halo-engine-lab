@@ -1,8 +1,9 @@
 #pragma once
-#include "channel.hpp"
+#include "channel_hip.hpp"
 #include "kvshard_channel.hpp"
 #include <cstdlib>
 #include <string>
+#include "strix/levers.hpp"
 
 namespace strix::xport::kvshard {
 struct HipAttentionRuntime {
@@ -19,7 +20,7 @@ struct HipAttentionRuntime {
 template<class Traits>
 auto glm_attention_channel(Channel<Traits>& channel, HipAttentionRuntime& runtime) {
     using Adapter = AttentionChannel<Channel<Traits>, HipAttentionRuntime>;
-    const char* value = std::getenv("STRIX_GLM_KV_SHARD");
+    const char* value = ::strix::levers::raw("STRIX_GLM_KV_SHARD");
     const bool enabled = value != nullptr && std::string(value) == "1";
     if (!enabled) throw std::logic_error("kvshard: STRIX_GLM_KV_SHARD=1 required");
     const auto& options = channel.options();

@@ -54,7 +54,7 @@ every launcher on its original kernel, for A/B on one file.
 | q8_rows windows, dense A8 profile (GDN qkv+z / out, QSA q+k+v / out, shared gate+up / down; T = 1..8, LDS-staged, slot and producer-quantized forms) | `project_rows_dense_a8_kernel<..., Q6=true>`: each lane fetches its block's 16 qs, 8 qh and 2 scale bytes and builds the same eight code dwords for the `dot4` chain |
 | q8_rows windows, FP32 dense profile | `project_rows_kernel<..., Q6=true>`; wider than 4 direct rows take one output per wave. The 4/8-row VOPD forms (FP32 inputs of width >= 1024) keep the Q8_0 tensor |
 | prompt windows (T >= 16: wide and WMMA forms) | none; prefill keeps the Q8_0 tensors |
-| R1 GDN / QSA / shared prefetch8 projections | one-row q8_rows sites (bitwise the R1 kernels); GDN islands keep their recorded kernel |
+| R1 GDN / QSA / shared prefetch8 projections | one-row q8_rows sites (bitwise the R1 kernels); GDN islands keep their recorded kernel (IU4 copies: see [GDN islands with IU4](../decode/optimization-profile.md#gdn-islands-with-iu4-decode-copies)) |
 | LM head rows up to 4 and R1 (also the MTP head) | `prefetch8_wave_q8_lm_head_rows_kernel<..., Q6=true>` (R1 = one row); wider staged windows are VALU bound and keep the Q8_0 head |
 | HC split-K down (rows, R1) and lane-chain up (rows, R1, register form) | `Q6` template variants |
 | router logits (rows: staged and lanes forms; R1 parallel form) | BF16 copy of the BF16-exact F32 weights; the staged loaders widen it to the same F32 coefficients in LDS |

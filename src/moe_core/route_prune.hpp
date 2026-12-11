@@ -1,5 +1,5 @@
 #pragma once
-// RoutePrune: FAST route policy shared by the routed-MoE engines. After the router has written a row's top-k expert ids
+// RoutePrune: opt-in route policy shared by the routed-MoE engines. After the router has written a row's top-k expert ids
 // and route weights, and before the route plan (CSR) is built, the assignments whose weight is negligible are removed:
 // their weight becomes exactly 0, the planner leaves them out, and every kernel that walks the plan (gate/up, down,
 // tiles) sees fewer assignments. The ordered merge of a pruned call skips zero-weight slots (their raw dots are stale).
@@ -7,38 +7,21 @@
 // same for routers that emit slots by rank and routers that emit them by expert id. mode off = no launch, no change.
 #include "strix/moe_route_prune.hpp"
 
+#if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
+#elif defined(__CUDACC__)
+#include <cuda_runtime.h>
+#endif
+
+#include <cstddef>
 
 namespace strix::moe_core {
+
+#if defined(__HIPCC__)
 
 // RoutePrune{mode, value, renorm} (strix/moe_route_prune.hpp): relative keeps w >= value * row sum; top_p keeps the best
 // slots until their mass reaches value * row sum; cap keeps the `value` best slots; the best slot is always kept;
 // renorm scales the kept weights so the row keeps its original weight sum.
-
-// Keep mask of one row (bit s = slot s stays). k <= 32. A row with a non-finite or non-positive weight sum is left whole
-// (the validity checks of the planner decide). sum = ordered sum of the k weights, kept = ordered sum of the kept ones.
-__device__ __forceinline__ unsigned route_prune_keep(const float* w, unsigned k, RoutePrune p, float& sum, float& kept) {
-    const unsigned all = k >= 32U ? 0xffffffffU : (1U << k) - 1U;
-    sum = 0.0F;
-    for (unsigned s = 0; s < k; ++s) sum = sum + w[s];
-    kept = sum;
-    if (!p.active() || !(sum > 0.0F) || !isfinite(sum)) return all;
-    const float bound = p.value * sum;
-    unsigned mask = 0U;
-    for (unsigned s = 0; s < k; ++s) {
-        unsigned rank = 0U;
-        float before = 0.0F;  // mass of the slots ranked ahead of s
-        for (unsigned q = 0; q < k; ++q)
-            if (w[q] > w[s] || (w[q] == w[s] && q < s)) { ++rank; before = before + w[q]; }
-        const bool keep = rank == 0U || (p.mode == RoutePrune::relative ? w[s] >= bound
-                                         : p.mode == RoutePrune::top_p ? before < bound
-                                         : static_cast<float>(rank) < p.value);
-        if (keep) mask |= 1U << s;
-    }
-    kept = 0.0F;
-    for (unsigned s = 0; s < k; ++s) if (mask >> s & 1U) kept = kept + w[s];
-    return mask;
-}
 
 // One thread per row over strided weight rows (row r at base + r * stride bytes, k floats).
 // (A template so the header can be included by several translation units.)
@@ -50,7 +33,7 @@ __global__ __launch_bounds__(Threads) void route_prune_kernel(float* base, unsig
     float* const w = reinterpret_cast<float*>(reinterpret_cast<char*>(base) + r * stride);
     float sum, kept;
     const unsigned mask = route_prune_keep(w, k, p, sum, kept);
-    const float scale = p.renorm && kept > 0.0F ? sum / kept : 1.0F;
+    const float scale = route_prune_scale(p, sum, kept);
     for (unsigned s = 0; s < k; ++s) {
         if (!(mask >> s & 1U)) w[s] = 0.0F;
         else if (p.renorm) w[s] = w[s] * scale;
@@ -63,5 +46,51 @@ inline hipError_t enqueue_route_prune(float* base, unsigned long long stride, un
     route_prune_kernel<256U><<<(rows + 255U) / 256U, 256, 0, stream>>>(base, stride, rows, k, p);
     return hipGetLastError();
 }
+
+#endif
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+template <unsigned Threads = 64U>
+__global__ __launch_bounds__(Threads) void route_prune_pack_kernel(
+    const unsigned* ids, const float* weights, unsigned* status, unsigned rows, unsigned top_k,
+    unsigned cap, RoutePrune prune, unsigned* packed_ids, float* packed_weights) {
+    const unsigned row = blockIdx.x * Threads + threadIdx.x;
+    if (row >= rows || status[row] != 0U) return;
+    const auto source = std::size_t{row} * top_k;
+    const auto target = std::size_t{row} * cap;
+    if (!route_prune_pack_cap(ids + source, weights + source, top_k, cap, prune,
+                             packed_ids + target, packed_weights + target))
+        status[row] = 1U;
+}
+
+#if defined(__HIPCC__)
+using RoutePruneStream = hipStream_t;
+using RoutePruneStatus = hipError_t;
+#else
+using RoutePruneStream = cudaStream_t;
+using RoutePruneStatus = cudaError_t;
+#endif
+
+// Disjoint packed rows, ordered after route selection or replay on the same stream.
+inline RoutePruneStatus enqueue_route_prune_cap(
+    const unsigned* ids, const float* weights, unsigned* status, unsigned rows, unsigned top_k,
+    unsigned cap, RoutePrune prune, unsigned* packed_ids, float* packed_weights, RoutePruneStream stream) {
+    if (rows == 0U || top_k > 32U || cap == 0U || cap >= top_k ||
+        prune.mode != RoutePrune::cap || prune.value != static_cast<float>(cap)) {
+#if defined(__HIPCC__)
+        return hipErrorInvalidValue;
+#else
+        return cudaErrorInvalidValue;
+#endif
+    }
+    route_prune_pack_kernel<<<1U + (rows - 1U) / 64U, 64, 0, stream>>>(
+        ids, weights, status, rows, top_k, cap, prune, packed_ids, packed_weights);
+#if defined(__HIPCC__)
+    return hipGetLastError();
+#else
+    return cudaGetLastError();
+#endif
+}
+#endif
 
 }  // namespace strix::moe_core

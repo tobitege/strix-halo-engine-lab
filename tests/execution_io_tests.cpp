@@ -255,6 +255,40 @@ int main() {
             "stale temporary generation is rejected");
     }
 
+    {
+        // FP32 router input (HipResidualPrecision): the MLP mixer writes hidden slot 3, the router reads only it,
+        // the experts and the shared expert keep hidden slot 0; the default plan is unchanged.
+        const auto router_io = strix::build_serial_execution_io_plan(execution, false, true);
+        expect(router_io.hidden_slots == 4 && io.hidden_slots == 3, "FP32 router input adds hidden slot 3 only when asked");
+        std::uint32_t mixers = 0, routes = 0, experts = 0;
+        for (std::size_t index = 0; index < router_io.steps.size(); ++index) {
+            const auto& step = router_io.steps[index];
+            const auto& base = io.steps[index];
+            if (step.op == strix::SerialOp::mlp_hyper_mix) {
+                ++mixers;
+                expect(step.writes.size() == 3 && step.writes[2].buffer.slot == 3 &&
+                           step.writes[2].buffer.buffer_class == strix::ExecutionBufferClass::hidden &&
+                           base.writes.size() == 2,
+                       "MLP mixer writes the FP32 router input third");
+            } else if (step.op == strix::SerialOp::moe_route) {
+                ++routes;
+                expect(step.reads.size() == 1 && has_buffer(step.reads, strix::ExecutionBufferClass::hidden, 3) &&
+                           has_buffer(base.reads, strix::ExecutionBufferClass::hidden, 0),
+                       "router reads the FP32 router input");
+            } else if (step.op == strix::SerialOp::moe_experts || step.op == strix::SerialOp::shared_expert) {
+                ++experts;
+                expect(has_buffer(step.reads, strix::ExecutionBufferClass::hidden, 0) &&
+                           !has_buffer(step.reads, strix::ExecutionBufferClass::hidden, 3),
+                       "expert inputs keep hidden slot 0");
+            } else {
+                expect(step.reads == base.reads && step.writes == base.writes, "other steps keep their IO");
+            }
+        }
+        expect(mixers == model.hidden_layers && routes == model.hidden_layers && experts == 2U * model.hidden_layers,
+               "every MoE layer carries the router input");
+        strix::validate_serial_execution_io_plan(execution, router_io);
+    }
+
     if (failures == 0) {
         std::cout << "execution IO tests passed\n";
     }

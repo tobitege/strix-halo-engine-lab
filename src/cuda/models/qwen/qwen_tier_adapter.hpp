@@ -4,11 +4,13 @@
 #pragma once
 
 #include "strix/cuda/tiered_experts.hpp"
+#include "strix/cuda/promotion_device.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/file_map.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/residency/expert_residency.hpp"
 
+#include <iostream>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -86,11 +88,16 @@ public:
         per_expert_.assign(std::size_t{in_.model.layers} * 3U, 0);
         std::vector<cpu::expert::LayerWeights> host(in_.model.layers);
         for (std::uint32_t l = 0; l < in_.model.layers; ++l) {
+            std::uint64_t layer_bytes = 0;
             for (std::uint32_t k = 0; k < 3U; ++k) {
                 const auto& s = stored_[std::size_t{l} * 3U + k];
                 if (!s.found || s.bytes % L.experts) throw std::runtime_error("tiered residency: missing expert tensor of layer " + std::to_string(l));
-                per_expert_[std::size_t{l} * 3U + k] = s.bytes / L.experts;
+                const auto bytes = s.bytes / L.experts;
+                per_expert_[std::size_t{l} * 3U + k] = bytes;
+                layer_bytes += bytes;
             }
+            if (layer_bytes != in_.model.expert_bytes[l])
+                throw std::runtime_error("tiered residency: expert size changed after admission");
             const auto& g = stored_[std::size_t{l} * 3U];
             const auto& u = stored_[std::size_t{l} * 3U + 1U];
             const auto& d = stored_[std::size_t{l} * 3U + 2U];
@@ -109,14 +116,21 @@ public:
         const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
         const int want = strix::envcfg::integer("STRIX_TIER_CPU_THREADS", static_cast<int>(std::min(16U, hw)));
         executor_ = std::make_unique<cpu::expert::Executor>(static_cast<unsigned>(std::max(1, want)), *exp_);
+        if (strix::env_flag_default_off("STRIX_CPU_EXPERT_L3"))
+            std::cerr << "strix cpu expert L3 workers " << executor_->l3_workers() << '\n';
         exchange_ = std::make_unique<tiered::Exchange>(L);
         worker_ = std::make_unique<tiered::TierWorker>(*exchange_, std::move(host), *executor_);
-        planner_ = std::make_unique<residency::Planner>(in_.model, S);
+        residency::PlannerConfig config;
+        config.promotion_budget_bytes = in_.decision.promotion_budget_bytes;
+        config.multirow_first = multirow_first_;
+        planner_ = std::make_unique<residency::Planner>(in_.model, S, config);
     }
     ~QwenTier() {
         worker_.reset();  // joins before the exchange goes
+        async_refill_.reset();  // drains any outstanding uploads before staging is freed
+        if (stream_) cudaStreamSynchronize(stream_);
         for (auto* p : buffers_) if (p) cudaFree(p);
-        if (staging_) cudaFreeHost(staging_);
+        if (staging_ && !promotion_copies_) cudaFreeHost(staging_);
         if (stream_) cudaStreamDestroy(stream_);
         if (event_) cudaEventDestroy(event_);
         if (h_counts_) cudaFreeHost(h_counts_);
@@ -158,8 +172,15 @@ public:
         std::uint64_t biggest = 0;
         for (std::uint32_t l = 0; l < n; ++l)
             biggest = std::max(biggest, per_expert_[std::size_t{l} * 3U] + per_expert_[std::size_t{l} * 3U + 1U] + per_expert_[std::size_t{l} * 3U + 2U]);
-        staging_bytes_ = std::uint64_t{64} * 1024 * 1024 + biggest;  // PlannerConfig::upload_bytes_per_step + one expert
-        ck(cudaMallocHost(reinterpret_cast<void**>(&staging_), staging_bytes_), "pinned staging");
+        if (in_.decision.async_buffer_bytes) {
+            staging_bytes_ = in_.decision.async_buffer_bytes;
+            promotion_copies_ = std::make_unique<tiered::PromotionCopies>(static_cast<std::size_t>(staging_bytes_));
+            async_refill_ = std::make_unique<residency::AsyncRefill>(*promotion_copies_);
+            staging_ = reinterpret_cast<std::uint8_t*>(promotion_copies_->host_buffer(0).data());
+        } else {
+            staging_bytes_ = std::uint64_t{64} * 1024 * 1024 + biggest;
+            ck(cudaMallocHost(reinterpret_cast<void**>(&staging_), staging_bytes_), "pinned staging");
+        }
         ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "tier stream");
         ck(cudaEventCreateWithFlags(&event_, cudaEventDisableTiming), "tier event");
         resident_slot_bytes_ = resident;
@@ -169,8 +190,13 @@ public:
     [[nodiscard]] const void* slot_down(std::uint32_t l) const { return slot_[std::size_t{l} * 3U + 2U]; }
     [[nodiscard]] std::uint64_t slot_buffer_bytes() const { return resident_slot_bytes_; }
 
+    void require_promotion_health() const {
+        if (promotion_failed_) throw std::runtime_error("tiered residency: promotion publication failed");
+    }
+
     void publish(std::uint32_t layer, std::uint32_t rows, std::uint32_t pad, const std::uint32_t* routes, std::uint32_t* slot_routes,
                  const std::int8_t* codes, const float* deltas, const std::int32_t* sums, cudaStream_t s) {
+        require_promotion_health();
         tiered::enqueue_publish(exchange_->dev(), layer, rows, pad, routes, slot_routes,
                                 table_ + std::uint64_t{layer} * in_.layout.experts, zero_slot(), codes, deltas, sums,
                                 counts_ + std::uint64_t{layer} * in_.layout.experts, s);
@@ -191,7 +217,6 @@ public:
         ck(cudaStreamSynchronize(stream), "counts sync");
         const std::lock_guard<std::mutex> lock(mu_);  // /api/status reads the receipt from another thread
         const auto t0 = Clock::now();
-        std::vector<std::uint32_t> ids;
         if (!seeded_) {
             bool any = false;
             for (std::uint64_t i = 0; i < words && !any; ++i) any = h_counts_[i] != 0U;
@@ -208,14 +233,20 @@ public:
             move_batch(fill, stream, false);
         } else {
             for (std::uint32_t l = 0; l < n; ++l) {
-                ids.clear();
-                for (std::uint32_t e = 0; e < L.experts; ++e)
-                    if (h_counts_[std::uint64_t{l} * L.experts + e]) ids.push_back(e);
-                planner_->observe(l, ids.data(), static_cast<std::uint32_t>(ids.size()));
+                planner_->observe_counts(l, {h_counts_ + std::uint64_t{l} * L.experts, L.experts}, row_weighted_refill_);
             }
             planner_->end_step();
-            const auto moves = planner_->plan();
-            if (!moves.empty()) move_batch(moves, stream, true);
+            if (async_refill_) {
+                try {
+                    advance_promotions(stream);
+                } catch (...) {
+                    promotion_failed_ = true;
+                    throw;
+                }
+            } else {
+                const auto moves = planner_->plan();
+                if (!moves.empty()) move_batch(moves, stream, true);
+            }
         }
         upload_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     }
@@ -226,20 +257,27 @@ public:
         if (filled > context_filled_) context_filled_ = filled;
     }
 
-    [[nodiscard]] residency::Receipt receipt() const {
-        const std::lock_guard<std::mutex> lock(mu_);
-        auto r = planner_->receipt();
-        r.cpu_ms = worker_->stats().cpu_ms;
-        r.upload_ms = upload_ms_;
-        r.context_filled = static_cast<std::uint32_t>(context_filled_);
-        return r;
-    }
     [[nodiscard]] std::string receipt_json() const {
+        const std::lock_guard<std::mutex> lock(mu_);
         const auto st = worker_->stats();
-        auto json = residency::receipt_json(receipt());
+        auto receipt = planner_->receipt();
+        receipt.cpu_ms = st.cpu_ms;
+        receipt.upload_ms = upload_ms_;
+        receipt.context_filled = static_cast<std::uint32_t>(context_filled_);
+        auto json = residency::receipt_json(receipt);
+        if (async_refill_) {
+            const auto& async = async_refill_->stats();
+            json.pop_back();
+            json += ",\"async_submitted_bytes\":" + std::to_string(async.submitted_bytes) +
+                    ",\"async_published_bytes\":" + std::to_string(async.published_bytes) + "}";
+        }
         if (!json.empty() && json.back() == '}') json.pop_back();
         return json + ",\"cpu_jobs\":" + std::to_string(st.jobs) + ",\"cpu_misses\":" + std::to_string(st.misses) +
+               ",\"cpu_expert_prefetches\":" + std::to_string(st.prefetched) +
                ",\"cpu_isa\":\"" + executor_->isa() + "\",\"cpu_threads\":" + std::to_string(executor_->threads()) +
+               (executor_->atomic_doorbell() ? ",\"cpu_doorbell\":\"atomic\"" : "") +
+               (multirow_first_ ? ",\"refill_order\":\"multirow-first\"" : "") +
+               (row_weighted_refill_ ? ",\"refill_weight\":\"row-frequency\"" : "") +
                ",\"worker_failed\":" + (worker_->failed() ? "true" : "false") + "}";
     }
 
@@ -247,6 +285,37 @@ private:
     using Clock = std::chrono::steady_clock;
     static void ck(cudaError_t e, const char* what) {
         if (e != cudaSuccess) throw std::runtime_error(std::string("tiered residency: ") + what + ": " + cudaGetErrorString(e));
+    }
+    void advance_promotions(cudaStream_t engine) {
+        // The counts barrier retired every consumer of the live table. New
+        // consumers run after these installs, and no one reads device staging.
+        async_refill_->poll(true, [&](std::size_t buffer, std::span<const residency::StagedPromotion> batch) {
+            for (const auto& staged : batch) {
+                const auto& move = staged.move;
+                auto offset = staged.offset;
+                for (std::size_t kind = 0; kind < 3U; ++kind) {
+                    const auto index = std::size_t{move.layer} * 3U + kind;
+                    const auto bytes = per_expert_[index];
+                    ck(cudaMemcpyAsync(slot_[index] + move.slot * bytes, promotion_copies_->staged(buffer) + offset,
+                                       bytes, cudaMemcpyDeviceToDevice, engine), "install expert");
+                    offset += static_cast<std::size_t>(bytes);
+                }
+                tiered::publish_slot(table_ + std::uint64_t{move.layer} * in_.layout.experts, move, engine);
+            }
+            ck(cudaStreamSynchronize(engine), "publish expert table");
+            for (const auto& staged : batch) planner_->commit(staged.move);
+        });
+        async_refill_->submit(planner_->plan(), in_.model.expert_bytes,
+                              [&](const residency::Move& move, std::span<std::byte> output) {
+            for (std::size_t kind = 0; kind < 3U; ++kind) {
+                const auto index = std::size_t{move.layer} * 3U + kind;
+                const auto& src = stored_[index];
+                const auto bytes = static_cast<std::size_t>(per_expert_[index]);
+                std::memcpy(output.data(), maps_[src.part].data() + src.offset + move.expert * bytes, bytes);
+                output = output.subspan(bytes);
+            }
+            return true;
+        });
     }
     // evict: table[evicted] = -1, then the bytes (mapping -> pinned staging -> slot), then table[new] = slot, all ordered on
     // the tier stream; the engine stream waits for the last event. `batches`: split by the staging size.
@@ -303,7 +372,11 @@ private:
     std::uint64_t staging_bytes_ = 0, resident_slot_bytes_ = 0;
     cudaStream_t stream_ = nullptr;
     cudaEvent_t event_ = nullptr;
-    bool seeded_ = false;
+    std::unique_ptr<tiered::PromotionCopies> promotion_copies_;
+    std::unique_ptr<residency::AsyncRefill> async_refill_;
+    bool seeded_ = false, promotion_failed_ = false;
+    const bool multirow_first_ = strix::env_flag_default_off("STRIX_EXPERT_MULTIROW_FIRST");
+    const bool row_weighted_refill_ = strix::env_flag_default_off("STRIX_EXPERT_ROW_WEIGHTED_REFILL");
     double upload_ms_ = 0;
     std::uint64_t context_filled_ = 0;
     mutable std::mutex mu_;

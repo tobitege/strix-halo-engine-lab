@@ -1,0 +1,21 @@
+if(TARGET strix_gemma4_engine AND TARGET strix_cohort_session)
+    target_link_libraries(strix_gemma4_engine PRIVATE strix_cohort_session)
+    if(TARGET strix_cuda_core_kernels)
+        target_sources(strix_gemma4_engine PRIVATE src/gemma4/engine/cuda_projection.cpp)
+        target_compile_definitions(strix_gemma4_engine PRIVATE STRIX_GEMMA4_CUDA_BACKEND=1)
+        target_include_directories(strix_gemma4_engine SYSTEM PRIVATE "${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}")
+        target_link_libraries(strix_gemma4_engine PRIVATE strix_cuda_core_kernels)
+    endif()
+    strix_servespec_host_test(NAME strix-gemma4-packed-cohort-tests
+        SOURCES tests/gemma4_serve/packed_cohort_tests.cpp LIBS strix_gemma4_engine strix_cohort_session)
+endif()
+
+if(BUILD_TESTING AND TARGET strix_gemma4_engine AND TARGET strix_cuda_core_kernels)
+    add_executable(strix-cuda-chunk16-fixture tests/cuda_core/chunk16_linear_fixture.cpp)
+    target_include_directories(strix-cuda-chunk16-fixture PRIVATE src)
+    target_include_directories(strix-cuda-chunk16-fixture SYSTEM PRIVATE "${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}")
+    target_link_libraries(strix-cuda-chunk16-fixture PRIVATE strix_cuda_core_kernels strix_device)
+    target_compile_options(strix-cuda-chunk16-fixture PRIVATE $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>
+        $<$<CXX_COMPILER_ID:MSVC>:/fp:strict>)
+    strix_target_warnings(strix-cuda-chunk16-fixture)
+endif()

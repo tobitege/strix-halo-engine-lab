@@ -13,7 +13,7 @@
 
 #include "strix/device/hip_gate.hpp"
 #include "strix/hip_check.hpp"
-#include "strix/dist/communicator.hpp"
+#include "strix/dist/communicator_hip.hpp"
 #include "strix/ds41_formats.hpp"
 #include "strix/ds41_moe.hpp"
 #include "strix/ds41_prefill.hpp"
@@ -231,11 +231,11 @@ std::string run_rank(const Options& o, std::unique_ptr<strix::dist::Transport> t
         // weight it), so run gate/up/down directly: its raw vectors are the shared output.
         Device<std::uint32_t> zero(T);
         hip_check(hipMemsetAsync(zero.data, 0, T * sizeof(std::uint32_t), compute), "zero ids");
-        PrefillRoutesBuffers rb;
+        PrefillExpertAssignmentsBuffers rb;
         Device<std::uint32_t> c(1), b(2), er(T), es(T), be(prefill_max_batches(T, 1, 1, 16)), bb(be.count + 1U), bc(be.count), bt(1), od(T), lc(T);
         rb = {c.data, b.data, er.data, es.data, be.data, bb.data, bc.data, bt.data, od.data, lc.data};
-        enqueue_build_prefill_routes(zero.data, T, 1, 1, 1, 16, rb, compute);
-        const auto view = prefill_routes_view(rb, T, 1, 1, 16);
+        enqueue_build_prefill_expert_assignments(zero.data, T, 1, 1, 1, 16, rb, compute);
+        const auto view = prefill_expert_assignments_view(rb, T, 1, 1, 16);
         Device<std::int8_t> ac(static_cast<std::size_t>(T) * inter);
         Device<float> ad(static_cast<std::size_t>(T) * inter / 32U);
         Device<std::int32_t> as(static_cast<std::size_t>(T) * inter / 32U);

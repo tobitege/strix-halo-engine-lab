@@ -1,4 +1,6 @@
 #pragma once
+
+#include "strix/attn/query_residual.hpp"
 // Cooperative paired-key flash schedule. Key decoding, row access, scale and final combine are supplied by P.
 // The schedule retains quarter-score reduction, f16 exponent bands and the two ordered PV rescale forms.
 // chunkinv-attn-state-v1 (src/core/chunk_contract.hpp): bound as is. One work-group = one query row; its chunks and
@@ -14,6 +16,10 @@ __device__ __forceinline__ void banded_flash_prefill(typename P::Args v) {
     constexpr unsigned kHeadDim = P::kDim, kChunk = P::kChunk, kMaxChunks = P::kMaxChunks;
     constexpr unsigned kAttnGroups = P::kGroups, kFastKeys = 32, kFastPairs = 16, kFastQStride = kHeadDim / 2 + 4;
     constexpr int kFastPScale = P::kProbabilityShift;
+    constexpr bool QueryTwo = [] {
+        if constexpr (requires { P::kQueryTwo; }) return P::kQueryTwo;
+        return false;
+    }();
     using Raw = typename P::Raw;
     using fhalf16 = Half16;
     using ffloat8 = tile::Acc;
@@ -45,38 +51,52 @@ __device__ __forceinline__ void banded_flash_prefill(typename P::Args v) {
     const unsigned first_slot = static_cast<unsigned>((p + 1U - nw) % P::capacity(v));
     for (unsigned t = tid; t < Cpb * kChunk; t += 256U)
         if (j0 + t < end && j0 + t >= nw) cidx[t] = P::index(v, r, j0 + t - nw);
-    // Q: wave w stages heads HW w .. (lane: 16 dims, RoPE in FP32) as f16 pairs, rows padded by 16 bytes
-#pragma unroll
-    for (unsigned hh = 0; hh < HW; ++hh) {
-        const unsigned h = HW * wave + hh;
-        float q[16];
-        P::query(v, r, hb + h, lane, ablate, q);
-        // a head whose largest |q| is above 2^14 is stored times 2^-k (qfac = 2^k undoes it on its scores in FP32)
-        float amax = 0.0F;
-#pragma unroll
-        for (unsigned i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(q[i]));
-        amax = P::wave_max(amax);
-        const int k = amax > 16384.0F && __builtin_isfinite(amax) ? P::log2_ceil(amax * (1.0F / 16384.0F)) : 0;
-#pragma unroll
-        for (unsigned i = 0; i < 16; ++i) q[i] = ldexpf(q[i], -k);
-        if (lane == 0U) qfac[h] = ldexpf(1.0F, k);
-        unsigned w[8];
-#pragma unroll
-        for (unsigned i = 0; i < 8; ++i) w[i] = __builtin_bit_cast(unsigned, fhalf2{static_cast<_Float16>(q[2 * i]), static_cast<_Float16>(q[2 * i + 1])});
-        uint4* dst = reinterpret_cast<uint4*>(kt + h * kFastQStride + 8 * lane);
-        dst[0] = make_uint4(w[0], w[1], w[2], w[3]);
-        dst[1] = make_uint4(w[4], w[5], w[6], w[7]);
-    }
-    __syncthreads();
     // QK roles. H 16: key tile kq = wave & 1, dim quarter dq = wave >> 1. H 32: head tile mq = wave & 1 (both key tiles),
     // dim quarter dq = wave >> 1. A operands (the wave's head tile x dim quarter) in registers.
     const unsigned kq = wave & 1U, dq = wave >> 1U, mq = H == 32U ? (wave & 1U) : 0U;
     fhalf16 qa[8];
+    [[maybe_unused]] fhalf16 qr[QueryTwo ? 8 : 1];
+    const auto prepare_query = [&]<bool Residual>(fhalf16* fragments) {
 #pragma unroll
-    for (unsigned s = 0; s < 8; ++s) {
-        const uint4* src = reinterpret_cast<const uint4*>(kt + (16U * mq + lo) * kFastQStride + (128U * dq + 16U * s) / 2U);
-        const uint4 x0 = src[0], x1 = src[1];
-        qa[s] = __builtin_bit_cast(fhalf16, fu8{x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w});
+        for (unsigned hh = 0; hh < HW; ++hh) {
+            const unsigned h = HW * wave + hh;
+            float q[16];
+            P::query(v, r, hb + h, lane, ablate, q);
+            // a head whose largest |q| is above 2^14 is stored times 2^-k (qfac = 2^k undoes it on its scores in FP32)
+            float amax = 0.0F;
+#pragma unroll
+            for (unsigned i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(q[i]));
+            amax = P::wave_max(amax);
+            const int k = amax > 16384.0F && __builtin_isfinite(amax) ? P::log2_ceil(amax * (1.0F / 16384.0F)) : 0;
+#pragma unroll
+            for (unsigned i = 0; i < 16; ++i) q[i] = ldexpf(q[i], -k);
+            if (lane == 0U) qfac[h] = ldexpf(1.0F, k);
+            unsigned w[8];
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                const auto hi0 = static_cast<_Float16>(q[2 * i]), hi1 = static_cast<_Float16>(q[2 * i + 1]);
+                if constexpr (Residual) {
+                    w[i] = __builtin_bit_cast(unsigned, fhalf2{
+                        static_cast<_Float16>(::strix::attn::query_residual(q[2 * i], static_cast<float>(hi0))),
+                        static_cast<_Float16>(::strix::attn::query_residual(q[2 * i + 1], static_cast<float>(hi1)))});
+                } else w[i] = __builtin_bit_cast(unsigned, fhalf2{hi0, hi1});
+            }
+            uint4* dst = reinterpret_cast<uint4*>(kt + h * kFastQStride + 8 * lane);
+            dst[0] = make_uint4(w[0], w[1], w[2], w[3]);
+            dst[1] = make_uint4(w[4], w[5], w[6], w[7]);
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned s = 0; s < 8; ++s) {
+            const uint4* src = reinterpret_cast<const uint4*>(kt + (16U * mq + lo) * kFastQStride + (128U * dq + 16U * s) / 2U);
+            const uint4 x0 = src[0], x1 = src[1];
+            fragments[s] = __builtin_bit_cast(fhalf16, fu8{x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w});
+        }
+    };
+    prepare_query.template operator()<false>(qa);
+    if constexpr (QueryTwo) {
+        __syncthreads();
+        prepare_query.template operator()<true>(qr);
     }
     // loads of a tile: thread -> pair tid / 16 (keys t0 + 2 pair, + 1), dims 32 part ..
     const unsigned pr = tid >> 4U, part = tid & 15U;
@@ -120,6 +140,8 @@ __device__ __forceinline__ void banded_flash_prefill(typename P::Args v) {
                     fu8 b;
 #pragma unroll
                     for (unsigned j = 0; j < 8; ++j) b[j] = __builtin_amdgcn_perm(w[2 * j + 1], w[2 * j], sel);
+                    if constexpr (QueryTwo)
+                        d = tile::mma<tile::Operand::f16>(__builtin_bit_cast(tile::Frag, qr[s]), __builtin_bit_cast(tile::Frag, b), d);
                     d = tile::mma<tile::Operand::f16>(__builtin_bit_cast(tile::Frag, qa[s]), __builtin_bit_cast(tile::Frag, b), d);
                 }
             }

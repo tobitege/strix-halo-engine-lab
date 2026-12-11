@@ -1,6 +1,6 @@
 // Included inside namespace strix by the launcher and standalone fixture.
 // Prefill key / value projections of 64 strided rows through the wide q8_rows kernels, with the
-// arithmetic of project_wave8_q8_bf16_to_fp32_rows_kernel per row: coefficient scale * code, chain
+// arithmetic of project_wave8_bf16_to_fp32_rows_kernel<q8_0> per row: coefficient scale * code, chain
 // acc += x * c over features 8L + l + 256k, shuffle-down lane tree then the leaf tree.
 __device__ __forceinline__ float ple_rows_tree_add(float lower, float upper) {
     float result;
@@ -92,7 +92,7 @@ inline void ple_batch_launch(const PleRowsSite<64>& site, q8_rows::LaneWeights w
 }
 
 inline bool ple_tile_requested() {
-    static const bool on = ple_tile::requested(std::getenv("STRIX_QPF2K_PLE_TILE"));
+    static const bool on = ple_tile::requested(::strix::levers::raw("STRIX_QPF2K_PLE_TILE"));
     return on;
 }
 

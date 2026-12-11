@@ -205,7 +205,7 @@ void projection_case(unsigned hidden,unsigned rows,unsigned top_k,bool bf16,unsi
     for(unsigned i=0;i<top_k;++i) rt[i]=i%3U==0U?experts-1U:experts-1U-(i%experts);
     const auto poison=[&]{status.poison();for(auto* b:{&codes,&deltas,&sums,&out}) b->poison();check(hipMemsetAsync(status.data(),0,4));};
     guard.run([&]{check(hipMemsetAsync(input.owner,0xff,input.bytes+32U));check(hipMemsetAsync(gate.owner,0xff,gate.bytes+32U));check(hipMemsetAsync(up.owner,0xff,up.bytes+32U));check(hipMemsetAsync(routes.owner,0xff,routes.bytes+32U));input.upload(bf16?static_cast<const void*>(bx.data()):static_cast<const void*>(x.data()));gate.upload(gw.data());up.upload(uw.data());routes.upload(rt.data());poison();enqueue(req,bind,nullptr);});
-    if(enqueue==&enqueue_probe_shared_gate_up) {
+    if(enqueue==&enqueue_probe_shared_expert_gate_and_up) {
         const auto selected=std::array{codes.read_owner(),deltas.read_owner(),sums.read_owner(),status.read_owner(),out.read_owner()};
         guard.run([&]{poison();enqueue_probe(req,bind);});
         const auto reference=std::array{codes.read_owner(),deltas.read_owner(),sums.read_owner(),status.read_owner(),out.read_owner()};
@@ -357,7 +357,7 @@ int main() try {
     strix::HipSetupQuiescenceGuard guard;
     expect(guard.architecture().starts_with("gfx1151"),"real gfx1151 required");require_f32_environment();
     dot_receipt(guard);conversion_receipts(guard);
-    for(const Enqueue enqueue:{&enqueue_probe,&enqueue_probe_shared_gate_up}) {
+    for(const Enqueue enqueue:{&enqueue_probe,&enqueue_probe_shared_expert_gate_and_up}) {
         for(bool bf16:{false,true}) for(unsigned hidden:{256U,512U,2560U})
             for(unsigned rows:{32U,64U,640U}) for(unsigned top_k:{1U,2U,10U})
                 projection_case(hidden,rows,top_k,bf16,0,guard,enqueue);

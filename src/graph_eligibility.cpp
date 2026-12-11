@@ -68,7 +68,7 @@ void validate_arguments(const GraphExecutionContract& execution, const GraphDyna
 void validate_resident(const ExecutionRuntimeResources& resources) {
     // GPU visibility of mapped storage does not prove invariant residency or
     // remove host-side PLE/page/expert decisions from a captured graph.
-    if (resources.ple_lookup != nullptr || resources.ple_prefetch != nullptr) {
+    if (resources.ple_embedding_lookup != nullptr || resources.ple_prefetch != nullptr) {
         throw std::invalid_argument("graph cannot omit live host PLE/residency decisions");
     }
     for (const auto& tensor : resources.model_weights->tensors) {

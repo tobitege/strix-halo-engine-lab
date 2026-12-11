@@ -1,7 +1,8 @@
-#include "strix/deepseek41_dspark_target.hpp"
-#include "strix/ds41_dspark_driver.hpp"
-#include "strix/ds41_dspark_files.hpp"
-#include "strix/ds41_dspark_vocab.hpp"
+#include "strix/deepseek41/dspark/deepseek41_dspark_target.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_files.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdlib>
 
@@ -64,7 +65,7 @@ int main(int argc, char** argv) try {
     const auto weights = ds41::dspark::load_weights(model, draft_file);
     ds41::dspark::Vocab vocabulary;
     vocabulary.core = vocab_core;
-    if (const char* spec = std::getenv("STRIX_DS41_DSPARK_VOCAB"); spec && *spec) {
+    if (const char* spec = ::strix::levers::raw("STRIX_DS41_DSPARK_VOCAB"); spec && *spec) {
         const auto choice = ds41::dspark::choose_vocabulary(spec, ids);
         vocabulary = choice.vocabulary;
         std::printf("draft vocabulary: %s%c", choice.label.c_str(), 10);

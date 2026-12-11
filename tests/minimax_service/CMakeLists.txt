@@ -4,7 +4,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     include(CTest)
     get_filename_component(REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
     add_subdirectory("${REPO_ROOT}/tests/session_runtime" shared)
-    add_library(strix_lookup STATIC "${REPO_ROOT}/src/lookup/index.cpp")
+    include("${REPO_ROOT}/cmake/StrixDevice.cmake")
+    add_library(strix_lookup STATIC "${REPO_ROOT}/src/spec/lookup/index.cpp")
     target_include_directories(strix_lookup PUBLIC "${REPO_ROOT}/include")
     target_compile_features(strix_lookup PUBLIC cxx_std_20)
     add_library(minimax_service_host STATIC
@@ -17,18 +18,19 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         "${REPO_ROOT}/src/deploy/device.cpp"
         "${REPO_ROOT}/src/deploy/spec.cpp"
         "${REPO_ROOT}/src/deploy/plan.cpp"
+        "${REPO_ROOT}/src/deploy/link.cpp"
+        "${REPO_ROOT}/src/deploy/route.cpp"
         "${REPO_ROOT}/src/minimax/serve/minimax_api.cpp"
         "${REPO_ROOT}/src/minimax/serve/minimax_observe.cpp"
         "${REPO_ROOT}/src/minimax/serve/minimax_chat.cpp"
         "${REPO_ROOT}/src/minimax/serve/minimax_tokenizer.cpp")
     target_include_directories(minimax_service_host PUBLIC "${REPO_ROOT}/include" "${REPO_ROOT}/src")
     target_compile_features(minimax_service_host PUBLIC cxx_std_20)
-    target_link_libraries(minimax_service_host PUBLIC strix_session_runtime strix_lookup)
+    target_link_libraries(minimax_service_host PUBLIC strix_session_runtime strix_lookup strix_device)
     add_library(strix_minimax_session_service STATIC
         "${REPO_ROOT}/src/minimax/serve/session_service.cpp"
         "${REPO_ROOT}/src/minimax/serve/serve_runtime.cpp")
     target_link_libraries(strix_minimax_session_service PUBLIC minimax_service_host)
-    target_compile_definitions(strix_minimax_session_service PRIVATE STRIX_SERVE_REGISTRY_ROOT="${REPO_ROOT}")
     if(EXISTS "${REPO_ROOT}/src/minimax/serve/session_engine.cpp")
         target_sources(strix_minimax_session_service PRIVATE "${REPO_ROOT}/src/minimax/serve/session_engine.cpp")
     endif()
@@ -43,6 +45,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         target_link_libraries(minimax_service_compat PRIVATE strix_minimax_session_service strix_session_shell)
         add_test(NAME minimax-service-help COMMAND minimax_service_compat --help)
         add_test(NAME minimax-service-effective COMMAND minimax_service_compat --print-effective-config)
+        set_tests_properties(minimax-service-help minimax-service-effective PROPERTIES WORKING_DIRECTORY "${REPO_ROOT}")
     endif()
     if(MSVC)
         target_compile_options(minimax_service_host PRIVATE /EHsc /utf-8)
@@ -59,4 +62,7 @@ if(NOT MSVC)
     target_compile_options(minimax_service_tests PRIVATE -Wno-missing-field-initializers)
 endif()
 add_test(NAME minimax-service COMMAND minimax_service_tests "${REPO_ROOT}")
-set_tests_properties(minimax-service PROPERTIES LABELS "cpu;session;minimax" TIMEOUT 60)
+add_test(NAME minimax-service-default-pair
+    COMMAND minimax_service_tests "${REPO_ROOT}" --default-pair-startup)
+set_tests_properties(minimax-service minimax-service-default-pair
+    PROPERTIES LABELS "cpu;session;minimax" TIMEOUT 60)

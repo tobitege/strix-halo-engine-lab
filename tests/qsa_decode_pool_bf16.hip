@@ -1,5 +1,14 @@
 // Standalone production pooled-scorer storage gate and bandwidth timing fixture.
 // Powers of two, boundary counts and seeded random counts span 1..262144 blocks.
+#include "strix/attn/rounded_stage_image.hpp"
+#include "strix/attn/norm_rope_append.hpp"
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
+#include "../src/attn_core/index_score_decode_hip.hpp"
+#include "../src/core/hip_tile_resources.hpp"  // strix::core::hip_tile_resources (hip_qsa_pooled_score.inc)
+#include "strix/env_flags.hpp"                 // strix::envcfg::flag (hip_qsa_pooled_score.inc)
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"  // strix::mtp_stage_halted (hip_qsa_pooled_score.inc)
+#include "strix/qsa_shape.hpp"                 // strix::qsa_shape (hip_qsa_pooled_score.inc)
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <array>
@@ -11,11 +20,8 @@
 #include <vector>
 
 namespace {
-template <unsigned Rows> struct QsaRowsScoreViews {
-    const float* index_query[Rows];
-    float* block_scores[Rows];
-    std::uint32_t blocks[Rows];
-};
+#include "../src/hip_qsa_score_views.inc"  // the shared views (with the MTP stage gate word)
+using strix::mtp_stage_halted;
 __device__ float bf16_to_float(std::uint16_t u) {
     return __uint_as_float(static_cast<std::uint32_t>(u) << 16U);
 }
@@ -28,8 +34,10 @@ enum class SmallWeightKind { f32 };
 template <SmallWeightKind Kind> __device__ float load_small_weight(const void* w, std::uint32_t i) {
     static_assert(Kind == SmallWeightKind::f32); return static_cast<const float*>(w)[i];
 }
+namespace attn = strix::attn;  // attn::norm_rope_append (hip_qsa_prefill_stages.inc)
 #include "../src/hip_qsa_prefill_stages.inc"
 #include "../src/hip_qsa_scatter.inc"
+namespace qsa_shape = strix::qsa_shape;
 #include "../src/hip_qsa_pooled_score.inc"
 // qsa_flash::row_maxima_kernel (src/hip_qsa_prefill_flash.inc), the separate launch the fused decode scorer replaces.
 __global__ __launch_bounds__(256) void row_maxima_reference(const float* scores, std::uint32_t blocks, float* maxima) {
@@ -71,9 +79,9 @@ bool packed_only_store(Rng& rng) {
     check(hipMemset(d_ref, 0xa5, cells * sizeof(std::uint16_t)), "pool canary");
     check(hipMemset(d_p, 0xa5, cells * sizeof(std::uint16_t)), "pool canary");
     // Nonzero frontier and an untouched block at either end check incremental writes.
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(block_pool_kernel<SmallWeightKind::f32>), dim3(31), dim3(dim), 2U * dim * sizeof(float), nullptr,
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(block_pool_kernel<SmallWeightKind::f32>), dim3(31), dim3(dim), 2U * dim * sizeof(float), nullptr,
         d_raw, 1U, dim, ratio, d_norm, 1e-6F, 64U, 10000.0F, d_f, nullptr, 0U, d_ref);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(block_pool_kernel<SmallWeightKind::f32,false,true>), dim3(31), dim3(dim), 2U * dim * sizeof(float), nullptr,
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(block_pool_kernel<SmallWeightKind::f32,false,true>), dim3(31), dim3(dim), 2U * dim * sizeof(float), nullptr,
         d_raw, 1U, dim, ratio, d_norm, 1e-6F, 64U, 10000.0F, nullptr, nullptr, 0U, d_p);
     check(hipGetLastError(), "pool launch");
     check(hipMemcpy(reference.data(), d_ref, cells * sizeof(reference[0]), hipMemcpyDeviceToHost), "reference pool");
@@ -130,7 +138,7 @@ int main() {
         const auto launch = [&]<class Key>(const Key* input, float* output) {
             QsaRowsScoreViews<1U> views{};
             views.index_query[0] = d_q; views.block_scores[0] = output; views.blocks[0] = blocks;
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(block_score_pooled_rows_kernel<1U,1U,Key>),
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(block_score_pooled_rows_kernel<1U,1U,Key>),
                 dim3(((blocks + 31U) / 32U + 7U) / 8U), dim3(256), 0, nullptr, views, input, blocks, dim);
             check(hipGetLastError(), "score launch");
         };
@@ -147,7 +155,7 @@ int main() {
         // STRIX_QSA_DECODE_FUSED_MAXIMA: the fused decode scorer's scores equal the scorer's, its group maxima equal
         // row_maxima_kernel over those scores (FP32 and BF16 keys), and nothing past the row or its groups is written.
         const auto groups = (blocks + 3U) / 4U;
-        hipLaunchKernelGGL(row_maxima_reference, dim3((groups + 255U) / 256U), dim3(256), 0, nullptr, d_f, blocks, d_r);
+        STRIX_HIP_LAUNCH_GGL(Wave32, row_maxima_reference, dim3((groups + 255U) / 256U), dim3(256), 0, nullptr, d_f, blocks, d_r);
         check(hipMemcpy(reference_maxima.data(), d_r, groups * sizeof(float), hipMemcpyDeviceToHost), "reference maxima");
         for (const bool packed_keys : {false, true}) {
             check(hipMemset(d_b, 0xa5, (blocks + guard) * sizeof(float)), "canary");
@@ -155,9 +163,9 @@ int main() {
             QsaRowsScoreViews<1U> views{};
             views.index_query[0] = d_q; views.block_scores[0] = d_b; views.blocks[0] = blocks;
             const dim3 grid(((blocks + 31U) / 32U + 7U) / 8U);
-            if (packed_keys) hipLaunchKernelGGL(HIP_KERNEL_NAME(block_score_pooled_decode_maxima_kernel<std::uint16_t>), grid, dim3(256), 0,
+            if (packed_keys) STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(block_score_pooled_decode_maxima_kernel<std::uint16_t>), grid, dim3(256), 0,
                 nullptr, views, static_cast<const std::uint16_t*>(d_p), blocks, dim, d_m);
-            else hipLaunchKernelGGL(HIP_KERNEL_NAME(block_score_pooled_decode_maxima_kernel<float>), grid, dim3(256), 0, nullptr, views,
+            else STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(block_score_pooled_decode_maxima_kernel<float>), grid, dim3(256), 0, nullptr, views,
                 static_cast<const float*>(d_k), blocks, dim, d_m);
             check(hipGetLastError(), "fused maxima launch");
             check(hipMemcpy(bf16.data(), d_b, (blocks + guard) * sizeof(float), hipMemcpyDeviceToHost), "fused scores");

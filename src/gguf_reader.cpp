@@ -1,5 +1,6 @@
 #include "strix/model_input.hpp"
 #include "strix/gguf_reader.hpp"
+#include "strix/moe/h32.hpp"
 #include "strix/weight/registry.hpp"
 
 #include <algorithm>
@@ -72,6 +73,7 @@ public:
                 fail("GGUF padding must contain zero bytes");
             }
         }
+        info.strix_nvfp4_tile_pack = tensor_names_.count(kNvfp4TilePackMarker) != 0;
         for (auto& tensor : info.tensors) {
             if (tensor.relative_offset % info.alignment != 0) {
                 fail("tensor offset is not aligned");
@@ -80,7 +82,7 @@ public:
             if (tensor.absolute_offset > file_size_) {
                 fail("tensor offset exceeds file size");
             }
-            tensor.byte_size = tensor_size(tensor);
+            tensor.byte_size = tensor_size(tensor, info.is_f8_e4m3(tensor));
             tensor.absolute_end = checked_add(tensor.absolute_offset, tensor.byte_size);
             if (tensor.absolute_end > file_size_) {
                 fail("tensor data range exceeds file size");
@@ -312,7 +314,8 @@ private:
     }
 
     static bool valid_ggml_type(std::uint32_t type) {
-        if (type == kNvfp4TilePack) return true;
+        if (type == kNvfp4TilePack || type == type_strix_q8_0_planes4) return true;
+        if (type == moe_core::h32::gguf_type) return true;
         if (type == type_strix_iu4_g64) {  // private IU4 g64 dense pack (core/iu4.hpp), see gguf_reader.hpp
             return true;
         }
@@ -337,8 +340,13 @@ private:
         }
     }
 
-    static std::uint64_t tensor_size(const TensorInfo& tensor) {
-        const auto geometry = tensor_type_geometry(tensor.ggml_type);
+    static std::uint64_t tensor_size(const TensorInfo& tensor, bool f8_e4m3) {
+        if (tensor.ggml_type == type_strix_q8_0_planes4 &&
+            (tensor.dimensions.size() != 2U || tensor.dimensions[0] > UINT32_MAX || tensor.dimensions[1] > UINT32_MAX))
+            fail("Q8 planes4 requires a 2-D matrix with 32-bit dimensions");
+        // Upstream F8_E4M3 (id 43 outside a Strix tile pack, see gguf_reader.hpp): one byte per element.
+        const auto geometry = f8_e4m3 ? std::optional<TensorTypeGeometry>{TensorTypeGeometry{1, 1}}
+                                      : tensor_type_geometry(tensor.ggml_type);
         if (!geometry.has_value()) {
             fail("GGML tensor type has no pinned storage geometry");
         }

@@ -1,13 +1,18 @@
 #include "strix/known_window_cohort.hpp"
+#include "strix/cohort_step_plan.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/moe/routed_window_batch.hpp"
 #include "strix/dispatch_resources.hpp"
 #include "strix/execution_arena.hpp"
 #include "strix/execution_io.hpp"
 #include "strix/execution_plan.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_moe_experts_launcher.hpp"
+#include "strix/moe_q4k_a8_contract.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/deferred_moe_status.hpp"
 #include "strix/moe_plan.hpp"
+#include "strix/moe_q4k_a8_contract.hpp"
 #include "q51_grouped_down_oracle.hpp"
 
 #include <hip/hip_runtime.h>
@@ -91,8 +96,7 @@ std::vector<std::byte> packed(unsigned width,unsigned outputs,unsigned experts,u
 // Serial arithmetic profile: float Q5_1 slot-parallel down, or the A8 profile
 // (Q5_1/Q8_0 A8G32 down, Q4_K or Q5_K A8G32 gate/up; canonical geometry only).
 struct Profile { bool a8=false; unsigned gate=12U, down=7U, layer=0U; };
-template<unsigned H,unsigned E> struct Fixture {
-    static constexpr unsigned I=640,K=10;
+template<unsigned H,unsigned E,unsigned I=640U,unsigned K=10U> struct Fixture {
     std::shared_ptr<Owner> owner=std::make_shared<Owner>();
     ModelContract model=ModelContract::qwen38_flash_next();
     SerialExecutionPlan execution;
@@ -136,7 +140,7 @@ template<unsigned H,unsigned E> struct Fixture {
         const auto layout=moe_q4k_a8::build_runtime_workspace(H,I,E,K,true,profile.a8);
         alloc(uses.reads[0],H*2U);alloc(uses.reads[1],K*4U);alloc(uses.reads[2],K*4U);
         alloc(uses.writes[0],H*2U);alloc(uses.temporaries[0],layout.total_bytes);
-        const unsigned per=std::min(count,8U),arenas=(count+per-1U)/per;
+        const unsigned per=count==6U?4U:std::min(count,8U),arenas=(count+per-1U)/per;
         serial.naive_nonaliased_bytes=serial.total_bytes;window=build_known_window_arena(serial,256U,per);
         const auto arena_bytes=(window.physical.total_bytes+255U)/256U*256U;
         scratch=owner->allocate(arena_bytes*arenas);memory={0x4d4f45524f575301ULL,scratch.address,window.physical.total_bytes,31U};
@@ -176,7 +180,7 @@ template<unsigned H,unsigned E> struct Fixture {
             if(arenas>1U){resources[r].session_state_memory=&sessions[a];c.session_state_memory=&sessions[a];}
             c.execution_identity=memory.execution_identity;c.step_id=step.id;c.op=step.op;c.layer=step.layer;c.kernel_id=id;
             c.reads=uses.reads;c.writes=uses.writes;c.temporaries=uses.temporaries;c.arena=&window.row_view[r%per];c.memory=&memories[a];
-            c.resources=&resources[r];c.position=29U+r;
+            c.resources=&resources[r];c.position=29U+r+a*23U;
             hidden[r]=resolve_dispatch_read(c,0);routes[r]=resolve_dispatch_read(c,1);mix[r]=resolve_dispatch_read(c,2);
             output[r]=resolve_dispatch_write(c,0);temp[r]=resolve_dispatch_temporary(c,0);
         }
@@ -221,7 +225,7 @@ template<unsigned H,unsigned E> struct Fixture {
     std::vector<std::byte> run(bool candidate) {
         reset();const auto s=scope();
         {HipLaunchScope active(s);
-         std::optional<KnownWindowCohortScope> cohort;if(rows.size()>8U)cohort.emplace();
+         std::optional<KnownWindowCohortScope> cohort;if(sessions.size()>1U)cohort.emplace();
          if(candidate) {moe_experts_known_window_rows_preflight(rows,config,workspace);moe_experts_known_window_rows_launch(rows,config,workspace,active_rows);}
          else for(const auto& c:rows) incumbent.function(c,incumbent.user_data);}
         owner->drain();const auto error=read(record);require(std::all_of(error.begin(),error.end(),[](auto b){return b==std::byte{0};}),"valid known routed D1 nonzero");
@@ -264,7 +268,7 @@ template<unsigned H,unsigned E> struct Fixture {
             require(got==static_cast<std::uint16_t>(b>>16U),"commit + combine row differs from BF16(shared + routed)");
         }
     }
-    void check_csr() const {
+    void check_csr(bool packed_batches=false, unsigned batch_cap=0U) const {
         // The host planner forbids duplicates within one routing row, while
         // the incumbent native kernel admits them. Treat each assignment as
         // one planner row, then restore the original row/slot coordinates.
@@ -277,7 +281,8 @@ template<unsigned H,unsigned E> struct Fixture {
         };
         word(0,0U);word(4,plan.distinct_experts);
         std::vector<unsigned> batch_experts,batch_begins;
-        for(unsigned e=0;e<E;++e)for(auto a=plan.expert_offsets[e];a<plan.expert_offsets[e+1U];a+=rows.size()) {
+        const auto cap=batch_cap?batch_cap:rows.size();
+        for(unsigned e=0;e<E;++e)for(auto a=plan.expert_offsets[e];a<plan.expert_offsets[e+1U];a+=cap) {
             batch_experts.push_back(e);batch_begins.push_back(static_cast<unsigned>(a));
         }
         batch_begins.push_back(static_cast<unsigned>(selected.size()));word(8,static_cast<unsigned>(batch_experts.size()));
@@ -288,16 +293,21 @@ template<unsigned H,unsigned E> struct Fixture {
                 for(unsigned s=0;s<K;++s)if(selected[r*K+s]==e){found=true;++count;}
                 if(found)++unique;
             }
-            if(unique){++row_hist[unique-1U];duplicates+=count-unique;maximum=std::max(maximum,count);}
+            if(unique){++row_hist[std::min(8U,unique)-1U];duplicates+=count-unique;maximum=std::max(maximum,count);}
         }
-        for(unsigned b=0;b<batch_experts.size();++b)++batch_hist[batch_begins[b+1U]-batch_begins[b]-1U];
+        for(unsigned b=0;b<batch_experts.size();++b)++batch_hist[std::min(8U,batch_begins[b+1U]-batch_begins[b])-1U];
         word(12,static_cast<unsigned>(selected.size()));word(16,duplicates);word(20,maximum);
         word(24,static_cast<unsigned>(rows.size()));word(28,1U);
         for(unsigned n=0;n<8U;++n){word(32U+n*4U,row_hist[n]);word(64U+n*4U,batch_hist[n]);word(96U+n*4U,0U);}
         for(unsigned e=0;e<=E;++e)word(l.offsets+e*4U,static_cast<std::uint32_t>(plan.expert_offsets[e]));
         for(unsigned t=0;t<plan.touched_experts.size();++t)word(l.touched+t*4U,plan.touched_experts[t]);
         for(unsigned a=0;a<plan.assignments;++a) {word(l.rows+a*4U,plan.assignment_rows[a]/K);word(l.slots+a*4U,plan.assignment_rows[a]%K);}
-        for(unsigned b=0;b<batch_experts.size();++b)word(l.batch_experts+b*4U,batch_experts[b]);
+        for(unsigned b=0;b<batch_experts.size();++b) {
+            const auto begin=batch_begins[b];
+            const auto expert=packed_batches?moe::pack_routed_window_batch(
+                {batch_experts[b],begin,batch_begins[b+1U]-begin}):batch_experts[b];
+            word(l.batch_experts+b*4U,expert);
+        }
         for(unsigned b=0;b<batch_begins.size();++b)word(l.batch_begins+b*4U,batch_begins[b]);
         for(std::size_t b=0;b<bytes.size();++b)if(!written[b])require(bytes[b]==std::byte{0xa5},"CSR padding or unused assignment changed");
     }
@@ -363,7 +373,14 @@ template<unsigned H,unsigned E> struct Fixture {
         if(mode!=1U)std::memcpy(seed.data()+hidden.front().address-scratch.address,&nan,2U);
         if(mode!=2U)std::memcpy(seed.data()+routes.back().address-scratch.address,&invalid,4U);
         const std::uint32_t bits=mode==1U?1U:2U,status=mode==0U?3U:bits;
-        reset();const auto s=scope();{HipLaunchScope active(s);moe_experts_known_window_rows_launch(rows,config,workspace);}owner->drain();
+        reset();const auto s=scope();
+        {
+            HipLaunchScope active(s);
+            std::optional<KnownWindowCohortScope> cohort;
+            if(sessions.size()>1U) cohort.emplace();
+            moe_experts_known_window_rows_launch(rows,config,workspace);
+        }
+        owner->drain();
         for(unsigned r=0;r<rows.size();++r) {
             const auto got=read({output[r].address,output[r].bytes});require(std::all_of(got.begin(),got.end(),[](auto b){return b==std::byte{0xa5};}),"invalid row partially published window output");
             const auto raw=read({temp[r].address+l.rawdots_offset,l.rawdots_bytes});require(std::all_of(raw.begin(),raw.end(),[](auto b){return b==std::byte{0xa5};}),"invalid CSR/prefix changed raw dots");
@@ -403,6 +420,7 @@ template<unsigned H,unsigned E> void bench(unsigned count,unsigned mode,Profile 
         const bool candidate=i%2U!=0U;
         f.reset();const auto s=f.scope();
         {HipLaunchScope active(s);
+         std::optional<KnownWindowCohortScope> cohort;if(f.sessions.size()>1U)cohort.emplace();
          hipLaunchKernelGGL(flush_kernel,dim3(2048),dim3(256),0,f.owner->stream,static_cast<const uint4*>(flush),
              static_cast<std::size_t>(16U<<20U),reinterpret_cast<unsigned*>(static_cast<char*>(flush)+(256U<<20U)));
          hipLaunchKernelGGL(spin_kernel,dim3(1),dim3(1),0,f.owner->stream,200000LL);
@@ -424,7 +442,7 @@ template<unsigned H,unsigned E> void bench(unsigned count,unsigned mode,Profile 
 
 // Active rows: the union over the first `active` rows gives those rows the full union's (per-row
 // incumbent's) bytes, and a zero routed output to the later rows.
-template<unsigned H,unsigned E> void check_active(Fixture<H,E>& f,unsigned active) {
+template<unsigned H,unsigned E,unsigned I,unsigned K> void check_active(Fixture<H,E,I,K>& f,unsigned active) {
     const auto expected=f.run(false);
     f.active_rows=active;const auto actual=f.run(true);f.active_rows=0;
     for(unsigned r=0;r<f.rows.size();++r) {
@@ -449,9 +467,9 @@ Profile parse_profile(std::string_view name) {
 // A8 launcher per routing pattern, CSR, and the device failure paths.
 void a8_fixture(unsigned count,Profile profile) {
     Fixture<2560U,512U> f(count,true,profile);
-    if(count>8U) {
-        // Cohort union of 16 / 32 rows (several sessions' 8-row windows): every routing pattern, including
-        // experts shared by up to all rows (down batches of 8), against the serial A8 rows.
+    if(f.sessions.size()>1U) {
+        // Cross-slot A8 union, including a four-row and a two-row window
+        // at different positions. Compare every route pattern to serial A8.
         for(unsigned mode=0;mode<6U;++mode) {
             f.prepare(mode);const auto expected=f.run(false);
             for(unsigned repeat=0;repeat<2U;++repeat)require(f.run(true)==expected,"A8 cohort union whole arena differs from serial A8 rows");
@@ -468,6 +486,43 @@ void a8_fixture(unsigned count,Profile profile) {
     f.readonly_and_guards();
 }
 int main(int argc,char** argv) try {
+    if(argc==3&&std::string_view(argv[1])=="single-read-window") {
+        const auto count=static_cast<unsigned>(std::stoul(argv[2]));
+        require(count==16U||count==32U,"single-read fixture rows must be 16 or 32");
+        const bool packed=envcfg::flag("STRIX_MOE_WINDOW_SINGLE_READ",false);  // the launcher default
+        // The launcher's singleton form (single-read only): the receipt names whether the arm ran it.
+        const bool singleton=packed&&envcfg::flag("STRIX_MOE_WINDOW_SINGLETON",false);
+        require(!moe_q4k_a8::wmma_window_enabled(),"single-read fixture requires the float window");
+        const auto cap=count==16U&&cohort_step_rows()==16U?16U:8U;
+        Fixture<2048U,256U,512U,8U> f(count,true);
+        for(unsigned mode:{0U,1U,2U,4U,5U}) {
+            f.prepare(mode);
+            const auto serial=f.run(false);
+            require(f.run(true)==serial,"single-read window arena differs from the serial routed experts");
+            f.check_csr(packed,cap);
+            check_active(f,count-3U);
+        }
+        for(unsigned mode:{0U,1U,2U}) f.reject_device(mode);
+        f.readonly_and_guards();
+        std::cout<<"ROUTED_WINDOW_DEVICE PASS rows="<<count<<" packed="<<packed<<" singleton="<<singleton<<" modes=5 failures=3\n";
+        return 0;
+    }
+    if(argc==4&&std::string_view(argv[1])=="wmma-window") {
+        const auto count=static_cast<unsigned>(std::stoul(argv[2]));
+        const auto profile=parse_profile(argv[3]);
+        require(count==16U||count==32U||(count==40U&&profile.a8),"WMMA window fixture rows/profile");
+        Fixture<2048U,256U,512U,8U> f(count,true,profile);
+        for(unsigned mode:{0U,1U,3U,4U,5U}) {
+            f.prepare(mode);
+            require(f.run(true)==f.run(false),"window union must equal serial A8 arena bytes");
+            if(count>16U) check_active(f,16U);
+        }
+        if(profile.a8)
+            for(unsigned mode=0;mode<3U;++mode) f.reject_device(mode);
+        f.readonly_and_guards();
+        std::cout<<"WMMA window R"<<count<<" "<<argv[3]<<" bitwise arena and active rows passed\n";
+        return 0;
+    }
     if(argc>1&&std::string(argv[1])=="bench") {
         const auto profile=parse_profile(argc>4?argv[4]:"f32");
         if(argc>3) {bench<2560U,512U>(static_cast<unsigned>(std::stoul(argv[2])),static_cast<unsigned>(std::stoul(argv[3])),profile,
@@ -477,7 +532,7 @@ int main(int argc,char** argv) try {
     }
     if(argc>3&&std::string(argv[3])!="f32") {
         const unsigned rows=static_cast<unsigned>(std::stoul(argv[1]));
-        require(rows==2U||rows==4U||rows==8U||(rows>=9U&&rows<=32U),"known routed A8 fixture rows must be 2/4/8 or 9..32");
+        require(rows==2U||rows==4U||rows==6U||(rows>=8U&&rows<=32U),"known routed A8 fixture rows must be 2/4/6 or 8..32");
         a8_fixture(rows,parse_profile(argv[3]));
         std::cout<<"known routed rows "<<rows<<' '<<argv[3]<<" A8 fixture completed\n";return 0;
     }

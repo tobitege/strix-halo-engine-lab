@@ -1,0 +1,57 @@
+#pragma once
+// TOML stage lowering: a declared model (models/spec/*.toml, read by graph::load_model_decl / inspect_model_decl)
+// resolved, stage by stage, to the rows of a backend's executable catalogue (src/exec/catalog.cpp). Host only.
+// A stage binds the catalogue key (op, form, weight format): form is the stage's `entry` when declared, else its
+// `form`; the weight format is the stage operand's resolved format per layer. A stage with kernels = 0 shares the
+// previous stage's call (fused), and copy / clear / upload / download are executor commands, not catalogue rows.
+// Backend rules translate the few keys whose catalogue row is spelled differently (lowering_rules).
+#include "strix/exec/catalog.hpp"
+#include "strix/graph/model_decl.hpp"
+
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace strix::exec {
+
+enum class LowerKind : std::uint8_t {
+    entry,   // one catalogue row
+    fused,   // runs inside the previous stage's row (kernels = 0)
+    native,  // executor command: copy, clear, upload, download
+};
+
+// A key whose catalogue row differs from the declaration's (op, form, format).
+struct LowerRule {
+    graph::Op op;
+    std::string_view form;
+    graph::Format format;
+    graph::Op catalogue_op;
+    FormId catalogue_form;
+    weight::FormatId weight;
+};
+
+struct LoweredStage {
+    std::string graph, stage;
+    std::int32_t layer = -1;  // first layer (or -1 for an edge stage) the key was resolved on
+    graph::Op op{};
+    std::string form;         // the declaration's key form (entry, else form)
+    graph::Format format = graph::Format::none;
+    LowerKind kind = LowerKind::entry;
+    KernelKey key{};
+    const KernelEntry* entry = nullptr;  // set for kind == entry
+};
+
+struct Lowering {
+    std::vector<LoweredStage> stages;  // one per (graph, stage, format), declaration order
+    std::vector<std::string> missing;  // "graph/stage op:form/format" with no catalogue row
+    [[nodiscard]] bool complete() const noexcept { return missing.empty(); }
+};
+
+[[nodiscard]] std::span<const LowerRule> lowering_rules(Backend) noexcept;
+// The catalogue weight format id of a declared operand format ({"", 0} for none).
+[[nodiscard]] weight::FormatId format_id(graph::Format) noexcept;
+// Resolves every stage of every graph of the declaration at the given rows class (decode: r1).
+[[nodiscard]] Lowering lower(const graph::ModelDecl&, Backend, device::ArchMask, RowsClass rows = RowsClass::r1);
+
+} // namespace strix::exec

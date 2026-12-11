@@ -1,5 +1,5 @@
 #pragma once
-#include "strix/hip_mtp_window_verifier.hpp"
+#include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
 #include <array>
 #include <optional>
 namespace strix::tests {

@@ -15,7 +15,7 @@ add_library(strix_gpu_queue STATIC ../../src/linux_gpu_queue.cpp ../../src/gpu_q
 target_compile_features(strix_gpu_queue PUBLIC cxx_std_20)
 target_include_directories(strix_gpu_queue PUBLIC "${STRIX_REPO}/include")
 target_compile_options(strix_gpu_queue PRIVATE -Wall -Wextra -Werror -Wconversion -Wshadow)
-add_executable(strix-gpu-queue-visibility native_main.hip ../../src/hip_gpu_visibility_probe.hip ../direct_gpu_stream/bounded_tcp_control.cpp)
+add_executable(strix-gpu-queue-visibility native_main.hip ../../tools/bench/hip/hip_gpu_visibility_probe.hip ../direct_gpu_stream/bounded_tcp_control.cpp)
 set_target_properties(strix-gpu-queue-visibility PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
 target_compile_features(strix-gpu-queue-visibility PRIVATE cxx_std_20)
 target_link_libraries(strix-gpu-queue-visibility PRIVATE strix_gpu_queue strix_hip_runtime)

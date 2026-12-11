@@ -37,11 +37,13 @@ struct RtxStateRowComponent {
     std::string id;
     std::uint64_t bytes_per_row = 0;
     std::uint32_t shift = 0;  // row j of the state at p exists for j < p - shift
+    friend bool operator==(const RtxStateRowComponent&, const RtxStateRowComponent&) = default;
 };
 struct RtxStateFixedComponent {
     std::string id;
     std::uint64_t bytes = 0;
     std::uint64_t offset = 0;  // in the padded fixed blob
+    friend bool operator==(const RtxStateFixedComponent&, const RtxStateFixedComponent&) = default;
 };
 
 // The state geometry one engine accepts, published by the engine (GET /admin/rtx-import/layout).
@@ -69,6 +71,7 @@ struct RtxStateLayout {
     [[nodiscard]] std::optional<std::size_t> find_fixed(std::string_view id) const;
     // Throws when the components do not add up (row bytes, fixed offsets 256-aligned, ascending, in bounds).
     void validate() const;
+    friend bool operator==(const RtxStateLayout&, const RtxStateLayout&) = default;
 };
 
 // FNV-1a over the component list and the layout identity: a producer that echoes it proves it splits the
@@ -207,17 +210,20 @@ class RtxStateImportRegistry {
 public:
     // decode_threads: background workers of the chunk decoder pool (created on the first encoded chunk; the
     // connection thread decodes too).
-    explicit RtxStateImportRegistry(PrefixCacheAllocator allocate, std::size_t max_in_flight = 2, unsigned decode_threads = 4);
+    explicit RtxStateImportRegistry(PrefixCacheAllocator allocate, std::size_t max_in_flight = 2,
+                                    unsigned decode_threads = 4, std::size_t max_parked = 1);
     // The engine's geometry; begin() fails until it is set.
     void set_layout(RtxStateLayout layout);
+    // Additional request owners must have the complete contract of the first owner.
+    void require_layout(const RtxStateLayout& layout) const;
     [[nodiscard]] std::shared_ptr<const RtxStateLayout> layout() const;
     std::string begin(RtxStateBeginRequest request);
     [[nodiscard]] std::shared_ptr<RtxStateStaging> find(std::string_view id) const;  // null: unknown
-    // Verifies and parks (replacing an earlier parked state); the staging leaves the in-flight set.
+    // Verifies and parks the image, replacing the same token prefix or evicting the oldest at capacity.
     RtxStateCommitResult commit(std::string_view id, const RtxStateCommitRequest& request);
     bool abort(std::string_view id);
-    // The parked state when its tokens are a prefix of `prompt` and position <= prompt.size() - 1; it stays
-    // parked when it was begun with keep. Null otherwise (the parked state is left in place).
+    // The longest parked prefix that leaves a prompt row to run. A one-shot is removed atomically;
+    // a kept image may be used concurrently by multiple consumers.
     [[nodiscard]] std::shared_ptr<const RtxStateStaging> take(std::span<const std::uint32_t> prompt);
     [[nodiscard]] std::vector<RtxStateStatusEntry> status() const;
     [[nodiscard]] RtxStateRegistryStats stats() const;
@@ -228,13 +234,14 @@ public:
 private:
     PrefixCacheAllocator allocate_;
     std::size_t max_in_flight_;
+    std::size_t max_parked_;
     unsigned decode_threads_;
     std::once_flag decode_pool_once_;
     std::unique_ptr<bp_codec::WorkerPool> decode_pool_;
     mutable std::mutex mutex_;
     std::shared_ptr<const RtxStateLayout> layout_;
     std::map<std::string, std::shared_ptr<RtxStateStaging>, std::less<>> in_flight_;
-    std::shared_ptr<RtxStateStaging> parked_;
+    std::vector<std::shared_ptr<const RtxStateStaging>> parked_;
     std::uint64_t counter_ = 0;
     RtxStateRegistryStats stats_;
 };

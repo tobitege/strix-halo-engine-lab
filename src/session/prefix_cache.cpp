@@ -8,6 +8,15 @@
 
 namespace strix::session {
 namespace {
+void attach_owned(PrefixCacheCheckpoint& entry, std::shared_ptr<const void> owner, std::uint64_t bytes) {
+  auto snapshot = std::make_shared<PrefixSnapshot>();
+  snapshot->state.bytes = bytes;
+  snapshot->state.ranks.push_back({std::move(owner), bytes});
+  entry.charge = bytes;
+  entry.opaque_payload = true;
+  entry.snapshot = std::move(snapshot);
+}
+
 bool safe_checkpoint(const PrefixSnapshot& snapshot) {
   const auto& state = snapshot.state;
   if (!snapshot.identity.known() || state.pending || state.ranks.size() != snapshot.identity.ranks ||
@@ -72,7 +81,7 @@ PrefixCache::PrefixCache(Policy policy, std::shared_ptr<PrefixStateCache> owner)
 PrefixCache::~PrefixCache() { owner_->remove(scope_, [](const auto&) { return true; }); }
 PrefixEntryPolicy PrefixCache::retention(bool strict) const {
   return {scope_, policy_.max_bytes, policy_.max_entries, policy_.eviction == EvictionPolicy::fifo,
-      !strict && !policy_.completed_turns && policy_.retain_one_oversize};
+      !strict && !policy_.completed_turns && policy_.retain_one_oversize, policy_.pin_leases};
 }
 std::size_t PrefixCache::size() const noexcept { return owner_->entry_count(scope_); }
 bool PrefixCache::room(std::uint64_t total, const TurnMetadata* turn) const {
@@ -135,6 +144,25 @@ bool PrefixCache::admit(std::shared_ptr<const PrefixSnapshot> snapshot, PrefixSt
   return owner_->retain(std::move(entry), turn || policy_.replace_duplicates, credit);
 }
 
+bool PrefixCache::admit_owned(std::shared_ptr<const void> value, std::uint64_t bytes) {
+  if (!policy_.enabled || !policy_.store || !value) return false;
+  auto entry = std::make_shared<PrefixCacheCheckpoint>();
+  entry->retention = retention(true);
+  attach_owned(*entry, std::move(value), bytes);
+  return owner_->retain(std::move(entry), false);
+}
+std::shared_ptr<const void> PrefixCache::lookup_owned(const OwnedRank& rank) const {
+  if (!policy_.enabled) return {};
+  const auto entry = owner_->query(scope_, [&](const auto& c) {
+    const auto* payload = c.owned_payload();
+    return payload ? rank(payload) : 0;
+  }, true, true);
+  return entry ? std::shared_ptr<const void>(entry, entry->owned_payload()) : nullptr;
+}
+std::size_t PrefixCache::evict_unpinned_owned() noexcept {
+  return owner_->remove(scope_, [](const auto& c) { return c.opaque_payload; }, true);
+}
+
 bool PrefixCache::admit_resident(const KvStore& store, KvHandle source,
     std::span<const std::uint32_t> tokens, const Identity& identity, std::uint64_t reply_rows) {
   if (!policy_.enabled || !policy_.store || !policy_.max_entries || !identity.known() ||
@@ -181,6 +209,17 @@ void PrefixCache::invalidate_resident(KvHandle h) noexcept {
 void PrefixCache::invalidate_residents() noexcept {
   owner_->remove(scope_, [](const auto& c) { return bool(c.resident); });
 }
+std::size_t PrefixCache::purge_prefixes(std::span<const std::uint32_t> prompt, const Identity& identity) noexcept {
+  std::size_t removed = 0;
+  owner_->remove(scope_, [&](const PrefixCacheCheckpoint& c) {
+    if (!c.snapshot || c.snapshot->identity != identity) return false;
+    const auto& tokens = c.snapshot->state.tokens;
+    const bool hit = tokens.size() <= prompt.size() && prefix_length(tokens, prompt) == tokens.size();
+    removed += hit ? 1U : 0U;
+    return hit;
+  });
+  return removed;
+}
 bool PrefixCache::unpin(const std::string& keep) { return owner_->unpin(scope_, keep); }
 
 std::shared_ptr<const PrefixSnapshot> PrefixCache::lookup(
@@ -192,6 +231,37 @@ std::shared_ptr<const PrefixSnapshot> PrefixCache::lookup_turn(
     std::span<const std::uint32_t> prompt, const Identity& identity, const TurnMetadata& turn) const {
   if (!turns_enabled() || !turn.known()) return {};
   return find(prompt, identity, &turn);
+}
+
+std::pair<std::shared_ptr<const PrefixSnapshot>, std::uint64_t> PrefixCache::lookup_turn_prefix(
+    std::span<const std::uint32_t> prompt, const Identity& identity, const TurnMetadata& turn) const {
+  if (!turns_enabled() || !turn.known() || !policy_.enabled || !identity.known() || prompt.empty()) return {};
+  const std::uint64_t cap = policy_.leave_one_token ? prompt.size() - 1U : prompt.size();
+  auto best = owner_->query(scope_, [&](const PrefixCacheCheckpoint& c) -> std::uint64_t {
+    if (!c.snapshot) return 0;
+    const auto& snapshot = *c.snapshot;
+    if (!safe_checkpoint(snapshot) || snapshot.identity != identity || !snapshot.state.sealed() ||
+        snapshot.state.purpose != SnapshotPurpose::prompt_reuse || !snapshot.turn || !same_turn(*snapshot.turn, turn))
+      return 0;
+    return std::min<std::uint64_t>(prefix_length(snapshot.state.tokens, prompt), cap);
+  });
+  if (!best) return {};
+  const auto rows = std::min<std::uint64_t>(prefix_length(best->snapshot->state.tokens, prompt), cap);
+  return {std::shared_ptr<const PrefixSnapshot>(best, best->snapshot.get()), rows};
+}
+
+std::shared_ptr<const PrefixSnapshot> PrefixCache::latest_turn(const Identity& identity, const TurnMetadata& turn) const {
+  if (!turns_enabled() || !turn.known() || !policy_.enabled || !identity.known()) return {};
+  auto best = owner_->query(scope_, [&](const PrefixCacheCheckpoint& c) -> std::uint64_t {
+    if (!c.snapshot) return 0;
+    const auto& snapshot = *c.snapshot;
+    if (!safe_checkpoint(snapshot) || snapshot.identity != identity || !snapshot.state.sealed() ||
+        snapshot.state.purpose != SnapshotPurpose::prompt_reuse || !snapshot.turn || !same_turn(*snapshot.turn, turn))
+      return 0;
+    return snapshot.state.tokens.size();
+  });
+  if (!best) return {};
+  return std::shared_ptr<const PrefixSnapshot>(best, best->snapshot.get());
 }
 
 std::shared_ptr<const PrefixSnapshot> PrefixCache::find(
@@ -225,15 +295,41 @@ std::shared_ptr<const PrefixCacheCheckpoint> NamedStateCache::lease(const std::s
 const NamedStateCache::Bytes* NamedStateCache::find(const std::string& id) const noexcept {
   const auto c = lease(id); return c ? c->encoded.get() : nullptr;
 }
+std::vector<std::string> NamedStateCache::names() const {
+  std::vector<std::string> result;
+  for (const auto& entry : owner_->inspect(policy_.scope)) result.push_back(entry->name);
+  std::sort(result.begin(), result.end());
+  return result;
+}
 void NamedStateCache::touch(const std::string& id) {
   (void)owner_->query(policy_.scope, [&](const auto& c) -> std::uint64_t { return c.name == id ? 1 : 0; });
 }
-void NamedStateCache::erase(const std::string& id) { owner_->remove(policy_.scope, [&](const auto& c) { return c.name == id; }); }
+void NamedStateCache::erase(const std::string& id) noexcept {
+  const auto matches = [&](const PrefixCacheCheckpoint& c) { return c.name == id; };
+  owner_->remove(policy_.scope, std::cref(matches));
+}
 bool NamedStateCache::put(const std::string& id, Bytes value, PrefixStateCache::Reservation* staging) {
   if (!policy_.max_entries || value.size() > policy_.max_bytes) return false;
   auto c = std::make_shared<PrefixCacheCheckpoint>();
-  c->retention = policy_; c->name = id; c->replacement = id;
+  c->retention = policy_; c->name = id; c->replacement = "named:" + id;
   return owner_->retain_encoded(std::move(c), std::move(value), staging);
+}
+bool NamedStateCache::put_charged_encoded(const std::string& id, Bytes value, std::uint64_t charge) {
+  if (charge < value.size() || charge > policy_.max_bytes) return false;
+  auto c = std::make_shared<PrefixCacheCheckpoint>();
+  c->retention = policy_; c->name = id; c->replacement = "named:" + id; c->charge = charge;
+  return owner_->retain_encoded(std::move(c), std::move(value));
+}
+bool NamedStateCache::put_owned(const std::string& id, std::shared_ptr<const void> value,
+    std::uint64_t charge, std::vector<std::string>* victims) {
+  if (victims) victims->clear();
+  if (!value || !policy_.max_entries || charge > policy_.max_bytes) return false;
+  auto c = std::make_shared<PrefixCacheCheckpoint>();
+  c->retention = policy_; c->name = id; c->replacement = "named:" + id;
+  attach_owned(*c, std::move(value), charge);
+  // Retain replaces before enforcing the budget; this path never needs the
+  // pre-admission reservation used by the encoded codec.
+  return owner_->retain(std::move(c), true, nullptr, victims);
 }
 bool NamedStateCache::evict_until(const std::function<bool(std::uint64_t)>& fits, const std::optional<std::string>& protected_id) {
   return owner_->reclaim(policy_.scope, fits, protected_id);

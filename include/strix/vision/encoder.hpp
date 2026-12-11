@@ -32,12 +32,16 @@ struct EncoderConfig {  // filled by the adapter from the checkpoint metadata
     float swiglu_limit = 0.0F;      // 0 = no clamp; else gate <= limit and up in [-limit, limit] before the product
     bool swiglu_gate_first = true;  // first half of the 2 * mlp_width outputs is the SiLU gate
     bool qkv_bias = false, out_bias = false, mlp_bias = false, patch_bias = true;
+    // Each head's q and k vector is normed over head_dim (the tower's norm kind and eps, weights of head_dim shared by
+    // every head) before the rotary step. Host reference only: the device backends refuse it.
+    bool qk_norm = false;
     Pos pos = Pos::rope2d;
     float rope_theta = 10000.0F;
     RopePairing rope_pairing = RopePairing::half;
     unsigned pos_grid = 0;  // learned table is pos_grid x pos_grid rows
     unsigned patch = 0, temporal = 1, channels = 3;
     std::vector<unsigned> deepstack_taps;  // 0-based block indices; the hidden state after each is exported
+    bool embed_norm = false;  // a norm of the embedded rows (patch embedding + position addend) before block 0
     bool final_norm = false;
 
     unsigned head_dim() const { return heads ? width / heads : 0U; }
@@ -62,6 +66,7 @@ struct Tensor {
 struct BlockWeights {
     Tensor norm1_w, norm1_b;
     Tensor qkv_w, qkv_b;    // [3 width][width]: q, k, v
+    Tensor q_norm_w, q_norm_b, k_norm_w, k_norm_b;  // [head_dim]: EncoderConfig::qk_norm
     Tensor out_w, out_b;    // [width][width]
     Tensor norm2_w, norm2_b;
     Tensor mlp1_w, mlp1_b;  // [mlp_out][width]
@@ -70,6 +75,7 @@ struct BlockWeights {
 struct EncoderWeights {
     Tensor patch_w, patch_b;  // [width][patch_dim] over the flattened patch
     Tensor pos_embed;         // [pos_grid^2][width]
+    Tensor embed_norm_w, embed_norm_b;  // EncoderConfig::embed_norm
     Tensor final_norm_w, final_norm_b;
     std::vector<BlockWeights> blocks;
     std::deque<std::vector<float>> owned;  // storage for tensors an adapter had to build (stable addresses)
@@ -126,11 +132,15 @@ float activate(Activation, float);
 // Merged row (my, mx) of the ratio x ratio cell has feature c * ratio^2 + slot, slot = row_major ? dy * ratio + dx :
 // dx * ratio + dy; cells past the grid edge are zeros. rows[t][w2.rows] = linear2(act(linear1(merged))) for the
 // t = my * ceil(grid_w / ratio) + mx merged rows.
+// Packed cells already store a complete cell in projector input order and skip the unshuffle.
 struct MergeProjector {
+    enum class Layout { raster, packed_cells };
     unsigned ratio = 1;
     bool row_major = true;
     Activation act = Activation::gelu;
     Tensor w1, b1, w2, b2;
+    Layout layout = Layout::raster;
+    unsigned row_offset = 0;  // number of leading non-image rows
     unsigned tokens(unsigned grid_h, unsigned grid_w) const;  // throws on empty or unrepresentable geometry
 };
 
@@ -154,7 +164,9 @@ class EncoderBackend : public DenseOps {
 public:
     virtual EncoderOutput encode(const PatchGrid&, const PositionInputs&) = 0;
     // encode() for a merge_project() of this backend that follows at once: a device backend may keep the hidden rows
-    // on the device (EncoderOutput::device_epoch). Default: encode().
+    // on the device (EncoderOutput::device_epoch). Default: encode(). A resident output feeds only the backend's
+    // row-major merge projector; the packed-cell layout (MergeProjector::Layout::packed_cells) takes host rows from
+    // encode() and refuses a resident output.
     virtual EncoderOutput encode_for_projection(const PatchGrid& g, const PositionInputs& p) { return encode(g, p); }
     // Start-time hook: hold the workspace of `rows` rows in `tiles` attention tiles from now on. Host: nothing.
     virtual void reserve(unsigned rows, unsigned tiles) {

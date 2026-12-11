@@ -1,10 +1,14 @@
 #include "strix/serve/session_runtime.hpp"
+#include "strix/serve/group_member_outcomes.hpp"
+#include "strix/levers.hpp"
 #include "../core/byte_budget.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stop_token>
@@ -104,7 +108,11 @@ struct SessionRuntime::Impl {
         std::uint32_t phase_remaining = 0;
         std::stop_source cancel;
         bool done = false, receipt_done = false, cache_cleanup = false;
+        bool nonfinite = false;  // logits were not finite: nothing more is retained for this lane
         std::string publication_error;
+        // Allocated with the lane: recording this request's failure never allocates (record_failure), so a failure
+        // whose message cannot be allocated still ends the ticket with a nonempty error, never as a success.
+        std::string failure_reserve = reserve_failure_text();
         session::Identity resident_identity;
         bool resident_reply_hit = false;  // the resident hit reused consumed reply rows
         std::optional<SessionTurnCache> turn;
@@ -125,6 +133,10 @@ struct SessionRuntime::Impl {
     const std::uint64_t pending_owner = pending_owner_sequence.fetch_add(1, std::memory_order_relaxed);
     std::uint64_t pending_generation = 0;
     std::string owner_error;
+    // Failure texts reserved with the runtime: the owner failure, the reserved native job ended by close(), and a
+    // request whose lane cannot be allocated (renewed on the next admission that can allocate).
+    std::string owner_reserve = reserve_failure_text(), reserved_job_reserve = reserve_failure_text(),
+        admission_reserve = reserve_failure_text();
     bool closed = false;
     bool control_wait = false;
     SessionRuntime* owner = nullptr;
@@ -132,7 +144,34 @@ struct SessionRuntime::Impl {
     std::uint64_t resident_hits = 0, resident_misses = 0, resident_hit_rows = 0, resident_reply_hits = 0;
     std::uint64_t resident_kept = 0, resident_reply_kept = 0, resident_claim_refused = 0;
     bool stop_notified = false;
+    // SessionRuntime::bind_open_connections (the front end's open client connections; empty = not reported).
+    mutable std::mutex open_connections_mutex;
+    std::function<unsigned()> open_connections;
     std::uint64_t turn_admitted = 0, turn_refused = 0, turn_failed = 0, restore_failed = 0;
+    std::uint64_t pressure_refused = 0, nonfinite_lanes = 0, nonfinite_purged = 0;
+    host_memory::PressureGovernor governor;
+    // Right before a NEW retention: true (and counted) at critical host memory pressure.
+    bool pressure_refuses() noexcept {
+        host_memory::Pressure p = host_memory::Pressure::none;
+        try {
+            if (hooks.memory_pressure) p = hooks.memory_pressure();
+            else {
+                const auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                p = governor.update(host_memory::read_psi(), now);
+            }
+        } catch (...) { p = host_memory::Pressure::none; }  // an unreadable signal never blocks retention
+        if (p != host_memory::Pressure::critical) return false;
+        ++pressure_refused;
+        return true;
+    }
+    // Non-finite logits on this lane: drop every cached state on its prompt path and its resident record.
+    void purge_nonfinite(Lane& l) noexcept {
+        if (!l.nonfinite) ++nonfinite_lanes;
+        l.nonfinite = true;
+        if (!cache) return;
+        cache->invalidate_resident(l.handle);
+        nonfinite_purged += cache->purge_prefixes(l.taken.job.prompt, hooks.identity);
+    }
     void close() {
         if (closed) return;
         closed = true;
@@ -144,16 +183,28 @@ struct SessionRuntime::Impl {
             }
             if (hooks.drain_native_on_shutdown && !owner_error.empty()) l->stats = {};
             else l->stats.finish = "cancelled";
-            finish(*l, failure ? "session owner failed" : owner_error);
+            std::string error;
+            if (failure) record_failure(error, l->failure_reserve, "session owner failed");
+            else if (!owner_error.empty()) record_failure(error, l->failure_reserve, owner_error);
+            finish(*l, std::move(error));
         }
-        if (reserved) { GenerationStats stats; if (!hooks.drain_native_on_shutdown || owner_error.empty()) stats.finish = "cancelled"; queue.finish(*reserved, stats, owner_error); reserved.reset(); }
+        if (reserved) {
+            GenerationStats stats;
+            if (!hooks.drain_native_on_shutdown || owner_error.empty()) stats.finish = "cancelled";
+            std::string error;
+            if (!owner_error.empty()) record_failure(error, reserved_job_reserve, owner_error);
+            queue.finish(*reserved, std::move(stats), std::move(error));
+            reserved.reset();
+        }
         while (!pending.empty()) {
             auto l = std::move(pending.begin()->second);
             pending.erase(pending.begin()); // retire before terminal callbacks
             GenerationStats stats;
             stats.prompt_tokens = l->taken.job.prompt.size();
             if (owner_error.empty()) stats.finish = "cancelled";
-            queue.finish(l->taken, std::move(stats), owner_error);
+            std::string error;
+            if (!owner_error.empty()) record_failure(error, l->failure_reserve, owner_error);
+            queue.finish(l->taken, std::move(stats), std::move(error));
         }
         if (failure) std::rethrow_exception(failure);
     }
@@ -199,7 +250,7 @@ struct SessionRuntime::Impl {
     void completed_turn(Lane& l, FinishReason reason) noexcept {
         if (!turn_caching()) return;
         try {
-            if (reason == FinishReason::none || reason == FinishReason::cancelled || cancelled(l) ||
+            if (reason == FinishReason::none || reason == FinishReason::cancelled || cancelled(l) || l.nonfinite ||
                 !l.publication_error.empty() || !l.turn || !policy.store ||
                 l.taken.job.cache_retention == CacheRetention::no_store || !hooks.identity.known() ||
                 hooks.identity.ranks != store.ranks() || !l.turn->metadata.known() ||
@@ -208,7 +259,7 @@ struct SessionRuntime::Impl {
                 !hooks.turn_checkpoint || !hooks.turn_checkpoint(l.view(), reason)) {
                 ++turn_refused; return;
             }
-            if (cancelled(l)) { ++turn_refused; return; }
+            if (cancelled(l) || pressure_refuses()) { ++turn_refused; return; }
             auto credit = cache->reserve_turn(hooks.identity, l.turn->metadata, logical(frontier(l)), l.turn->max_state_bytes);
             if (!credit) { ++turn_refused; return; }
             const auto before = frontier(l);
@@ -232,7 +283,7 @@ struct SessionRuntime::Impl {
         l.receipt_done = true;
         if (hooks.receipt && l.handle.valid()) {
             try { hooks.receipt(l.view(), l.stats); }
-            catch (...) { if (error.empty()) error = "session receipt callback failed"; }
+            catch (...) { record_failure(error, l.failure_reserve, "session receipt callback failed"); }
         }
     }
     // Rows a reply claim may certify, 0 = refuse. The lane must have ended cleanly on the exact committed frontier
@@ -247,7 +298,8 @@ struct SessionRuntime::Impl {
     }
     void finish(Lane& l, std::string error = {}, std::uint64_t resident_rows = 0, const ResidentClaim* claim = nullptr) {
         if (l.done) return;
-        if (error.empty()) error = l.publication_error;
+        // The lane ends here: its publication error moves into the completion (no copy, so no allocation).
+        if (error.empty()) error = std::move(l.publication_error);
         receipt(l, error);
         if (l.handle.valid()) {
             try {
@@ -257,7 +309,7 @@ struct SessionRuntime::Impl {
                     reply_rows = resident_rows ? claim->reply_tokens : 0;
                     if (!resident_rows) ++resident_claim_refused;
                 }
-                const bool retain = resident_rows && error.empty() && policy.store && hooks.identity.known() &&
+                const bool retain = resident_rows && error.empty() && !l.nonfinite && policy.store && hooks.identity.known() &&
                     l.taken.job.cache_retention != CacheRetention::no_store;
                 if (cache) cache->invalidate_resident(l.handle);
                 if (!retain) store.release(l.handle);
@@ -276,20 +328,43 @@ struct SessionRuntime::Impl {
             catch (...) {
                 // A throwing release leaves physical ownership uncertain. The
                 // store quarantines this generation; never reuse it silently.
+                // The ticket below finishes as a failure even when the message
+                // cannot be allocated (the lane's reserve; the quarantine
+                // stands either way).
                 store.invalidate(l.handle);
                 if (l.cache_cleanup) ++turn_failed;
-                else if (error.empty()) error = "session cleanup failed; slot quarantined";
+                else record_failure(error, l.failure_reserve, "session cleanup failed; slot quarantined");
             }
         }
         l.done = true;
         queue.finish(l.taken, std::move(l.stats), std::move(error), hooks.serial_observe,
             hooks.serial_queue_protocol ? QueueCompletion::serial : QueueCompletion::taken);
     }
-    void fail(Lane& l, const std::string& error) {
+    void fail(Lane& l, std::string_view why) {
         // Exceptions from adapters may leave invalid physical state. Release is
         // still attempted, with quarantine on failure. Already published IDs
-        // and their accounting survive all subsequent errors.
-        finish(l, error);
+        // and their accounting survive all subsequent errors. The error text
+        // never needs an allocation here (the lane's reserve), so a failure
+        // inside a catch handler cannot escape before the ticket ends.
+        std::string error;
+        record_failure(error, l.failure_reserve, why);
+        finish(l, std::move(error));
+    }
+    // The admission reserve after a use: renewed by the next admission that can allocate (best effort; a used reserve
+    // still holds a nonempty prefix, record_failure).
+    void renew_admission_reserve() noexcept {
+        if (admission_reserve.capacity() < reserved_failure_capacity) {
+            try { admission_reserve.reserve(reserved_failure_capacity); } catch (const std::bad_alloc&) {}
+        }
+    }
+    // A request whose lane cannot be allocated, or whose admission ran out of memory before its lane was live (native
+    // planners, SessionRuntime::refuse_unavailable), ends at once as a failure, with the runtime's admission reserve.
+    void refuse_unadmitted(TakenJob& taken) {
+        std::string error;
+        record_failure(error, admission_reserve, "session admission failed (out of memory)");
+        GenerationStats stats;
+        stats.prompt_tokens = taken.job.prompt.size();
+        queue.finish(taken, std::move(stats), std::move(error));
     }
     // Open prompts (GenerationJob::prompt_tail). All of this runs on the runtime thread.
     static void settle_prompt(GenerationJob& job) {
@@ -307,7 +382,10 @@ struct SessionRuntime::Impl {
         }
     }
     void admit(TakenJob taken) {
-        auto l = std::make_unique<Lane>();
+        std::unique_ptr<Lane> l;
+        try { l = std::make_unique<Lane>(); }
+        catch (const std::bad_alloc&) { refuse_unadmitted(taken); return; }
+        renew_admission_reserve();
         l->taken = std::move(taken);
         std::string tail_error;
         if (l->taken.job.prompt_tail) {
@@ -377,13 +455,17 @@ struct SessionRuntime::Impl {
             auto hit = cache->lookup(l.taken.job.prompt, hooks.identity);
             if (!hit) ++misses;
             else {
-                ++hits;
-                const bool restored = hooks.prompt_restart_cache ? store.restore_prompt(l.handle,hit->state) :
-                    (store.restore(l.handle,hit->state),true);
+                // Same accounting as the turn branch: a family that declines the
+                // prompt restart (lane untouched) is a miss, not a hit.
+                bool restored = false;
+                try {
+                    restored = hooks.prompt_restart_cache ? store.restore_prompt(l.handle,hit->state) :
+                        (store.restore(l.handle,hit->state),true);
+                } catch (...) { ++restore_failed; throw; }
                 if (restored) {
                     require(frontier(l) == session::Frontier{hit->state.consumed, {}}, "cache restore frontier mismatch");
-                    l.offset = hit->state.tokens.size(); l.stats.cached_tokens += l.offset;
-                }
+                    l.offset = hit->state.tokens.size(); l.stats.cached_tokens += l.offset; ++hits;
+                } else ++misses;
             }
         }
         if(hooks.ready) hooks.ready(l.view());
@@ -392,8 +474,8 @@ struct SessionRuntime::Impl {
     void prompt_checkpoint(Lane& l, SessionCheckpoint boundary) {
         if (!caching() || !hooks.prompt_restart_cache || !policy.store || !policy.max_entries ||
             (!policy.max_bytes && !policy.retain_one_oversize) ||
-            l.taken.job.cache_retention == CacheRetention::no_store || !hooks.prompt_checkpoint ||
-            !hooks.prompt_checkpoint(l.view(), boundary)) return;
+            l.taken.job.cache_retention == CacheRetention::no_store || l.nonfinite || !hooks.prompt_checkpoint ||
+            !hooks.prompt_checkpoint(l.view(), boundary) || pressure_refuses()) return;
         auto snap = std::make_shared<session::PrefixSnapshot>();
         snap->identity = hooks.identity;
         snap->state = store.capture_prompt(l.handle);
@@ -407,9 +489,10 @@ struct SessionRuntime::Impl {
     }
     void checkpoint(Lane& l) {
         if (!caching() || !policy.store || !policy.max_entries || !policy.max_bytes ||
-            l.taken.job.cache_retention == CacheRetention::no_store || !hooks.checkpoint ||
+            l.taken.job.cache_retention == CacheRetention::no_store || l.nonfinite || !hooks.checkpoint ||
             l.stats.generated_tokens != 0 ||
-            store.pending(l.handle) || !store.consumed(l.handle) || !hooks.checkpoint(l.view())) return;
+            store.pending(l.handle) || !store.consumed(l.handle) || !hooks.checkpoint(l.view()) ||
+            pressure_refuses()) return;
         auto snap = std::make_shared<session::PrefixSnapshot>();
         snap->identity = hooks.identity;
         snap->state = store.capture(l.handle);
@@ -442,7 +525,9 @@ struct SessionRuntime::Impl {
             }
         }
         // Freeze the delivered reply receipt before optional physical sealing.
-        std::string error = l.publication_error;
+        // Taken by swap (no copy, so no allocation); the lane's publication error is left empty.
+        std::string error;
+        error.swap(l.publication_error);
         receipt(l, error);
         if (error.empty()) completed_turn(l, reason);
         finish(l, std::move(error));
@@ -560,7 +645,9 @@ struct SessionRuntime::Impl {
             items.push_back({l.handle,std::span(l.taken.job.prompt).subspan(l.offset),samplers[n],
                 [this, lane=&l] { const bool stop=cancelled(*lane); if(stop) lane->cancel.request_stop(); return stop; }});
         }
+        const auto advance_started=std::chrono::steady_clock::now();
         auto results=engine.advance(items);
+        const auto advance_ms=elapsed(advance_started);
         require(results.size()==items.size(),"mixed result count mismatch");
         require(std::any_of(results.begin(),results.end(),[](const auto& r){return r.input_tokens || !r.output.tokens.empty() ||
             r.output.finish!=FinishReason::none || !r.error.empty();}),"mixed plan made no progress");
@@ -585,6 +672,11 @@ struct SessionRuntime::Impl {
                     require(o.accepted_drafts<=o.proposed_drafts && o.accepted_drafts<=o.tokens.size(),"mixed draft counts");
                 }
                 l.offset+=r.input_tokens; l.rng=o.rng_draws;
+                // Same split as the separate prefill and decode passes: the pass wall time is charged to the lane's prompt
+                // time while it only ingests prompt rows, and to its decode time once it emits tokens.
+                (o.tokens.empty() && r.input_tokens ? l.stats.prefill_ms : l.stats.decode_ms)+=advance_ms;
+                if(!o.tokens.empty() && !l.stats.generated_tokens && l.taken.job.observation_complete())
+                    l.stats.first_token_ms=elapsed(l.taken.submitted);
                 l.phase_remaining-=static_cast<std::uint32_t>(o.tokens.size());
                 l.stats.generated_tokens+=o.tokens.size();
                 if(!o.tokens.empty()) {++l.stats.cycles;l.stats.proposed+=o.proposed_drafts;l.stats.accepted+=o.accepted_drafts;}
@@ -592,7 +684,7 @@ struct SessionRuntime::Impl {
                 // already published by the family before another lane failed.
                 const bool keep=o.tokens.empty() || !l.taken.job.on_tokens || l.taken.job.on_tokens(o.tokens);
                 progress(l);
-                if(!r.error.empty()) {store.invalidate(l.handle);fail(l,r.error);continue;}
+                if(!r.error.empty()) {if(r.nonfinite) purge_nonfinite(l);store.invalidate(l.handle);fail(l,r.error);continue;}
                 prompt_checkpoint(l,SessionCheckpoint::progress);
                 if(!keep) {l.cancel.request_stop();terminal(l,FinishReason::cancelled);}
                 else if(o.finish!=FinishReason::none) terminal(l,o.finish);
@@ -601,6 +693,9 @@ struct SessionRuntime::Impl {
         }
     }
     bool step(bool wait) {
+        // A joint forward can serve several lanes. The queue guarantees that all
+        // of them carry this same immutable set.
+        const levers::RequestScope scope(*queue.request_levers(), levers::RequestScope::Layer::startup);
         if (hooks.control_turn) {
             std::erase_if(lanes, [](const auto& l) { return l->done; });
             // An external owner stop closes native work/protocol first. The
@@ -708,7 +803,7 @@ SessionRuntime::~SessionRuntime() {
         if(impl_->caps.mixed_advance && impl_->caps.lane_cancellation) {
             try {impl_->engine.cancel_lane(l->handle);} catch(...) {}
         }
-        l->stats.finish = "cancelled"; impl_->finish(*l, "server shutting down");
+        l->stats.finish = "cancelled"; impl_->fail(*l, "server shutting down");
     }
 }
 void SessionRuntime::run() {
@@ -720,13 +815,22 @@ void SessionRuntime::run() {
             impl_->close();
             throw;
         }
+        // Recorded without allocating at failure time (record_failure with the runtime's and each lane's reserve), so
+        // nothing below can escape this handler before every lane has ended.
+        const auto drain = impl_->hooks.drain_native_on_shutdown;
+        impl_->owner_error.clear();
         try { throw; }
         catch (const std::exception& e) {
-            impl_->owner_error = e.what();
-            if (impl_->hooks.drain_native_on_shutdown && impl_->owner_error.empty()) impl_->owner_error = "engine failure";
+            const std::string_view what = e.what();
+            if (!what.empty()) record_failure(impl_->owner_error, impl_->owner_reserve, what);
+            else if (drain) record_failure(impl_->owner_error, impl_->owner_reserve, "engine failure");
         }
-        catch (...) { impl_->owner_error = impl_->hooks.drain_native_on_shutdown ? "engine failure" : "session owner failed"; }
-        for (auto& l : impl_->lanes) if (!l->done && l->publication_error.empty()) l->publication_error = impl_->owner_error;
+        catch (...) {
+            record_failure(impl_->owner_error, impl_->owner_reserve, drain ? "engine failure" : "session owner failed");
+        }
+        if (!impl_->owner_error.empty())
+            for (auto& l : impl_->lanes)
+                if (!l->done) record_failure(l->publication_error, l->failure_reserve, impl_->owner_error);
         if (!impl_->hooks.drain_native_on_shutdown) shutdown();
         try { if (impl_->hooks.failed) impl_->hooks.failed(); } catch (...) {}
         try { impl_->close(); } catch (...) {}
@@ -755,11 +859,21 @@ bool SessionRuntime::reserve(QueueSelection selection,
     return impl_->reserved.has_value();
 }
 bool SessionRuntime::reserve_fifo(bool wait, bool short_first) {
+    return reserve_ordered(wait, short_first ? QueueSelection::short_first : QueueSelection::fifo);
+}
+bool SessionRuntime::reserve_ordered(bool wait, QueueSelection selection, double max_wait_ms) {
     if (!impl_->hooks.control_turn) throw std::logic_error("native reservation requires a control planner");
-    if (!impl_->reserved && !stopping()) impl_->reserved = impl_->queue.take(wait && impl_->control_wait, short_first);
+    if (!impl_->reserved && !stopping()) {
+        const auto reorder = [max_wait_ms](std::chrono::steady_clock::time_point submitted) {
+            const std::chrono::duration<double, std::milli> age = std::chrono::steady_clock::now() - submitted;
+            return max_wait_ms <= 0.0 || age.count() < max_wait_ms;
+        };
+        impl_->reserved = impl_->queue.take_ordered(wait && impl_->control_wait, selection, reorder);
+    }
     if (impl_->reserved) Impl::settle_prompt(impl_->reserved->job); // native reservations plan on whole prompts
     return impl_->reserved.has_value();
 }
+bool SessionRuntime::blocking_turn() const noexcept { return impl_->control_wait; }
 bool SessionRuntime::reserve_serial(bool wait) {
     if (!impl_->hooks.control_turn || !impl_->hooks.serial_queue_protocol)
         throw std::logic_error("serial reservation requires the serial queue protocol");
@@ -772,8 +886,14 @@ void SessionRuntime::refuse(GenerationStats stats, std::string error) {
     impl_->queue.finish(*impl_->reserved, std::move(stats), std::move(error));
     impl_->reserved.reset();
 }
+void SessionRuntime::refuse_unavailable() {
+    if (!impl_->reserved) throw std::logic_error("no reserved session");
+    impl_->refuse_unadmitted(*impl_->reserved);
+    impl_->reserved.reset();
+}
 SessionLease SessionRuntime::activate(std::uint64_t resident_alignment, bool preserve_take_time) {
     if (!impl_->reserved) throw std::logic_error("no reserved session");
+    impl_->renew_admission_reserve();
     if (live() >= impl_->caps.max_slots) throw std::runtime_error("session slots exhausted");
     auto l = std::make_unique<Impl::Lane>();
     // Allocate owner metadata before acquiring a physical lease or moving work.
@@ -887,11 +1007,33 @@ bool SessionRuntime::publish(session::KvHandle h, std::span<const std::uint32_t>
         if (!deliver) return false;
         if (propagate_callback_error) return !l->taken.job.on_tokens || l->taken.job.on_tokens(ids);
         try { return !l->taken.job.on_tokens || l->taken.job.on_tokens(ids); }
-        catch (const std::exception& e) { l->publication_error = e.what(); }
-        catch (...) { l->publication_error = "session output callback failed"; }
+        catch (const std::exception& e) {
+            l->publication_error.clear();
+            record_failure(l->publication_error, l->failure_reserve, e.what());
+        }
+        catch (...) {
+            l->publication_error.clear();
+            record_failure(l->publication_error, l->failure_reserve, "session output callback failed");
+        }
         return false;
     }
     throw std::invalid_argument("stale session publication");
+}
+SessionRuntime::RawOutput SessionRuntime::bind_raw_output(session::KvHandle h) {
+    if (!impl_->hooks.control_turn) throw std::logic_error("raw output requires a native planner");
+    for (auto& l : impl_->lanes) if (!l->done && l->handle == h) {
+        (void)impl_->store.consumed(h);
+        if (l->taken.job.output) return {nullptr, nullptr, nullptr, nullptr};
+        return {l->taken.ticket.get(), &l->stats, &l->publication_error, &l->failure_reserve};
+    }
+    throw std::invalid_argument("stale raw output binding");
+}
+bool SessionRuntime::RawOutput::publish(std::uint64_t prompt_tokens, std::span<const std::uint32_t> ids) const {
+    stats_->generated_tokens += ids.size();
+    try { return ticket_->publish_decode(prompt_tokens, ids); }
+    catch (const std::exception& e) { error_->clear(); record_failure(*error_, *reserve_, e.what()); }
+    catch (...) { error_->clear(); record_failure(*error_, *reserve_, "session output callback failed"); }
+    return false;
 }
 void SessionRuntime::invalidate_residents() noexcept {
     if (impl_->cache) impl_->cache->invalidate_residents();
@@ -945,6 +1087,15 @@ void SessionRuntime::complete(session::KvHandle h, std::string error, std::uint6
     throw std::invalid_argument("stale session completion");
 }
 bool SessionRuntime::stopping() const { return impl_->queue.stopping() || (impl_->hooks.stop_requested && impl_->hooks.stop_requested()); }
+void SessionRuntime::bind_open_connections(std::function<unsigned()> count) {
+    const std::lock_guard lock(impl_->open_connections_mutex);
+    impl_->open_connections = std::move(count);
+}
+std::optional<unsigned> SessionRuntime::open_connections() const {
+    const std::lock_guard lock(impl_->open_connections_mutex);
+    if (!impl_->open_connections) return std::nullopt;
+    return impl_->open_connections();
+}
 void SessionRuntime::complete_native(session::KvHandle h, GenerationStats stats, std::string error) {
     if (!impl_->hooks.control_turn) throw std::logic_error("native completion requires a control planner");
     for (auto& l : impl_->lanes) if (!l->done && l->handle == h) {
@@ -955,6 +1106,10 @@ void SessionRuntime::complete_native(session::KvHandle h, GenerationStats stats,
     }
     throw std::invalid_argument("stale native completion");
 }
+void SessionRuntime::purge_nonfinite(session::KvHandle h) {
+    for (auto& l : impl_->lanes) if (!l->done && l->handle == h) { impl_->purge_nonfinite(*l); return; }
+    throw std::invalid_argument("stale non-finite purge");
+}
 void SessionRuntime::wait_for(std::chrono::milliseconds duration, bool generation_ready) {
     if (impl_->hooks.wait) impl_->hooks.wait(duration);
     else impl_->queue.wait_for_work_until(std::chrono::steady_clock::now() + duration, generation_ready);
@@ -964,14 +1119,18 @@ std::size_t SessionRuntime::cache_entries() const noexcept { return impl_->cache
 SessionCacheStats SessionRuntime::cache_stats() const noexcept { return {impl_->cache ? impl_->cache->size() : 0,impl_->cache ? impl_->cache->bytes() : 0,impl_->hits,impl_->misses,
     impl_->turn_admitted,impl_->turn_refused,impl_->turn_failed,impl_->restore_failed,
     impl_->resident_hits,impl_->resident_misses,impl_->resident_hit_rows,impl_->resident_reply_hits,
-    impl_->resident_kept,impl_->resident_reply_kept,impl_->resident_claim_refused}; }
+    impl_->resident_kept,impl_->resident_reply_kept,impl_->resident_claim_refused,
+    impl_->pressure_refused,impl_->nonfinite_lanes,impl_->nonfinite_purged}; }
 bool SessionRuntime::unpin_turn_cache(const std::string& keep) { return impl_->cache && impl_->cache->unpin(keep); }
 session::Capabilities SessionRuntime::capabilities() const { return impl_->caps; }
 void SessionRuntime::configure_api(ApiConfig& c) const {
     const auto caps = capabilities();
-    c.sampling_policy = "reject"; c.engine_progress = true;
+    if (c.sampling_policy != "sampling-v1" || !caps.temperature || !caps.seed)
+        c.sampling_policy = "reject";
+    c.engine_progress = true;
     c.engine_constraints = caps.constraints; c.engine_thinking_budget = caps.thinking_budget;
     c.engine_logprobs = caps.logprobs; c.engine_logit_transforms = caps.logit_transforms;
+    c.engine_sampling_filters = {caps.temperature, caps.top_k, caps.top_p, caps.min_p, caps.seed};
     const auto previous = c.capabilities_extra;
     c.capabilities_extra = [caps, previous](Json& j) {
         if (previous) previous(j);

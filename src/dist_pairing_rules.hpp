@@ -1,0 +1,140 @@
+#pragma once
+
+// Pure rules of the USB4 pairing and of the route calibration: the cable order of the striping plan, the cable-rate
+// ceiling of calibrated weights, the declared load of STRIX_DIST_ROUTE=auto_loaded and the route-table message both
+// ranks exchange. No descriptor, no device, no environment: the callers pass what they read, and the host tests
+// evaluate the same functions.
+
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace strix::dist::rules {
+
+// Fastest cable first: the positions 0..n-1 of the streams, reordered so that the streams of the cable with the higher
+// link rate come first. Stable: streams of one cable, cables of equal rate and cables of unknown rate (0) keep their
+// order. A cable's rate is the highest its streams report.
+[[nodiscard]] inline std::vector<std::size_t> fastest_cable_first(std::span<const std::string> cable, std::span<const double> link_gbps) {
+    if (cable.size() != link_gbps.size()) throw std::invalid_argument("cable order: one rate per stream");
+    std::map<std::string, double> rate;
+    for (std::size_t i = 0; i < cable.size(); ++i) {
+        auto& r = rate[cable[i]];
+        r = std::max(r, link_gbps[i]);
+    }
+    std::vector<std::size_t> order(cable.size());
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return rate[cable[a]] > rate[cable[b]]; });
+    return order;
+}
+
+// The streams of a cable cannot carry more than the cable. weights[k] is stream k's calibrated rate in Mb/s; a cable
+// whose streams sum above `per_mille` thousandths of its link rate is scaled back to that ceiling (each weight stays
+// at least 1). per_mille 0: no ceiling. A cable without a known link rate (0) keeps what was measured.
+inline void apply_cable_ceiling(std::span<std::uint32_t> weights, std::span<const std::string> cable, std::span<const double> link_gbps,
+                                std::uint32_t per_mille) {
+    if (weights.size() != cable.size() || cable.size() != link_gbps.size()) throw std::invalid_argument("cable ceiling: one cable and rate per weight");
+    if (per_mille == 0U) return;
+    std::map<std::string, std::pair<std::uint64_t, double>> cables;  // sum of the weights, link rate
+    for (std::size_t k = 0; k < weights.size(); ++k) {
+        auto& [sum, gbps] = cables[cable[k]];
+        sum += weights[k];
+        gbps = std::max(gbps, link_gbps[k]);
+    }
+    for (std::size_t k = 0; k < weights.size(); ++k) {
+        const auto& [sum, gbps] = cables[cable[k]];
+        const double cap = gbps * static_cast<double>(per_mille);  // Gb/s x per mille = Mb/s
+        if (cap < 1.0 || static_cast<double>(sum) <= cap) continue;
+        weights[k] = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(static_cast<double>(weights[k]) * cap / static_cast<double>(sum)));
+    }
+}
+
+// The device load of STRIX_DIST_ROUTE=auto_loaded, declared by the operator for the pair's devices
+// (STRIX_DIST_ROUTE_LOAD); nothing of it is compiled in. Both ranks must declare the same regime.
+//   ring=BYTES     the buffer a load pass reads (choose it larger than the device's caches; K/M/G suffixes)
+//   passes=N       launches per queued batch
+//   blocks=N       workgroups per launch
+//   gap_us=N       idle time left before each timed exchange of at most gap_up_to bytes
+//   gap_up_to=B    the largest exchange that gets the gap (0: none)
+struct RouteLoad {
+    std::uint64_t ring_bytes = 0, gap_up_to = 0;
+    std::uint32_t passes = 0, blocks = 0, gap_us = 0;
+    [[nodiscard]] bool operator==(const RouteLoad&) const = default;
+    [[nodiscard]] std::string text() const {
+        return "ring=" + std::to_string(ring_bytes) + ",passes=" + std::to_string(passes) + ",blocks=" + std::to_string(blocks) +
+               ",gap_us=" + std::to_string(gap_us) + ",gap_up_to=" + std::to_string(gap_up_to);
+    }
+};
+[[nodiscard]] inline RouteLoad parse_route_load(std::string_view text) {
+    const auto bad = [&](const std::string& why) {
+        return std::invalid_argument("STRIX_DIST_ROUTE_LOAD: " + why + " (expected ring=BYTES,passes=N,blocks=N,gap_us=N,gap_up_to=BYTES; got \"" +
+                                     std::string(text) + "\")");
+    };
+    const auto number = [&](std::string_view value, bool bytes) {
+        std::uint64_t v = 0;
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), v);
+        if (error != std::errc{} || end == value.data()) throw bad("not a number: " + std::string(value));
+        std::string_view suffix(end, static_cast<std::size_t>(value.data() + value.size() - end));
+        unsigned shift = 0;
+        if (bytes && !suffix.empty()) {
+            const char c = suffix.front();
+            shift = c == 'K' || c == 'k' ? 10U : c == 'M' || c == 'm' ? 20U : c == 'G' || c == 'g' ? 30U : 0U;
+            if (shift) suffix.remove_prefix(1);
+        }
+        if (!suffix.empty() || (shift && v > (UINT64_MAX >> shift))) throw bad("not a number: " + std::string(value));
+        return v << shift;
+    };
+    RouteLoad load;
+    unsigned seen = 0;
+    while (!text.empty()) {
+        const auto comma = text.find(',');
+        const auto item = text.substr(0, comma);
+        text = comma == std::string_view::npos ? std::string_view{} : text.substr(comma + 1U);
+        const auto equals = item.find('=');
+        if (equals == std::string_view::npos) throw bad("missing '=' in " + std::string(item));
+        const auto key = item.substr(0, equals), value = item.substr(equals + 1U);
+        const auto narrow = [&](std::uint64_t v) {
+            if (v > UINT32_MAX) throw bad("too large: " + std::string(item));
+            return static_cast<std::uint32_t>(v);
+        };
+        unsigned bit = 0;
+        if (key == "ring") { load.ring_bytes = number(value, true); bit = 1U; }
+        else if (key == "passes") { load.passes = narrow(number(value, false)); bit = 2U; }
+        else if (key == "blocks") { load.blocks = narrow(number(value, false)); bit = 4U; }
+        else if (key == "gap_us") { load.gap_us = narrow(number(value, false)); bit = 8U; }
+        else if (key == "gap_up_to") { load.gap_up_to = number(value, true); bit = 16U; }
+        else throw bad("unknown key " + std::string(key));
+        if (seen & bit) throw bad("repeated key " + std::string(key));
+        seen |= bit;
+    }
+    if (seen != 31U) throw bad("every key is required");
+    if (load.ring_bytes < 4096U || load.ring_bytes % 16U || load.ring_bytes > (std::uint64_t{1} << 36U)) throw bad("ring: a multiple of 16 in [4096, 64G]");
+    if (load.passes == 0U || load.passes > 4096U) throw bad("passes: 1..4096");
+    if (load.blocks == 0U || load.blocks > 65535U) throw bad("blocks: 1..65535");
+    if (load.gap_us > 1000000U) throw bad("gap_us: at most 1000000");
+    return load;
+}
+
+// The message both ranks exchange after an automatic route calibration: the calibration mode with its load regime,
+// then the table this rank measured. A plain `auto` calibration sends the table alone (the incumbent bytes).
+[[nodiscard]] inline std::string route_table_message(const std::string& mode, const std::string& table) {
+    return mode == "auto" ? table : mode + ";" + table;
+}
+struct RouteTableMessage {
+    std::string mode, table;
+};
+[[nodiscard]] inline RouteTableMessage parse_route_table_message(const std::string& message) {
+    const auto cut = message.find(';');
+    if (cut == std::string::npos) return {"auto", message};
+    return {message.substr(0, cut), message.substr(cut + 1U)};
+}
+
+}  // namespace strix::dist::rules

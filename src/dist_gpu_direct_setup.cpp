@@ -2,6 +2,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/dist/communicator.hpp"
 #include "strix/dist/gpu_direct.hpp"
+#include "strix/dist/transport_spec.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -14,6 +15,7 @@
 #include <thread>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <array>
 #include <cstring>
@@ -275,17 +277,35 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, 
         for (const auto& u : unpaired) why += "; unpaired: " + u;
         fail(why + ". Streams enter gpu_direct mode through their configfs attribute (root), which this code never writes.");
     }
+    // 4b. Part weights (STRIX_DIST_GPU_WEIGHTED=1, opt-in; unset: equal parts, the incumbent): the raw link rate of
+    //     each pair's cable (this rank's sysfs, through the host streams of the same XDomain), in the agreed pair
+    //     order. Both ranks swap them and keep them only when they are the same on both sides; otherwise (a rate
+    //     unknown, or the switch set on one rank only) every link gets weight 0 and the parts stay equal.
+    const bool weighted = strix::envcfg::flag("STRIX_DIST_GPU_WEIGHTED", false);
+    std::vector<std::uint32_t> weights;
+    std::string weight_text = weighted ? "weights" : "weights off";
+    for (const auto& p : pairs) {
+        double gbps = 0.0;
+        for (const auto& s : topology.streams)
+            if (s.xdomain == p.local.xdomain) gbps = std::max(gbps, s.link_gbps);
+        weights.push_back(static_cast<std::uint32_t>(std::lround(gbps * 1000.0)));
+        weight_text += ' ' + std::to_string(weights.back());
+    }
+    if (swap_text(control, weight_text) != weight_text) std::fill(weights.begin(), weights.end(), 0U);
     // 5. Open, check the endpoint identity, export arenas, then import and arm (inside gpu_direct_exchange).
     std::vector<GpuDirectLink> links;
     std::ostringstream text;
     text << "gpu-direct: " << pairs.size() << " stream(s), epoch " << std::hex << epoch << std::dec;
     std::uint64_t generation = 1;
-    for (const auto& p : pairs) {
+    for (std::size_t j = 0; j < pairs.size(); ++j) {
+        const auto& p = pairs[j];
         auto opened = open_link(p.local, options, setup, generation);
         auto& q = opened.query;
         auto link = std::move(opened.link);
+        link.weight = weights[j];
         generation += 2U;
-        text << "; " << p.local.key << ' ' << p.local.device << " <-> peer " << p.peer_xdomain << '/' << p.local.stream << " (" << q.ring_frames << " frames)";
+        text << "; " << p.local.key << ' ' << p.local.device << " <-> peer " << p.peer_xdomain << '/' << p.local.stream << " (" << q.ring_frames
+             << " frames, weight " << link.weight << ")";
         links.push_back(std::move(link));
     }
     for (const auto& u : unpaired) text << "; not used: " << u;
@@ -293,6 +313,7 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, 
     o.epoch = epoch;
     o.pool_identity = pool_identity;
     o.timeout = setup.timeout;
+    o.weighted = weighted;
     auto exchange = gpu_direct_exchange(std::move(links), o);
     (void)swap_text(control, "armed"); // both ranks imported and armed before the first exchange
     if (receipt) *receipt = text.str() + "; " + exchange->name();
@@ -302,7 +323,9 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, 
 std::string gpu_direct_bootstrap(GpuDirectLinks& exchange, std::uint32_t rank, Transport& control, const std::vector<GpuDirectRing>& rings,
                                  std::uint64_t nonce) {
     if (rings.size() != exchange.link_count()) throw std::invalid_argument("gpu-direct bootstrap: one ring description per link");
-    const auto params = exchange.parameters(), peer_params = swap_text(control, params);
+    // The communicator may start collective route calibration as soon as setup returns.
+    const auto params = exchange.parameters() + " route " + std::to_string(device_route_identity(configured_device_route()));
+    const auto peer_params = swap_text(control, params);
     if (params != peer_params) fail("the ranks' session parameters differ (this rank: " + params + "; peer: " + peer_params + ")");
     // 4. HELLO on every ring: who is at the other end of each cable (rank 0's index of that ring).
     std::vector<std::string> hello;

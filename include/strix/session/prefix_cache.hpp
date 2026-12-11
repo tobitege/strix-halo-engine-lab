@@ -8,6 +8,7 @@
 #include <map>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strix::session {
@@ -84,6 +85,8 @@ struct Policy {
   // RAM/entry budget covers ordinary entries and protected completed turns.
   // Legacy sole-oversize and token-charge exemptions cannot bypass this bound.
   bool completed_turns = false;
+  // Retained physical resources can require leases to exclude eviction.
+  bool pin_leases = false;
 };
 
 // This cache accepts fully consumed checkpoints only: pending anchors are
@@ -102,16 +105,33 @@ public:
   PrefixCache& operator=(const PrefixCache&) = delete;
   [[nodiscard]] const std::shared_ptr<PrefixStateCache>& owner() const noexcept { return owner_; }
   bool admit(std::shared_ptr<const PrefixSnapshot>, PrefixStateCache::Reservation* = nullptr);
+  // A family with a validated native snapshot supplies its known allocation
+  // size and match function. Equal match scores use the oldest eligible entry.
+  bool admit_owned(std::shared_ptr<const void>, std::uint64_t bytes);
+  using OwnedRank = std::function<std::uint64_t(const void*)>;
+  [[nodiscard]] std::shared_ptr<const void> lookup_owned(const OwnedRank&) const;
+  std::size_t evict_unpinned_owned() noexcept;
   bool admit_resident(const KvStore&, KvHandle, std::span<const std::uint32_t>, const Identity&,
                       std::uint64_t reply_rows = 0);
   [[nodiscard]] ResidentHit lookup_resident(const KvStore&, std::span<const std::uint32_t>,
       const Identity&, std::uint64_t alignment) const;
   void invalidate_resident(KvHandle) noexcept;
   void invalidate_residents() noexcept;
+  // Removes every snapshot of `identity` (prompt and completed-turn entries, kept or not) whose tokens are a prefix
+  // of `prompt`, including an entry equal to it. Used when a request on that path produced non-finite logits: any
+  // of those states may be the poisoned one. Returns the number removed. Leases already taken stay valid.
+  std::size_t purge_prefixes(std::span<const std::uint32_t> prompt, const Identity& identity) noexcept;
   [[nodiscard]] std::shared_ptr<const PrefixSnapshot> lookup(
       std::span<const std::uint32_t>, const Identity&) const;
   [[nodiscard]] std::shared_ptr<const PrefixSnapshot> lookup_turn(
       std::span<const std::uint32_t>, const Identity&, const TurnMetadata&) const;
+  // The completed turn of this conversation sharing the longest leading run of tokens with `prompt` (a follow-up
+  // whose chat template re-renders the previous reply differently still shares the previous prompt), and that run's
+  // length, cut to leave one token when the policy says so. {null, 0} = none shares a token.
+  [[nodiscard]] std::pair<std::shared_ptr<const PrefixSnapshot>, std::uint64_t> lookup_turn_prefix(
+      std::span<const std::uint32_t>, const Identity&, const TurnMetadata&) const;
+  // The kept completed turn of this conversation holding the most tokens (null = none).
+  [[nodiscard]] std::shared_ptr<const PrefixSnapshot> latest_turn(const Identity&, const TurnMetadata&) const;
   [[nodiscard]] bool turns_enabled() const noexcept;
   // Conservative declared payload bound, checked before consuming an anchor.
   [[nodiscard]] bool can_admit_turn(const Identity&, const TurnMetadata&,
@@ -138,7 +158,7 @@ private:
 // are adopted on demand, with physical credits held through the common ledger.
 std::shared_ptr<PrefixStateCache> make_cache_owner(std::uint64_t budget);
 
-// Named, opaque, immutable encoded checkpoints. Physical codecs, paired
+// Named, opaque, immutable checkpoints. Physical codecs, paired
 // agreement and durable manifests stay with the family. This owner supplies
 // RAM retention/replacement, protected restore peaks and deterministic LRU.
 // It never admits a checkpoint larger than its configured budget.
@@ -157,11 +177,19 @@ public:
   // Borrowed nonowning directory; the core removes descriptors before eviction.
   [[nodiscard]] const std::map<std::string, Entry>& entries() const noexcept;
   [[nodiscard]] const Bytes* find(const std::string&) const noexcept;
+  [[nodiscard]] std::vector<std::string> names() const;
   // Concurrent/restore readers retain this immutable lease across eviction.
   [[nodiscard]] std::shared_ptr<const PrefixCacheCheckpoint> lease(const std::string&) const;
   void touch(const std::string&);
-  void erase(const std::string&);
+  void erase(const std::string&) noexcept;
   bool put(const std::string&, Bytes, PrefixStateCache::Reservation* = nullptr);
+  // Keep the caller's payload-plus-index charge for replayed retention
+  // policies. The ledger also records the actual encoded allocation.
+  bool put_charged_encoded(const std::string&, Bytes, std::uint64_t charge);
+  // Adopt a structured snapshot with its family-declared charge. The report
+  // lists scoped capacity victims in eviction order, excluding replacement.
+  bool put_owned(const std::string&, std::shared_ptr<const void>, std::uint64_t charge,
+      std::vector<std::string>* victims = nullptr);
   bool evict_until(const std::function<bool(std::uint64_t)>& fits, const std::optional<std::string>& protected_id = {});
 private:
   std::shared_ptr<PrefixStateCache> owner_;

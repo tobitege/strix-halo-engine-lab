@@ -453,7 +453,7 @@ Missing data is `NO-REFERENCE`, never an exactness or quality pass.
 
 ## Standalone verification
 
-See the [benchmark instructions](../../../src/cuda/models/glm/bench/README.md) for
+See the [benchmark instructions](../../../tools/bench/cuda/glm/README.md) for
 CPU fixtures, offline compilation/disassembly and a bounded GPU window.
 Host tests exhaust all 65,536 mul1 states independently for every admitted rate,
 compare packed decoding against node instruction emulation and a scalar bit

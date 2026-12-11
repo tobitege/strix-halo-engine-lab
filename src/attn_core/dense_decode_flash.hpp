@@ -12,12 +12,15 @@
 // callers use it only under their wide-window FAST policy and judge it on end metrics (KL / top-1 vs exact).
 // Home: shared (attn_core): no model names; Dim / Group are template parameters (qwen35 binds Dim 256, Group 6).
 #include <hip/hip_runtime.h>
+#include "strix/hip/legacy_launch.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "dense_decode.hpp"
+#include "strix/env_flags.hpp"
 #include "dense_flash_prefill.hpp"
 
 namespace strix::attn_core::dense_decode_flash {
@@ -26,8 +29,8 @@ struct Args {
     const float* q;           // prep output [row][head][Dim] FP32
     float* out;               // [row][head][Dim] FP32
     unsigned* failure;
-    const std::uint16_t* k;   // BF16 cache [position][kv_head][Dim]
-    const std::uint16_t* vt;  // BF16 V^T [kv_head * Dim + d][vstride]
+    const std::uint16_t* k;   // Policy operand bits [position][kv_head][Dim]
+    const std::uint16_t* vt;  // Policy operand bits V^T [kv_head * Dim + d][vstride]
     unsigned rows, heads, kv_heads, pos0, vstride;
 };
 
@@ -56,6 +59,32 @@ struct Policy {
     }
     __device__ static unsigned* failure(const Args& a) { return a.failure; }
 };
+
+template <unsigned Dim, unsigned Group>
+struct F16QueryResidualPolicy : Policy<Dim, Group> {
+    static constexpr tile::Operand kOp = tile::Operand::f16;
+    static constexpr bool kQueryTwo = true;
+};
+
+// Explicit FAST candidate over an already prepared FP16 K and V^T cache. Optional split-K
+// workspace uses the shared dense layout. The caller owns cache preparation and identity.
+template <unsigned Dim, unsigned Group>
+hipError_t launch_f16_query_residual(const Args& a, hipStream_t stream, float* ws = nullptr,
+                                     std::size_t ws_floats = 0, unsigned splits = 1) {
+    const auto aligned = [](const void* ptr) {
+        return ptr && reinterpret_cast<std::uintptr_t>(ptr) % 16U == 0U;
+    };
+    constexpr unsigned limit = std::numeric_limits<unsigned>::max() - 256U;
+    if (!aligned(a.q) || !aligned(a.out) || a.q == a.out || !a.failure || !aligned(a.k) ||
+        !aligned(a.vt) || !a.rows || a.rows > 32U || !a.kv_heads || a.kv_heads > 65535U ||
+        a.vstride > limit ||
+        a.heads % Group || a.heads / Group != a.kv_heads || !a.vstride || a.vstride % 16U ||
+        a.pos0 >= a.vstride || a.rows > a.vstride - a.pos0 || splits == 0U || splits > 65535U ||
+        (splits > 1U && (!aligned(ws) || dense::workspace_floats(a.rows, a.heads, Dim, splits) > ws_floats))) {
+        return hipErrorInvalidValue;
+    }
+    return dense::launch<F16QueryResidualPolicy<Dim, Group>, true>(a, a.heads, stream, ws, splits);
+}
 
 // V^T refresh of positions [from, to): 32 x 32 tiles through LDS (coalesced reads and writes). width = kv_heads * Dim.
 template <int = 0>
@@ -92,6 +121,37 @@ inline unsigned splits_for(unsigned rows, unsigned heads, unsigned group, unsign
     return s;
 }
 
+// Both schedules write the persistent cache and advance its transposed V image.
+template <unsigned Dim>
+inline void prepare(const dense_decode::Params& p, const float* q_in, const float* k_in, const float* v_in,
+                    const float* q_gain, const float* k_gain, float* q_scratch, std::uint16_t* k_cache,
+                    std::uint16_t* v_cache, std::uint16_t* vt, unsigned vstride, unsigned vt_from,
+                    float* ws, std::size_t ws_floats, hipStream_t stream) {
+    // RoPE table of the window in ws (stream order: prep reads it before dense::launch writes ws). Same bits as the inline
+    // form; STRIX_ATTN_ROPE_TABLE=0 or a missing / small ws keeps the inline form.
+    static const bool table_on = envcfg::flag("STRIX_ATTN_ROPE_TABLE", true);
+    const unsigned half = p.rot_dim / 2U;
+    const dim3 pg(p.rows, p.heads + 2U * p.kv_heads);
+    if (table_on && ws && half && std::size_t(p.rows) * half * 2U <= ws_floats) {
+        STRIX_HIP_LAUNCH(Rdna3Layout, dense_decode::rope_table_kernel<<<(p.rows * half + 255U) / 256U, 256, 0, stream>>>(p, ws));
+        STRIX_HIP_LAUNCH(Rdna3Layout, dense_decode::prep_kernel<Dim, true><<<pg, Dim, 0, stream>>>(p, q_in, k_in, v_in, q_gain, k_gain, q_scratch, k_cache,
+                                                                     v_cache, ws));
+    } else {
+        STRIX_HIP_LAUNCH(Rdna3Layout, dense_decode::prep_kernel<Dim><<<pg, Dim, 0, stream>>>(p, q_in, k_in, v_in, q_gain, k_gain, q_scratch, k_cache, v_cache));
+    }
+    const unsigned to = p.pos0 + p.rows, width = p.kv_heads * Dim;
+    STRIX_HIP_LAUNCH(Rdna3Layout, vt_kernel<<<dim3((to - vt_from + 31U) / 32U, width / 32U), 256, 0, stream>>>(v_cache, vt, width, vt_from, to, vstride));
+}
+
+template <unsigned Dim>
+inline void launch_kv(dense_decode::Params p, const float* k_in, const float* v_in, const float* k_gain,
+                      std::uint16_t* k_cache, std::uint16_t* v_cache, std::uint16_t* vt, unsigned vstride,
+                      unsigned vt_from, float* ws, std::size_t ws_floats, hipStream_t stream) {
+    p.heads = 0;
+    prepare<Dim>(p, nullptr, k_in, v_in, nullptr, k_gain, nullptr, k_cache, v_cache,
+                 vt, vstride, vt_from, ws, ws_floats, stream);
+}
+
 // p, q_in .. ctx as dense_decode::launch; vt [kv_heads * Dim][vstride] (vstride >= max positions, multiple of 16);
 // V^T of positions [vt_from, p.pos0 + p.rows) is refreshed (vt_from <= p.pos0).
 template <unsigned Dim, unsigned Group>
@@ -99,15 +159,13 @@ inline void launch(const dense_decode::Params& p, const float* q_in, const float
                    const float* k_gain, float* q_scratch, std::uint16_t* k_cache, std::uint16_t* v_cache, std::uint16_t* vt,
                    unsigned vstride, unsigned vt_from, unsigned* failure, float* ws, std::size_t ws_floats, float* ctx,
                    hipStream_t stream) {
-    dense_decode::prep_kernel<Dim><<<dim3(p.rows, p.heads + 2U * p.kv_heads), Dim, 0, stream>>>(p, q_in, k_in, v_in, q_gain, k_gain,
-                                                                                              q_scratch, k_cache, v_cache);
-    const unsigned to = p.pos0 + p.rows, width = p.kv_heads * Dim;
-    vt_kernel<<<dim3((to - vt_from + 31U) / 32U, width / 32U), 256, 0, stream>>>(v_cache, vt, width, vt_from, to, vstride);
+    prepare<Dim>(p, q_in, k_in, v_in, q_gain, k_gain, q_scratch, k_cache, v_cache,
+                 vt, vstride, vt_from, ws, ws_floats, stream);
     const Args a{q_scratch, ctx, failure, k_cache, vt, p.rows, p.heads, p.kv_heads, p.pos0, vstride};
-    const unsigned splits = ws ? splits_for(p.rows, p.heads, Group, Dim, to, ws_floats) : 1U;
+    const unsigned splits = ws ? splits_for(p.rows, p.heads, Group, Dim, p.pos0 + p.rows, ws_floats) : 1U;
     dense::launch<Policy<Dim, Group>>(a, p.heads, stream, splits > 1U ? ws : nullptr, splits);
     if (p.gated)
-        gate_kernel<Dim><<<1024, 256, 0, stream>>>(ctx, q_in, p.q_stride, std::size_t(p.rows) * p.heads * Dim);
+        STRIX_HIP_LAUNCH(Rdna3Layout, gate_kernel<Dim><<<1024, 256, 0, stream>>>(ctx, q_in, p.q_stride, std::size_t(p.rows) * p.heads * Dim));
 }
 
 }  // namespace strix::attn_core::dense_decode_flash

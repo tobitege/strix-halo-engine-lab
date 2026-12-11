@@ -1,3 +1,8 @@
+#include "strix/ds41_exact_flags.hpp"
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "ops/a8/a8_group_device.hpp"  // a8g32-v1 group scale / code (shared device steps)
+#include "ops/norm/row_reduction.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/ds41_prefill_tuning.hpp"
@@ -6,7 +11,11 @@
 #include "strix/hip_ds41_attention.hpp"
 #include "hip_ds41_attention_qk.inc"
 #include "attn_core/banded_flash_prefill.hpp"
+#include "attn_core/index_score_wmma.hpp"
+#include "strix/attn/index_fp4_operands.hpp"
+#include "attn_core/select_threshold.hpp"
 #include "attn_core/sparse_flash_wmma.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdlib>
 #include <stdexcept>
@@ -47,8 +56,9 @@ struct BlockTimer {
 // xor lane exchange without LDS: DPP row_xmask inside the 16-lane rows, permlanex16 across them
 template <unsigned D> __device__ __forceinline__ float xor_lane(float v) {
     const unsigned x = __builtin_bit_cast(unsigned, v);
-    if constexpr (D == 16U) return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(x, x, 0x76543210U, 0xfedcba98U, false, false));
-    else return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(static_cast<int>(x), static_cast<int>(x), static_cast<int>(0x160U + D), 0xF, 0xF, false));
+    if constexpr (D == 16U) return __builtin_bit_cast(float, STRIX_HIP_EXCHANGE16(x, x, false, false));
+    else return __builtin_bit_cast(float, STRIX_HIP_UPDATE_DPP_ROW_SHARE_XMASK(
+        static_cast<int>(x), static_cast<int>(x), static_cast<int>(0x160U + D), 0xF, 0xF, false));
 }
 // The same exchange without tying the result to the source register (DPP old operand undefined: every lane of a
 // row_xmask exchange is in bounds), so the source stays live without a copy. The empty asm keeps the moved value out
@@ -56,9 +66,9 @@ template <unsigned D> __device__ __forceinline__ float xor_lane(float v) {
 // the src0 NaN (gfx1151), so own + partner keeps its operand order.
 template <unsigned D> __device__ __forceinline__ float xor_lane_nt(float v) {
     const unsigned x = __builtin_bit_cast(unsigned, v);
-    if constexpr (D == 16U) return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(x, x, 0x76543210U, 0xfedcba98U, false, false));
+    if constexpr (D == 16U) return __builtin_bit_cast(float, STRIX_HIP_EXCHANGE16(x, x, false, false));
     else {
-        int r = __builtin_amdgcn_mov_dpp(static_cast<int>(x), static_cast<int>(0x160U + D), 0xF, 0xF, true);
+        int r = STRIX_HIP_MOV_DPP_ROW_SHARE_XMASK(static_cast<int>(x), static_cast<int>(0x160U + D), 0xF, 0xF, true);
         asm("" : "+v"(r));
         return __builtin_bit_cast(float, r);
     }
@@ -81,12 +91,7 @@ __device__ __forceinline__ float wave_max(float v, int from = 16) {
 }
 // RMS norm of the wave's 512 vector (lane: 16 dims), in place: (x * r) * w.
 __device__ __forceinline__ void norm512(float (&x)[16], const float* w, unsigned lane) {
-    float acc = 0.0F;
-#pragma unroll
-    for (unsigned i = 0; i < 16; ++i) acc = fmaf(x[i], x[i], acc);
-    const float r = 1.0F / sqrtf(wave_sum(acc) / 512.0F + kNormEps);
-#pragma unroll
-    for (unsigned i = 0; i < 16; ++i) x[i] = (x[i] * r) * w[16 * lane + i];
+    ops::norm::rmsnorm_contiguous_lane<512>(x, w, lane, kNormEps, [](float sum) { return wave_sum(sum); });
 }
 // lanes 28..31 own dims 448..511 = rope pairs 8(lane-28)..+7
 __device__ __forceinline__ void rope512(float (&x)[16], const RopeRow& rope, unsigned lane, bool inverse) {
@@ -386,6 +391,67 @@ __device__ __forceinline__ std::uint32_t e2m1x4_to_i8(std::uint32_t x) {
 // (threads tid, tid^1) as packed int8 (2 x value), the block scale 2^e as float, and the head weight / 64.
 struct QPrep { int qv[kIdxHeads][32]; float qs[kIdxHeads][4]; float w[kIdxHeads]; };
 static_assert(sizeof(QPrep) == kIdxPrepBytes);
+
+namespace idx = ::strix::attn_core::idx;
+struct Bf16Index {
+    using Args = IndexView;
+    static constexpr auto kOp = idx::Operand::bf16;
+    struct Ctx { unsigned row, rows, keys; };
+    struct State {};
+    static_assert(kIdxHeads == idx::kFrags * 16U && kIdxDim == idx::kDim);
+
+    __device__ static unsigned keys(const Args& v, unsigned row) {
+        const auto n = (v.pos[row] + 1U) / v.ratio;
+        return n < v.max_count ? static_cast<unsigned>(n) : v.max_count;
+    }
+    __device__ static bool begin(const Args& v, Ctx& c) {
+        c.row = blockIdx.y * idx::kWaves;
+        c.rows = min(idx::kWaves, v.rows - c.row);
+        c.keys = 0;
+        for (unsigned r = 0; r < c.rows; ++r) c.keys = max(c.keys, keys(v, c.row + r));
+        return c.keys != 0U;
+    }
+    __device__ static void stage_queries(const Args& v, const Ctx& c, std::uint16_t* tile) {
+        for (unsigned i = threadIdx.x; i < idx::kQueries * kIdxDim; i += idx::kThreads) {
+            const unsigned q = i / kIdxDim, h = q % kIdxHeads, d = i % kIdxDim, r = q / kIdxHeads;
+            std::uint16_t x = 0;
+            if (r < c.rows) {
+                const QPrep& p = static_cast<const QPrep*>(v.qprep)[c.row + r];
+                x = ::strix::attn::index_query_bf16(p.qv[h][d / 4U], p.qs[h][d / 32U], d);
+            }
+            tile[idx::slot(q, d)] = x;
+        }
+    }
+    __device__ static void init(const Args&, const Ctx&, State&) {}
+    __device__ static unsigned tiles(const Args&, const Ctx& c) { return 1U + (c.keys - 1U) / idx::kKeys; }
+    __device__ static bool live(const Args&, const Ctx&, unsigned) { return true; }
+    __device__ static uint4 key_piece(const Args& v, const Ctx& c, unsigned kt, unsigned k, unsigned piece) {
+        const unsigned key = kt * idx::kKeys + k;
+        if (key >= c.keys) return make_uint4(0, 0, 0, 0);
+        const auto* src = v.idx_cache + std::size_t{key} * kIdxEntryBytes;
+        std::uint16_t b[8];
+#pragma unroll
+        for (unsigned i = 0; i < 8U; ++i) b[i] = ::strix::attn::index_key_bf16(src, piece * 8U + i);
+        return __builtin_bit_cast(uint4, b);
+    }
+    __device__ static void tile_begin(const Args&, const Ctx&, State&, unsigned) {}
+    __device__ static void fragment(const Args& v, const Ctx& c, State&, unsigned kt, unsigned kf, const idx::Acc (&dots)[2]) {
+        const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
+        if (wave >= c.rows) return;
+        const unsigned r = c.row + wave, t = kt * idx::kKeys + kf * 16U + (lane % 16U);
+        const QPrep& q = static_cast<const QPrep*>(v.qprep)[r];
+        float score = 0.0F;
+#pragma unroll
+        for (unsigned f = 0; f < 2U; ++f)
+#pragma unroll
+            for (unsigned h = 0; h < 8U; ++h)
+                score = fmaf(fmaxf(dots[f][h], 0.0F), q.w[f * 16U + 2U * h + lane / 16U], score);
+        score += __shfl_xor(score, 16, 32);
+        if (lane < 16U && t < keys(v, r)) v.scores[std::size_t{r} * v.max_count + t] = score;
+    }
+    __device__ static void tile_end(const Args&, const Ctx&, State&, unsigned) {}
+};
+
 __device__ __forceinline__ void index_qprep_body(const IndexView& v, const uint3 bid) {
     DS41_TIMED(2U);
     const unsigned r = bid.x, tid = threadIdx.x, h = tid / 8U, part = tid % 8U;
@@ -465,7 +531,7 @@ __device__ __forceinline__ void index_scores_body(const IndexView& v, const uint
                 for (unsigned b = 0; b < 4; ++b) {
                     int dot = 0;
 #pragma unroll
-                    for (unsigned i = 0; i < 8; ++i) dot = __builtin_amdgcn_sudot4(true, q.qv[h][8 * b + i], true, kv8[8 * b + i], dot, false);
+                    for (unsigned i = 0; i < 8; ++i) dot = STRIX_HIP_SUDOT4(true, q.qv[h][8 * b + i], true, kv8[8 * b + i], dot, false);
                     term[b] = ((static_cast<float>(dot) * q.qs[h][b]) * ks[b]) * 0.25F;
                 }
                 const float d = ((term[0] + term[1]) + term[2]) + term[3];
@@ -480,404 +546,30 @@ __device__ __forceinline__ void index_scores_body(const IndexView& v, const uint
     }
 }
 
-// ---- deterministic top-k: radix threshold over order keys, then ordered compaction ----
+// ---- deterministic top-k: the shared Threshold select schedule (src/attn_core/select_threshold.hpp): radix threshold
+// over order keys, ordered compaction, candidate-block pass, two-level slice / merge for long rows (max_count > kSelSlice).
+// <true> instantiations = STRIX_DS41_SELECT_V1 (legacy schedule, same selected positions in the same order).
+namespace topk = ::strix::attn_core::select::threshold;
 constexpr unsigned kSelThreads = 1024;
-__device__ unsigned block_exclusive_scan(unsigned x, unsigned* warp_tot, unsigned& total) {
-    const unsigned lane = threadIdx.x & 31U, w = threadIdx.x >> 5U;
-    unsigned incl = x;
-#pragma unroll
-    for (int d = 1; d < 32; d *= 2) {
-        const unsigned y = __shfl_up(incl, static_cast<unsigned>(d), 32);
-        if (lane >= static_cast<unsigned>(d)) incl += y;
-    }
-    if (lane == 31U) warp_tot[w] = incl;
-    __syncthreads();
-    if (w == 0U) {
-        unsigned t = warp_tot[lane], ti = t;
-#pragma unroll
-        for (int d = 1; d < 32; d *= 2) {
-            const unsigned y = __shfl_up(ti, static_cast<unsigned>(d), 32);
-            if (lane >= static_cast<unsigned>(d)) ti += y;
-        }
-        warp_tot[lane] = ti - t;
-        if (lane == 31U) warp_tot[32] = ti;
-    }
-    __syncthreads();
-    const unsigned r = warp_tot[w] + incl - x;
-    total = warp_tot[32];
-    __syncthreads();
-    return r;
-}
-// Threshold T (the k-th largest key) and how many keys equal to T are taken (need); requires n > k. Per-wave
-// histograms (integer counts, so the result does not depend on the order of the adds), merged into one total per bin by
-// 256 threads in parallel (each sums its bin over the waves); wave 0 scans the 256 totals from the top, 8 per lane,
-// with a lane prefix scan. A bin taken whole ends the search early: every key of the bin and above is taken and every
-// key below it is not, so T = (the bin's lowest key) - 1 with need 0 selects the same keys (the k-th largest key's
-// equals are all in the bin, so the rule "key > T, then the first need keys equal to T" picks them all either way).
-constexpr unsigned kSelWaves = kSelThreads / 32;
-__device__ void radix_threshold(const std::uint32_t* keys, std::uint32_t n, std::uint32_t k, unsigned (*hist)[256],
-    std::uint32_t& thr, std::uint32_t& need) {
-    __shared__ std::uint32_t prefix_s, rem_s, done_s, total[256];
-    const unsigned lane = threadIdx.x & 31U, w = threadIdx.x >> 5U;
-    std::uint32_t prefix = 0, mask = 0, rem = k;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (unsigned b = lane; b < 256U; b += 32U) hist[w][b] = 0;
-        __syncthreads();
-        for (std::uint32_t i = threadIdx.x; i < n; i += kSelThreads) {
-            const std::uint32_t key = keys[i];
-            if ((key & mask) == prefix) atomicAdd(&hist[w][(key >> shift) & 255U], 1U);
-        }
-        __syncthreads();
-        if (threadIdx.x < 256U) {
-            unsigned c = 0;
-            for (unsigned ww = 0; ww < kSelWaves; ++ww) c += hist[ww][threadIdx.x];
-            total[threadIdx.x] = c;
-        }
-        __syncthreads();
-        if (w == 0U) {
-            unsigned cnt[8], local = 0;   // lane owns bins 255 - 8 lane - i, i = 0..7 (descending)
-#pragma unroll
-            for (unsigned i = 0; i < 8; ++i) {
-                cnt[i] = total[255U - 8U * lane - i];
-                local += cnt[i];
-            }
-            unsigned incl = local;
-#pragma unroll
-            for (int d = 1; d < 32; d *= 2) {
-                const unsigned y = __shfl_up(incl, static_cast<unsigned>(d), 32);
-                if (lane >= static_cast<unsigned>(d)) incl += y;
-            }
-            const unsigned before = incl - local;
-            if (before < rem && incl >= rem) {   // exactly one lane
-                unsigned cum = before, i = 0;
-                while (cum + cnt[i] < rem) { cum += cnt[i]; ++i; }
-                const std::uint32_t low = prefix | ((255U - 8U * lane - i) << shift);
-                const bool whole = cnt[i] == rem - cum && low != 0U;
-                prefix_s = whole ? low - 1U : low;
-                rem_s = whole ? 0U : rem - cum;
-                done_s = whole ? 1U : 0U;
-            }
-        }
-        __syncthreads();
-        prefix = prefix_s; rem = rem_s;
-        const bool done = done_s != 0U;
-        mask |= 255U << shift;
-        __syncthreads();
-        if (done) break;
-    }
-    thr = prefix; need = rem;
-}
-// Visits keys in index order; f(i, selected, out_index) for every i < n. One block scan per chunk counts the keys above
-// T (low 16 bits) and equal to T (high 16 bits; a chunk has at most kSelThreads of each): the selected keys before i are
-// those above T plus the equal ones whose rank among the equals is below need.
-template <class F>
-__device__ void ordered_select(const std::uint32_t* keys, std::uint32_t n, std::uint32_t thr, std::uint32_t need,
-    unsigned* warp_tot, F f) {
-    static_assert(kSelThreads < 65536U, "packed counts");
-    std::uint32_t eq_carry = 0, out_carry = 0;
-    for (std::uint32_t base = 0; base < n; base += kSelThreads) {
-        const std::uint32_t i = base + threadIdx.x;
-        const std::uint32_t key = i < n ? keys[i] : 0U;
-        const unsigned gt = i < n && key > thr ? 1U : 0U, eq = i < n && key == thr ? 1U : 0U;
-        unsigned total;
-        const unsigned ex = block_exclusive_scan(gt | eq << 16U, warp_tot, total);
-        const std::uint32_t eq_rank = eq_carry + (ex >> 16U), taken = min(eq_carry, need);
-        const unsigned sel = gt != 0U || (eq != 0U && eq_rank < need) ? 1U : 0U;
-        const unsigned out = out_carry + (ex & 0xFFFFU) + (min(eq_rank, need) - taken);
-        if (i < n) f(i, sel != 0U, out);
-        const std::uint32_t eq_next = eq_carry + (total >> 16U);
-        out_carry += (total & 0xFFFFU) + (min(eq_next, need) - taken);
-        eq_carry = eq_next;
-    }
-}
-
-// STRIX_DS41_SELECT_V1=1 (the <true> instantiations of the select kernels): the selection before the parallel histogram merge, the packed scan and
-// the whole-bin end (same thresholds, same selected positions in the same order).
-__device__ void radix_threshold_v1(const std::uint32_t* keys, std::uint32_t n, std::uint32_t k, unsigned (*hist)[256],
-    std::uint32_t& thr, std::uint32_t& need) {
-    __shared__ std::uint32_t prefix_s, rem_s;
-    const unsigned lane = threadIdx.x & 31U, w = threadIdx.x >> 5U;
-    std::uint32_t prefix = 0, mask = 0, rem = k;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (unsigned b = lane; b < 256U; b += 32U) hist[w][b] = 0;
-        __syncthreads();
-        for (std::uint32_t i = threadIdx.x; i < n; i += kSelThreads) {
-            const std::uint32_t key = keys[i];
-            if ((key & mask) == prefix) atomicAdd(&hist[w][(key >> shift) & 255U], 1U);
-        }
-        __syncthreads();
-        if (w == 0U) {
-            unsigned cnt[8], local = 0;   // lane owns bins 255 - 8 lane - i, i = 0..7 (descending)
-#pragma unroll
-            for (unsigned i = 0; i < 8; ++i) {
-                const unsigned b = 255U - 8U * lane - i;
-                unsigned c = 0;
-                for (unsigned ww = 0; ww < kSelWaves; ++ww) c += hist[ww][b];
-                cnt[i] = c; local += c;
-            }
-            unsigned incl = local;
-#pragma unroll
-            for (int d = 1; d < 32; d *= 2) {
-                const unsigned y = __shfl_up(incl, static_cast<unsigned>(d), 32);
-                if (lane >= static_cast<unsigned>(d)) incl += y;
-            }
-            const unsigned before = incl - local;
-            if (before < rem && incl >= rem) {   // exactly one lane
-                unsigned cum = before, i = 0;
-                while (cum + cnt[i] < rem) { cum += cnt[i]; ++i; }
-                prefix_s = prefix | ((255U - 8U * lane - i) << shift);
-                rem_s = rem - cum;
-            }
-        }
-        __syncthreads();
-        prefix = prefix_s; rem = rem_s;
-        mask |= 255U << shift;
-        __syncthreads();
-    }
-    thr = prefix; need = rem;
-}
-// Visits keys in index order; f(i, selected, out_index) for every i < n.
-template <class F>
-__device__ void ordered_select_v1(const std::uint32_t* keys, std::uint32_t n, std::uint32_t thr, std::uint32_t need,
-    unsigned* warp_tot, F f) {
-    std::uint32_t eq_carry = 0, out_carry = 0;
-    for (std::uint32_t base = 0; base < n; base += kSelThreads) {
-        const std::uint32_t i = base + threadIdx.x;
-        const std::uint32_t key = i < n ? keys[i] : 0U;
-        const unsigned eq = i < n && key == thr ? 1U : 0U;
-        unsigned eq_total;
-        const unsigned eq_rank = block_exclusive_scan(eq, warp_tot, eq_total) + eq_carry;
-        const unsigned sel = i < n && (key > thr || (eq != 0U && eq_rank < need)) ? 1U : 0U;
-        unsigned sel_total;
-        const unsigned out = block_exclusive_scan(sel, warp_tot, sel_total) + out_carry;
-        if (i < n) f(i, sel != 0U, out);
-        eq_carry += eq_total; out_carry += sel_total;
-    }
-}
-
-template <bool Legacy>
-__device__ __forceinline__ void select_threshold(const std::uint32_t* keys, std::uint32_t n, std::uint32_t k, unsigned (*hist)[256],
-    std::uint32_t& thr, std::uint32_t& need) {
-    if constexpr (Legacy) radix_threshold_v1(keys, n, k, hist, thr, need);
-    else radix_threshold(keys, n, k, hist, thr, need);
-}
-template <bool Legacy, class F>
-__device__ __forceinline__ void select_ordered(const std::uint32_t* keys, std::uint32_t n, std::uint32_t thr, std::uint32_t need,
-    unsigned* warp_tot, F f) {
-    if constexpr (Legacy) ordered_select_v1(keys, n, thr, need, warp_tot, f);
-    else ordered_select(keys, n, thr, need, warp_tot, f);
-}
-template <bool Legacy>
-__device__ __forceinline__ void select_core(const SelectView& v, const uint3 bid, unsigned (*hist)[256], unsigned* warp_tot) {
-    const unsigned r = bid.x;
-    const std::uint32_t n = static_cast<std::uint32_t>((v.pos[r] + 1U) / v.ratio);
-    const float* scores = v.scores + static_cast<std::size_t>(r) * v.max_count;
-    std::uint32_t* keys = v.keys + static_cast<std::size_t>(r) * v.max_count;
-    std::uint8_t* cand = v.candidates + static_cast<std::size_t>(r) * ((v.max_count + v.block_size - 1) / v.block_size);
-    const float ninf = -__builtin_inff();
-    if (v.pool == Pool::candidate_source && n != 0U) {
-        const std::uint32_t nb = (n + v.block_size - 1) / v.block_size, last = (n - 1) / v.block_size;
-        for (std::uint32_t b = threadIdx.x; b < nb; b += kSelThreads) {
-            float m = ninf;
-            for (std::uint32_t t = b * v.block_size; t < (b + 1) * v.block_size && t < n; ++t) m = fmaxf(m, scores[t]);
-            keys[b] = order_key(b == last ? __builtin_inff() : m);
-        }
-        __syncthreads();
-        const std::uint32_t ninf_key = order_key(ninf);
-        if (nb <= v.cand_blocks) {
-            for (std::uint32_t b = threadIdx.x; b < nb; b += kSelThreads) cand[b] = keys[b] > ninf_key ? 1U : 0U;
-        } else {
-            std::uint32_t thr, need;
-            select_threshold<Legacy>(keys, nb, v.cand_blocks, hist, thr, need);
-            select_ordered<Legacy>(keys, nb, thr, need, warp_tot, [&](std::uint32_t b, bool s, unsigned) {
-                cand[b] = s && keys[b] > ninf_key ? 1U : 0U;
-            });
-        }
-        __syncthreads();
-    }
-    for (std::uint32_t t = threadIdx.x; t < n; t += kSelThreads)
-        keys[t] = order_key(v.pool == Pool::candidate_user && cand[t / v.block_size] == 0U ? ninf : scores[t]);
-    __syncthreads();
-    std::uint32_t* idx = v.idx + static_cast<std::size_t>(r) * v.topk;
-    if (n <= v.topk) {
-        for (std::uint32_t t = threadIdx.x; t < n; t += kSelThreads) idx[t] = t;
-        if (threadIdx.x == 0U) v.idx_count[r] = n;
-        return;
-    }
-    std::uint32_t thr, need;
-    select_threshold<Legacy>(keys, n, v.topk, hist, thr, need);
-    select_ordered<Legacy>(keys, n, thr, need, warp_tot, [&](std::uint32_t t, bool s, unsigned out) { if (s) idx[out] = t; });
-    if (threadIdx.x == 0U) v.idx_count[r] = v.topk;
-}
+constexpr unsigned kSelSlice = topk::kSlice;
 template <bool Legacy>
 __device__ __forceinline__ void select_body(const SelectView& v, const uint3 bid) {
     DS41_TIMED(4U);
-    __shared__ unsigned hist[kSelWaves][256];
-    __shared__ unsigned warp_tot[33];
-    select_core<Legacy>(v, bid, hist, warp_tot);
-}
-// Two-level selection for long rows (max_count > kSelSlice). Level one, one block per slice of 4096 positions: the
-// slice's keys in LDS, its own top-k (same rule: key, then the smaller position) written in position order and
-// padded to k with key 0 (below every float's key); for the candidate source also the slice's block maxima. Every
-// element of the row's top-k is in its slice's top-k (fewer than k elements of the slice beat it), so level two, the
-// same selection over the slices' survivors in slice order, gives exactly the row's top-k, in ascending positions.
-// Scratch (keys, per row): survivor keys [S x k], survivor positions [S x k], block-maximum keys [nb].
-constexpr unsigned kSelSlice = 4096;
-struct SelScratch { std::uint32_t *keys, *pos, *bmax; unsigned slices; };
-__device__ __forceinline__ SelScratch sel_scratch(const SelectView& v, unsigned r) {
-    const unsigned slices = (v.max_count + kSelSlice - 1) / kSelSlice;
-    std::uint32_t* base = v.keys + static_cast<std::size_t>(r) * v.max_count;
-    return {base, base + static_cast<std::size_t>(slices) * v.topk, base + 2 * static_cast<std::size_t>(slices) * v.topk, slices};
-}
-// SelectView::compact (candidate user, STRIX_DS41_IDX_CAND_FILTER): the slice keeps only its candidate positions' keys,
-// in position order, and selects among them (padded with key 0 to k, as a short slice). Today's slice holds the key of
-// -inf at every other position. If every candidate key of the row is above -inf's and the row has more than k candidate
-// positions, the row's top-k are candidates only, every one of them is in its slice's candidate top-k, and the merge
-// over the survivors (keys, then positions in order) gives today's result. The slice records its candidate count and
-// whether a candidate key is at or below -inf's (in the block-maximum scratch, unused by users); the merge checks both and
-// otherwise runs today's one-block selection over the whole row.
-template <bool Legacy>
-__device__ void select_slice_compact(const SelectView& v, unsigned s, std::uint32_t n, std::uint32_t t0, std::uint32_t m,
-    const float* scores, const std::uint8_t* cand, const SelScratch& sc, std::uint32_t* skeys, unsigned (*hist)[256], unsigned* warp_tot) {
-    __shared__ std::uint32_t boff[kSelSlice / 8U];
-    const std::uint32_t bs = v.block_size, b0 = t0 / bs, nsb = (m + bs - 1) / bs, ninf_key = order_key(-__builtin_inff());
-    const std::uint32_t b = b0 + threadIdx.x;
-    const unsigned len = threadIdx.x < nsb && cand[b] != 0U ? (n - b * bs < bs ? n - b * bs : bs) : 0U;
-    unsigned ms;
-    const unsigned off = block_exclusive_scan(len, warp_tot, ms);
-    if (threadIdx.x < nsb) boff[threadIdx.x] = off;
-    bool bad = false;
-    for (unsigned j = 0; j < len; ++j) {
-        const std::uint32_t key = order_key(scores[b * bs + j]);
-        skeys[off + j] = key;
-        bad = bad || key <= ninf_key;
-    }
-    bad = __syncthreads_or(bad ? 1 : 0) != 0;
-    if (threadIdx.x == 0U) { sc.bmax[2U * s] = ms; sc.bmax[2U * s + 1U] = bad ? 1U : 0U; }
-    if (n <= v.topk) return;
-    const auto position = [&](std::uint32_t i) {   // the slice block holding compacted index i: the last with boff <= i
-        std::uint32_t lo = 0, hi = nsb;
-        while (hi - lo > 1U) { const std::uint32_t mid = (lo + hi) / 2U; if (boff[mid] <= i) lo = mid; else hi = mid; }
-        return (b0 + lo) * bs + (i - boff[lo]);
-    };
-    std::uint32_t* ok = sc.keys + static_cast<std::size_t>(s) * v.topk;
-    std::uint32_t* op = sc.pos + static_cast<std::size_t>(s) * v.topk;
-    if (ms <= v.topk) {
-        for (std::uint32_t i = threadIdx.x; i < v.topk; i += kSelThreads) { ok[i] = i < ms ? skeys[i] : 0U; op[i] = i < ms ? position(i) : t0; }
-        return;
-    }
-    std::uint32_t thr, need;
-    select_threshold<Legacy>(skeys, ms, v.topk, hist, thr, need);
-    select_ordered<Legacy>(skeys, ms, thr, need, warp_tot, [&](std::uint32_t i, bool sel, unsigned out) {
-        if (sel) { ok[out] = skeys[i]; op[out] = position(i); }
-    });
+    topk::select_body<kSelThreads, Legacy>(v, bid);
 }
 template <bool Legacy>
 __device__ __forceinline__ void select_slice_body(const SelectView& v, const uint3 bid) {
     DS41_TIMED(4U);
-    __shared__ unsigned hist[kSelWaves][256];
-    __shared__ unsigned warp_tot[33];
-    __shared__ std::uint32_t skeys[kSelSlice];
-    const unsigned s = bid.x, r = bid.y;
-    const std::uint32_t n = static_cast<std::uint32_t>((v.pos[r] + 1U) / v.ratio), t0 = s * kSelSlice;
-    if (t0 >= n) return;
-    const std::uint32_t m = n - t0 < kSelSlice ? n - t0 : kSelSlice;
-    const float* scores = v.scores + static_cast<std::size_t>(r) * v.max_count;
-    const std::uint8_t* cand = v.candidates + static_cast<std::size_t>(r) * ((v.max_count + v.block_size - 1) / v.block_size);
-    const SelScratch sc = sel_scratch(v, r);
-    const float ninf = -__builtin_inff();
-    if (v.compact && v.pool == Pool::candidate_user) {
-        select_slice_compact<Legacy>(v, s, n, t0, m, scores, cand, sc, skeys, hist, warp_tot);
-        return;
-    }
-    for (std::uint32_t i = threadIdx.x; i < m; i += kSelThreads) {
-        const std::uint32_t t = t0 + i;
-        skeys[i] = order_key(v.pool == Pool::candidate_user && cand[t / v.block_size] == 0U ? ninf : scores[t]);
-    }
-    if (v.pool == Pool::candidate_source) {
-        const std::uint32_t b0 = t0 / v.block_size, b1 = (t0 + m + v.block_size - 1) / v.block_size, last = (n - 1) / v.block_size;
-        for (std::uint32_t b = b0 + threadIdx.x; b < b1; b += kSelThreads) {
-            float mx = ninf;
-            for (std::uint32_t t = b * v.block_size; t < (b + 1) * v.block_size && t < n; ++t) mx = fmaxf(mx, scores[t]);
-            sc.bmax[b] = order_key(b == last ? __builtin_inff() : mx);
-        }
-    }
-    __syncthreads();
-    if (n <= v.topk) return;   // level two takes every position
-    std::uint32_t* ok = sc.keys + static_cast<std::size_t>(s) * v.topk;
-    std::uint32_t* op = sc.pos + static_cast<std::size_t>(s) * v.topk;
-    if (m <= v.topk) {
-        for (std::uint32_t i = threadIdx.x; i < v.topk; i += kSelThreads) { ok[i] = i < m ? skeys[i] : 0U; op[i] = t0 + i; }
-        return;
-    }
-    std::uint32_t thr, need;
-    select_threshold<Legacy>(skeys, m, v.topk, hist, thr, need);
-    select_ordered<Legacy>(skeys, m, thr, need, warp_tot, [&](std::uint32_t i, bool sel, unsigned out) {
-        if (sel) { ok[out] = skeys[i]; op[out] = t0 + i; }
-    });
+    topk::select_slice_body<kSelThreads, Legacy>(v, bid);
 }
-// Level two: block 0 of a row selects the top-k among the survivors; block 1 (candidate source only) the candidate
-// blocks among the block maxima.
 template <bool Legacy>
 __device__ __forceinline__ void select_merge_body(const SelectView& v, const uint3 bid) {
     DS41_TIMED(4U);
-    __shared__ unsigned hist[kSelWaves][256];
-    __shared__ unsigned warp_tot[33];
-    const unsigned r = bid.y;
-    const std::uint32_t n = static_cast<std::uint32_t>((v.pos[r] + 1U) / v.ratio);
-    const SelScratch sc = sel_scratch(v, r);
-    if (bid.x == 1U) {
-        if (n == 0U) return;
-        std::uint8_t* cand = v.candidates + static_cast<std::size_t>(r) * ((v.max_count + v.block_size - 1) / v.block_size);
-        const std::uint32_t nb = (n + v.block_size - 1) / v.block_size, ninf_key = order_key(-__builtin_inff());
-        if (nb <= v.cand_blocks) {
-            for (std::uint32_t b = threadIdx.x; b < nb; b += kSelThreads) cand[b] = sc.bmax[b] > ninf_key ? 1U : 0U;
-            return;
-        }
-        std::uint32_t thr, need;
-        select_threshold<Legacy>(sc.bmax, nb, v.cand_blocks, hist, thr, need);
-        select_ordered<Legacy>(sc.bmax, nb, thr, need, warp_tot, [&](std::uint32_t b, bool s, unsigned) {
-            cand[b] = s && sc.bmax[b] > ninf_key ? 1U : 0U;
-        });
-        return;
-    }
-    std::uint32_t* idx = v.idx + static_cast<std::size_t>(r) * v.topk;
-    if (n <= v.topk) {
-        for (std::uint32_t t = threadIdx.x; t < n; t += kSelThreads) idx[t] = t;
-        if (threadIdx.x == 0U) v.idx_count[r] = n;
-        return;
-    }
-    if (v.compact && v.pool == Pool::candidate_user) {   // the compact slices' records (select_slice_compact)
-        std::uint32_t cnt = 0, bad = 0;
-        for (std::uint32_t k = threadIdx.x; k < (n + kSelSlice - 1) / kSelSlice; k += kSelThreads) { cnt += sc.bmax[2U * k]; bad |= sc.bmax[2U * k + 1U]; }
-        unsigned all_cnt;
-        (void)block_exclusive_scan(cnt, warp_tot, all_cnt);
-        if (__syncthreads_or(static_cast<int>(bad)) != 0 || all_cnt <= v.topk) {
-            select_core<Legacy>(v, make_uint3(r, 0U, 0U), hist, warp_tot);
-            return;
-        }
-    }
-    const std::uint32_t total = ((n + kSelSlice - 1) / kSelSlice) * v.topk;
-    std::uint32_t thr, need;
-    select_threshold<Legacy>(sc.keys, total, v.topk, hist, thr, need);
-    select_ordered<Legacy>(sc.keys, total, thr, need, warp_tot, [&](std::uint32_t i, bool s, unsigned out) { if (s) idx[out] = sc.pos[i]; });
-    if (threadIdx.x == 0U) v.idx_count[r] = v.topk;
+    topk::select_merge_body<kSelThreads, Legacy>(v, bid);
 }
-
-// Every row's count <= topk: the selection of select_body without its scores (every position, in order) and, for the
-// candidate source, its pool: with nb <= cand_blocks select_body takes every block whose maximum is above -inf, and the
-// last block always (its key is +inf); a block's maximum of finite scores is finite, so every block of the row.
 __device__ __forceinline__ void select_direct_body(const SelectView& v, const uint3 bid) {
     DS41_TIMED(4U);
-    const unsigned r = bid.x;
-    const std::uint32_t n = static_cast<std::uint32_t>((v.pos[r] + 1U) / v.ratio);
-    std::uint32_t* idx = v.idx + static_cast<std::size_t>(r) * v.topk;
-    for (std::uint32_t t = threadIdx.x; t < n; t += blockDim.x) idx[t] = t;
-    if (threadIdx.x == 0U) v.idx_count[r] = n;
-    if (v.pool != Pool::candidate_source) return;
-    std::uint8_t* cand = v.candidates + static_cast<std::size_t>(r) * ((v.max_count + v.block_size - 1) / v.block_size);
-    const std::uint32_t nb = (n + v.block_size - 1) / v.block_size;
-    for (std::uint32_t b = threadIdx.x; b < nb; b += blockDim.x) cand[b] = 1U;
+    topk::select_direct_body(v, bid);
 }
 
 // ---- attention: one block per (key chunk of 64, 8 Hpw heads, row); 8 waves of Hpw heads; lane = 16 dims of each head ----
@@ -1106,8 +798,13 @@ __device__ __forceinline__ void attention_tile(const void* tile, unsigned cnt, u
                 using lds_cp = const __attribute__((address_space(3))) char*;
                 const auto tl = static_cast<unsigned>(reinterpret_cast<std::uintptr_t>((lds_cp)tb));
                 f32x32 o;
+#if !defined(__HIP_DEVICE_COMPILE__) || STRIX_HIP_ARCH_RDNA3_LAYOUT || STRIX_HIP_ARCH_RDNA4
                 asm volatile(DS41_QK_ASM_TEXT : "=&{v[102:133]}"(o) : "v"(ka), "v"(tl), "{v[0:15]}"(qv[0]), "{v[17:32]}"(qv[1]), "{v[34:49]}"(qv[2]),
                              "{v[51:66]}"(qv[3]) : DS41_QK_ASM_CLOBBERS, "memory");
+#else
+                // Fixed wave32 VGPR layout: no wave64 body; the host launch refuses this architecture.
+                (void)ka; (void)tl; (void)qv; o = f32x32{}; __builtin_trap();
+#endif
 #pragma unroll
                 for (unsigned h = 0; h < 4; ++h)
 #pragma unroll
@@ -1356,8 +1053,9 @@ __device__ __forceinline__ void attention_combine_head(const AttentionView& v, u
 #pragma unroll
     for (unsigned i = 1; i < 16; ++i) amax = fmaxf(amax, fabsf(acc[i]));
     amax = fmaxf(amax, xor_lane<1>(amax));
-    const bool tiny = amax > 0.0F && amax < 0x1p-119F;
-    const float delta = amax == 0.0F || tiny ? 1.0F : amax / 127.0F;
+    const auto scale = strix::ops::a8::group_scale(amax);
+    const bool tiny = scale.tiny;
+    const float delta = scale.delta;
     int sum = 0;
     std::int8_t* code = v.codes + at;
 #pragma unroll
@@ -1570,8 +1268,8 @@ __global__ __launch_bounds__(256) void attention_bf16_chunk(AttentionView v) {
             for(unsigned k=0;k<512;k+=16){
                 bf16x16 a,b,al;
                 for(unsigned i=0;i<16;++i){a[i]=qh[lo][k+i];al[i]=ql[lo][k+i];b[i]=keys[lo][k+i];}
-                dot=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b,dot);
-                dot=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(al,b,dot);
+                dot=STRIX_HIP_WMMA_BF16(a,b,dot);
+                dot=STRIX_HIP_WMMA_BF16(al,b,dot);
             }
             for(unsigned e=0;e<8;++e)scores[2*e+half][lo]=lo<cnt?dot[e]*kAttnScale:-__builtin_inff();
         }
@@ -1587,8 +1285,8 @@ __global__ __launch_bounds__(256) void attention_bf16_chunk(AttentionView v) {
             for(unsigned e=0;e<8;++e)acc[tile][e]*=scale[2*e+half];
             bf16x16 a,al,b;unsigned dim=wave*64+tile*16+lo;
             for(unsigned j=0;j<16;++j){a[j]=ph[lo][j];al[j]=pl[lo][j];b[j]=keys[j][dim];}
-            acc[tile]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b,acc[tile]);
-            acc[tile]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(al,b,acc[tile]);
+            acc[tile]=STRIX_HIP_WMMA_BF16(a,b,acc[tile]);
+            acc[tile]=STRIX_HIP_WMMA_BF16(al,b,acc[tile]);
         }
         __syncthreads();
     }
@@ -1649,8 +1347,8 @@ __global__ __launch_bounds__(256) void attention_bf16_chunk2(AttentionView v) {
                 uint4 x0=qa[0],x1=qa[1],y0=qb[0],y1=qb[1],z0=kb[0],z1=kb[1];
                 unsigned xa[8]={x0.x,x0.y,x0.z,x0.w,x1.x,x1.y,x1.z,x1.w},ya[8]={y0.x,y0.y,y0.z,y0.w,y1.x,y1.y,y1.z,y1.w},za[8]={z0.x,z0.y,z0.z,z0.w,z1.x,z1.y,z1.z,z1.w};
                 for(unsigned i=0;i<8;++i){a[2*i]=static_cast<unsigned short>(xa[i]);a[2*i+1]=static_cast<unsigned short>(xa[i]>>16);al[2*i]=static_cast<unsigned short>(ya[i]);al[2*i+1]=static_cast<unsigned short>(ya[i]>>16);b[2*i]=static_cast<unsigned short>(za[i]);b[2*i+1]=static_cast<unsigned short>(za[i]>>16);}
-                dot=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b,dot);
-                dot=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(al,b,dot);
+                dot=STRIX_HIP_WMMA_BF16(a,b,dot);
+                dot=STRIX_HIP_WMMA_BF16(al,b,dot);
             }
             for(unsigned e=0;e<8;++e)spart[wave][2*e+half][lo]=dot[e];
         }
@@ -1672,8 +1370,8 @@ __global__ __launch_bounds__(256) void attention_bf16_chunk2(AttentionView v) {
             for(unsigned e=0;e<8;++e)acc[tile][e]*=scale[2*e+half];
             bf16x16 a,al,b;unsigned dim=wave*64+tile*16+lo;
             for(unsigned j=0;j<16;++j){a[j]=ph[lo][j];al[j]=pl[lo][j];b[j]=keys[j][dim];}
-            acc[tile]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b,acc[tile]);
-            acc[tile]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(al,b,acc[tile]);
+            acc[tile]=STRIX_HIP_WMMA_BF16(a,b,acc[tile]);
+            acc[tile]=STRIX_HIP_WMMA_BF16(al,b,acc[tile]);
         }
         __syncthreads();
     }
@@ -1819,7 +1517,7 @@ static void check_window(const WindowView& v) {
 }
 void enqueue_window_write(const WindowView& v, hipStream_t stream) {
     check_window(v);
-    hipLaunchKernelGGL(window_write_kernel, dim3(v.rows), dim3(32), 0, stream, v);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, window_write_kernel, dim3(v.rows), dim3(32), 0, stream, v);
     hip_check(hipGetLastError(), "ds41 window write");
 }
 int compress_ahead_mode = -1;  // set_compress_ahead: 0 / 1; -1 = STRIX_DS41_COMPRESS_AHEAD
@@ -1833,7 +1531,7 @@ static void check_compress(const CompressView& v) {
 // 2 fast, 1 ahead, 0 the default kernel
 static int compress_form() {
     static strix::lever_cache<bool> ahead_env{[] { return strix::envcfg::flag("STRIX_DS41_COMPRESS_AHEAD", false); }};
-    static strix::lever_cache<bool> fast_env{[] { return strix::envcfg::flag("STRIX_DS41_COMPRESS_FAST", true); }};  // default on
+    static strix::lever_cache<bool> fast_env{[] { return strix::ds41::compress_fast_default(); }};  // default on
     if (compress_fast_mode < 0 ? fast_env.get() : compress_fast_mode != 0) return 2;
     if (compress_ahead_mode < 0 ? ahead_env.get() : compress_ahead_mode != 0) return 1;
     return 0;
@@ -1841,9 +1539,9 @@ static int compress_form() {
 void enqueue_compress(const CompressView& v, hipStream_t stream) {
     check_compress(v);
     const int form = compress_form();
-    if (form == 2) hipLaunchKernelGGL(HIP_KERNEL_NAME(compress_kernel<false, true>), dim3(v.rows), dim3(128), 0, stream, v);
-    else if (form == 1) hipLaunchKernelGGL(HIP_KERNEL_NAME(compress_kernel<true, false>), dim3(v.rows), dim3(128), 0, stream, v);
-    else hipLaunchKernelGGL(HIP_KERNEL_NAME(compress_kernel<false, false>), dim3(v.rows), dim3(128), 0, stream, v);
+    if (form == 2) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(compress_kernel<false, true>), dim3(v.rows), dim3(128), 0, stream, v);
+    else if (form == 1) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(compress_kernel<true, false>), dim3(v.rows), dim3(128), 0, stream, v);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(compress_kernel<false, false>), dim3(v.rows), dim3(128), 0, stream, v);
     hip_check(hipGetLastError(), "ds41 compress");
 }
 static void check_index(const IndexView& v) {
@@ -1854,8 +1552,13 @@ void enqueue_index_scores(const IndexView& v, hipStream_t stream) {
     check_rows(v.rows);
     if (v.max_count == 0U) return;
     check_index(v);
-    hipLaunchKernelGGL(index_qprep_kernel, dim3(v.rows), dim3(256), 0, stream, v);
-    hipLaunchKernelGGL(index_scores_kernel, dim3((v.max_count + 255U) / 256U), dim3(256), 0, stream, v);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_qprep_kernel, dim3(v.rows), dim3(256), 0, stream, v);
+    if (v.tensor_scores && v.candidates == nullptr) {
+        idx::launch<Bf16Index>(v, idx::wmma_split((v.max_count + idx::kKeys - 1U) / idx::kKeys),
+                               (v.rows + idx::kWaves - 1U) / idx::kWaves, stream);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_scores_kernel, dim3((v.max_count + 255U) / 256U), dim3(256), 0, stream, v);
+    }
     hip_check(hipGetLastError(), "ds41 index scores");
 }
 // slices of the two-level selection (0: one block per row)
@@ -1871,17 +1574,17 @@ static unsigned select_slices(const SelectView& v) {
 }
 static dim3 select_merge_grid(const SelectView& v) { return dim3(v.pool == Pool::candidate_source ? 2U : 1U, v.rows); }
 bool select_v1() {
-    static strix::lever_cache<bool> on{[] { const char* e = std::getenv("STRIX_DS41_SELECT_V1"); return e != nullptr && e[0] == '1'; }};
+    static strix::lever_cache<bool> on{[] { const char* e = ::strix::levers::raw("STRIX_DS41_SELECT_V1"); return e != nullptr && e[0] == '1'; }};
     return on.get();
 }
 template <bool Legacy>
 void launch_select(const SelectView& v, hipStream_t stream) {
     const unsigned slices = select_slices(v);
     if (slices == 0U) {
-        hipLaunchKernelGGL(select_kernel<Legacy>, dim3(v.rows), dim3(kSelThreads), 0, stream, v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_kernel<Legacy>, dim3(v.rows), dim3(kSelThreads), 0, stream, v);
     } else {
-        hipLaunchKernelGGL(select_slice_kernel<Legacy>, dim3(slices, v.rows), dim3(kSelThreads), 0, stream, v);
-        hipLaunchKernelGGL(select_merge_kernel<Legacy>, select_merge_grid(v), dim3(kSelThreads), 0, stream, v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_slice_kernel<Legacy>, dim3(slices, v.rows), dim3(kSelThreads), 0, stream, v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_merge_kernel<Legacy>, select_merge_grid(v), dim3(kSelThreads), 0, stream, v);
     }
     hip_check(hipGetLastError(), "ds41 select");
 }
@@ -1895,23 +1598,23 @@ unsigned attention_min_blocks_value = 0;
 }  // namespace
 void set_index_candidate_filter(int mode) { index_candidate_filter_mode = mode; }
 bool index_candidate_filter() {
-    static strix::lever_cache<bool> env{[] { return strix::env_flag_default_on("STRIX_DS41_IDX_CAND_FILTER"); }};
+    static strix::lever_cache<bool> env{[] { return strix::ds41::idx_cand_filter_default(); }};
     return index_candidate_filter_mode < 0 ? env.get() : index_candidate_filter_mode != 0;
 }
 void set_index_direct(int mode) { index_direct_mode = mode; }
 bool index_direct() {
-    static strix::lever_cache<bool> env{[] { return strix::env_flag_default_on("STRIX_DS41_IDX_DIRECT"); }};
+    static strix::lever_cache<bool> env{[] { return strix::ds41::idx_direct_default(); }};
     return index_direct_mode < 0 ? env.get() : index_direct_mode != 0;
 }
 void set_attention_segment_hpw(int mode) { attention_segment_hpw_mode = mode; }
 void set_attention_min_blocks(unsigned blocks) { attention_min_blocks_value = blocks; }
 // the grid size below which a call takes fewer heads per wave (STRIX_DS41_ATTN_MIN_BLOCKS, default 40: one per two CUs)
 static unsigned attention_min_blocks() {
-    static strix::lever_cache<unsigned> env{[] { const char* e = std::getenv("STRIX_DS41_ATTN_MIN_BLOCKS"); return e != nullptr && e[0] != 0 ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 40U; }};
+    static strix::lever_cache<unsigned> env{[] { const char* e = ::strix::levers::raw("STRIX_DS41_ATTN_MIN_BLOCKS"); return e != nullptr && e[0] != 0 ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 40U; }};
     return attention_min_blocks_value != 0U ? attention_min_blocks_value : env.get();
 }
 static bool attention_segment_hpw() {
-    static strix::lever_cache<bool> env{[] { return strix::env_flag_default_on("STRIX_DS41_ATTN_SEG_HPW"); }};
+    static strix::lever_cache<bool> env{[] { return strix::ds41::attn_seg_hpw_default(); }};
     return attention_segment_hpw_mode < 0 ? env.get() : attention_segment_hpw_mode != 0;
 }
 static void check_select_direct(const SelectView& v) {
@@ -1922,7 +1625,7 @@ static void check_select_direct(const SelectView& v) {
 }
 void enqueue_select_direct(const SelectView& v, hipStream_t stream) {
     check_select_direct(v);
-    hipLaunchKernelGGL(select_direct_kernel, dim3(v.rows), dim3(256), 0, stream, v);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_direct_kernel, dim3(v.rows), dim3(256), 0, stream, v);
     hip_check(hipGetLastError(), "ds41 select direct");
 }
 // chunk blocks per row: all kMaxChunks, or (AttentionView::max_visible, STRIX_DS41_ATTN_LIVE_CHUNKS) the chunks of the
@@ -1945,7 +1648,7 @@ static unsigned attention_hpw(const AttentionView& v) {
 int attention_lds_swizzle_mode = -1;
 void set_attention_lds_swizzle(int mode) { attention_lds_swizzle_mode = mode; }
 static bool attention_lds_swizzle() {
-    static strix::lever_cache<bool> env{[] { return strix::envcfg::flag("STRIX_DS41_ATTN_LDS_SWIZZLE", true, strix::EnvFlagMatch::exact); }};  // default on, =0 off
+    static strix::lever_cache<bool> env{[] { return strix::ds41::attn_lds_swizzle_default(); }};  // default on, =0 off
     return attention_lds_swizzle_mode < 0 ? env.get() : attention_lds_swizzle_mode != 0;
 }
 int attention_live_chunks_mode = -1;
@@ -1977,7 +1680,9 @@ int attention_lean_mode = -1;
 void set_attention_lean(int mode) { attention_lean_mode = mode; }
 int attention_lean() {
     // default 3 (2 + permuted-key / dual-issue QK, PV addressing, rescale skip, spread exp), 2 softmax/PV + dequant, 1 softmax/PV only, 0 off
-    static strix::lever_cache<int> env{[] { const char* e = std::getenv("STRIX_DS41_ATTN_LEAN"); return e == nullptr || e[0] == 0 ? 3 : e[0] >= '0' && e[0] <= '3' ? e[0] - '0' : 3; }};
+    static strix::lever_cache<int> env{[] {
+        return static_cast<int>(strix::ds41::decode_attention_lean(::strix::levers::raw("STRIX_DS41_ATTN_LEAN")));
+    }};
     const int m = attention_lean_mode < 0 ? env.get() : attention_lean_mode;
     return m > 3 ? 3 : m;
 }
@@ -1991,11 +1696,11 @@ static void launch_attention(const AttentionView& v, hipStream_t stream) {
     const dim3 grid(attention_chunks(v), v.heads / (kAttnMinBlockHeads * hpw), v.rows);
     // the f16 tile at 1 and 2 heads per wave only (at 4 its two tile forms exceed the register file)
     if (hpw == 4U && Lean >= 3U && attention_wave_cap(v))
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_chunk_kernel<4, Swizzle, false, Fold, Lean, true>), grid, dim3(kAttnThreads), 0, stream, v);
-    else if (hpw == 4U) hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_chunk_kernel<4, Swizzle, false, Fold, Lean>), grid, dim3(kAttnThreads), 0, stream, v);
-    else if (hpw == 2U) hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_chunk_kernel<2, Swizzle, Half, Fold, Lean>), grid, dim3(kAttnThreads), 0, stream, v);
-    else hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_chunk_kernel<1, Swizzle, Half, Fold, Lean>), grid, dim3(kAttnThreads), 0, stream, v);
-    if (v.tickets == nullptr) hipLaunchKernelGGL(attention_combine_kernel, dim3(v.heads, v.rows), dim3(32), 0, stream, v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_chunk_kernel<4, Swizzle, false, Fold, Lean, true>), grid, dim3(kAttnThreads), 0, stream, v);
+    else if (hpw == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_chunk_kernel<4, Swizzle, false, Fold, Lean>), grid, dim3(kAttnThreads), 0, stream, v);
+    else if (hpw == 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_chunk_kernel<2, Swizzle, Half, Fold, Lean>), grid, dim3(kAttnThreads), 0, stream, v);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_chunk_kernel<1, Swizzle, Half, Fold, Lean>), grid, dim3(kAttnThreads), 0, stream, v);
+    if (v.tickets == nullptr) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_combine_kernel, dim3(v.heads, v.rows), dim3(32), 0, stream, v);
     hip_check(hipGetLastError(), "ds41 attention");
 }
 template <bool Swizzle, bool Half>
@@ -2003,22 +1708,22 @@ static void launch_attention_floor(const AttentionView& v, hipStream_t stream) {
     const unsigned hpw = attention_hpw(v);
     const dim3 grid(attention_chunks(v), v.heads / (kAttnMinBlockHeads * hpw), v.rows);
     if (hpw == 4U && attention_wave_cap(v))
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_chunk_floor_kernel<4, Swizzle, false, 3, true>), grid, dim3(kAttnThreads), 0, stream, v);
-    else if (hpw == 4U) hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_chunk_floor_kernel<4, Swizzle, false, 3>), grid, dim3(kAttnThreads), 0, stream, v);
-    else if (hpw == 2U) hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_chunk_floor_kernel<2, Swizzle, Half, 3>), grid, dim3(kAttnThreads), 0, stream, v);
-    else hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_chunk_floor_kernel<1, Swizzle, Half, 3>), grid, dim3(kAttnThreads), 0, stream, v);
-    if (v.tickets == nullptr) hipLaunchKernelGGL(attention_combine_floor_kernel, dim3(v.heads, v.rows), dim3(32), 0, stream, v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_chunk_floor_kernel<4, Swizzle, false, 3, true>), grid, dim3(kAttnThreads), 0, stream, v);
+    else if (hpw == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_chunk_floor_kernel<4, Swizzle, false, 3>), grid, dim3(kAttnThreads), 0, stream, v);
+    else if (hpw == 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_chunk_floor_kernel<2, Swizzle, Half, 3>), grid, dim3(kAttnThreads), 0, stream, v);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_chunk_floor_kernel<1, Swizzle, Half, 3>), grid, dim3(kAttnThreads), 0, stream, v);
+    if (v.tickets == nullptr) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_combine_floor_kernel, dim3(v.heads, v.rows), dim3(32), 0, stream, v);
     hip_check(hipGetLastError(), "ds41 attention (key floor)");
 }
 void enqueue_attention_bf16_prefill(const AttentionView& v, hipStream_t stream, int variant) {
-    static strix::lever_cache<int> env_variant{[] { const char* e = std::getenv("STRIX_DS41_BF16_ATTN_VARIANT"); return e && e[0] == '2' ? 2 : 1; }};
+    static strix::lever_cache<int> env_variant{[] { const char* e = ::strix::levers::raw("STRIX_DS41_BF16_ATTN_VARIANT"); return e && e[0] == '2' ? 2 : 1; }};
     if (variant == 0) variant = env_variant.get();
     (void)attention_hpw(v); // retain the incumbent view validation
     if (v.key_floor != 0U) throw std::invalid_argument("ds41 BF16 prefill attention: no window key floor form");
     if(v.heads%16U)throw std::invalid_argument("BF16 prefill requires a multiple of 16 heads");
-    if (variant == 2) hipLaunchKernelGGL(attention_bf16_chunk2, dim3(kMaxChunks,v.heads/16,v.rows),dim3(256),0,stream,v);
-    else hipLaunchKernelGGL(attention_bf16_chunk, dim3(kMaxChunks,v.heads/16,v.rows),dim3(256),0,stream,v);
-    hipLaunchKernelGGL(attention_combine_kernel,dim3(v.heads,v.rows),dim3(32),0,stream,v);
+    if (variant == 2) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_bf16_chunk2, dim3(kMaxChunks,v.heads/16,v.rows),dim3(256),0,stream,v);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_bf16_chunk, dim3(kMaxChunks,v.heads/16,v.rows),dim3(256),0,stream,v);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_combine_kernel,dim3(v.heads,v.rows),dim3(32),0,stream,v);
     hip_check(hipGetLastError(),"BF16 hi/lo prefill attention");
 }
 unsigned fast_attn_cpb_value = 2U, fast_attn_heads_value = 16U;
@@ -2035,8 +1740,13 @@ static void launch_f16wmma(const AttentionView& v, hipStream_t stream) {
     const dim3 grid((attention_chunks(v) + Cpb - 1U) / Cpb, v.heads / H, v.rows);
     // policy ds41-decoder-replay-bounded-v1 never binds this form (256 VGPR with spills): flash or exact only
     if (v.key_floor != 0U) throw std::invalid_argument("ds41 f16wmma prefill attention: no window key floor form");
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_f16wmma_kernel<Cpb, H>), grid, dim3(256), 0, stream, v);
-    if (v.tickets == nullptr) hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_f16wmma_combine_kernel<Cpb>), dim3(v.heads, v.rows), dim3(32), 0, stream, v);
+    static const bool query_two = strix::env_flag_default_off("STRIX_DS41_HIP_ATTN_FP16_RESIDUAL");
+    if (query_two) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_f16wmma_kernel<Cpb, H, true>), grid, dim3(256), 0, stream, v);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_f16wmma_kernel<Cpb, H, false>), grid, dim3(256), 0, stream, v);
+    }
+    if (v.tickets == nullptr) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_f16wmma_combine_kernel<Cpb>), dim3(v.heads, v.rows), dim3(32), 0, stream, v);
 }
 template <unsigned H>
 static void launch_f16wmma_cpb(const AttentionView& v, hipStream_t stream) {
@@ -2050,7 +1760,7 @@ static void launch_f16wmma_cpb(const AttentionView& v, hipStream_t stream) {
 void enqueue_attention_flash_mirror(const KeyMirrorView& v, hipStream_t stream) {
     if (v.count == 0U) return;
     if (v.src == nullptr || v.dst == nullptr || (v.window && (v.pos == nullptr || v.capacity == 0U))) throw std::invalid_argument("ds41 flash mirror view");
-    hipLaunchKernelGGL(flash_mirror_kernel, dim3(v.count), dim3(32), 0, stream, v);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, flash_mirror_kernel, dim3(v.count), dim3(32), 0, stream, v);
     hip_check(hipGetLastError(), "ds41 flash mirror");
 }
 void enqueue_attention_flash_prefill(const AttentionView& v, hipStream_t stream) {
@@ -2070,7 +1780,7 @@ void enqueue_attention_flash_prefill(const AttentionView& v, hipStream_t stream)
         launch_flash_rows<FlashAttentionQ16Policy, 32U>(v, v.rows * (v.heads / 32U), stream, max_keys);
     else
         launch_flash_rows<FlashAttentionPolicy, 32U>(v, v.rows * (v.heads / 32U), stream, max_keys);
-    hipLaunchKernelGGL(attention_flash_combine_kernel, dim3(v.heads, v.rows), dim3(32), 0, stream, v);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_flash_combine_kernel, dim3(v.heads, v.rows), dim3(32), 0, stream, v);
     hip_check(hipGetLastError(), "ds41 flash attention");
 }
 void enqueue_attention_f16wmma_prefill(const AttentionView& v, hipStream_t stream) {
@@ -2123,7 +1833,7 @@ void for_segments(std::span<const View> views, Launch&& launch, const auto& grid
 void enqueue_window_write_segments(std::span<const WindowView> views, hipStream_t stream) {
     for (const auto& v : views) check_window(v);
     for_segments(views, [&](const SegmentBatch<WindowView>& b) {
-        hipLaunchKernelGGL(window_write_seg_kernel, dim3(b.blocks()), dim3(32), 0, stream, b.s);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, window_write_seg_kernel, dim3(b.blocks()), dim3(32), 0, stream, b.s);
     }, [](const WindowView& v) { return dim3(v.rows); });
     hip_check(hipGetLastError(), "ds41 window write (segments)");
 }
@@ -2131,26 +1841,26 @@ void enqueue_compress_segments(std::span<const CompressView> views, hipStream_t 
     for (const auto& v : views) check_compress(v);
     const int form = compress_form();
     for_segments(views, [&](const SegmentBatch<CompressView>& b) {
-        if (form == 2) hipLaunchKernelGGL(HIP_KERNEL_NAME(compress_seg_kernel<false, true>), dim3(b.blocks()), dim3(128), 0, stream, b.s);
-        else if (form == 1) hipLaunchKernelGGL(HIP_KERNEL_NAME(compress_seg_kernel<true, false>), dim3(b.blocks()), dim3(128), 0, stream, b.s);
-        else hipLaunchKernelGGL(HIP_KERNEL_NAME(compress_seg_kernel<false, false>), dim3(b.blocks()), dim3(128), 0, stream, b.s);
+        if (form == 2) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(compress_seg_kernel<false, true>), dim3(b.blocks()), dim3(128), 0, stream, b.s);
+        else if (form == 1) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(compress_seg_kernel<true, false>), dim3(b.blocks()), dim3(128), 0, stream, b.s);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(compress_seg_kernel<false, false>), dim3(b.blocks()), dim3(128), 0, stream, b.s);
     }, [](const CompressView& v) { return dim3(v.rows); });
     hip_check(hipGetLastError(), "ds41 compress (segments)");
 }
 void enqueue_index_scores_segments(std::span<const IndexView> views, hipStream_t stream) {
     for (const auto& v : views) if (v.max_count != 0U) check_index(v); else check_rows(v.rows);
     for_segments(views, [&](const SegmentBatch<IndexView>& b) {
-        hipLaunchKernelGGL(index_qprep_seg_kernel, dim3(b.blocks()), dim3(256), 0, stream, b.s);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_qprep_seg_kernel, dim3(b.blocks()), dim3(256), 0, stream, b.s);
     }, [](const IndexView& v) { return v.max_count == 0U ? dim3(0) : dim3(v.rows); });
     for_segments(views, [&](const SegmentBatch<IndexView>& b) {
-        hipLaunchKernelGGL(index_scores_seg_kernel, dim3(b.blocks()), dim3(256), 0, stream, b.s);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_scores_seg_kernel, dim3(b.blocks()), dim3(256), 0, stream, b.s);
     }, [](const IndexView& v) { return dim3((v.max_count + 255U) / 256U); });
     hip_check(hipGetLastError(), "ds41 index scores (segments)");
 }
 void enqueue_select_direct_segments(std::span<const SelectView> views, hipStream_t stream) {
     for (const auto& v : views) check_select_direct(v);
     for_segments(views, [&](const SegmentBatch<SelectView>& b) {
-        hipLaunchKernelGGL(select_direct_seg_kernel, dim3(b.blocks()), dim3(256), 0, stream, b.s);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_direct_seg_kernel, dim3(b.blocks()), dim3(256), 0, stream, b.s);
     }, [](const SelectView& v) { return dim3(v.rows); });
     hip_check(hipGetLastError(), "ds41 select direct (segments)");
 }
@@ -2158,13 +1868,13 @@ template <bool Legacy>
 void launch_select_segments(std::span<const SelectView> views, hipStream_t stream) {
     for (const auto& v : views) (void)select_slices(v);
     for_segments(views, [&](const SegmentBatch<SelectView>& b) {
-        hipLaunchKernelGGL(select_seg_kernel<Legacy>, dim3(b.blocks()), dim3(kSelThreads), 0, stream, b.s);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_seg_kernel<Legacy>, dim3(b.blocks()), dim3(kSelThreads), 0, stream, b.s);
     }, [](const SelectView& v) { return select_slices(v) == 0U ? dim3(v.rows) : dim3(0); });
     for_segments(views, [&](const SegmentBatch<SelectView>& b) {
-        hipLaunchKernelGGL(select_slice_seg_kernel<Legacy>, dim3(b.blocks()), dim3(kSelThreads), 0, stream, b.s);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_slice_seg_kernel<Legacy>, dim3(b.blocks()), dim3(kSelThreads), 0, stream, b.s);
     }, [](const SelectView& v) { const unsigned s = select_slices(v); return s == 0U ? dim3(0) : dim3(s, v.rows); });
     for_segments(views, [&](const SegmentBatch<SelectView>& b) {
-        hipLaunchKernelGGL(select_merge_seg_kernel<Legacy>, dim3(b.blocks()), dim3(kSelThreads), 0, stream, b.s);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_merge_seg_kernel<Legacy>, dim3(b.blocks()), dim3(kSelThreads), 0, stream, b.s);
     }, [](const SelectView& v) { return select_slices(v) == 0U ? dim3(0) : select_merge_grid(v); });
     hip_check(hipGetLastError(), "ds41 select (segments)");
 }
@@ -2198,14 +1908,14 @@ static void launch_attention_segments(std::span<const AttentionView> views, hipS
         };
         for_segments(views, [&](const SegmentBatch<AttentionView>& b) {
             if (hpw == 4U && cap)
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_chunk_seg_kernel<4, Swizzle, false, Fold, Lean, true>), dim3(b.blocks()), dim3(kAttnThreads), 0, stream, b.s);
-            else if (hpw == 4U) hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_chunk_seg_kernel<4, Swizzle, false, Fold, Lean>), dim3(b.blocks()), dim3(kAttnThreads), 0, stream, b.s);
-            else if (hpw == 2U) hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_chunk_seg_kernel<2, Swizzle, Half, Fold, Lean>), dim3(b.blocks()), dim3(kAttnThreads), 0, stream, b.s);
-            else hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_chunk_seg_kernel<1, Swizzle, Half, Fold, Lean>), dim3(b.blocks()), dim3(kAttnThreads), 0, stream, b.s);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_chunk_seg_kernel<4, Swizzle, false, Fold, Lean, true>), dim3(b.blocks()), dim3(kAttnThreads), 0, stream, b.s);
+            else if (hpw == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_chunk_seg_kernel<4, Swizzle, false, Fold, Lean>), dim3(b.blocks()), dim3(kAttnThreads), 0, stream, b.s);
+            else if (hpw == 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_chunk_seg_kernel<2, Swizzle, Half, Fold, Lean>), dim3(b.blocks()), dim3(kAttnThreads), 0, stream, b.s);
+            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_chunk_seg_kernel<1, Swizzle, Half, Fold, Lean>), dim3(b.blocks()), dim3(kAttnThreads), 0, stream, b.s);
         }, grid);
     }
     for_segments(views, [&](const SegmentBatch<AttentionView>& b) {
-        hipLaunchKernelGGL(attention_combine_seg_kernel, dim3(b.blocks()), dim3(32), 0, stream, b.s);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, attention_combine_seg_kernel, dim3(b.blocks()), dim3(32), 0, stream, b.s);
     }, [](const AttentionView& v) { return v.tickets == nullptr ? dim3(v.heads, v.rows) : dim3(0); });
     hip_check(hipGetLastError(), "ds41 attention (segments)");
 }

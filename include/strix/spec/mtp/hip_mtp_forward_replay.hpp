@@ -1,0 +1,48 @@
+#pragma once
+#include "strix/spec/mtp/hip_mtp_runtime.hpp"
+#include "strix/spec/mtp/mtp_forward_golden_file.hpp"
+#include "strix/spec/mtp/mtp_forward_replay.hpp"
+#include <span>
+#include <functional>
+#include <vector>
+namespace strix {
+// Framed SHA256 of supplied metadata and ALL source/next hidden/logit bytes.
+// This binds payloads, not the truth/independence of a supplied reference source.
+[[nodiscard]] ModelContentIdentity hip_mtp_forward_golden_payload_identity(const HipMtpForwardGolden&);
+struct HipMtpForwardReplayRequest {
+    MtpForwardReplayPolicy policy;
+    ModelContentIdentity expected_golden_payload;
+    std::uint64_t maximum_rows=0,host_payload_budget_bytes=0;
+    std::uint64_t target_prefill_profile_identity=0,target_decode_profile_identity=0,prompt_prefill_profile_identity=0;
+    // Optional host cancellation between completed calibration rows.
+    std::function<void()> safe_boundary = {};
+};
+struct HipMtpNativeForwardReplayResult {
+    MtpForwardReplayObservation observation;
+    MtpForwardReplayAssessment assessment;
+    ModelContentIdentity golden_payload;
+    std::uint64_t semantic_identity=0,numerical_profile_identity=0;
+    std::vector<HipMtpForwardReplayRowReceipt> rows;
+    bool fresh_forward_only=true;
+    // No qualification/activation object is minted by this diagnostic consumer.
+};
+// Real candidate execution with independent full-value goldens. Initially fresh
+// predictor frontier0 only; no resumed/rejection/reconciliation claim. Every
+// actual completed target ticket and golden row is admitted before native work.
+// ALL target hidden inputs are copied/checked against goldens before predictor
+// mutation. Capture buffers and receipt capacity are reserved before work.
+// Native output views are copied immediately after completion, before reuse.
+// A reference is externally supplied/provenance-pinned, never the native run.
+// Mismatch returns an assessment under the declared policy; transfer/protocol
+// failures drain/poison the actual native owner and publish no healthy result.
+[[nodiscard]] HipMtpNativeForwardReplayResult replay_hip_mtp_forward(
+    HipMtpRuntime&,std::span<const HipMtpReplayRow>,const HipMtpForwardGolden&,
+    const HipMtpForwardReplayRequest&);
+// Developer capture: the SAME native forward as replay over completed prompt
+// rows, recorded as a golden. Self-generated: it is no independent evidence;
+// the caller must pin an explicit self-generated source marker. Replaying the
+// result admits only drafting (acceptance), never target output.
+[[nodiscard]] HipMtpForwardGolden capture_hip_mtp_forward_golden(
+    HipMtpRuntime&,std::span<const HipMtpReplayRow>,const ModelContentIdentity& self_source_content,
+    std::uint64_t self_reference_identity, std::function<void()> safe_boundary = {});
+} // namespace strix

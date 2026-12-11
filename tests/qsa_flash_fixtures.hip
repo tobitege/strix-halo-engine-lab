@@ -9,15 +9,22 @@
 //     <Rows, 4> for 16 / 32 rows), every score bitwise; raw head dots (before relu) of the fused and the separate
 //     form vs the production lane tree, bitwise where the guard admits the fused form (NaNs compared as a class).
 //  P: --attend-kv-pair-only (output + FP32 state bytes), --attend-kv-pair-timing (uninstrumented ABBA).
+//     --attend-kv-pair-eight-only and --attend-kv-pair-eight-timing exercise the eight-head production geometry.
 //  O: native gfx1151 OCC vs production attend, complete bytes and guards (--attend-occ-only / --attend-occ-timing).
 //  G: guard boundary cases, counted per path.
 //  L: selector cases (crafted score rows; maxima from the scorer's own epilogue code) - qsa_flash::select_kernel vs
 //     select_rows_kernel, selected lists (canary-filled buffers, whole capacity) and post-selection scores bitwise.
+//  W: the same cases as 2/4/8-row verify windows: rows_maxima_kernel + select_kernel vs select_rows_kernel, plus the
+//     maxima rows against row_maxima_kernel's expression (STRIX_QSA_WINDOW_SELECT).
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "qsa_flash_prod.inc"
 #include "strix/qsa_prefill_budget.hpp"
 #include <map>
 #include <chrono>
 #include <algorithm>
+#include <array>
+#include <stdexcept>
 
 namespace strix {
 namespace {
@@ -127,7 +134,7 @@ static void run_score_case(const ScoreCase& c, std::uint32_t blocks, hipStream_t
     auto* d_q = dalloc<float>(c.q.size()); check(hipMemcpy(d_q, c.q.data(), c.q.size() * 4, hipMemcpyHostToDevice), "h2d q");
     auto* d_k = dalloc<float>(c.keys.size()); check(hipMemcpy(d_k, c.keys.data(), c.keys.size() * 4, hipMemcpyHostToDevice), "h2d k");
     auto* d_r = dalloc<uint2>(blocks);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::key_range_kernel<>), dim3((blocks + 255U) / 256U), dim3(256), 0, s, d_k, 0U, blocks, d_r);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::key_range_kernel<>), dim3((blocks + 255U) / 256U), dim3(256), 0, s, d_k, 0U, blocks, d_r);
     const std::size_t n = static_cast<std::size_t>(Rows) * 65536U;
     auto* d_ref = dalloc<float>(n); auto* d_new = dalloc<float>(n); auto* d_lds = dalloc<float>(n);
     check(hipMemsetAsync(d_ref, 0xA5, n * 4, s), "memset"); check(hipMemsetAsync(d_new, 0xA5, n * 4, s), "memset"); check(hipMemsetAsync(d_lds, 0xA5, n * 4, s), "memset");
@@ -142,27 +149,27 @@ static void run_score_case(const ScoreCase& c, std::uint32_t blocks, hipStream_t
     }
     if constexpr (Rows >= 64U) {
         const auto waves = static_cast<std::uint64_t>(Rows / 4U) * ((blocks + 31U) / 32U);
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_index::block_score_parked_kernel<Rows, 4U>), dim3(static_cast<std::uint32_t>((waves + 7U) / 8U)), dim3(256), 0, s, ref, d_k, blocks, kDim);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::block_score_parked_kernel<Rows, 4U>), dim3(static_cast<std::uint32_t>((waves + 7U) / 8U)), dim3(256), 0, s, ref, d_k, blocks, kDim);
     } else {
         const auto waves = static_cast<std::uint64_t>(Rows / 4U) * ((blocks + 31U) / 32U);
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(block_score_pooled_rows_kernel<Rows, 4U>), dim3(static_cast<std::uint32_t>((waves + 7U) / 8U)), dim3(256), 0, s, ref, d_k, blocks, kDim);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_pooled_rows_kernel<Rows, 4U>), dim3(static_cast<std::uint32_t>((waves + 7U) / 8U)), dim3(256), 0, s, ref, d_k, blocks, kDim);
     }
     auto* d_stats = dalloc<std::uint32_t>(qsa_flash::kStats); check(hipMemsetAsync(d_stats, 0, qsa_flash::kStats * 4, s), "memset");
     constexpr unsigned RPC = Rows < qsa_flash::kScoreRows ? Rows : qsa_flash::kScoreRows, W = qsa_flash::kScoreWaves;
     const unsigned tiles = (blocks + 31U) / 32U;
     auto* d_max = dalloc<float>(static_cast<std::size_t>(Rows) * kStride);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::score_kernel<Rows, RPC, W, true, false>), dim3((tiles + W - 1U) / W, Rows / RPC), dim3(W * 32U), 0, s,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::score_kernel<Rows, RPC, W, true, false>), dim3((tiles + W - 1U) / W, Rows / RPC), dim3(W * 32U), 0, s,
         nw, d_k, blocks, kDim, d_max, kStride, d_r, d_stats);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::score_kernel<Rows, RPC, W, false, true>), dim3((tiles + W - 1U) / W, Rows / RPC), dim3(W * 32U), 0, s,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::score_kernel<Rows, RPC, W, false, true>), dim3((tiles + W - 1U) / W, Rows / RPC), dim3(W * 32U), 0, s,
         ld, d_k, blocks, kDim, nullptr, kStride, d_r, nullptr);
     // raw dots
     const std::size_t nd = static_cast<std::size_t>(Rows) * blocks * kHeads;
     auto* d_pd = dalloc<float>(nd); auto* d_fd = dalloc<float>(nd); auto* d_md = dalloc<float>(nd);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(prod_dots_kernel<Rows>), dim3((Rows * blocks + 7U) / 8U), dim3(256), 0, s, ref, d_k, blocks, d_pd);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(flash_dots_kernel<Rows, true>), dim3(tiles, Rows), dim3(32), 0, s, nw, d_k, blocks, d_fd);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(flash_dots_kernel<Rows, false>), dim3(tiles, Rows), dim3(32), 0, s, nw, d_k, blocks, d_md);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(prod_dots_kernel<Rows>), dim3((Rows * blocks + 7U) / 8U), dim3(256), 0, s, ref, d_k, blocks, d_pd);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(flash_dots_kernel<Rows, true>), dim3(tiles, Rows), dim3(32), 0, s, nw, d_k, blocks, d_fd);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(flash_dots_kernel<Rows, false>), dim3(tiles, Rows), dim3(32), 0, s, nw, d_k, blocks, d_md);
     auto* d_g = dalloc<std::uint8_t>(static_cast<std::size_t>(Rows) * tiles);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(guard_kernel<Rows>), dim3(tiles, Rows), dim3(32), 0, s, nw, d_r, blocks, d_g);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(guard_kernel<Rows>), dim3(tiles, Rows), dim3(32), 0, s, nw, d_r, blocks, d_g);
     check(hipGetLastError(), "launch"); check(hipStreamSynchronize(s), "sync");
     std::vector<float> a(n), b(n), l(n); check(hipMemcpy(a.data(), d_ref, n * 4, hipMemcpyDeviceToHost), "d2h");
     check(hipMemcpy(b.data(), d_new, n * 4, hipMemcpyDeviceToHost), "d2h"); check(hipMemcpy(l.data(), d_lds, n * 4, hipMemcpyDeviceToHost), "d2h");
@@ -215,10 +222,10 @@ static void run_select_case(const SelectCase& c, hipStream_t s, std::map<std::st
         va.block_scores[r] = d_a + static_cast<std::size_t>(r) * 65536U; vb.block_scores[r] = d_b + static_cast<std::size_t>(r) * 65536U;
         va.selected[r] = d_sa + r * kMaxsel; vb.selected[r] = d_sb + r * kMaxsel; va.visible[r] = vb.visible[r] = c.visible[r];
     }
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(group_max_kernel<Rows>), dim3(65536U / 32U, Rows), dim3(32), 0, s, vb, kRatio, d_max, kStride);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(group_max_kernel<Rows>), dim3(65536U / 32U, Rows), dim3(32), 0, s, vb, kRatio, d_max, kStride);
     auto* d_stats = dalloc<std::uint32_t>(qsa_flash::kStats); check(hipMemsetAsync(d_stats, 0, qsa_flash::kStats * 4, s), "memset");
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(select_rows_kernel<Rows>), dim3(Rows), dim3(kSelectThreads), 0, s, va, kRatio, topk);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::select_kernel<Rows, true>), dim3(Rows), dim3(kSelectThreads), 0, s, vb, d_max, kStride, kRatio, topk, d_stats);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(select_rows_kernel<Rows>), dim3(Rows), dim3(kSelectThreads), 0, s, va, kRatio, topk);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::select_kernel<Rows, true>), dim3(Rows), dim3(kSelectThreads), 0, s, vb, d_max, kStride, kRatio, topk, d_stats);
     check(hipGetLastError(), "launch"); check(hipStreamSynchronize(s), "sync");
     std::vector<std::uint32_t> sa(Rows * kMaxsel), sb(Rows * kMaxsel);
     check(hipMemcpy(sa.data(), d_sa, sa.size() * 4, hipMemcpyDeviceToHost), "d2h"); check(hipMemcpy(sb.data(), d_sb, sb.size() * 4, hipMemcpyDeviceToHost), "d2h");
@@ -259,9 +266,154 @@ static void run_select_case(const SelectCase& c, hipStream_t s, std::map<std::st
                     static_cast<void*>(d_stats)}) check(hipFree(p), "free");
 }
 
+// W: verify-window maxima selection (STRIX_QSA_WINDOW_SELECT): rows first .. first + Rows - 1 of a selector case as a
+// 2/4/8-row window; qsa_flash::rows_maxima_kernel + select_kernel<Rows> (stride = the window pool's compact stride, or
+// the committed selector scratch's) vs select_rows_kernel<Rows>: selected lists over the whole capacity (canaries) and
+// post-selection scores bitwise. Rows at or under top-k must leave their maxima row untouched. A fresh maxima buffer is
+// filled with +inf: an uncovered read would pull a wrong group into the candidates. shared (non-null): the caller's
+// scratch-stride buffer, still holding an earlier call's maxima (stale-read check: only the written range is compared).
+constexpr std::uint32_t kMaximaCanary = 0x7f800000U;
+template <unsigned Rows>
+static void run_window_select_case(const SelectCase& c, unsigned first, bool compact, hipStream_t s, std::uint32_t budget,
+    float* shared = nullptr) {
+    const auto topk = qsa_prefill_block_topk(kTopk, kRatio, budget);
+    const std::size_t n = static_cast<std::size_t>(Rows) * 65536U;
+    auto* d_a = dalloc<float>(n); auto* d_b = dalloc<float>(n);
+    std::vector<float> host(n, bits(0x7f7fbeefU));
+    std::uint32_t groups = 1U;
+    for (unsigned r = 0; r < Rows; ++r) {
+        std::copy(c.rows[first + r].begin(), c.rows[first + r].end(), host.begin() + static_cast<std::ptrdiff_t>(r) * 65536);
+        groups = std::max(groups, (c.visible[first + r] / kRatio + qsa_flash::kGroup - 1U) / qsa_flash::kGroup);
+    }
+    const std::uint32_t stride = compact && !shared ? groups : kStride;
+    check(hipMemcpy(d_a, host.data(), n * 4, hipMemcpyHostToDevice), "h2d"); check(hipMemcpy(d_b, host.data(), n * 4, hipMemcpyHostToDevice), "h2d");
+    auto* d_sa = dalloc<std::uint32_t>(Rows * kMaxsel); auto* d_sb = dalloc<std::uint32_t>(Rows * kMaxsel);
+    check(hipMemset(d_sa, 0xAA, Rows * kMaxsel * 4), "memset"); check(hipMemset(d_sb, 0xAA, Rows * kMaxsel * 4), "memset");
+    auto* d_max = shared ? shared : dalloc<float>(static_cast<std::size_t>(Rows) * stride);
+    if (!shared) {
+        const std::vector<float> canary(static_cast<std::size_t>(Rows) * stride, bits(kMaximaCanary));
+        check(hipMemcpy(d_max, canary.data(), canary.size() * 4, hipMemcpyHostToDevice), "maxima canary");
+    }
+    QsaRowsSelectViews<Rows> va{}, vb{};
+    for (unsigned r = 0; r < Rows; ++r) {
+        va.block_scores[r] = d_a + static_cast<std::size_t>(r) * 65536U; vb.block_scores[r] = d_b + static_cast<std::size_t>(r) * 65536U;
+        va.selected[r] = d_sa + r * kMaxsel; vb.selected[r] = d_sb + r * kMaxsel; va.visible[r] = vb.visible[r] = c.visible[first + r];
+    }
+    check(hipDeviceSynchronize(), "drain");
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(select_rows_kernel<Rows>), dim3(Rows), dim3(kSelectThreads), 0, s, va, kRatio, topk);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::rows_maxima_kernel<Rows>), dim3((groups + 255U) / 256U, Rows), dim3(256), 0, s,
+        vb, kRatio, topk, d_max, stride);
+    check(hipGetLastError(), "launch"); check(hipStreamSynchronize(s), "sync");
+    std::vector<float> maxima(static_cast<std::size_t>(Rows) * stride);
+    check(hipMemcpy(maxima.data(), d_max, maxima.size() * 4, hipMemcpyDeviceToHost), "d2h");
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::select_kernel<Rows>), dim3(Rows), dim3(kSelectThreads), 0, s, vb,
+        static_cast<const float*>(d_max), stride, kRatio, topk, nullptr);
+    check(hipGetLastError(), "launch"); check(hipStreamSynchronize(s), "sync");
+    std::vector<std::uint32_t> sa(Rows * kMaxsel), sb(Rows * kMaxsel);
+    check(hipMemcpy(sa.data(), d_sa, sa.size() * 4, hipMemcpyDeviceToHost), "d2h"); check(hipMemcpy(sb.data(), d_sb, sb.size() * 4, hipMemcpyDeviceToHost), "d2h");
+    std::vector<float> pa(n), pb(n); check(hipMemcpy(pa.data(), d_a, n * 4, hipMemcpyDeviceToHost), "d2h"); check(hipMemcpy(pb.data(), d_b, n * 4, hipMemcpyDeviceToHost), "d2h");
+    std::size_t rows_sel = 0, rows_post = 0, rows_maxima = 0;
+    for (unsigned r = 0; r < Rows; ++r) {
+        rows_sel += std::memcmp(sa.data() + r * kMaxsel, sb.data() + r * kMaxsel, kMaxsel * 4) != 0;
+        rows_post += std::memcmp(pa.data() + static_cast<std::size_t>(r) * 65536U, pb.data() + static_cast<std::size_t>(r) * 65536U, 65536U * 4) != 0;
+        // row_maxima_kernel's expression on the host (fmax keeps the non-NaN operand, as fmaxf does); short rows untouched.
+        const auto blocks = c.visible[first + r] / kRatio;
+        const auto* row = host.data() + static_cast<std::size_t>(r) * 65536U;
+        bool ok = true;
+        for (std::uint32_t g = 0; g < stride && ok; ++g) {
+            const float got = maxima[static_cast<std::size_t>(r) * stride + g];
+            if (blocks <= topk || g >= (blocks + 3U) / 4U) { ok = shared || ubits(got) == kMaximaCanary; continue; }
+            float v[4];
+            for (unsigned i = 0; i < 4U; ++i) v[i] = 4U * g + i < blocks ? row[4U * g + i] : -INFINITY;
+            const float want = std::fmax(std::fmax(v[0], v[1]), std::fmax(v[2], v[3]));
+            ok = got == want || (std::isnan(got) && std::isnan(want)); // fmaxf may return either zero sign
+        }
+        rows_maxima += !ok;
+    }
+    std::printf("  W %-30s rows %u first %2u %s stride, budget %u: rows with different selections %zu, post-selection scores %zu, maxima %zu\n",
+        c.name.c_str(), Rows, first, shared ? "shared" : compact ? "compact" : "scratch", budget, rows_sel, rows_post, rows_maxima);
+    expect(rows_sel == 0 && rows_post == 0 && rows_maxima == 0, "window selector case " + c.name);
+    for (void* p : {static_cast<void*>(d_a), static_cast<void*>(d_b), static_cast<void*>(d_sa), static_cast<void*>(d_sb)}) check(hipFree(p), "free");
+    if (!shared) check(hipFree(d_max), "free");
+}
+
+// W stale reads: two windows on one scratch-stride maxima buffer (as the committed selector scratch is reused across
+// steps, layers and sessions), the longer row set then the shorter one, and the reverse, each on a fresh +inf buffer.
+template <unsigned Rows>
+static void run_window_select_stale_case(const SelectCase& longer, const SelectCase& shorter, hipStream_t s, std::uint32_t budget) {
+    for (const bool long_first : {true, false}) {
+        auto* d_max = dalloc<float>(static_cast<std::size_t>(Rows) * kStride);
+        const std::vector<float> canary(static_cast<std::size_t>(Rows) * kStride, bits(kMaximaCanary));
+        check(hipMemcpy(d_max, canary.data(), canary.size() * 4, hipMemcpyHostToDevice), "maxima canary");
+        run_window_select_case<Rows>(long_first ? longer : shorter, 0U, false, s, budget, d_max);
+        run_window_select_case<Rows>(long_first ? shorter : longer, 0U, false, s, budget, d_max);
+        check(hipFree(d_max), "free");
+    }
+}
+
 
 // ---------------------------------------------------------------------------------------------- norm / RoPE cases
 template <unsigned Rows>
+static void compare_norm_append(const qsa_index::NormGroupViews<Rows>& reference,
+    const qsa_index::NormGroupViews<Rows>& fused, const std::vector<float>& values, hipStream_t stream) {
+    constexpr unsigned IndexDim = 128U, KvWidth = 512U, Heads = 30U;
+    constexpr float Theta = 1e7F, Epsilon = 1e-6F;
+    constexpr unsigned Rotary = 64U;
+    const auto positions = static_cast<std::size_t>(reference.position[Rows - 1U]) + 2U;
+    auto* value = dalloc<float>(values.size());
+    check(hipMemcpy(value, values.data(), values.size() * sizeof(float), hipMemcpyHostToDevice), "append input");
+    std::array<std::uint16_t*, 3> baseline{}, candidate{};
+    const std::array<std::size_t, 3> sizes{positions * IndexDim, positions * 2U * KvWidth, 8U * IndexDim};
+    for (unsigned i = 0; i < sizes.size(); ++i) {
+        baseline[i] = dalloc<std::uint16_t>(sizes[i]);
+        candidate[i] = dalloc<std::uint16_t>(sizes[i]);
+        check(hipMemsetAsync(baseline[i], 0xA5, sizes[i] * sizeof(std::uint16_t), stream), "baseline canary");
+        check(hipMemsetAsync(candidate[i], 0xA5, sizes[i] * sizeof(std::uint16_t), stream), "candidate canary");
+    }
+    QsaRowsStoreViews<Rows> store{};
+    qsa_flash::NormAppendRows<Rows> append_inputs{};
+    for (unsigned r = 0; r < Rows; ++r) {
+        store.position[r] = reference.position[r];
+        store.k[r] = reference.values[2][r];
+        store.v[r] = append_inputs.v[r] = value + r * KvWidth;
+        store.index_key[r] = append_inputs.index_key[r] = value + r * KvWidth;
+    }
+    store.journal = baseline[2];
+    append_inputs.journal = candidate[2];
+
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows>),
+        dim3(Rows), dim3(64), 0, stream, reference, Rotary, Theta);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::norm_rope_wave_kernel<SmallWeightKind::bf16, Rows>),
+        dim3((Rows * Heads + 7U) / 8U), dim3(256), 0, stream, reference, Epsilon, Rotary);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(store_rows_kernel<Rows>), dim3(2U, Rows), dim3(256), 0, stream,
+        store, baseline[0], baseline[1], IndexDim, KvWidth);
+
+    // The fused arm builds its own coefficient table (the production launch order).
+    auto fused_table = fused;
+    fused_table.table = dalloc<float2>(static_cast<std::size_t>(Rows) * (Rotary / 2U));
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows>),
+        dim3(Rows), dim3(64), 0, stream, fused_table, Rotary, Theta);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::norm_rope_append_kernel<SmallWeightKind::bf16, Rows>),
+        dim3(attn::norm_rope_append::wave_blocks(Rows, Heads)), dim3(256), 0, stream, fused_table, append_inputs,
+        Epsilon, Rotary, candidate[0], candidate[1], IndexDim, KvWidth);
+    check(hipGetLastError(), "norm append launch");
+    check(hipStreamSynchronize(stream), "norm append sync");
+
+    for (unsigned i = 0; i < sizes.size(); ++i) {
+        std::vector<std::uint16_t> expected(sizes[i]), actual(sizes[i]);
+        const auto bytes = sizes[i] * sizeof(std::uint16_t);
+        check(hipMemcpy(expected.data(), baseline[i], bytes, hipMemcpyDeviceToHost), "baseline state");
+        check(hipMemcpy(actual.data(), candidate[i], bytes, hipMemcpyDeviceToHost), "fused state");
+        expect(actual == expected && std::any_of(actual.begin(), actual.end(), [](auto bits) { return bits != 0xA5A5U; }),
+            "norm append state buffer " + std::to_string(i));
+        check(hipFree(baseline[i]), "free baseline state");
+        check(hipFree(candidate[i]), "free candidate state");
+    }
+    check(hipFree(fused_table.table), "free fused table");
+    check(hipFree(value), "free append input");
+}
+
+template <unsigned Rows, bool Append = false>
 static void run_norm_case(const char* name, unsigned mode, std::uint64_t pos0, hipStream_t s, std::map<std::string, std::uint64_t>& paths) {
     Rng rng{0x9E3779B97F4A7C15ULL ^ (pos0 * 31U + mode)};
     const unsigned dims[3] = {128U, 256U, 256U}, heads[3] = {4U, 24U, 2U}, strides[3] = {128U, 512U, 256U};
@@ -294,9 +446,13 @@ static void run_norm_case(const char* name, unsigned mode, std::uint64_t pos0, h
     }
     for (unsigned r = 0; r < Rows; ++r) va.position[r] = vb.position[r] = pos0 + r;
     va.table = vb.table = table;
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows>), dim3(Rows), dim3(64), 0, s, va, 64U, 1e7F);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_index::norm_rope_group_kernel<SmallWeightKind::bf16, Rows>), dim3(30U, Rows), dim3(256), 0, s, va, 1e-6F, 64U);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::norm_rope_wave_kernel<SmallWeightKind::bf16, Rows>), dim3((Rows * 30U + 7U) / 8U), dim3(256), 0, s, vb, 1e-6F, 64U);
+    if constexpr (Append) {
+        compare_norm_append<Rows>(va, vb, h[0], s);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows>), dim3(Rows), dim3(64), 0, s, va, 64U, 1e7F);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::norm_rope_group_kernel<SmallWeightKind::bf16, Rows>), dim3(30U, Rows), dim3(256), 0, s, va, 1e-6F, 64U);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::norm_rope_wave_kernel<SmallWeightKind::bf16, Rows>), dim3((Rows * 30U + 7U) / 8U), dim3(256), 0, s, vb, 1e-6F, 64U);
+    }
     check(hipGetLastError(), "launch"); check(hipStreamSynchronize(s), "sync");
     std::size_t differ = 0, n = 0;
     for (unsigned t = 0; t < 3U; ++t) {
@@ -346,10 +502,10 @@ static void run_proj_case(const char* name, unsigned mode, hipStream_t s, std::m
     for (unsigned rep = 0; rep < 5U; ++rep) {
         float ms = 0;
         check(hipEventRecord(e0, s), "rec");
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_index::rows_kernel<Rows, 4U, 2U, 16U>), dim3((Q + K) / 32U, Rows / 4U), dim3(512), H * 4U * 4U, s, va, H);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rows_kernel<Rows, 4U, 2U, 16U>), dim3((Q + K) / 32U, Rows / 4U), dim3(512), H * 4U * 4U, s, va, H);
         check(hipEventRecord(e1, s), "rec"); check(hipEventSynchronize(e1), "sync"); check(hipEventElapsedTime(&ms, e0, e1), "el"); ta = std::min(ta, ms);
         check(hipEventRecord(e0, s), "rec");
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::index_rows_kernel<Rows, 16U, 16U>), dim3((Q + K) / 16U, Rows / 16U), dim3(512), 0, s, vb, H);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::index_rows_kernel<Rows, 16U, 16U>), dim3((Q + K) / 16U, Rows / 16U), dim3(512), 0, s, vb, H);
         check(hipEventRecord(e1, s), "rec"); check(hipEventSynchronize(e1), "sync"); check(hipEventElapsedTime(&ms, e0, e1), "el"); tb = std::min(tb, ms);
     }
     check(hipGetLastError(), "launch");
@@ -369,7 +525,7 @@ static void run_proj_case(const char* name, unsigned mode, hipStream_t s, std::m
         for (unsigned rep = 0; rep < 5U; ++rep) {
             float ms = 0;
             check(hipEventRecord(e0, s), "rec");
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_index::rows_kernel<Rows, 4U, OW, W>), dim3((Q + K + OW * W - 1U) / (OW * W), Rows / 4U),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rows_kernel<Rows, 4U, OW, W>), dim3((Q + K + OW * W - 1U) / (OW * W), Rows / 4U),
                 dim3(W * 32U), H * 4U * 4U, s, vb, H);
             check(hipEventRecord(e1, s), "rec"); check(hipEventSynchronize(e1), "sync"); check(hipEventElapsedTime(&ms, e0, e1), "el"); tc = std::min(tc, ms);
         }
@@ -405,12 +561,12 @@ static void run_proj_case(const char* name, unsigned mode, hipStream_t s, std::m
             vr[gi] = v; table[gi] = w;
         }
         for (unsigned gi = 0; gi < NG; ++gi)
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_index::rows_kernel<Rows, 4U, 2U, 16U>), dim3((Q + K) / 32U, Rows / 4U), dim3(512), H * 4U * 4U, s, vr[gi], H);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rows_kernel<Rows, 4U, 2U, 16U>), dim3((Q + K) / 32U, Rows / 4U), dim3(512), H * 4U * 4U, s, vr[gi], H);
         float tg = 1e9F;
         for (unsigned rep = 0; rep < 5U; ++rep) {
             float ms = 0;
             check(hipEventRecord(e0, s), "rec");
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_index::rows_batch_kernel<Rows, 4U, 2U, 16U>), dim3((Q + K) / 32U, NG * (Rows / 4U)), dim3(512),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rows_batch_kernel<Rows, 4U, 2U, 16U>), dim3((Q + K) / 32U, NG * (Rows / 4U)), dim3(512),
                 H * 4U * 4U, s, static_cast<const QsaRowsInputViews<Rows>*>(table), H);
             check(hipEventRecord(e1, s), "rec"); check(hipEventSynchronize(e1), "sync"); check(hipEventElapsedTime(&ms, e0, e1), "el"); tg = std::min(tg, ms);
         }
@@ -479,9 +635,9 @@ static void run_attend_case(const char* name, unsigned mode, hipStream_t s, std:
     check(hipMemcpy(d_va, &va, sizeof(va), hipMemcpyHostToDevice), "h2d"); check(hipMemcpy(d_vb, &vb, sizeof(vb), hipMemcpyHostToDevice), "h2d");
     const auto union_at = heads * qsa_fast::kPartial;
     const dim3 grid(Rows / TR, kvh * (heads / kvh / HG), 1U), block((2U * G + 4U) * 32U);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_fast::union_multi_kernel<Rows, TR>), dim3(Rows / TR), dim3(256), 0, s, d_va, union_at);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_fast::attend_multi_kernel<Rows, TR, G>), grid, block, 0, s, d_va, d_kv, kvh, heads, union_at);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_fast::attend_share_multi_kernel<Rows, TR, G>), grid, block, 0, s, d_vb, d_kv, kvh, heads, union_at);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::union_multi_kernel<Rows, TR>), dim3(Rows / TR), dim3(256), 0, s, d_va, union_at);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::attend_multi_kernel<Rows, TR, G>), grid, block, 0, s, d_va, d_kv, kvh, heads, union_at);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_fast::attend_share_multi_kernel<Rows, TR, G>), grid, block, 0, s, d_vb, d_kv, kvh, heads, union_at);
     check(hipGetLastError(), "launch");
     const auto t0 = std::chrono::steady_clock::now(); // bounded wait: a handoff bug would hang
     while (hipStreamQuery(s) == hipErrorNotReady)
@@ -508,7 +664,7 @@ static void run_attend_case(const char* name, unsigned mode, hipStream_t s, std:
 // canary-filled arenas for the serial and stage-major schedules. NaN payloads,
 // signed zeros and all unwritten bytes are compared literally (no NaN exemption).
 template <SmallWeightKind Kind>
-static void run_stage_batch_case(unsigned groups, bool wave, bool edges, hipStream_t s) {
+static void run_stage_batch_case(unsigned groups, bool wave, bool edges, hipStream_t s, bool append = false) {
     constexpr unsigned Rows = 64U, Dim = 128U, RowFloats = 1408U, Rotary = 128U;
     constexpr float Epsilon = 1.0e-6F, Theta = 10000.0F;
     const unsigned ratio = groups == 128U ? 32U : 4U, topk = edges ? 18U : 2U;
@@ -614,53 +770,60 @@ static void run_stage_batch_case(unsigned groups, bool wave, bool edges, hipStre
     constexpr unsigned R = qsa_flash::kScoreRows, W = qsa_flash::kScoreWaves;
     for (unsigned g = 0; g < groups; ++g) {
         const auto& n = serial.norm[g]; const auto& st = serial.store[g]; const auto& sc = serial.score[g];
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows>), dim3(Rows), dim3(64), 0, s, n, Rotary, Theta);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows>), dim3(Rows), dim3(64), 0, s, n, Rotary, Theta);
         const auto heads = n.heads[0] + 3U;
         if (wave)
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::norm_rope_wave_kernel<Kind, Rows>), dim3((Rows * heads + 7U) / 8U),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::norm_rope_wave_kernel<Kind, Rows>), dim3((Rows * heads + 7U) / 8U),
                 dim3(256), 0, s, n, Epsilon, Rotary);
         else
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_index::norm_rope_group_kernel<Kind, Rows>), dim3(heads, Rows),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::norm_rope_group_kernel<Kind, Rows>), dim3(heads, Rows),
                 dim3(256), 0, s, n, Epsilon, Rotary);
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(store_rows_kernel<Rows>), dim3(1, Rows), dim3(256), 0, s,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(store_rows_kernel<Rows>), dim3(1, Rows), dim3(256), 0, s,
             st, serial.raw, serial.kv, Dim, Dim);
         if (serial.bounds[g].y) {
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(block_pool_kernel<Kind>), dim3(serial.bounds[g].y), dim3(Dim),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_pool_kernel<Kind>), dim3(serial.bounds[g].y), dim3(Dim),
                 2U * Dim * sizeof(float), s, serial.raw, serial.bounds[g].x, Dim, ratio, weights, Epsilon, Rotary, Theta, serial.pool);
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::key_range_kernel<>), dim3((serial.bounds[g].y + 255U) / 256U),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::key_range_kernel<>), dim3((serial.bounds[g].y + 255U) / 256U),
                 dim3(256), 0, s, serial.pool, serial.bounds[g].x, serial.bounds[g].y, serial.ranges);
         }
         if (sc.blocks)
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::score_kernel<Rows, R, W, true>),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::score_kernel<Rows, R, W, true>),
                 dim3(((sc.blocks + 31U) / 32U + W - 1U) / W, Rows / R), dim3(W * 32U), 0, s,
                 sc.views, serial.pool, sc.blocks, Dim, sc.maxima, sc.maxima_stride, serial.ranges, serial.stats);
     }
     for (unsigned g = 0; g + 1U < groups; ++g) batch.store[g].journal = nullptr;
     check(hipMemcpy(batch.ds, batch.store.data(), groups * sizeof(batch.store[0]), hipMemcpyHostToDevice), "batch store descriptors");
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows, true>), dim3(Rows, groups), dim3(64), 0, s,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows, true>), dim3(Rows, groups), dim3(64), 0, s,
         qsa_index::NormGroupViews<Rows>{}, Rotary, Theta, batch.dn);
-    if (wave)
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::norm_rope_wave_kernel<Kind, Rows, true>),
-            dim3((Rows * batch.max_heads + 7U) / 8U, groups), dim3(256), 0, s,
-            qsa_index::NormGroupViews<Rows>{}, Epsilon, Rotary, batch.dn);
-    else
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_index::norm_rope_group_kernel<Kind, Rows, true>),
-            dim3(batch.max_heads, Rows, groups), dim3(256), 0, s, qsa_index::NormGroupViews<Rows>{}, Epsilon, Rotary, batch.dn);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(store_rows_kernel<Rows, true>), dim3(1, Rows, groups), dim3(256), 0, s,
-        QsaRowsStoreViews<Rows>{}, batch.raw, batch.kv, Dim, Dim, batch.ds);
+    if (append) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::norm_rope_append_kernel<Kind, Rows, true>),
+            dim3(attn::norm_rope_append::wave_blocks(Rows, batch.max_heads), groups), dim3(256), 0, s,
+            qsa_index::NormGroupViews<Rows>{}, qsa_flash::NormAppendRows<Rows>{}, Epsilon, Rotary,
+            batch.raw, batch.kv, Dim, Dim, batch.dn, batch.ds);
+    } else {
+        if (wave)
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::norm_rope_wave_kernel<Kind, Rows, true>),
+                dim3((Rows * batch.max_heads + 7U) / 8U, groups), dim3(256), 0, s,
+                qsa_index::NormGroupViews<Rows>{}, Epsilon, Rotary, batch.dn);
+        else
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::norm_rope_group_kernel<Kind, Rows, true>),
+                dim3(batch.max_heads, Rows, groups), dim3(256), 0, s, qsa_index::NormGroupViews<Rows>{}, Epsilon, Rotary, batch.dn);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(store_rows_kernel<Rows, true>), dim3(1, Rows, groups), dim3(256), 0, s,
+            QsaRowsStoreViews<Rows>{}, batch.raw, batch.kv, Dim, Dim, batch.ds);
+    }
     if (batch.max_new) {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(block_pool_kernel<Kind, true>), dim3(batch.max_blocks), dim3(Dim),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_pool_kernel<Kind, true>), dim3(batch.max_blocks), dim3(Dim),
             2U * Dim * sizeof(float), s, batch.raw, 0U, Dim, ratio, weights, Epsilon, Rotary, Theta, batch.pool, batch.db, groups);
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::key_range_kernel<true>), dim3((batch.max_blocks + 255U) / 256U),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::key_range_kernel<true>), dim3((batch.max_blocks + 255U) / 256U),
             dim3(256), 0, s, batch.pool, 0U, batch.max_blocks, batch.ranges, batch.db, groups);
     }
     if (batch.max_blocks)
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::score_kernel<Rows, R, W, true, false, true, 1U, true>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::score_kernel<Rows, R, W, true, false, true, 1U, true>),
             dim3(((batch.max_blocks + 31U) / 32U + W - 1U) / W, Rows / R, groups), dim3(W * 32U), 0, s,
             QsaRowsScoreViews<Rows>{}, batch.pool, 0U, Dim, nullptr, 0U, batch.ranges, batch.stats, batch.dc);
     check(hipGetLastError(), "stage batch launches"); check(hipStreamSynchronize(s), "stage batch sync");
     const std::string name = "stage batch groups=" + std::to_string(groups) + " wave=" + std::to_string(wave) +
-        " edges=" + std::to_string(edges) + " kind=" + std::to_string(static_cast<unsigned>(Kind));
+        " append=" + std::to_string(append) + " edges=" + std::to_string(edges) + " kind=" + std::to_string(static_cast<unsigned>(Kind));
     const auto compare = [&](const void* a, const void* b, std::size_t bytes, const char* stage) {
         std::vector<unsigned char> x(bytes), y(bytes);
         check(hipMemcpy(x.data(), a, bytes, hipMemcpyDeviceToHost), "batch compare serial");
@@ -668,7 +831,7 @@ static void run_stage_batch_case(unsigned groups, bool wave, bool edges, hipStre
         expect(x == y, name + " " + stage);
     };
     compare(serial.values, batch.values, input.size() * sizeof(float), "norm and untouched projections");
-    compare(serial.tables, batch.tables, table_count * sizeof(float2), "private RoPE tables");
+    if (!append) compare(serial.tables, batch.tables, table_count * sizeof(float2), "private RoPE tables");
     compare(serial.raw, batch.raw, initial_raw.size() * sizeof(std::uint16_t), "raw index keys");
     compare(serial.kv, batch.kv, kv_count * sizeof(std::uint16_t), "BF16 KV");
     compare(serial.journal, batch.journal, (8U * Dim + 8U) * sizeof(std::uint16_t), "final journal");
@@ -712,12 +875,12 @@ static void run_stage_batch_case(unsigned groups, bool wave, bool edges, hipStre
                 selected_batch + static_cast<std::size_t>(row) * selected_stride,
                 sc.maxima ? sc.maxima + static_cast<std::size_t>(r) * sc.maxima_stride : nullptr, v.visible[r], 0U};
         }
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::select_kernel<Rows>), dim3(Rows), dim3(kSelectThreads), 0, s,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::select_kernel<Rows>), dim3(Rows), dim3(kSelectThreads), 0, s,
             v, serial.score[g].maxima, serial.score[g].maxima_stride, ratio, topk);
     }
     auto* ds = dalloc<qsa_flash::SelectRow>(rows);
     check(hipMemcpy(ds, selection.data(), rows * sizeof(selection[0]), hipMemcpyHostToDevice), "batch selected descriptors");
-    hipLaunchKernelGGL(qsa_flash::select_batch_kernel, dim3(rows), dim3(kSelectThreads), 0, s, ds, ratio, topk);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qsa_flash::select_batch_kernel, dim3(rows), dim3(kSelectThreads), 0, s, ds, ratio, topk);
     check(hipGetLastError(), "stage batch selection launch"); check(hipStreamSynchronize(s), "stage batch selection sync");
     compare(selected_serial, selected_batch, selected_count * sizeof(std::uint32_t), "immediate/deferred selected indices");
     compare(serial.scores, batch.scores, score_count * sizeof(float), "post-selection scores");
@@ -746,23 +909,43 @@ static void run_stage_batch_cases(hipStream_t s) {
 #include "qsa_attend_occ_fixtures.inc"
 
 int main(int argc, char** argv) {
+    const bool norm_append_only = argc == 2 && std::strcmp(argv[1], "--norm-append-only") == 0;
     const bool stage_only = argc == 2 && std::strcmp(argv[1], "--stage-batch-only") == 0;
     const bool occ_only = argc == 2 && std::strcmp(argv[1], "--attend-occ-only") == 0;
     const bool occ_timing = argc == 2 && std::strcmp(argv[1], "--attend-occ-timing") == 0;
     const bool pair_only = argc == 2 && std::strcmp(argv[1], "--attend-kv-pair-only") == 0;
     const bool pair_timing = argc == 2 && std::strcmp(argv[1], "--attend-kv-pair-timing") == 0;
-    if (argc != 1 && !stage_only && !occ_only && !occ_timing && !pair_only && !pair_timing) {
-        std::fprintf(stderr, "usage: %s [--stage-batch-only|--attend-occ-only|--attend-occ-timing|--attend-kv-pair-only|--attend-kv-pair-timing]\n", argv[0]); return 2;
+    const bool eight_only = argc == 2 && std::strcmp(argv[1], "--attend-kv-pair-eight-only") == 0;
+    const bool eight_timing = argc == 2 && std::strcmp(argv[1], "--attend-kv-pair-eight-timing") == 0;
+    if (argc != 1 && !norm_append_only && !stage_only && !occ_only && !occ_timing && !pair_only && !pair_timing &&
+        !eight_only && !eight_timing) {
+        std::fprintf(stderr, "usage: %s [--norm-append-only|--stage-batch-only|--attend-occ-only|--attend-occ-timing|"
+            "--attend-kv-pair-only|--attend-kv-pair-timing|--attend-kv-pair-eight-only|--attend-kv-pair-eight-timing]\n", argv[0]);
+        return 2;
     }
     hipStream_t s; check(hipStreamCreate(&s), "stream");
     // qsa_flash_prod.inc also exposes this bench-only kernel; retain its symbol
     // when this fixture is built with the engine's unused-function diagnostics.
     static_cast<void>(&qsa_fast::kv_to_f16_kernel);
-    if (occ_only || occ_timing || pair_only || pair_timing) {
-        const int result = run_occ_fixtures(s, occ_timing || pair_timing, pair_only || pair_timing);
+    if (occ_only || occ_timing || pair_only || pair_timing || eight_only || eight_timing) {
+        const bool pair = pair_only || pair_timing || eight_only || eight_timing;
+        const int result = eight_only || eight_timing ? run_occ_fixtures<2U>(s, eight_timing, true) :
+            run_occ_fixtures(s, occ_timing || pair_timing, pair);
         check(hipStreamDestroy(s), "stream destroy");
-        std::printf("attend %s fixtures: %s (%d failures)\n", pair_only || pair_timing ? "kv-pair" : "occ", result ? "FAIL" : "PASS", failures);
+        std::printf("attend %s fixtures: %s (%d failures)\n", pair ? "kv-pair" : "occ", result ? "FAIL" : "PASS", failures);
         return result;
+    }
+    if (norm_append_only || argc == 1) {
+        std::map<std::string, std::uint64_t> norm_paths;
+        run_norm_case<64U, true>("norm append direct", 0U, 21U, s, norm_paths);
+        run_norm_case<64U, true>("norm append direct edges", 1U, 2051U, s, norm_paths);
+        run_stage_batch_case<SmallWeightKind::f32>(2U, true, false, s, true);
+        run_stage_batch_case<SmallWeightKind::f16>(3U, true, true, s, true);
+        run_stage_batch_case<SmallWeightKind::bf16>(3U, true, true, s, true);
+        if (norm_append_only) {
+            check(hipStreamDestroy(s), "stream destroy");
+            return failures ? 1 : 0;
+        }
     }
     run_stage_batch_cases(s);
     if (stage_only) {
@@ -848,8 +1031,8 @@ int main(int argc, char** argv) {
         for (std::size_t i = 0; i < x.size(); ++i) { float v = rng.normal() * std::ldexp(1.0F, static_cast<int>(i % 7U) * 9 - 30); if (i % 101U == 0U) v = -0.0F; x[i] = v; }
         auto* dx = dalloc<float>(x.size()); auto* da = dalloc<float>(n); auto* db = dalloc<float>(n);
         check(hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice), "h2d");
-        hipLaunchKernelGGL(square_sum_lds_kernel, dim3(n), dim3(256), 0, s, dx, dim, da);
-        hipLaunchKernelGGL(square_sum_wave_kernel, dim3(n), dim3(32), 0, s, dx, dim, db);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, square_sum_lds_kernel, dim3(n), dim3(256), 0, s, dx, dim, da);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, square_sum_wave_kernel, dim3(n), dim3(32), 0, s, dx, dim, db);
         check(hipGetLastError(), "launch"); check(hipStreamSynchronize(s), "sync");
         std::vector<float> a2(n), b2(n); check(hipMemcpy(a2.data(), da, n * 4, hipMemcpyDeviceToHost), "d2h"); check(hipMemcpy(b2.data(), db, n * 4, hipMemcpyDeviceToHost), "d2h");
         std::size_t d2 = 0; for (unsigned i = 0; i < n; ++i) d2 += ubits(a2[i]) != ubits(b2[i]);
@@ -901,6 +1084,22 @@ int main(int argc, char** argv) {
     }));
     for (const auto budget : {0U, 4U, 512U, 1536U, 2048U, 4096U})
         for (const auto& c : sel) run_select_case(c, s, paths, budget);
+    for (const auto budget : {0U, 512U, 2048U})
+        for (const auto& c : sel) {
+            run_window_select_case<2>(c, 0U, true, s, budget);
+            run_window_select_case<4>(c, 8U, false, s, budget);
+            run_window_select_case<8>(c, 56U, budget != 512U, s, budget);
+        }
+    {
+        const auto named = [&](const char* name) -> const SelectCase& {
+            for (const auto& c : sel) if (c.name == name) return c;
+            throw std::runtime_error(std::string("missing selector case ") + name);
+        };
+        for (const auto budget : {0U, 2048U}) {
+            run_window_select_stale_case<8>(named("long-65536"), named("zero-scores-long"), s, budget);
+            run_window_select_stale_case<4>(named("long-65536"), named("ties-coarse"), s, budget);
+        }
+    }
     std::printf("paths:");
     for (const auto& [k, v] : paths) std::printf(" %s=%llu", k.c_str(), static_cast<unsigned long long>(v));
     std::printf("\n");

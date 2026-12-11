@@ -1,8 +1,10 @@
 #include "strix/session_state_memory.hpp"
 #include "strix/distributed_stage_state.hpp"
 
+#include "strix/indexed_attention_state.hpp"
 #include "strix/memory_plan.hpp"
 
+#include <array>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -368,6 +370,51 @@ SessionStateAddress resolve_gdn_layer_state(
     result.bytes =
         per_layer;
     return result;
+}
+
+SessionStateAddress occupied_layer_state(
+    const SerialSessionStateLayout& layout,
+    const ModelContract& model,
+    SessionStateAddress state,
+    std::uint64_t rows) {
+    if (state.component != SessionStateComponent::attention_kv &&
+        state.component != SessionStateComponent::sparse_index)
+        return state;
+    if (rows > layout.context_tokens)
+        throw std::out_of_range("occupied layer rows exceed the session capacity");
+    const auto contract = build_indexed_attention_state_layout(model);
+    const auto row = state.component == SessionStateComponent::attention_kv
+        ? contract.kv_row_bytes : contract.raw_index_row_bytes;
+    if (!row || layout.context_tokens > std::numeric_limits<std::uint64_t>::max() / row ||
+        state.bytes != row * layout.context_tokens)
+        throw std::invalid_argument("occupied layer state is not one canonical token-row layer slice");
+    state.bytes = row * rows;
+    return state;
+}
+
+std::vector<LayerStateView> resolve_layer_states(
+    const SerialSessionStateLayout& layout,
+    const SessionStateMemoryBinding& memory,
+    const ModelContract& model,
+    std::uint32_t begin,
+    std::uint32_t end,
+    std::uint64_t rows) {
+    if (begin > end || end > model.hidden_layers || !model.full_attention_interval)
+        throw std::out_of_range("layer state range exceeds the model");
+    std::vector<LayerStateView> views;
+    for (auto layer = begin; layer < end; ++layer) {
+        const bool attention = (static_cast<std::uint64_t>(layer) + 1U) % model.full_attention_interval == 0U;
+        const auto components = attention
+            ? std::array{SessionStateComponent::attention_kv, SessionStateComponent::sparse_index}
+            : std::array{SessionStateComponent::recurrent_matrix, SessionStateComponent::gdn_convolution};
+        for (const auto component : components) {
+            const auto state = attention
+                ? resolve_indexed_attention_layer_state(layout, memory, model, layer, component)
+                : resolve_gdn_layer_state(layout, memory, model, layer, component);
+            views.push_back({layer, occupied_layer_state(layout, model, state, rows)});
+        }
+    }
+    return views;
 }
 
 }  // namespace strix

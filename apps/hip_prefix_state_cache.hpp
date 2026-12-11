@@ -1,7 +1,7 @@
 #pragma once
 #include "strix/env_flags.hpp"
 #include "strix/qwen_target_state_digest.hpp"
-#include "qwen_cache_admission.hpp"
+#include "strix/qwen/cache_admission.hpp"
 #include "prefix_state_cache_identity.hpp"
 #include "qwen_tiled_prompt_plan.hpp"
 #include "qwen_serial_prompt_certificate.hpp"
@@ -12,6 +12,7 @@
 #include "strix/model_contract.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/prefix_state_cache.hpp"
+#include "strix/prefix_restore_plan.hpp"
 #include "strix/serve/prefix_cache_queue_binding.hpp"
 #include "strix/prompt_terminal_diagnostics.hpp"
 #include "strix/session_state_cache.hpp"
@@ -19,10 +20,12 @@
 #include "strix/moe_route_bf16.hpp"
 #include "strix/rtx_state_import.hpp"
 #include "strix/serial_session.hpp"
+#include "strix/session/mark_plan.hpp"
 #include "strix/session_state_layout.hpp"
 #include "strix/session_state_memory.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -68,7 +71,12 @@ inline PrefixCacheBuffer hip_pinned_prefix_capture_buffer(std::uint64_t bytes) {
 }
 
 struct PrefixStateCacheRequestStats {
+    // refusal: why the request restored nothing or less (lookup / restore); fresh_prefix_request_stats reserves it
+    // for the longest decline name, so naming a refusal does not allocate. capture_refusal: the first selected
+    // checkpoint of this request that was not captured, by name; it only views prefix_certificate_decline_names
+    // (static storage), so it is set without allocating from any failure path, the tripwire and the reaper included.
     std::string refusal;
+    std::string_view capture_refusal;
     std::map<std::string,std::uint64_t> certificate_declines;
     std::uint64_t prompt_tokens = 0, restored_position = 0, captured_checkpoints = 0, captured_segment_bytes = 0;
     std::uint64_t captured_fixed_bytes = 0, restored_bytes = 0;
@@ -89,11 +97,11 @@ struct RtxStateExportRequest {
 };
 inline const std::optional<RtxStateExportRequest>& rtx_state_export_request() {
     static const std::optional<RtxStateExportRequest> request = []() -> std::optional<RtxStateExportRequest> {
-        const char* path = std::getenv("STRIX_RTX_EXPORT_STATE");
+        const char* path = ::strix::levers::raw("STRIX_RTX_EXPORT_STATE");
         if (!path || !path[0]) return std::nullopt;
         RtxStateExportRequest r;
         r.path = path;
-        if (const char* p = std::getenv("STRIX_RTX_EXPORT_POSITION"); p && p[0]) r.position = rtx_parse_u64(p);
+        if (const char* p = ::strix::levers::raw("STRIX_RTX_EXPORT_POSITION"); p && p[0]) r.position = rtx_parse_u64(p);
         return r;
     }();
     return request;
@@ -104,7 +112,7 @@ inline const std::optional<RtxStateExportRequest>& rtx_state_export_request() {
 // rows and held row) on every route; STRIX_PREFIX_CACHE_DIGEST=1 prints it.
 inline bool prompt_state_digest_request(bool batch_cert=false) {
     static const bool on = strix::envcfg::flag("STRIX_PROMPT_STATE_DIGEST", false);
-    const char* digest=std::getenv("STRIX_PREFIX_CACHE_DIGEST");
+    const char* digest=::strix::levers::raw("STRIX_PREFIX_CACHE_DIGEST");
     return on || (batch_cert && digest && digest[0]=='1');
 }
 
@@ -131,6 +139,32 @@ struct RtxStateImportFacts {
 
 // A failed drain cannot prove DMA quiescence. Preallocate ownership before
 // submitting copies, then link it into an intentionally never-destroyed owner.
+// The request receipt name of a refused stored disk candidate (none: no candidate was refused).
+inline std::optional<PrefixCertificateDecline> prefix_lookup_miss_decline(PrefixLookupMiss miss) noexcept {
+    switch(miss) {
+        case PrefixLookupMiss::none: return std::nullopt;
+        case PrefixLookupMiss::disk_headroom: return PrefixCertificateDecline::prefix_disk_headroom;
+        case PrefixLookupMiss::disk_budget: return PrefixCertificateDecline::prefix_disk_budget;
+        case PrefixLookupMiss::disk_read_failed: return PrefixCertificateDecline::prefix_disk_read_failed;
+        case PrefixLookupMiss::disk_allocation_failed: return PrefixCertificateDecline::prefix_disk_allocation_failed;
+    }
+    return std::nullopt;
+}
+// Counts a refusal of a selected checkpoint and names it on its request (first reason wins). Allocation-free.
+inline void name_prefix_capture_refusal(PrefixStateCache* store, PrefixStateCacheRequestStats* request,
+    PrefixCertificateDecline reason) noexcept {
+    if(store) store->record_certificate_decline(reason);
+    if(request && request->capture_refusal.empty())
+        request->capture_refusal=prefix_certificate_decline_names[static_cast<std::size_t>(reason)];
+}
+inline std::shared_ptr<PrefixStateCacheRequestStats> fresh_prefix_request_stats() {
+    auto stats=std::make_shared<PrefixStateCacheRequestStats>();
+    std::size_t longest=0;
+    for(const auto name:prefix_certificate_decline_names) longest=std::max(longest,name.size());
+    stats->refusal.reserve(longest);
+    return stats;
+}
+
 struct PrefixDmaQuarantine {
     std::shared_ptr<PrefixCacheCheckpoint> checkpoint;
     std::vector<std::shared_ptr<PrefixCacheSegment>> pending;
@@ -163,8 +197,11 @@ struct PrefixDmaQuarantine {
 // Positive runtime evidence for the next writers. Unknown ownership refuses capture.
 // Predictor sources must remain owned by this stream through snapshot submission;
 // any later host/default-stream writer must follow the incumbent priming completion.
+// next_other_owner: the next unit is not this T owner (a tail / window / serial owner); next_target is then its
+// producer stream when known. Admitted only at a requested boundary, fenced (prefix_capture_fence).
 struct PrefixCaptureOrder {
     std::optional<hipStream_t> next_target, predictor, next_predictor;
+    bool next_other_owner=false;
 };
 
 // Attach-time HIP resources; a descriptor retains this owner through DMA/quarantine.
@@ -202,14 +239,28 @@ struct PrefixAsyncCapture : std::enable_shared_from_this<PrefixAsyncCapture> {
     bool poisoned=false, split_target=false, metadata_complete=true;
     const void* owner_tag=nullptr;
     hipStream_t target_stream=nullptr;
+    // A requested cross-owner capture (PrefixCaptureFence event/host): fence_stream already waits on target_ready.
+    bool fenced=false;
+    hipStream_t fence_stream=nullptr;
     // Serialized runner thread only. Query is deliberately nonblocking; no producer wait.
+    // A fenced capture orders any other writer after the target snapshot instead (device wait on a known
+    // stream, host wait on an unknown one): it is the request's one requested boundary, never poisoned.
     static void before_writer(const void* tag,hipStream_t stream) {
         auto d=slot;
         if(!d || !tag || d->owner_tag!=tag || d->poisoned || stream==d->target_stream) return;
+        if(d->fenced && stream && stream==d->fence_stream) return;
         const auto status=hipEventQuery(d->target_ready);
         if(status==hipSuccess) return;
         if(status!=hipErrorNotReady) {d->fatal();check(status,"prefix writer tripwire query");}
+        if(d->fenced) {
+            const auto e=stream?hipStreamWaitEvent(stream,d->target_ready,0):hipEventSynchronize(d->target_ready);
+            if(e!=hipSuccess) {d->fatal();check(e,"prefix writer fence");}
+            return;
+        }
         d->poisoned=true;d->store->record_tripwire_skip();
+        // A selected checkpoint is withdrawn here, so its request names why (an unselected prefetch only counts).
+        if(d->publish) name_prefix_capture_refusal(d->store.get(),d->request.lock().get(),
+            PrefixCertificateDecline::prefix_capture_writer_tripwire);
     }
     using RowChain=std::vector<std::shared_ptr<const PrefixCacheSegment>>;
     std::weak_ptr<RowChain> row_chain;
@@ -289,11 +340,26 @@ struct PrefixAsyncCapture : std::enable_shared_from_this<PrefixAsyncCapture> {
         if(e!=hipSuccess) {d->fatal();slot.reset();check(e,"prefix snapshot completion");}
         if(!d->committed && !d->cancelled && !shutdown) return;
         if(d->committed && !d->cancelled && !d->poisoned) {
-            if(auto chain=d->row_chain.lock()) *chain=d->checkpoint->segments;
-            bool inserted=false;
-            if(d->publish) inserted=d->store->insert(d->checkpoint,&d->reservation);
-            else d->store->record_row_prefetch();
-            if(auto stats=d->request.lock()) {
+            // The fence is proven: a host allocation failure from here on refuses the publication by name and retires
+            // the capture like any other refusal; it never reaches the request (or its peers) as a failure.
+            if(auto chain=d->row_chain.lock()) {
+                // Without memory for the copy the chain is dropped (noexcept): the next capture finds its segments in
+                // the store or copies them again.
+                try {*chain=d->checkpoint->segments;} catch(const std::bad_alloc&) {chain->clear();}
+            }
+            bool inserted=false,allocation_failed=false;
+            try {
+                if(d->publish) inserted=d->store->insert(d->checkpoint,&d->reservation);
+                else d->store->record_row_prefetch();
+            } catch(const std::bad_alloc&) {allocation_failed=true;}
+            catch(const PrefixCacheAllocationFailure&) {allocation_failed=true;}
+            const auto stats=d->request.lock();
+            // insert() refuses only for the host budget, or throws for host memory: the selected checkpoint is not
+            // published. Counted even when its request has ended.
+            if(d->publish && !inserted)
+                name_prefix_capture_refusal(d->store.get(),stats.get(),allocation_failed?
+                    PrefixCertificateDecline::prefix_capture_allocation_failed:PrefixCertificateDecline::prefix_capture_budget);
+            if(stats) {
                 stats->captured_segment_bytes+=d->row_bytes;
                 stats->captured_fixed_bytes+=d->checkpoint->fixed.bytes;
                 if(inserted) ++stats->captured_checkpoints;
@@ -305,9 +371,35 @@ struct PrefixAsyncCapture : std::enable_shared_from_this<PrefixAsyncCapture> {
         d->store->record_staging(0,d->bytes,false);
         slot.reset();
     }
+    // A selected checkpoint that is cancelled here with no earlier refusal (its boundary did not complete: rows still
+    // pending, another position or an unhealthy session) is named on its request, like every other refusal.
     void commit(bool valid) noexcept {
+        const bool unnamed=publish && !cancelled && !poisoned && !(valid && metadata_complete);
         committed=valid && metadata_complete;
         cancelled=cancelled || !committed || poisoned;
+        if(unnamed) name_prefix_capture_refusal(store.get(),request.lock().get(),
+            PrefixCertificateDecline::prefix_capture_frontier_incomplete);
+    }
+    // Resolves the publication of `request`'s own capture before that request ends, so its receipt carries the outcome
+    // (published, or refused by name: budget, host allocation) and no refusal is decided after the response. Only a
+    // decided (committed or cancelled), submitted capture of this request is waited for, on its own completion event;
+    // a capture of another request is left to the ordinary reap. A device error is the reaper's fail-stop.
+    static void settle(const PrefixStateCacheRequestStats* request) {
+        auto d=slot;
+        if(!d || !request || !d->submitted.load(std::memory_order_acquire) || (!d->committed && !d->cancelled)) return;
+        if(d->request.lock().get()!=request) return;
+        if(const auto e=hipEventSynchronize(d->done); e!=hipSuccess) {
+            d->fatal();slot.reset();check(e,"prefix snapshot completion");
+        }
+        reap();
+    }
+    // The capture outcome a response carries, read at the request's terminal completion by every runner (the batch's
+    // finish, the single runner's and the CLI follow-up's end): the request's own capture is settled first, so a copy
+    // still pending at prompt end, or one a decode step reaped and refused, is named on that response. Empty: nothing
+    // was refused. Allocation-free outside the reap, which names its own allocation failures.
+    static std::string_view terminal_refusal(const PrefixStateCacheRequestStats* request) {
+        settle(request);
+        return request ? request->capture_refusal : std::string_view{};
     }
     // Called explicitly after serving returns, before runtime owners disappear.
     static void shutdown() {reap(true);}
@@ -318,7 +410,8 @@ template<class Cache>
 inline void bind_mtp_prefix_cache(Cache& cache, std::uintptr_t kv, std::uint64_t kv_row,
     std::uintptr_t index, std::uint64_t index_row, std::uintptr_t held, std::uint64_t held_bytes,
     const ModelContentIdentity& sidecar, std::uint64_t plan, std::uint64_t profile,
-    bool draft_chain, bool draft_exact, bool draft_q4, std::function<void(std::uint64_t)> restore) {
+    bool draft_chain, bool draft_exact, bool draft_q4, bool draft_q4_projections,
+    std::function<void(std::uint64_t)> restore) {
     cache.add_rows(kv,kv_row,1U,"mtp.kv");
     cache.add_rows(index,index_row,1U,"mtp.index");
     cache.add_fixed_device(held,held_bytes,"mtp.held");
@@ -326,7 +419,7 @@ inline void bind_mtp_prefix_cache(Cache& cache, std::uintptr_t kv, std::uint64_t
     const auto u64=[&](std::uint64_t v){for(unsigned b=0;b<64;b+=8)frame.push_back(static_cast<std::byte>((v>>b)&255U));};
     for(const auto byte:sidecar.bytes)frame.push_back(static_cast<std::byte>(byte));
     u64(plan);u64(profile);u64(draft_chain);u64(draft_exact);u64(draft_q4);
-    const char* q4_all=std::getenv("STRIX_MTP_DRAFT_Q4_ALL");u64(!q4_all || q4_all[0]!='0');
+    u64(draft_q4_projections);  // the drafter projection storage (mtp_draft_projections), same framing as before
     cache.extend_identity(sha256_bytes(frame));
     if(restore) cache.set_restore_hook(std::move(restore));
 }
@@ -420,6 +513,23 @@ public:
     // Slot 0 alternates between a batch runtime and the idle named-session runtime.
     // Keep before_restore_hook_ separate: rebinding must retain M1 invalidation.
     void bind_restore_runtime(std::function<void(std::uint64_t)> hook) {restore_hook_=std::move(hook);}
+    // Batch runner cohort (strix::GroupedRestoreLedger): this session restores slot `slot` of that runner. Unbound
+    // (single route, tests): the same shared plan runs for this slot alone.
+    void bind_restore_cohort(std::shared_ptr<GroupedRestoreLedger> cohort, std::uint32_t slot) {
+        restore_ticket_.reset();restore_cohort_=std::move(cohort);restore_slot_=slot;
+    }
+    [[nodiscard]] bool holds_restore_ticket() const noexcept {return bool(restore_ticket_);}
+    // The slot's request is over (finish or cancel): the session keeps no lease and no cohort ticket. Only the
+    // session's own references are dropped; a capture still copying owns its checkpoint (and so its segments)
+    // until its copy completes, so those bytes stay charged until the drain. The next begin_request starts clean.
+    void end_request() noexcept {
+        restore_ticket_.reset();
+        deferred_.reset(); // a planned-but-unissued cohort restore ends with its request
+        segments_.clear();
+        // An in-flight capture's weak link expires. noexcept: without memory for a fresh chain the link is dropped
+        // (it expires the same way); begin_request_impl creates the next request's chain.
+        try {row_chain_=std::make_shared<PrefixAsyncCapture::RowChain>();} catch (...) {row_chain_.reset();}
+    }
     [[nodiscard]] const ModelContentIdentity& identity() const noexcept { return identity_; }
     // Bytes of one segment (block k): every row component's rows of that block.
     [[nodiscard]] std::uint64_t segment_bytes(std::uint64_t k) const {
@@ -519,6 +629,8 @@ public:
     [[nodiscard]] std::uint64_t row_bytes() const noexcept { return row_bytes_; }
     [[nodiscard]] std::uint64_t fixed_bytes() const noexcept { return fixed_bytes_; }
     [[nodiscard]] const PrefixStateCacheRequestStats& request() const noexcept { return *request_; }
+    // The current request's receipt, kept by a runner until the request's completion (late capture refusals).
+    [[nodiscard]] std::shared_ptr<const PrefixStateCacheRequestStats> request_handle() const noexcept { return request_; }
     [[nodiscard]] PrefixStateCache& store() noexcept { return *store_; }
     // Queue protection over this store with this session's lookup identity, block rows and restore limit
     // (begin_request looks up prompt.size() - 1 rows). Null binding without a store.
@@ -528,7 +640,7 @@ public:
     }
     // False: the component registry of --rtx-state-import / STRIX_RTX_EXPORT_STATE alone (no capture, no lookup).
     void disable_store_before_ready() {
-        PrefixAsyncCapture::reap(true); segments_.clear(); row_chain_->clear(); store_.reset();
+        PrefixAsyncCapture::reap(true); segments_.clear(); if (row_chain_) row_chain_->clear(); store_.reset();
     }
     [[nodiscard]] bool has_store() const noexcept { return store_ != nullptr; }
 
@@ -537,13 +649,16 @@ public:
     void set_rtx_facts(const RtxStateImportFacts& facts) { require_unused(); rtx_facts_ = facts; }
     // The import source: begin_request restores a parked state of `registry` matching the prompt, before the
     // checkpoint lookup. Publishes this session's geometry to the registry (GET /admin/rtx-import/layout).
-    void enable_rtx_import(std::shared_ptr<RtxStateImportRegistry> registry, const SerialSessionContext& fresh) {
+    void enable_rtx_import(std::shared_ptr<RtxStateImportRegistry> registry, const SerialSessionContext& fresh,
+                           bool publish_layout = true) {
         require_unused();
         if (!registry || !rtx_facts_) throw std::invalid_argument("rtx state import needs a registry and the consumer facts");
-        rtx_registry_ = std::move(registry);
         rtx_fresh_execution_ = fresh.execution_identity;
         rtx_fresh_compatibility_ = fresh.runtime_compatibility_identity;
-        rtx_registry_->set_layout(rtx_layout(fresh.state));
+        auto layout = rtx_layout(fresh.state);
+        if (publish_layout) registry->set_layout(std::move(layout));
+        else registry->require_layout(layout);
+        rtx_registry_ = std::move(registry);
     }
     // The geometry of this session's state (row and fixed components in capture order).
     [[nodiscard]] RtxStateLayout rtx_layout(const PersistentStateGenerations& base) const {
@@ -635,21 +750,61 @@ public:
         auto proof=serial_path_?qwen_serial_certificate(plan_,serial_cold_,plan_n_,position):
             (plan_route_==2?qwen_full_t_certificate_v2(plan_,plan_n_,position):qwen_full_t_certificate(plan_,plan_n_,position));
         if(proof.empty()) return {};
-        const auto& binding=plan_route_==2?plan_identity_:identity_;
-        for(unsigned i=0;i<binding.bytes.size();i+=8) {
-            std::uint64_t word=0;
-            for(unsigned j=0;j<8;++j) word|=std::uint64_t(binding.bytes[i+j])<<(8*j);
-            proof.push_back(word);
-        }
+        bind_certificate(proof,plan_route_==2?plan_identity_:request_base_identity());
         return proof;
     }
+    // A row-class checkpoint's proof: the owner set and identities, not the producer's partition (single route only).
+    std::vector<std::uint64_t> row_class_certificate(std::uint64_t position) const {
+        auto proof=qwen_row_class_certificate(plan_,position);
+        // Batch proofs bind the route-2 plan identity (scheduler frame included), as full-T v2 proofs do.
+        if(!proof.empty()) bind_certificate(proof,plan_route_==2?plan_identity_:request_base_identity());
+        return proof;
+    }
+    [[nodiscard]] std::uint64_t row_class_point() const {return row_class_point_;}
+    // Synchronous capture at row_class_point(): the bridge calls it right after the unit ending there (for the
+    // prompt's last unit: before its last row is adopted). Same payload as after_block (target rows, fixed state,
+    // MTP rows and held row). A class point that is also a full-T boundary stays with the T-grid capture.
+    // Returns "captured" (or a store-side skip inside capture_sync) or the reason no capture was attempted.
+    // executed_solo: no unit of this prompt below p ran grouped (batch route; the single route passes true).
+    const char* capture_row_class(const SerialSessionContext& session, std::span<const std::uint32_t> prompt,
+        bool executed_solo=true) {
+        const auto p=session.next_position;
+        if(!row_class_ || !row_class_point_ || p!=row_class_point_ || policy_selection_ || !store_ ||
+            store_->policy().legacy || imported_ || !certified_path_ || !plan_enabled_ || serial_path_) return "route";
+        if(plan_route_==2 && !executed_solo) return "batch-grouped";
+        if(p%block_rows_ || p>prompt.size()) return "cache-unit";
+        if(session.committed_tokens!=p || session.health!=SerialSessionHealth::ready || session.arithmetic_lineage.tainted)
+            return "session";
+        if(qwen_full_t_continuation(plan_,plan_n_,p)) return "full-t-boundary";
+        if(!row_class_metadata(session.state,session.arithmetic_lineage,p)) return "lineage";
+        if(!retain_) {store_->record_no_store_skip();return "no-store";}
+        PrefixAsyncCapture::reap();
+        auto proof=row_class_certificate(p);
+        if(proof.empty()) return "certificate";
+        capture_sync(session,prompt,p,std::move(proof));
+        return "captured";
+    }
+    void set_request_prefill(const RequestPrefillPolicy* policy) {
+        if (policy) request_identity_ = prefix_request_execution_identity(identity_, *policy);
+        else request_identity_.reset();
+    }
+
+    [[nodiscard]] const ModelContentIdentity& request_base_identity() const noexcept {
+        return request_identity_ ? *request_identity_ : identity_;
+    }
+
     void set_plan(const QwenTiledPlanConfig& config, std::uint64_t n, bool enabled,
-        std::uint64_t route=1,QwenBatchConfig batch={},bool allow_restore=true,bool nesting_possible=false) {
+        std::uint64_t route=1,QwenBatchConfig batch={},bool allow_restore=true,bool nesting_possible=false,
+        bool grouped_restore=false) {
         plan_route_=route;batch_config_=batch;allow_restore_=allow_restore;nesting_possible_=nesting_possible;
+        // L1 (explicit): a grouped / cohort suffix may restore when its units equal the cold units (batch_restore_facts).
+        // Scheduling only: the plan identity, the captures and their proofs are those of L0.
+        grouped_restore_=route==2 && grouped_restore;
+        capture_digests_.clear();
         serial_path_=false;
         plan_=config; plan_n_=n; plan_enabled_=enabled; certified_path_=true;
         std::vector<std::byte> frame;
-        for(const auto b:identity_.bytes) frame.push_back(static_cast<std::byte>(b));
+        for(const auto b:request_base_identity().bytes) frame.push_back(static_cast<std::byte>(b));
         const auto put=[&](std::uint64_t v) {for(unsigned k=0;k<8;++k) frame.push_back(static_cast<std::byte>((v>>(k*8U))&255U));};
         put(0x514650554c4c5431ULL); put(config.rows); put(config.schedule); put(config.priming);
         put(config.tiled_start); put(config.suppressed); put(config.force_sync_priming); put(static_cast<std::uint64_t>(config.block.policy));
@@ -668,10 +823,21 @@ public:
             put(config.schedule&2U);
         }
         plan_identity_=sha256_bytes(frame);
+        // STRIX_PREFIX_CACHE_ROW_CLASS=0: T-grid checkpoints only (no row-class checkpoint at the prompt's class end).
+        static const bool row_class=strix::envcfg::flag("STRIX_PREFIX_CACHE_ROW_CLASS", true);
+        // Batch (route 2): only when the producer's whole cold plan below the class point is of solo kinds
+        // (qwen_row_class_batch_producer); the capture also requires that no executed unit was grouped.
+        row_class_=(route==1 || route==2) && row_class;
+        row_class_point_=row_class_ && enabled?qwen_row_class_point(config,n):0;
+        // The small-unit batch shape runs units the plan above does not trace: no batch class point.
+        if(route==2 && row_class_point_ && (batch.small ||
+                !qwen_row_class_batch_producer(config,n,row_class_point_,batch,nesting_possible)))
+            row_class_point_=0;
     }
     void set_serial_plan(const QwenTiledPlanConfig& config,std::uint64_t n,
         std::vector<KnownPromptChunkUnit> trace,std::function<bool(std::uint64_t)> can_resume,bool enabled) {
         set_plan(config,n,enabled);
+        row_class_=false;row_class_point_=0;
         serial_path_=true;serial_cold_=std::move(trace);serial_executed_.clear();
         serial_can_resume_=std::move(can_resume);
         std::vector<std::byte> frame;
@@ -682,12 +848,54 @@ public:
     void observe_serial_unit(const KnownPromptChunkUnit& unit) {serial_executed_.push_back(unit);}
     void certificate_decline(PrefixCertificateDecline reason) {
         const auto name=prefix_certificate_decline_names[static_cast<std::size_t>(reason)];
-        request_->refusal=name; ++request_->certificate_declines[std::string(name)];
         if(store_) store_->record_certificate_decline(reason);
+        try {
+            request_->refusal=name;
+            ++request_->certificate_declines[std::string(name)];
+        } catch (const std::bad_alloc&) {
+            // The aggregate counter above is allocation-free.
+        }
+    }
+
+    // A selected checkpoint this request does not capture: the aggregate counter plus the request's own receipt
+    // (capture_refusal, first reason wins; it never replaces the lookup/restore refusal). Allocation-free on failure.
+    void capture_decline(PrefixCertificateDecline reason) noexcept {
+        name_prefix_capture_refusal(store_.get(),request_.get(),reason);
     }
     [[nodiscard]] const std::optional<QwenPlanCursor>& continuation() const {return continuation_;}
-    [[nodiscard]] const ModelContentIdentity& active_identity() const {return certified_path_?plan_identity_:identity_;}
+    [[nodiscard]] const ModelContentIdentity& active_identity() const {return certified_path_?plan_identity_:request_base_identity();}
     void request_capture(std::uint64_t position) { requested_captures_.insert(position); }
+    [[nodiscard]] bool capture_requested(std::uint64_t position) const {
+        return requested_captures_.contains(position) || (publication_endpoint_ && position == publication_endpoint_);
+    }
+    void plan_publication(std::uint64_t restored, std::uint64_t root, std::optional<std::uint64_t> limit,
+                          std::span<const std::uint32_t> message_starts) {
+        if (!limit && grouped_restore_ && store_ && retain_ && every_ && !store_->policy().legacy && plan_enabled_ &&
+            block_rows_ && plan_.rows && plan_.rows % block_rows_ == 0 && plan_n_ > 1U) {
+            // Explicit L1 without intermediate marks: the last full-T boundary below the prompt end (the point a
+            // follow-up of the same prefix restores) is requested, so a solo producer takes the fenced cross-owner
+            // capture when its suffix runs on another owner (qwen_l1_cross_owner_capture_eligible).
+            const auto endpoint = (session::mark_limit(plan_n_, 1) / plan_.rows) * plan_.rows;
+            if (endpoint > restored) publication_endpoint_ = endpoint;
+            return;
+        }
+        if (!limit || !store_ || !retain_ || !every_ || store_->policy().legacy ||
+            !plan_enabled_ || !block_rows_ || !plan_.rows || plan_.rows % block_rows_) return;
+        session::MarkPlanRequest r;
+        r.tokens = plan_n_;
+        r.restored = restored;
+        r.block = plan_.rows;
+        r.stride = every_ % r.block == 0 ? every_ : 0;
+        // A full-T boundary at n-1 is a possible endpoint. The root still
+        // comes from the existing two-tail certified root predicate.
+        r.tail = 1;
+        r.max_intermediate = limit;
+        r.message_starts = message_starts;
+        const std::array<std::uint64_t, 1> roots{prefix_root_capture(root, plan_n_, plan_.rows)};
+        r.joiners = roots;
+        publication_marks_ = session::plan_marks(r);
+        publication_endpoint_ = (session::mark_limit(plan_n_, 1) / r.block) * r.block;
+    }
     [[nodiscard]] std::uint64_t cached_boundary(std::span<const std::uint32_t> prompt) const {
         if(!store_ || prompt.empty()) return 0;
         const auto digests=prefix_cache_block_digests(active_identity(),prompt,block_rows_,(prompt.size()-1U)/block_rows_);
@@ -700,6 +908,17 @@ public:
             plan_route_==2 && allow_restore_ && !batch_config_.groups && !policy_selection_ &&
             lookup && !imported_ && qwen_prefix_join_grid(block_rows_,plan_.rows);
     }
+    // Cohort admission (begin_cohort from lane_prompt_group): every member's lookup resolves in phase 1 against entries
+    // already published and nothing waits for a producer, so the explicit L1 grouped suffix (grouped_restore_) may defer
+    // here with prompt groups on. In-flight joining (joining_allowed: a consumer waits on another slot's capture, which a
+    // grouped producer unit never takes) keeps its strict-L0, groups-off rule.
+    [[nodiscard]] bool cohort_restore_allowed() const {
+        if(joining_allowed()) return true;
+        static const bool lookup=strix::envcfg::flag("STRIX_PREFIX_CACHE_LOOKUP", true);
+        return grouped_restore_ && store_ && !store_->policy().legacy && certified_path_ && plan_enabled_ &&
+            plan_route_==2 && allow_restore_ && !policy_selection_ && lookup && !imported_;
+    }
+    [[nodiscard]] bool grouped_restore() const noexcept {return grouped_restore_;}
     [[nodiscard]] bool retaining() const {return retain_;}
     [[nodiscard]] std::uint64_t join_boundary(const HipPrefixStateCacheSession& producer,
         std::uint64_t common,std::uint64_t from) const {
@@ -709,14 +928,109 @@ public:
         return qwen_prefix_join_boundary(producer.plan_,producer.plan_n_,plan_,plan_n_,common,from,
             batch_config_,nesting_possible_);
     }
-    std::uint64_t begin_request(SerialSessionContext& session, std::span<const std::uint32_t> prompt) {
+    std::uint64_t begin_request(SerialSessionContext& session, std::span<const std::uint32_t> prompt,
+        const PrefixLookupTicket* prepared = nullptr, const std::function<void()>& reset_target = {}) {
+        return begin_request_impl(session, prompt, prepared, reset_target, false);
+    }
+private:
+    struct Metadata;
+public:
+    // Phase-1 marker: the lookup admitted a restore (ticket held, nothing written); begin_cohort issues it.
+    static constexpr std::uint64_t restore_deferred = ~std::uint64_t{0};
+    struct CohortMember {
+        HipPrefixStateCacheSession* cache = nullptr;
+        SerialSessionContext* session = nullptr;
+        std::span<const std::uint32_t> prompt;
+        const PrefixLookupTicket* prepared = nullptr;
+        std::function<void()> reset_target;
+        std::uint64_t restored = 0;                        // result: restored frontier, 0 = cold recompute
+        RestoreOutcome outcome = RestoreOutcome::restored; // result of a deferred restore
+        std::function<bool()> cancelled;                   // optional: polled between phase-2 steps
+    };
+    // Cohort admission. Phase 1: every member plans and reserves its restore (lookup, proofs, ledger ticket; no device
+    // write). Phase 2: every admitted member's H2D copies are issued on the first pending member's stream, ONE fence,
+    // then each member commits (predictor frontier last). A member failing or cancelled rolls back alone and
+    // recomputes cold; a fence failure retires every issued destination (poisoned sessions, payloads quarantined)
+    // and is fatal. Any exit, also a fatal error thrown by a later member, passes the one fence first (the driver).
+    static void begin_cohort(std::span<CohortMember> members) {
+        std::vector<CohortMember*> pending;
+        for (auto& m : members) {
+            m.restored = m.cache->begin_request_impl(*m.session, m.prompt, m.prepared, m.reset_target, true);
+            if (m.restored == restore_deferred) {m.restored = 0;pending.push_back(&m);}
+        }
+        if (pending.empty()) return;
+        const hipStream_t stream = pending.front()->cache->stream_;
+        std::vector<std::unique_ptr<PrefixDmaQuarantine>> owners(pending.size());
+        std::vector<std::optional<Metadata>> metas(pending.size());
+        std::vector<char> written(pending.size(), 0);
+        const auto result = execute_two_phase_restore(pending.size(),
+            [&](std::size_t i) {
+                auto& m = *pending[i];
+                try {
+                    metas[i].emplace(m.cache->restore_issue(*m.session, stream, owners[i]));
+                    written[i] = 1;
+                    return true;
+                } catch (const PrefixCacheFatalError&) {
+                    throw;
+                } catch (const std::exception&) {
+                    return false;
+                }
+            },
+            [&](std::size_t i) {return pending[i]->cancelled && pending[i]->cancelled();},
+            [&] {return hipStreamSynchronize(stream) == hipSuccess;},
+            [&](std::size_t i) {
+                auto& m = *pending[i];
+                try {return m.cache->restore_commit(*m.session, *metas[i]);}
+                catch (const PrefixCacheFatalError&) {throw;}
+                catch (const std::exception&) {return false;}
+            },
+            [&](std::size_t i, RestoreOutcome) {
+                auto& m = *pending[i];
+                m.cache->restore_rollback(*m.session, m.reset_target, metas[i], written[i] != 0);
+            });
+        for (std::size_t i = 0; i < pending.size(); ++i) {
+            auto& m = *pending[i];
+            m.outcome = result.outcome[i];
+            if (result.indeterminate) {
+                // The fence failed: the destinations and the pinned payloads are indeterminate. Retire, never recompute.
+                m.session->health = SerialSessionHealth::poisoned;
+                m.session->arithmetic_lineage.tainted = true;
+                if (owners[i]) PrefixDmaQuarantine::retain(owners[i]);
+                m.cache->deferred_.reset();m.cache->restore_ticket_.reset();
+            } else if (m.outcome == RestoreOutcome::restored) {
+                m.restored = metas[i]->position;
+            } else {
+                // Rolled back or cancelled before any write: this slot alone recomputes cold, with its receipt.
+                m.cache->deferred_.reset();m.cache->restore_ticket_.reset();
+                m.cache->certificate_decline(PrefixCertificateDecline::prefix_restore_failed_recompute);
+            }
+        }
+        // A fatal (issue/commit of any member) reached here only after the cohort fence drained every issued copy, or
+        // after its failure quarantined the pinned payloads above: rethrow it to the caller's fatal path.
+        if (result.fatal) std::rethrow_exception(result.fatal);
+        if (result.indeterminate) throw PrefixCaptureHipError(hipErrorUnknown, "prefix cohort restore completion");
+    }
+    // Phase-1 cancel: drops the deferred restore and releases only this slot's ticket (no device write happened).
+    void cancel_deferred_restore() {
+        deferred_.reset();
+        restore_ticket_.reset();
+    }
+    [[nodiscard]] bool restore_deferred_pending() const noexcept {return deferred_.has_value();}
+    std::uint64_t begin_request_impl(SerialSessionContext& session, std::span<const std::uint32_t> prompt,
+        const PrefixLookupTicket* prepared, const std::function<void()>& reset_target, bool defer) {
+        deferred_.reset();
         PrefixAsyncCapture::reap();
+
         used_ = true;
-        request_ = std::make_shared<PrefixStateCacheRequestStats>();
+        restore_ticket_.reset(); // the slot's previous admitted restore ends with its request
+        request_ = fresh_prefix_request_stats();
         continuation_.reset();
         requested_captures_.clear();
+        publication_marks_.reset();
+        publication_endpoint_ = 0;
         request_->prompt_tokens = prompt.size();
         segments_.clear();
+        capture_digests_.clear();
         row_chain_=std::make_shared<PrefixAsyncCapture::RowChain>();
         if (session.next_position || session.committed_tokens || session.health != SerialSessionHealth::ready ||
             !session.arithmetic_lineage.intervals.empty() || session.state_layout_identity != layout_.layout_identity)
@@ -727,7 +1041,7 @@ public:
             return 0;
         }
         if (before_restore_hook_) before_restore_hook_();
-        if (rtx_registry_ && prompt.size() >= 2U)
+        if (rtx_registry_ && !request_identity_ && prompt.size() >= 2U)
             if (auto state = rtx_registry_->take(prompt)) return restore_rtx_state(session, std::move(state));
         if (!store_) return 0;
         // STRIX_PREFIX_CACHE_LOOKUP=0: capture only (diagnostic; every request prefills from position 0).
@@ -743,15 +1057,32 @@ public:
         std::function<bool(const PrefixCacheCheckpoint&)> eligible;
         if(certified_path_) eligible=[&](const PrefixCacheCheckpoint& c) {
             if(!allow_restore_) {certificate_decline(PrefixCertificateDecline::prefix_restore_disabled);return false;}
-            if(plan_route_==2 &&
-                !qwen_suffix_solo_class(plan_,plan_n_,c.position,batch_config_,nesting_possible_)) {
-                certificate_decline(PrefixCertificateDecline::batch_suffix_not_solo);return false;
+            if(plan_route_==2) {
+                // Per-slot preflight in shared code (strix/prefix_restore_plan.hpp): lineage, grid and the suffix class
+                // re-derived against THIS slot's cold plan. Each slot owns its session, so a refusal rolls back this slot only.
+                const auto refusal=preflight_slot_suffix(batch_restore_lineage(c),batch_restore_facts(c));
+                if(refusal!=RestoreRefusal::none) {certificate_decline(batch_restore_decline(refusal));return false;}
             }
             if(serial_path_ && (!plan_enabled_ || block_rows_!=plan_.rows)) {certificate_decline(PrefixCertificateDecline::serial_plan_unsupported);return false;}
             if(!plan_enabled_ || c.identity!=active_identity() || c.block_rows!=block_rows_ || c.position>=prompt.size() ||
                 c.producer_certificate.empty()) {
                 certificate_decline(serial_path_?PrefixCertificateDecline::serial_certificate_missing_or_incompatible:PrefixCertificateDecline::prefix_certificate_missing_or_incompatible);
                 return false;
+            }
+            if(qwen_row_class_proof(c.producer_certificate)) {
+                // Row-class checkpoint: the same owner set, then this prompt's own continuation from p proven
+                // row by row against its cold plan (qwen_row_class_continuation).
+                const auto proof=row_class_certificate(c.position);
+                if(!row_class_ || serial_path_ || proof.empty() || proof!=c.producer_certificate) {
+                    certificate_decline(PrefixCertificateDecline::prefix_producer_plan_mismatch);return false;
+                }
+                try { (void)preflight_checkpoint(session,c); }
+                catch(const std::runtime_error&) {
+                    certificate_decline(PrefixCertificateDecline::prefix_checkpoint_preflight);return false;
+                }
+                continuation_=qwen_row_class_continuation(plan_,plan_n_,c.position);
+                if(!continuation_) certificate_decline(PrefixCertificateDecline::prefix_continuation_unsupported);
+                return continuation_.has_value();
             }
             const auto proof=execution_certificate(c.position);
             if(proof.empty() || proof!=c.producer_certificate) {
@@ -770,41 +1101,133 @@ public:
             if(!continuation_) certificate_decline(PrefixCertificateDecline::prefix_continuation_unsupported);
             return continuation_.has_value();
         };
-        const auto checkpoint = store_->find_longest(active_identity(), prompt, block_rows_, prompt.size() - 1U, retain_, conversation_,eligible);
+        if(certified_path_ && plan_route_==2) eligible=[proven=std::move(eligible),this](const PrefixCacheCheckpoint& c) {
+            // Every proof passed: the slot's full plan (lineage, copy list, predictor last) is admitted by the
+            // runner's cohort before any device write; a refusal recomputes this slot cold with its reason.
+            // The slot holds at most the ticket of the candidate the store finally accepts: a candidate the store
+            // discards after this predicate passed leaves no ticket (the next candidate's check starts from none).
+            restore_ticket_.reset();
+            return proven(c) && admit_batch_restore(c);
+        };
+        const auto identity = active_identity();
+        const auto limit = prompt.size() - 1U;
+        const bool compatible = prepared && prepared->identity == identity && prepared->block_rows == block_rows_ &&
+            prepared->lookup_tokens == limit && std::ranges::equal(prepared->tokens, prompt);
+        std::shared_ptr<const PrefixCacheCheckpoint> checkpoint;
+        auto disk_miss = PrefixLookupMiss::none;
+        try {
+            checkpoint = compatible ? store_->find_longest(*prepared, retain_, conversation_, eligible, &disk_miss)
+                : store_->find_longest(identity, prompt, block_rows_, limit, retain_, conversation_, eligible, &disk_miss);
+        } catch (const PrefixCacheFatalError&) {
+            restore_ticket_.reset();
+            throw;
+        } catch (const std::exception&) {
+            restore_ticket_.reset();
+            continuation_.reset();
+            request_->lookup_ms = ms(start);
+            certificate_decline(PrefixCertificateDecline::prefix_lookup_failed);
+            return 0;
+        }
         request_->lookup_ms = ms(start);
+        // A longer stored disk candidate that was refused is named, on a miss and when a shorter checkpoint wins.
+        if(const auto refused=prefix_lookup_miss_decline(disk_miss)) certificate_decline(*refused);
         if (!checkpoint) {
-            if(request_->certificate_declines.empty())
+            restore_ticket_.reset(); // every candidate was discarded after its ticket was taken
+            if(disk_miss==PrefixLookupMiss::none && request_->certificate_declines.empty())
                 certificate_decline(serial_path_?PrefixCertificateDecline::serial_no_certified_checkpoint:PrefixCertificateDecline::prefix_no_compatible_checkpoint);
             return 0;
         }
-        if(serial_path_) for(const auto& u:serial_cold_) {
-            if(u.end>checkpoint->position) break;
-            serial_executed_.push_back(u);
+        if (defer) {
+            deferred_.emplace(Deferred{checkpoint, std::chrono::steady_clock::now()});
+            return restore_deferred;
         }
         const auto restore_start = std::chrono::steady_clock::now();
-        const auto meta = restore_checkpoint(session, *checkpoint);
+        std::optional<Metadata> meta;
+        bool target_written = false;
+        std::uint64_t position = 0;
+        const auto restored = restore_prefix_or_recompute([&] {
+            restore_prepare(*checkpoint);
+            meta.emplace(restore_checkpoint(session, *checkpoint));
+            // Both owners commit inside the same transaction: the predictor frontier (validation + publication)
+            // is the last fallible step, so any recoverable failure in it rolls back the target too and recomputes.
+            target_written = true;
+            if (restore_hook_) restore_hook_(meta->position);
+            // The session publication consumes the prepared metadata by move (no allocation), still inside.
+            position = restore_finish(session, std::move(*meta));
+        }, [&] {
+            restore_rollback(session, reset_target, meta, target_written);
+        });
+        request_->restore_ms = ms(restore_start);
+        if (!restored) {
+            certificate_decline(PrefixCertificateDecline::prefix_restore_failed_recompute);
+            return 0;
+        }
+        return position;
+    }
+    // Restore pieces shared by the single-slot path and the cohort (begin_cohort).
+    void restore_prepare(const PrefixCacheCheckpoint& checkpoint) {
+        // Reserve or copy host metadata before the first live device write.
+        if (serial_path_) for (const auto& unit : serial_cold_) {
+            if (unit.end > checkpoint.position) break;
+            serial_executed_.push_back(unit);
+        }
+        if (retain_) {segments_ = checkpoint.segments; *row_chain_ = checkpoint.segments;}
+    }
+    Metadata restore_issue(SerialSessionContext& session, hipStream_t stream, std::unique_ptr<PrefixDmaQuarantine>& owner) {
+        if (!deferred_) throw std::logic_error("prefix cohort restore has no planned checkpoint");
+        restore_prepare(*deferred_->checkpoint);
+        return restore_checkpoint(session, *deferred_->checkpoint, stream, &owner);
+    }
+    bool restore_commit(SerialSessionContext& session, Metadata& meta) {
+        if (restore_hook_) restore_hook_(meta.position); // predictor frontier last (the last fallible step)
+        (void)restore_finish(session, std::move(meta));   // publication by move: cannot fail after the hook
+        deferred_.reset();
+        return true;
+    }
+    // Rolls THIS slot back to a clean cold start (the cohort's other slots are untouched).
+    void restore_rollback(SerialSessionContext& session, const std::function<void()>& reset_target,
+        std::optional<Metadata>& meta, bool target_written) {
+        if (session.health == SerialSessionHealth::poisoned || target_written) {
+            // The target holds restored (or partial) rows: without a reset the cold path cannot start clean.
+            if (!reset_target) {
+                if (std::current_exception()) throw;
+                throw std::runtime_error("prefix restore rollback needs a target reset");
+            }
+            reset_target();
+            session.health = SerialSessionHealth::ready;
+            session.arithmetic_lineage = {};
+        }
+        // Predictor back to the fresh frontier the cold path expects (same invalidation as before the restore).
+        if (before_restore_hook_) before_restore_hook_();
+        meta.reset();
+        restore_ticket_.reset(); // rollback: the cold recompute holds no restore lease
+        segments_.clear();
+        row_chain_->clear();
+        serial_executed_.clear();
+        continuation_.reset();
+        request_->restored_bytes = 0;
+        deferred_.reset();
+    }
+    // Publishes a restored session. Moves only: it cannot throw, so a publication never runs outside the restore
+    // transaction's rollback (the last fallible step is the predictor hook before it).
+    std::uint64_t restore_finish(SerialSessionContext& session, Metadata&& meta) noexcept {
+        static_assert(std::is_nothrow_move_assignable_v<ArithmeticLineage> &&
+            std::is_nothrow_copy_assignable_v<PersistentStateGenerations>, "restore publication must not allocate");
         session.next_position = meta.position;
         session.committed_tokens = meta.committed_tokens;
         session.state = meta.state;
-        session.arithmetic_lineage = meta.lineage;
-        if (!arithmetic_lineage_valid(session.arithmetic_lineage, session.next_position)) {
-            session.health = SerialSessionHealth::poisoned;
-            throw std::runtime_error("prefix state cache restored an invalid arithmetic lineage");
-        }
-        if (retain_) {segments_ = checkpoint->segments; *row_chain_=checkpoint->segments;}
-        if (restore_hook_) restore_hook_(meta.position);
+        session.arithmetic_lineage = std::move(meta.lineage);
         request_->restored_position = meta.position;
-        request_->restore_ms = ms(restore_start);
         return meta.position;
     }
 
     // Reset callbacks invoke this after their incumbent device fence, before reset writes.
     void before_target_reset() const {PrefixAsyncCapture::before_writer(capture_tag_,nullptr);}
-    double attach_capture_pool(bool automatic_admitted=false) {
+    double attach_capture_pool(bool automatic_admitted=false,std::uint64_t tile_rows=0) {
         if(!automatic_admitted || !store_ || store_->policy().legacy || store_->capture_resources) return 0;
         const auto start=std::chrono::steady_clock::now();
         auto resources=std::make_shared<PrefixCaptureResources>();
-        resources->cap=staging_cap_?staging_cap_:row_bytes_*block_rows_+fixed_bytes_;
+        resources->cap=prefix_capture_staging_bytes(staging_cap_,row_bytes_,fixed_bytes_,block_rows_,tile_rows);
         check(hipMalloc(&resources->staging,static_cast<std::size_t>(resources->cap)),"prefix pool staging allocation");
         check(hipStreamCreateWithFlags(&resources->download,hipStreamNonBlocking),"prefix pool download stream");
         for(auto* event:{&resources->target_ready,&resources->mtp_ready,&resources->done})
@@ -842,15 +1265,23 @@ public:
         bool predictor_complete,hipStream_t predictor) {
         if(!d || !d->split_target || d->metadata_complete) return false;
         const auto p=d->checkpoint->position;
-        if(d->cancelled || !predictor_complete || session.next_position!=p || session.committed_tokens!=p ||
-            session.health!=SerialSessionHealth::ready || d->checkpoint->identity!=active_identity() ||
-            !certified_metadata(session.state,session.arithmetic_lineage,p)) {
+        // A withdrawn selected checkpoint is named on the request; an already cancelled one was named where it was
+        // cancelled, and an unselected one only prefetched rows.
+        const auto withdraw=[&](PrefixCertificateDecline reason) {
+            if(d->publish && !d->cancelled) capture_decline(reason);
             d->cancel_target();return false;
-        }
+        };
+        if(d->cancelled) {d->cancel_target();return false;}
+        if(!predictor_complete) return withdraw(PrefixCertificateDecline::prefix_capture_frontier_incomplete);
+        if(session.next_position!=p || session.committed_tokens!=p ||
+            session.health!=SerialSessionHealth::ready || d->checkpoint->identity!=active_identity() ||
+            !certified_metadata(session.state,session.arithmetic_lineage,p))
+            return withdraw(PrefixCertificateDecline::prefix_capture_boundary_uncertified);
         try {
             d->checkpoint->metadata=encode_metadata(session);
             d->checkpoint->producer_certificate=execution_certificate(p);
-            if(d->checkpoint->producer_certificate.empty()) {d->cancel_target();return false;}
+            if(d->checkpoint->producer_certificate.empty())
+                return withdraw(PrefixCertificateDecline::prefix_capture_boundary_uncertified);
             if(d->publish) for(const auto& f:fixed_) if(!f.device)
                 std::memcpy(d->checkpoint->fixed.data.get()+f.offset,reinterpret_cast<const void*>(f.address),
                     static_cast<std::size_t>(f.bytes));
@@ -861,34 +1292,78 @@ public:
           catch(...) {d->cancel_target();throw;}
     }
 private:
+    bool publish_at(std::uint64_t position, std::uint64_t covered, std::uint64_t tile) const {
+        if (!publication_marks_)
+            return prefix_capture_boundary_selected(position, covered, tile, every_, capture_requested(position));
+        return capture_requested(position) ||
+            std::binary_search(publication_marks_->begin(), publication_marks_->end(), position);
+    }
+    // Host memory for the capture decision or its descriptors refuses the capture by name while nothing is submitted;
+    // once the snapshot copies are submitted a failure keeps the fail-stop contract (the capture is retained, the
+    // exception propagates).
     Capture prepare_capture(const SerialSessionContext& session, std::span<const std::uint32_t> prompt,
+        hipStream_t producer, bool target_valid, PrefixCaptureOrder order, std::uint64_t covered,
+        std::shared_ptr<const void> target_owner,std::shared_ptr<const void> predictor_owner,const void* owner_tag,
+        bool split_target) {
+        prepare_submitted_=false;
+        try {
+            return prepare_capture_unsubmitted(session,prompt,producer,target_valid,order,covered,std::move(target_owner),
+                std::move(predictor_owner),owner_tag,split_target);
+        } catch(const std::bad_alloc&) {
+            if(prepare_submitted_) throw;
+            store_->record_capture_failure();
+            capture_decline(PrefixCertificateDecline::prefix_capture_allocation_failed);
+            return {};
+        }
+    }
+    Capture prepare_capture_unsubmitted(const SerialSessionContext& session, std::span<const std::uint32_t> prompt,
         hipStream_t producer, bool target_valid, PrefixCaptureOrder order, std::uint64_t covered,
         std::shared_ptr<const void> target_owner,std::shared_ptr<const void> predictor_owner,const void* owner_tag,
         bool split_target) {
         PrefixAsyncCapture::reap();
         if(serial_path_) {certificate_decline(PrefixCertificateDecline::serial_async_capture_unsupported);return {};}
         const auto p=session.next_position;
-        if(policy_selection_ || !store_ || store_->policy().legacy || !certified_path_ || !plan_enabled_ || imported_ ||
-            !p || p>=prompt.size() || p%block_rows_ || session.committed_tokens!=p ||
-            session.health!=SerialSessionHealth::ready || !target_valid ||
-            !certified_metadata(session.state,session.arithmetic_lineage,p) ||
-            !qwen_full_t_continuation(plan_,plan_n_,p)) return {};
-        const bool selected=requested_captures_.contains(p) || p%every_==0 || p+block_rows_>std::min<std::uint64_t>(covered,prompt.size());
+        if(!async_capture_route(p,prompt.size())) return {};
+        const bool selected=async_capture_selected(p,prompt.size(),covered);
         // Unselected boundaries may prefetch rows privately. They never publish checkpoints.
         // This lets a one-block staging cap feed a checkpoint cadence larger than T.
         if(!retain_) {store_->record_no_store_skip();return {};}
+        // A selected boundary whose state cannot be captured here is named (unless it is already stored).
+        if(session.committed_tokens!=p || session.health!=SerialSessionHealth::ready ||
+            !certified_metadata(session.state,session.arithmetic_lineage,p)) {
+            if(selected && selected_checkpoint_missing(prompt,p))
+                capture_decline(PrefixCertificateDecline::prefix_capture_boundary_uncertified);
+            return {};
+        }
+        if(!target_valid) {
+            if(selected && selected_checkpoint_missing(prompt,p))
+                capture_decline(PrefixCertificateDecline::prefix_capture_frontier_incomplete);
+            return {};
+        }
         auto cursor=*qwen_full_t_continuation(plan_,plan_n_,p);
         const auto next=qwen_prompt_next(plan_,cursor,p,plan_n_);
-        // Even a matching handle cannot authorize a different tail/window/serial owner.
-        // An incumbent partial block of this same T owner uses the same ordered stream.
-        if(!next || !next->t_owner || next->owner!=plan_.block ||
-            !order.next_target || *order.next_target!=producer || !order.predictor ||
-            !order.next_predictor || *order.predictor!=*order.next_predictor) {
-            store_->record_cross_stream_skip();return {};
+        // An incumbent partial block of this same T owner uses the same ordered stream. A different
+        // tail/window/serial owner is admitted only at a requested boundary and only fenced (event or host):
+        // the plan and the caller's order must agree that the next unit is another owner.
+        const bool next_same=next && next->t_owner && next->owner==plan_.block;
+        const auto fence=!next || next_same==order.next_other_owner ? PrefixCaptureFence::refused :
+            prefix_capture_fence(next_same,order.next_target.has_value(),order.next_target && *order.next_target==producer,
+                order.predictor && order.next_predictor && *order.predictor==*order.next_predictor,
+                capture_requested(p) && selected);
+        // Every refusal below of a selected checkpoint is named in the request's receipt (capture_refusal); an
+        // unselected boundary only prefetches rows privately, so its skip is counted and is not a refusal.
+        const auto refuse=[&](PrefixCertificateDecline reason) noexcept {if(selected) capture_decline(reason);};
+        if(fence==PrefixCaptureFence::refused) {
+            store_->record_cross_stream_skip();refuse(PrefixCertificateDecline::prefix_capture_unfenced);return {};
         }
         const auto resources=std::static_pointer_cast<PrefixCaptureResources>(store_->capture_resources);
-        if(PrefixAsyncCapture::slot) {store_->record_staging_skip(false);if(resources) store_->record_no_slot();return {};}
-        if(resources && resources->poisoned) {store_->record_no_slot();return {};}
+        if(PrefixAsyncCapture::slot) {
+            store_->record_staging_skip(false);if(resources) store_->record_no_slot();
+            refuse(PrefixCertificateDecline::prefix_capture_staging_busy);return {};
+        }
+        if(resources && resources->poisoned) {
+            store_->record_no_slot();refuse(PrefixCertificateDecline::prefix_capture_pool_poisoned);return {};
+        }
         Capture d;
         if(prefix_batch_certification_enabled()) store_->record_snapshot_preparation();
         try {
@@ -898,11 +1373,12 @@ private:
             d->publish=selected; d->row_chain=row_chain_; d->request=request_;
             d->target_owner=std::move(target_owner);d->predictor_owner=std::move(predictor_owner);
             const auto blocks=p/block_rows_;
-            const auto digests=prefix_cache_block_digests(active_identity(),prompt,block_rows_,blocks);
-            if(digests.size()!=blocks || store_->contains(digests.back())) return {};
+            const auto digests = capture_digests(prompt, blocks);
+            if(digests.size()!=blocks || store_->contains(digests.back(), selected && capture_requested(p))) return {};
             auto c=std::make_shared<PrefixCacheCheckpoint>(); d->checkpoint=c;
             c->identity=active_identity(); c->digest=digests.back(); c->position=p; c->block_rows=block_rows_;
             c->conversation=conversation_;
+            c->intermediate_mark=publication_marks_ && selected && !capture_requested(p);
             if(split_target) {
                 // Charge the same metadata/certificate sizes before DMA; freeze values only post-prime.
                 c->metadata.resize(encode_metadata(session).size());
@@ -924,11 +1400,18 @@ private:
                 c->segments.push_back(segment);missing.push_back(std::move(segment));
             }
             if(selected) for(const auto& f:fixed_) if(f.device) d->bytes+=f.bytes;
-            const auto cap=staging_cap_?staging_cap_:row_bytes_*plan_.rows+fixed_bytes_;
+            const auto cap=prefix_capture_staging_bytes(staging_cap_,row_bytes_,fixed_bytes_,block_rows_,plan_.rows);
             store_->record_staging(cap,0,false);
-            if(d->bytes>cap || (resources && d->bytes>resources->cap)) {store_->record_staging_skip(true);return {};}
-            d->reservation=store_->reserve(store_->incremental_bytes(*c),c.get());
-            if(!d->reservation) {if(resources) store_->record_no_slot();return {};}
+            if(d->bytes>cap || (resources && d->bytes>resources->cap)) {
+                store_->record_staging_skip(true);refuse(PrefixCertificateDecline::prefix_capture_staging_cap);return {};
+            }
+            // Dynamic staging is part of this operation's physical peak: the guard sees payload + staging at once.
+            d->reservation=store_->reserve(store_->incremental_bytes(*c),c.get(),{},false,resources?UINT64_C(0):d->bytes);
+            if(!d->reservation) {
+                if(resources) store_->record_no_slot();
+                capture_decline(PrefixCertificateDecline::prefix_capture_budget);
+                return {};
+            }
             if(selected) c->fixed=store_->allocate(fixed_bytes_,d->reservation);
             for(const auto& segment:missing) segment->payload=store_->allocate(segment->payload.bytes,d->reservation,true);
             if(resources) {
@@ -937,7 +1420,10 @@ private:
                 d->target_ready=resources->target_ready;d->mtp_ready=resources->mtp_ready;d->done=resources->done;
             } else {
                 auto e=hipMalloc(&d->staging,static_cast<std::size_t>(d->bytes));
-                if(e==hipErrorOutOfMemory) {store_->record_staging_skip(true);return {};}
+                d->reservation.staging_allocated(); // resident (observed from now on) or never allocated
+                if(e==hipErrorOutOfMemory) {
+                    store_->record_staging_skip(true);refuse(PrefixCertificateDecline::prefix_capture_allocation_failed);return {};
+                }
                 check(e,"prefix staging allocation");
                 check(hipStreamCreateWithFlags(&d->download,hipStreamNonBlocking),"prefix D2H stream");
                 for(auto* event:{&d->target_ready,&d->mtp_ready,&d->done})
@@ -963,27 +1449,82 @@ private:
             capture_tag_=owner_tag;
             PrefixAsyncCapture::slot=d;
             store_->record_staging(cap,d->bytes,true);
-            d->started=true;
+            d->started=true;prepare_submitted_=true;
             try {
                 d->snapshot(false,producer);
+                // Fence the next owner after the snapshot reads, before any of its writes (it launches later).
+                d->fenced=fence==PrefixCaptureFence::event || fence==PrefixCaptureFence::host;
+                if(fence==PrefixCaptureFence::event) {
+                    d->fence_stream=*order.next_target;
+                    PrefixAsyncCapture::check(hipStreamWaitEvent(d->fence_stream,d->target_ready,0),"prefix cross-owner fence");
+                } else if(fence==PrefixCaptureFence::host)
+                    PrefixAsyncCapture::check(hipEventSynchronize(d->target_ready),"prefix cross-owner host fence");
                 if(split_target) d->submit_target_download();
             } catch(...) {d->fatal();throw;}
             return d;
-        } catch(const PrefixCacheAllocationFailure&) {if(resources) store_->record_no_slot();else store_->record_capture_failure();return {};}
-          catch(const std::bad_alloc&) {if(d && d->started) {d->fatal();throw;} store_->record_capture_failure();return {};}
+        } catch(const PrefixCacheAllocationFailure&) {
+            if(resources) store_->record_no_slot();else store_->record_capture_failure();
+            capture_decline(PrefixCertificateDecline::prefix_capture_allocation_failed);
+            return {};
+        }
+          catch(const std::bad_alloc&) {
+              if(d && d->started) {d->fatal();throw;}
+              store_->record_capture_failure();
+              capture_decline(PrefixCertificateDecline::prefix_capture_allocation_failed);
+              return {};
+          }
           catch(const PrefixCaptureHipError& e) {
-              if(!d->started && e.error==hipErrorOutOfMemory) {store_->record_capture_failure();return {};}
+              if(!d->started && e.error==hipErrorOutOfMemory) {
+                  store_->record_capture_failure();refuse(PrefixCertificateDecline::prefix_capture_allocation_failed);
+                  return {};
+              }
               throw;
           }
     }
 
+    // The route gates of an asynchronous capture: this cache, path and plan can capture at p at all.
+    [[nodiscard]] bool async_capture_route(std::uint64_t p, std::size_t prompt_size) const {
+        return !policy_selection_ && store_ && !store_->policy().legacy && certified_path_ && plan_enabled_ &&
+            !imported_ && !serial_path_ && p && p<prompt_size && !(p%block_rows_) &&
+            qwen_full_t_continuation(plan_,plan_n_,p).has_value();
+    }
+    // The last full-T boundary before the prompt end stays selected when the cache unit is below T.
+    [[nodiscard]] bool async_capture_selected(std::uint64_t p, std::size_t prompt_size, std::uint64_t covered) const {
+        return publish_at(p,std::min<std::uint64_t>(covered,prompt_size),std::max<std::uint64_t>(block_rows_,plan_.rows));
+    }
+    // A selected boundary not captured loses a checkpoint only if the store does not already hold it.
+    bool selected_checkpoint_missing(std::span<const std::uint32_t> prompt, std::uint64_t p) noexcept {
+        try {
+            const auto blocks=p/block_rows_;
+            const auto digests=capture_digests(prompt,blocks);
+            return digests.size()!=blocks || !store_->contains(digests.back());
+        } catch(...) {return true;}
+    }
+
+    // A selected synchronous boundary whose session state is not certifiable: named unless it is already stored.
+    void decline_uncertified_boundary(std::span<const std::uint32_t> prompt, std::uint64_t position, std::uint64_t covered) {
+        if(retain_ && publish_at(position,covered,block_rows_) && selected_checkpoint_missing(prompt,position))
+            capture_decline(PrefixCertificateDecline::prefix_capture_boundary_uncertified);
+    }
+
 public:
+    // A selected boundary the runner does not offer for capture because its predictor frontier is incomplete at the
+    // block end (the non-split tiled path): named on the request. An unselected one would only prefetch rows.
+    void decline_incomplete_capture(const SerialSessionContext& session, std::span<const std::uint32_t> prompt,
+        std::uint64_t covered) {
+        const auto p=session.next_position;
+        if(!retain_ || !async_capture_route(p,prompt.size()) || !async_capture_selected(p,prompt.size(),covered)) return;
+        if(selected_checkpoint_missing(prompt,p)) capture_decline(PrefixCertificateDecline::prefix_capture_frontier_incomplete);
+    }
+
     // After a completed tiled block: the session is at a block boundary of `prompt` (absolute
     // positions). Captures it when the boundary is selected and not cached yet.
     // `covered` is how far complete T-row blocks can run for this prompt (the prompt length, or one
     // less when the last prompt row must run serially): the last boundary below it is always captured.
+    // Host memory for the capture decision (metadata, certificate) refuses the capture by name before any copy; a legacy
+    // store keeps its contract (the allocation failure propagates).
     void after_block(const SerialSessionContext& session, std::span<const std::uint32_t> prompt,
-        std::uint64_t covered = UINT64_MAX) {
+        std::uint64_t covered = UINT64_MAX) try {
         // An imported state was produced elsewhere: nothing derived from it enters the store under this identity.
         if (policy_selection_ || !store_ || imported_) return;
         const auto position = session.next_position;
@@ -992,9 +1533,14 @@ public:
             session.committed_tokens!=position || session.health!=SerialSessionHealth::ready)) {
             certificate_decline(PrefixCertificateDecline::serial_capture_boundary_unsupported);return;
         }
-        if (!position || position % block_rows_ || position > prompt.size() || session.health != SerialSessionHealth::ready ||
-            session.arithmetic_lineage.tainted || session.committed_tokens != position) {
+        if (!position || position % block_rows_ || position > prompt.size()) {
             if(serial_path_) certificate_decline(PrefixCertificateDecline::serial_capture_metadata_mismatch);
+            return;
+        }
+        if (session.health != SerialSessionHealth::ready || session.arithmetic_lineage.tainted ||
+            session.committed_tokens != position) {
+            if(serial_path_) certificate_decline(PrefixCertificateDecline::serial_capture_metadata_mismatch);
+            else decline_uncertified_boundary(prompt,position,covered);
             return;
         }
         if(serial_path_) {
@@ -1009,10 +1555,22 @@ public:
             !qwen_capture_boundary(position,prompt.size(),block_rows_,
                 certified_metadata(session.state,session.arithmetic_lineage,position),false,true))) {
             if(serial_path_) certificate_decline(PrefixCertificateDecline::serial_capture_metadata_mismatch);
+            // Plan, continuation and prompt end are route gates; what remains is uncertified boundary metadata.
+            else if(plan_enabled_ && position<prompt.size() && qwen_full_t_continuation(plan_,plan_n_,position))
+                decline_uncertified_boundary(prompt,position,covered);
             return;
         }
-        if (!prefix_capture_boundary_selected(position,covered,block_rows_,every_)) return;
+        if (!publish_at(position,covered,block_rows_)) return;
         if (!retain_) { store_->record_no_store_skip(); return; }
+        capture_sync(session, prompt, position, certified_path_ ? execution_certificate(position) : std::vector<std::uint64_t>{});
+    } catch (const std::bad_alloc&) {
+        if (!store_ || store_->policy().legacy) throw;
+        store_->record_capture_failure();
+        capture_decline(PrefixCertificateDecline::prefix_capture_allocation_failed);
+    }
+    // The synchronous capture after a completed unit: device fence, the new row segments and the fixed state.
+    void capture_sync(const SerialSessionContext& session, std::span<const std::uint32_t> prompt,
+        std::uint64_t position, std::vector<std::uint64_t> certificate) try {
         if(prefix_batch_certification_enabled()) store_->record_snapshot_preparation();
         const auto blocks = position / block_rows_;
         const auto start = std::chrono::steady_clock::now();
@@ -1031,12 +1589,12 @@ public:
             store_->record_capture_failure();
         };
         try {
-            const auto digests = prefix_cache_block_digests(active_identity(), prompt, block_rows_, blocks);
+            const auto digests = capture_digests(prompt, blocks);
             if (digests.size() != blocks || store_->contains(digests.back())) return;
             checkpoint = std::make_shared<PrefixCacheCheckpoint>();
             checkpoint->conversation = conversation_;
             checkpoint->identity = active_identity();
-            if(certified_path_) checkpoint->producer_certificate=execution_certificate(position);
+            checkpoint->producer_certificate=std::move(certificate);
             checkpoint->digest = digests.back();
             checkpoint->position = position;
             checkpoint->block_rows = block_rows_;
@@ -1060,7 +1618,10 @@ public:
             }
             if (!store_->policy().legacy) {
                 auto credits = store_->reserve(store_->incremental_bytes(*checkpoint), checkpoint.get());
-                if (!credits) return;
+                if (!credits) {
+                    capture_decline(PrefixCertificateDecline::prefix_capture_budget);
+                    return;
+                }
                 reservation = std::move(credits);
             }
             check(hipDeviceSynchronize(), "prefix capture fence");
@@ -1097,15 +1658,27 @@ public:
             request_->captured_fixed_bytes += fixed_bytes_;
             used_ = true;
             if (store_->insert(std::move(checkpoint), &reservation)) ++request_->captured_checkpoints;
+            else capture_decline(PrefixCertificateDecline::prefix_capture_budget); // insert() refuses only for budget
             request_->capture_ms += ms(start);
+        } catch (const PrefixCacheHeadroomRefusal&) {
+            // The memory guard refused before allocating (counted by the store). Recoverable on every store kind:
+            // a proven drain releases the copy destinations and generation continues without this checkpoint; a
+            // failed drain retains them and stays fatal.
+            drain();
+            capture_decline(PrefixCertificateDecline::prefix_capture_headroom);
         } catch (const PrefixCacheAllocationFailure&) {
             if (store_->policy().legacy) { drain(); throw; }
             fail();
+            capture_decline(PrefixCertificateDecline::prefix_capture_allocation_failed);
         } catch (...) {
             // Drain before stack-owned copy destinations are released; retain fatal error contracts.
             drain();
             throw;
         }
+    } catch (const std::bad_alloc&) {
+        if (store_->policy().legacy) throw;
+        store_->record_capture_failure();
+        capture_decline(PrefixCertificateDecline::prefix_capture_allocation_failed);
     }
 
     void enable_fixed_mtp_sessions() {
@@ -1344,6 +1917,10 @@ private:
     static double ms(std::chrono::steady_clock::time_point start) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     }
+    std::span<const ModelContentIdentity> capture_digests(std::span<const std::uint32_t> prompt, std::uint64_t blocks) {
+        extend_prefix_cache_block_digests(capture_digests_, active_identity(), prompt, block_rows_, blocks);
+        return std::span(capture_digests_).first(static_cast<std::size_t>(std::min<std::uint64_t>(blocks, capture_digests_.size())));
+    }
 
     std::vector<std::byte> encode_metadata(const SerialSessionContext& session) const {
         std::vector<std::byte> out;
@@ -1395,23 +1972,55 @@ private:
     bool certified_metadata(const PersistentStateGenerations& state,const ArithmeticLineage& lineage,
         std::uint64_t position) const {
         if(!plan_.rows || !arithmetic_lineage_valid(lineage,position) ||
-            static_cast<std::uint32_t>(state.valid)!=plan_.valid_state || lineage.intervals.size()!=position/plan_.rows) return false;
+            static_cast<std::uint32_t>(state.valid)!=plan_.valid_state || lineage.intervals.size()!=position/plan_.rows ||
+            !generations_at(state,position)) return false;
+        for(std::size_t k=0;k<lineage.intervals.size();++k) {
+            const auto& i=lineage.intervals[k];
+            if(i.producer!=ArithmeticProducer::prefill_chunk || i.begin!=k*plan_.rows || i.end!=(k+1U)*plan_.rows ||
+                !owner_interval(i,plan_.block)) return false;
+        }
+        return true;
+    }
+    bool generations_at(const PersistentStateGenerations& state,std::uint64_t position) const {
         for(std::size_t f=0;f<state.generations.size();++f) {
             if(plan_.generations_per_row[f] && position>(UINT64_MAX-plan_.initial_generations[f])/plan_.generations_per_row[f]) return false;
             if(state.generations[f]!=plan_.initial_generations[f]+position*plan_.generations_per_row[f]) return false;
         }
-        for(std::size_t k=0;k<lineage.intervals.size();++k) {
-            const auto& i=lineage.intervals[k];
-            if(i.producer!=ArithmeticProducer::prefill_chunk || i.begin!=k*plan_.rows || i.end!=(k+1U)*plan_.rows ||
-                i.numerical_plan_identity!=plan_.block.execution || i.reduction_plan_identity!=plan_.block.kernel ||
-                i.state_update_identity!=plan_.block.execution) return false;
-        }
         return true;
+    }
+    static bool owner_interval(const ArithmeticRowInterval& i,const QwenPlanOwner& o) {
+        return i.numerical_plan_identity==o.execution && i.reduction_plan_identity==o.kernel && i.state_update_identity==o.execution;
+    }
+    // A row-class state: contiguous prefill chunks from 0 to `position`, each on the class grid and produced by
+    // an owner of this plan (T or tail): any partition of class units, never a serial row or a sub-grid unit.
+    bool row_class_metadata(const PersistentStateGenerations& state,const ArithmeticLineage& lineage,
+        std::uint64_t position) const {
+        if(!plan_.rows || !position || position%qwen_row_class_grid || !arithmetic_lineage_valid(lineage,position) ||
+            static_cast<std::uint32_t>(state.valid)!=plan_.valid_state || lineage.intervals.empty() ||
+            !generations_at(state,position)) return false;
+        std::uint64_t at=0;
+        for(const auto& i:lineage.intervals) {
+            bool owned=owner_interval(i,plan_.block);
+            for(const auto& t:plan_.tails) owned=owned || owner_interval(i,t);
+            if(!owned || i.producer!=ArithmeticProducer::prefill_chunk || i.begin!=at || i.end<=i.begin ||
+                i.begin%qwen_row_class_grid || i.end%qwen_row_class_grid) return false;
+            at=i.end;
+        }
+        return at==position;
+    }
+    static void bind_certificate(std::vector<std::uint64_t>& proof,const ModelContentIdentity& binding) {
+        for(unsigned i=0;i<binding.bytes.size();i+=8) {
+            std::uint64_t word=0;
+            for(unsigned j=0;j<8;++j) word|=std::uint64_t(binding.bytes[i+j])<<(8*j);
+            proof.push_back(word);
+        }
     }
 
     Metadata preflight_checkpoint(const SerialSessionContext& session,const PrefixCacheCheckpoint& c) const {
         const auto m=decode_metadata(c.metadata);
-        if(c.position>layout_.context_tokens || m.position!=c.position || m.committed_tokens!=c.position || !certified_metadata(m.state,m.lineage,c.position) || m.lineage.tainted ||
+        const bool row_class=qwen_row_class_proof(c.producer_certificate);
+        if(c.position>layout_.context_tokens || m.position!=c.position || m.committed_tokens!=c.position ||
+            !(row_class?row_class_metadata(m.state,m.lineage,c.position):certified_metadata(m.state,m.lineage,c.position)) || m.lineage.tainted ||
             !arithmetic_lineage_valid(m.lineage,c.position) || m.layout_identity!=layout_.layout_identity ||
             m.row_bytes!=row_bytes_ || m.fixed_bytes!=fixed_bytes_ || c.fixed.bytes!=fixed_bytes_ ||
             (c.fixed.bytes && !c.fixed.data) || m.execution_identity!=session.execution_identity ||
@@ -1435,10 +2044,15 @@ private:
     // Copies a store checkpoint's rows and fixed state into the session's device buffers (synchronized) after
     // checking it against the live geometry; the caller sets the session facts. Throws (poisoning the session
     // once a copy started) on a mismatch or a failed copy.
-    Metadata restore_checkpoint(SerialSessionContext& session, const PrefixCacheCheckpoint& checkpoint_ref) {
+    // Cohort mode (deferred_owner set): the copies go to `use_stream` and NO fence is taken here; the caller fences
+    // once for the whole cohort and owns the quarantine record handed back through deferred_owner (also on a throw).
+    Metadata restore_checkpoint(SerialSessionContext& session, const PrefixCacheCheckpoint& checkpoint_ref,
+        hipStream_t use_stream = nullptr, std::unique_ptr<PrefixDmaQuarantine>* deferred_owner = nullptr) {
         const auto* checkpoint = &checkpoint_ref;
-        const auto meta = decode_metadata(checkpoint->metadata);
-        if (meta.position != checkpoint->position || meta.layout_identity != layout_.layout_identity ||
+        const hipStream_t stream = use_stream ? use_stream : stream_;
+        auto meta = decode_metadata(checkpoint->metadata);
+        if (meta.position != checkpoint->position || !arithmetic_lineage_valid(meta.lineage, meta.position) ||
+            meta.layout_identity != layout_.layout_identity ||
             meta.row_bytes != row_bytes_ || meta.fixed_bytes != fixed_bytes_ || checkpoint->fixed.bytes != fixed_bytes_ ||
             meta.execution_identity != session.execution_identity ||
             meta.runtime_compatibility_identity != session.runtime_compatibility_identity)
@@ -1448,15 +2062,18 @@ private:
                 throw std::runtime_error("prefix state cache segment size differs");
         auto restore_owner = std::make_unique<PrefixDmaQuarantine>();
         restore_owner->checkpoint = std::make_shared<PrefixCacheCheckpoint>(checkpoint_ref);
-        PrefixAsyncCapture::before_writer(capture_tag_,stream_);
+        PrefixAsyncCapture::before_writer(capture_tag_,stream);
+        const auto submit = [](hipError_t error, const char* what) {
+            if (error != hipSuccess) throw std::runtime_error(what);
+        };
         try {
             for (const auto& segment : checkpoint->segments) {
                 std::uint64_t offset = 0;
                 for (const auto& row : rows_) {
                     const auto bytes = row.bytes * row_count(row, segment->block_index);
                     if (bytes)
-                        check(hipMemcpyAsync(reinterpret_cast<void*>(row.address + row_first(row, segment->block_index) * row.bytes),
-                            segment->payload.data.get() + offset, static_cast<std::size_t>(bytes), hipMemcpyHostToDevice, stream_),
+                        submit(hipMemcpyAsync(reinterpret_cast<void*>(row.address + row_first(row, segment->block_index) * row.bytes),
+                            segment->payload.data.get() + offset, static_cast<std::size_t>(bytes), hipMemcpyHostToDevice, stream),
                             "prefix restore rows");
                     offset += bytes;
                 }
@@ -1464,21 +2081,23 @@ private:
             }
             for (const auto& fixed : fixed_) {
                 if (fixed.device)
-                    check(hipMemcpyAsync(reinterpret_cast<void*>(fixed.address), checkpoint->fixed.data.get() + fixed.offset,
-                        static_cast<std::size_t>(fixed.bytes), hipMemcpyHostToDevice, stream_), "prefix restore fixed state");
+                    submit(hipMemcpyAsync(reinterpret_cast<void*>(fixed.address), checkpoint->fixed.data.get() + fixed.offset,
+                        static_cast<std::size_t>(fixed.bytes), hipMemcpyHostToDevice, stream), "prefix restore fixed state");
                 else
                     std::memcpy(reinterpret_cast<void*>(fixed.address), checkpoint->fixed.data.get() + fixed.offset,
                         static_cast<std::size_t>(fixed.bytes));
             }
             request_->restored_bytes += checkpoint->fixed.bytes;
-            const auto completion = hipStreamSynchronize(stream_);
+            if (deferred_owner) {*deferred_owner = std::move(restore_owner);return meta;}
+            const auto completion = hipStreamSynchronize(stream);
             if (completion != hipSuccess) PrefixDmaQuarantine::retain(restore_owner);
             check(completion, "prefix restore completion");
         } catch (...) {
             // The device state may be partially overwritten: the session cannot be used.
             session.health = SerialSessionHealth::poisoned;
             session.arithmetic_lineage.tainted = true;
-            const auto drain_error = hipStreamSynchronize(stream_);
+            if (deferred_owner) {*deferred_owner = std::move(restore_owner);throw;} // the cohort fence drains it
+            const auto drain_error = hipStreamSynchronize(stream);
             if (drain_error != hipSuccess) PrefixDmaQuarantine::retain(restore_owner);
             check(drain_error, "prefix restore failure drain");
             throw;
@@ -1488,16 +2107,21 @@ private:
 
     std::shared_ptr<PrefixStateCache> store_;
     ModelContentIdentity identity_;
+    std::optional<ModelContentIdentity> request_identity_;
     ModelContentIdentity plan_identity_;
     QwenTiledPlanConfig plan_;
     std::optional<QwenPlanCursor> continuation_;
     std::uint64_t plan_n_=0;
     const void* capture_tag_=nullptr;
     std::uint64_t plan_route_=1;
+    std::uint64_t row_class_point_=0;
+    bool row_class_=false;
     QwenBatchConfig batch_config_;
-    bool allow_restore_=true,nesting_possible_=false;
+    bool allow_restore_=true,nesting_possible_=false,grouped_restore_=false;
     bool certified_path_=false,plan_enabled_=false,serial_path_=false;
     std::set<std::uint64_t> requested_captures_;
+    std::optional<std::vector<std::uint64_t>> publication_marks_;
+    std::uint64_t publication_endpoint_ = 0;
     std::vector<KnownPromptChunkUnit> serial_cold_,serial_executed_;
     std::function<bool(std::uint64_t)> serial_can_resume_;
     std::uint32_t block_rows_ = 0;
@@ -1511,15 +2135,89 @@ private:
     std::vector<Fixed> fixed_;
     std::uint64_t row_bytes_ = 0, fixed_bytes_ = 0;
     std::vector<std::shared_ptr<const PrefixCacheSegment>> segments_;
+    std::vector<ModelContentIdentity> capture_digests_;
     std::shared_ptr<PrefixAsyncCapture::RowChain> row_chain_=std::make_shared<PrefixAsyncCapture::RowChain>();
     std::function<void(std::uint64_t)> restore_hook_;
     std::function<void()> before_restore_hook_;
+    std::shared_ptr<GroupedRestoreLedger> restore_cohort_;
+    std::uint32_t restore_slot_=0;
+    struct Deferred {std::shared_ptr<const PrefixCacheCheckpoint> checkpoint;std::chrono::steady_clock::time_point start;};
+    std::optional<Deferred> deferred_;
+    GroupedRestoreLedger::Ticket restore_ticket_; // after restore_cohort_: released before the ledger can go
+    // Route-2 restore facts for the shared plan (strix/prefix_restore_plan.hpp).
+    [[nodiscard]] RestoreEntryLineage batch_restore_lineage(const PrefixCacheCheckpoint& c) const {
+        RestoreEntryLineage lineage;
+        lineage.position=c.position;
+        // full_t: a v2 proof exists only for a full-T unit run alone in its owner (qwen_batch_capture_eligible).
+        // row_class: a batch row-class proof exists only when the producer's plan below p was class units of solo
+        // kinds (set_plan) and no executed unit ran grouped (capture_row_class).
+        if(qwen_row_class_proof(c.producer_certificate)) lineage.kind=RestoreLineageKind::row_class;
+        lineage.producer_full_t=lineage.producer_alone=lineage.producer_in_owner=!c.producer_certificate.empty();
+        return lineage;
+    }
+    [[nodiscard]] RestoreSlotFacts batch_restore_facts(const PrefixCacheCheckpoint& c) const {
+        RestoreSlotFacts facts;
+        facts.claimed_position=c.position;facts.grid_rows=plan_.rows;facts.class_grid_rows=qwen_row_class_grid;
+        facts.nested=nesting_possible_;
+        if(qwen_row_class_proof(c.producer_certificate)) {
+            facts.suffix_class_equal=!batch_config_.small && qwen_row_class_continuation(plan_,plan_n_,c.position).has_value();
+            facts.grouped=!nesting_possible_ &&
+                !qwen_row_class_batch_suffix(plan_,plan_n_,c.position,batch_config_,nesting_possible_);
+        } else {
+            facts.suffix_class_equal=batch_config_.allowed(plan_.schedule) &&
+                qwen_full_t_continuation(plan_,plan_n_,c.position).has_value();
+            facts.grouped=!nesting_possible_ &&
+                !qwen_suffix_solo_class(plan_,plan_n_,c.position,batch_config_,nesting_possible_);
+        }
+        // L1: a suffix the scheduler may group or cohort restores when it runs exactly the cold units from p.
+        if(grouped_restore_ && facts.grouped && !facts.nested)
+            facts.grouped_suffix_proven=qwen_l1_batch_suffix(plan_,plan_n_,c.position,batch_config_,
+                qwen_row_class_proof(c.producer_certificate));
+        facts.predictor_required=bool(restore_hook_);
+        return facts;
+    }
+    [[nodiscard]] static PrefixCertificateDecline batch_restore_decline(RestoreRefusal refusal) noexcept {
+        switch(refusal) {
+            case RestoreRefusal::producer_not_full_t_alone:
+            case RestoreRefusal::lineage_position_mismatch: return PrefixCertificateDecline::batch_restore_producer_unproven;
+            case RestoreRefusal::boundary_off_grid: return PrefixCertificateDecline::batch_restore_boundary_off_grid;
+            case RestoreRefusal::suffix_class_differs: return PrefixCertificateDecline::batch_restore_class_differs;
+            case RestoreRefusal::duplicate_slot: return PrefixCertificateDecline::batch_restore_slot_busy;
+            case RestoreRefusal::copy_order_invalid:
+            case RestoreRefusal::predictor_missing:
+            case RestoreRefusal::no_copies: return PrefixCertificateDecline::batch_restore_copy_plan_invalid;
+            case RestoreRefusal::grouped_or_cohort_or_nested:
+            case RestoreRefusal::none: break;
+        }
+        return PrefixCertificateDecline::batch_suffix_not_solo;
+    }
+    // The full per-slot plan: lineage, every target copy (segments, then fixed state), the predictor frontier last.
+    bool admit_batch_restore(const PrefixCacheCheckpoint& c) {
+        RestoreSlotRequest request;
+        request.slot=restore_slot_;request.entry=batch_restore_lineage(c);request.facts=batch_restore_facts(c);
+        for(const auto& segment:c.segments) request.copies.push_back({RestoreOp::target_copy,segment->payload.bytes});
+        if(c.fixed.bytes) request.copies.push_back({RestoreOp::target_copy,c.fixed.bytes});
+        if(request.facts.predictor_required) request.copies.push_back({RestoreOp::predictor_copy,0});
+        SlotRestorePlan verdict;
+        if(restore_cohort_) {
+            auto admitted=restore_cohort_->admit(std::move(request));
+            verdict=std::move(admitted.first);
+            if(verdict.admitted()) restore_ticket_=std::move(admitted.second);
+        } else {
+            verdict=std::move(plan_grouped_restore({std::move(request)}).slots.front());
+        }
+        if(verdict.admitted()) return true;
+        continuation_.reset();
+        certificate_decline(batch_restore_decline(verdict.refusal));
+        return false;
+    }
     bool used_ = false, imported_ = false;
     std::optional<ModelContentIdentity> identity_extension_;
     std::optional<RtxStateImportFacts> rtx_facts_;
     std::shared_ptr<RtxStateImportRegistry> rtx_registry_;
     std::uint64_t rtx_fresh_execution_ = 0, rtx_fresh_compatibility_ = 0;
-    std::shared_ptr<PrefixStateCacheRequestStats> request_=std::make_shared<PrefixStateCacheRequestStats>();
+    std::shared_ptr<PrefixStateCacheRequestStats> request_=fresh_prefix_request_stats();
+    bool prepare_submitted_=false; // prepare_capture: the snapshot copies were submitted (a failure is then fatal)
     std::uint64_t staging_cap_ = 0;
     hipStream_t stream_ = nullptr;
 };

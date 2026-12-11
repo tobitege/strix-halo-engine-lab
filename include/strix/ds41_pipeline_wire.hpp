@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/deepseek41_model.hpp"
+#include "strix/dist/stream_socket.hpp"
 
 #include <array>
 #include <chrono>
@@ -230,18 +231,15 @@ public:
     // Busy polling: reads spin on non-blocking recv (no sleep in the kernel's wait queue; one core spins while waiting)
     // and SO_BUSY_POLL is requested (best effort). The timeout still bounds each wait.
     void set_busy_poll(bool on);
-    [[nodiscard]] bool busy_poll() const noexcept { return busy_; }
-    [[nodiscard]] std::string peer() const { return peer_; }
+    [[nodiscard]] bool busy_poll() const noexcept { return sock_.busy_poll(); }
+    [[nodiscard]] std::string peer() const { return sock_.peer(); }
     [[nodiscard]] std::uint64_t bytes_sent() const noexcept { return sent_; }
     [[nodiscard]] std::uint64_t bytes_received() const noexcept { return received_; }
 
 private:
     void read_all(std::uint8_t* p, std::size_t n, std::chrono::steady_clock::time_point* first_byte);
-    int fd_ = -1;
-    std::string peer_;
+    dist::StreamSocket sock_;  // the shared stream socket home (strix/dist/stream_socket.hpp)
     std::uint64_t sent_ = 0, received_ = 0;
-    std::chrono::milliseconds timeout_{0};
-    bool busy_ = false;
 };
 
 class Listener {
@@ -253,17 +251,16 @@ public:
     Listener& operator=(const Listener&) = delete;
     // One connection; `timeout` bounds the wait for it (0 = forever) and is the connection's I/O timeout.
     [[nodiscard]] std::unique_ptr<Connection> accept(std::chrono::milliseconds wait, std::chrono::milliseconds io_timeout);
-    [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
+    [[nodiscard]] std::uint16_t port() const noexcept { return listener_.port(); }
 
 private:
-    int fd_ = -1;
-    std::uint16_t port_ = 0;
+    dist::StreamListener listener_;
 };
 
 // "HOST:PORT"; retries until `wait` elapses (the TAIL may still be loading).
 [[nodiscard]] std::unique_ptr<Connection> connect(const std::string& host_port, std::chrono::milliseconds wait,
                                                   std::chrono::milliseconds io_timeout);
 // Splits "HOST:PORT" (the last colon); throws std::invalid_argument.
-[[nodiscard]] std::pair<std::string, std::uint16_t> split_host_port(const std::string& s);
+using dist::split_host_port;
 
 }  // namespace strix::ds41::pipe

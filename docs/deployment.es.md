@@ -20,10 +20,13 @@ de memoria en otro hardware; una inspección admitida no es esa cualificación.
 | Motor | Opciones de despliegue | Requisitos de arranque con `--deploy` | Comprobado en los nodos |
 |---|---|---|---|
 | Qwen | Codificación nativa; un nodo, dos réplicas, prefill explícito en pipeline de dos nodos | Ruta eager tiled registrada; HTTP necesita los argumentos del servidor MTP tiled. Los slots no fijados usan los límites nativos por pila de estado, scratch, metadatos y bridge; `--http-batch N` limita la búsqueda (`0` conserva el runner único). La RAM de sesión predeterminada se ajusta al resto tras reservar slots y propietarios obligatorios; un `--session-ram-bytes` explícito no se reduce. Pipeline solo para prefill CLI con continuación en rango 0, no HTTP. YaRN y las rutas copy/graph se rechazan. | Servido (`--deploy auto`, HTTP): plan, `deployment_id`, capacidad y drenado según lo especificado; 24 tokens greedy idénticos a los del mismo arranque sin `--deploy`. El adaptador anterior forzaba 1 slot donde el arranque normal servía 4; el nuevo cálculo tiene pruebas host y espera una nueva comprobación en los nodos. |
-| Nemotron | Q4_K_M; un nodo o réplicas independientes | `--draft off`. No están ligados el dimensionamiento EXL3/con borradores ni la ejecución en par. La cota de paneles preparados del prefill es conservadora. | Servido (`--deploy auto`, un nodo): 8 slots con contexto 65.536, igual que el arranque normal; plan, `deployment_id`, capacidad y drenado según lo especificado; 24 tokens greedy idénticos sin `--deploy`. |
+| Nemotron | Q4_K_M; un nodo, réplicas independientes o el pipeline de prompt en dos nodos (`pipeline` / `disaggregated`, un slot) | `--draft off`. No está ligado el dimensionamiento EXL3/con borradores; el decode tensor-paralelo (`tp2`) no está construido. La cota de paneles preparados del prefill es conservadora. | Servido (`--deploy auto`, un nodo): 8 slots con contexto 65.536, igual que el arranque normal; plan, `deployment_id`, capacidad y drenado según lo especificado; 24 tokens greedy idénticos sin `--deploy`. |
 | DeepSeek | Codificación nativa; TP2 | `--cache-profile off`, `--no-dspark`, sin RAM de sesión ni etapa heterogénea, trellis desactivado (`STRIX_DS41_TRELLIS=0`: su workspace no está dimensionado). Las estimaciones de prefill no admitidas se rechazan. | Par servido (`--deploy auto`): un plan acordado (84,6 GiB requeridos por rango; la carga indica 79,8 GiB de pesos y 0,88 GiB propios del prefill); capacidad y drenado según lo especificado; 24 tokens greedy idénticos sin `--deploy`. Esa compilación aún no publicaba el plan en `GET /v1/deployment` ni en `/health`; corregido después (la compilación estricta pasa), comprobación servida pendiente. |
 | GLM | EXL3; TP2 | Solo el perfil default. La caché de snapshots de prompts es un propietario del plan (`prefix_keep` en los extras del plan): los 4 GiB por rango predeterminados se ajustan después de todos los propietarios obligatorios y pueden reducirse a 0; un `--prefix-cache-gib G` explícito es obligatorio y el candidato debe contenerlo; el par usa la concesión del rango menor. El valor predeterminado y `STRIX_GLM_PF_PIPELINE=2` explícito comparten el límite de scratch de filas completas, anillos de intercambio y buffer coherente de filas normalizadas. Se rechazan importación de prefijos, intercambio externo y pilas truncadas. | Par servido (`--deploy auto`): un plan acordado (94,0 GiB requeridos por rango; el plan de carga del motor son 81,3 GiB físicos); plan, `deployment_id`, capacidad y drenado según lo especificado; 24 tokens greedy idénticos sin `--deploy`. |
 | MiniMax | EXL3; TP2 | `--dspark-mode off` (si no, DSpark se detecta junto al modelo), `STRIX_SESSION_CACHE=0` (control de entorno) y sin guardar/restaurar sesiones; `--max-rows` como máximo 4096. | Par servido (`--deploy auto`): ambos rangos acordaron un plan (100,0 GiB requeridos por rango frente a 109,2 GiB de presupuesto; la carga indica 90,3 GiB usados); plan, `deployment_id`, capacidad y drenado según lo especificado; 24 tokens greedy idénticos sin `--deploy`. |
+| Hy4-flash | Censo del pack; pipeline (corte por capas), TP2 (modelo completo por rango) | `strix-hy4-rank --deploy FILE [--deploy-check]` antes de cualquier propietario de dispositivo: censo de tensores por capa, plan de caches al contexto del plan, tramas de costura, buffers TP y slots del gather; la tabla Engram queda en páginas del host. Las imágenes iu4 de TURBO no están en el censo (se rechaza). Sin continuación en un nodo tras el prefill en par, así que `disaggregated` se rechaza. El margen del spec cubre el workspace. | Solo tests host (8K/32K/128K con 120.000 MiB por rango). |
+| Qwen 27B | Tabla de capas GGUF; pipeline (decode por capas), desagregado (relay al rango 0), TP2 | `strix-hip-qwen35-pair --deploy` (pipeline/desagregado; la topología del deploy elige la colocación del decode y el desagregado exige la memoria declarada de ambos nodos) y `--tp-rank R --deploy` (TP2, slots del gather de `make_tpg`). El margen del spec cubre el workspace. | Solo tests host (8K/32K/128K con 120.000 MiB por rango). |
+| Qwen Flash TP2, Inkling, ERNIE TP2/desagregado | Ninguna | Sin ejecutor en el binario: el deploy se rechaza con ese motivo. | — |
 
 No se ofrecen formatos INT4 (FAST_I4): sus runtimes no están en esta compilación, así
 que ningún plan puede elegirlos y fijar `format.prefill = "int4-stored"` o `"int4-jit"`
@@ -31,9 +34,10 @@ se rechaza con "no supported candidate". Los proveedores mantienen un punto de
 extensión (`deploy::int4_moe_formats`) que añade esos candidatos cuando un motor
 enlaza su runtime INT4 y sus controles. `profile.allow_pending` no habilita un
 runtime ausente.
-El prefill desagregado forma parte del vocabulario del esquema,
-pero estas adaptaciones no lo ejecutan. Los comandos sin despliegue mantienen sus
-valores predeterminados y contratos de admisión propios.
+Qwen Flash admite `pipeline` y `disaggregated` para el traspaso entre dos rangos
+en la CLI. Ambos modos usan el inventario nativo del prefill tiled con el contexto
+solicitado. Los comandos sin despliegue mantienen sus valores predeterminados y
+contratos de admisión propios.
 
 ## Inspección antes de cargar
 
@@ -161,6 +165,16 @@ Inicie cada réplica por separado con `--deploy-node 0` o `--deploy-node 1` y
 `--draft off`; se vuelve a medir el dispositivo local en ese índice al ejecutar.
 El campo de enlace no convierte las réplicas en un par tensor-paralelo.
 
+Pipeline de prompt de Nemotron en dos nodos: el mismo archivo con
+`mode = "disaggregated"` (o `"pipeline"`, la misma ruta) y un `link` explícito.
+Arranque `strix-gemma4-serve ... --deploy pair.toml --rank 0 --peer HOST` en el
+nodo de prompt y `... --rank 1 --peer HOST` en el nodo que sirve; el CLI acepta
+las mismas opciones. El rango 1 sirve HTTP con un slot y decodifica solo; para
+cada prompt de dos o más chunks envía al rango 0 los ids, el rango 0 calcula las
+primeras capas de cada chunk mientras el rango 1 calcula el resto del anterior, y
+el rango 1 confirma el estado completo (ids greedy iguales a un nodo). `auto`
+nunca la elige.
+
 Par DeepSeek (`deepseek.toml`; se infiere el identificador del modelo activo):
 
 ```toml
@@ -256,10 +270,10 @@ en vez de presentarlas como ejecución EXL3 equivalente.
 Un nodo evita comunicación. Las réplicas conservan un modelo completo por réplica
 y atienden peticiones independientes. TP2 reparte los recursos compatibles entre
 dos rangos, pero conserva otros replicados. El pipeline Qwen retiene el modelo
-completo en cada rango y cuenta el staging de transferencia. El prefill desagregado
-separaría procesamiento del prompt y decode y necesitaría transferencia de estado
-compatible; sigue pendiente aquí. La selección automática solo considera las
-opciones implementadas del proveedor, no todos estos diseños para cada motor.
+completo en cada rango y cuenta el staging de transferencia. Con `disaggregated`,
+la misma ruta de prefill en pareja transfiere el estado al rango 0, donde continúa
+el decode. La regla de costes puede elegir solo el rango 0 para prompts cortos.
+La selección automática considera las opciones implementadas por el proveedor.
 
 ## Contrato HTTP para orquestadores
 

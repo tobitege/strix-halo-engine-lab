@@ -1,8 +1,8 @@
 // Host test: the CUDA adapter (MtpDepthHost) and the HIP binding (raw MtpDepthWindowController with the HIP mask)
 // pick the same verified rows for the same inputs; the planner finds depth ~4 at p 0.65 and 7 at p 0.9 on measured costs.
-#include "strix/mtp_depth_host.hpp"
+#include "strix/levers.hpp"
+#include "strix/spec/mtp/mtp_depth_host.hpp"
 #include <cstdio>
-#include <cstdlib>
 #include <random>
 using namespace strix;
 static int fails=0,checks=0;
@@ -10,7 +10,8 @@ static int fails=0,checks=0;
 static double verify_ms(unsigned rows){return 14.3+0.6*rows;}      // fixed part + MoE bytes per extra row
 static double draft_ms(unsigned steps){return 0.65*steps;}
 int main(){
-    _putenv("STRIX_MTP_CONTROLLER=depth");_putenv("STRIX_MTP_MINP_GENERAL=0.3");
+    CHECK(levers::export_environment("STRIX_MTP_CONTROLLER", "depth"), "set MTP controller");
+    CHECK(levers::export_environment("STRIX_MTP_MINP_GENERAL", "0.3"), "set MTP minimum probability");
     CHECK(mtp_depth_controller_enabled(),"controller enabled");
     const auto line=mtp_depth_state_line(0.7F);
     std::printf("%s\n",line.c_str());

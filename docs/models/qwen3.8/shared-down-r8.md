@@ -1,9 +1,10 @@
-# Shared down R8 organization (draft)
+# Shared down R8 organization
 
-`STRIX_QWEN_SHARED_DOWN_NARROW=1` selects a fixed-width LDS chain for the shared
-expert's dense A8 down projection in an eight-row window with input width 640.
-The default is off. Other window sizes, arithmetic profiles and cohort entries
-retain their existing organization.
+The shared expert's dense A8 down projection uses a fixed-width LDS chain in an
+eight-row window with input width 640. It is the default
+(`STRIX_QWEN_SHARED_DOWN_NARROW=0` restores the q8_rows organization; served 1K
+decode ABAB +0.45 %, identical bits). Other window sizes, arithmetic profiles
+and cohort entries retain their existing organization.
 
 This specialization uses the existing A8 projection kernel. It preserves each
 output's integer dot products, ascending Q8-block FMA chain, canonicalization,

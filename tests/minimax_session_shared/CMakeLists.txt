@@ -94,11 +94,14 @@ add_library(minimax_replay_family STATIC
     "${MM_SOURCE_ROOT}/src/minimax/serve/minimax_tokenizer.cpp"
     "${MM_SOURCE_ROOT}/src/minimax/serve/minimax_observe.cpp"
     "${MM_SOURCE_ROOT}/src/minimax/dspark/minimax_dspark_host.cpp"
-    "${MM_SOURCE_ROOT}/src/lookup/index.cpp")
+    "${MM_SOURCE_ROOT}/src/spec/lookup/index.cpp")
 target_include_directories(minimax_replay_family PUBLIC "${MM_SOURCE_ROOT}/include" "${MM_SOURCE_ROOT}/src")
 target_compile_features(minimax_replay_family PUBLIC cxx_std_20)
 target_compile_definitions(minimax_replay_family PUBLIC STRIX_SERVE_QUEUE_TEST=1)
 target_link_libraries(minimax_replay_family PUBLIC Threads::Threads)
+# The queue captures the startup levers (strix::levers::capture_process reads the registry table).
+include("${REPO_ROOT}/cmake/StrixLeversRegistry.cmake")
+target_link_libraries(minimax_replay_family PUBLIC strix_levers_registry)
 if(WIN32)
     target_compile_definitions(minimax_replay_family PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(minimax_replay_family PUBLIC ws2_32)
@@ -117,9 +120,15 @@ set_tests_properties(minimax-session-replay PROPERTIES TIMEOUT 120 LABELS "cpu;s
 
 if(NOT MINIMAX_SESSION_BASELINE)
     include("${REPO_ROOT}/cmake/StrixStateCache.cmake")
-    target_link_libraries(minimax_replay_family PUBLIC strix_state_cache strix_session_owner)
+    include("${REPO_ROOT}/cmake/StrixPower.cmake")
+    include("${REPO_ROOT}/cmake/StrixSpec.cmake")
+    # The lead binds the shared lane speculator (drafters on the served lanes).
+    target_link_libraries(minimax_replay_family PUBLIC strix_state_cache strix_session_owner strix_power strix_spec)
     target_sources(minimax_replay_family PRIVATE
+        "${REPO_ROOT}/src/spec/lane/lane_speculation.cpp"
+        "${REPO_ROOT}/src/spec/cost/cost_table_cache.cpp"
         "${REPO_ROOT}/src/serve/api.cpp"
+        "${REPO_ROOT}/src/serve/token_memo.cpp"
         "${REPO_ROOT}/src/serve/ollama.cpp"
         "${REPO_ROOT}/src/serve/media.cpp"
         "${REPO_ROOT}/src/serve/constraint_selection.cpp"

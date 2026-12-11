@@ -1,6 +1,7 @@
 #include "strix/cuda/qwen_prefix_identity.hpp"
 #include "strix/cuda/qwen_prefix_store.hpp"
 #include "strix/cuda/qwen_prefix_pool.hpp"
+#include "strix/serve/conversation_snapshot_cache.hpp"
 
 #include <iostream>
 #include <fstream>
@@ -95,7 +96,7 @@ void identity() {
                                               "STRIX_QRTX_SLOT_MARGIN_MIB", "STRIX_QRTX_COHORT",
                                               "STRIX_QRTX_PREFILL_OVERLAP", "STRIX_QRTX_PREFILL_POLL",
                                               "STRIX_QRTX_PREFILL_AUTO_K", "STRIX_QRTX_ALLOW_SYSMEM",
-                                              "STRIX_QRTX_VRAM_HEADROOM_MIB"};
+                                              "STRIX_QRTX_VRAM_HEADROOM_MIB", "STRIX_QRTX_REPLY_CACHE"};
     scan(root + "/apps", "cuda_qwen_", serve_only);
     scan(root + "/include/strix/cuda", "vram_guard", serve_only);
     for (std::size_t i = 0; i < fields.size(); ++i) {
@@ -331,9 +332,79 @@ void batched_capture() {
           "failed export timed and never published");
     std::cout << "PASS batched capture: one ordered export, dedupe, payload bytes, duplicate skip, allocation/copy timing, failed export rollback\n";
 }
+// Reply end (--reply-cache): the frontier rule and the shared keep's reply_end key semantics the adapter relies on.
+void reply_end() {
+    check(px::reply_frontier(10, 5, 14) == 14, "reply frontier = prompt + emitted - 1");
+    check(px::reply_frontier(10, 5, 15) == 0, "a verify window past the stop is not kept");
+    check(px::reply_frontier(10, 0, 9) == 0 && px::reply_frontier(1, 3, 3) == 0, "no reply or no prompt row");
+    const auto charge = serve::ConversationKeep::charged_bytes(64, 7);
+    serve::ConversationSnapshotCache keep(2 * charge);
+    const serve::KeepIdentity who{7, 0};
+    std::vector<std::uint32_t> prompt{1, 2, 3, 4}, reply{5, 6, 7};
+    serve::KeepCandidate c;
+    c.id = 1;
+    c.identity = who;
+    c.kind = serve::KeepKind::reply_end;
+    c.ids = prompt;
+    c.ids.insert(c.ids.end(), reply.begin(), reply.end());
+    c.frontier = px::reply_frontier(prompt.size(), reply.size(), 6);
+    check(c.frontier == 6, "frontier of the fixture");
+    check(keep.prepare(c, std::vector<std::uint8_t>(64, 1)), "stage reply end");
+    std::vector<std::uint64_t> victims;
+    check(keep.victims(victims) && victims.empty(), "no victims");
+    keep.commit(keep.pending_fits());
+    auto followup = c.ids;
+    followup.insert(followup.end(), {8, 9, 10});
+    const auto* hit = keep.lookup(who, followup);
+    check(hit && hit->id == 1 && hit->frontier == 6 && keep.state(1)->size() == 64, "follow-up resumes at the reply end");
+    check(!keep.lookup(who, c.ids), "the reply alone (no new turn) is not a strict extension");
+    auto changed = followup;
+    changed[6] = 99;  // the pending (last emitted) token differs: its MTP pair would not match
+    check(!keep.lookup(who, changed), "a different last reply token misses");
+    check(!keep.lookup(serve::KeepIdentity{7, 1}, followup), "another variant (MTP) misses");
+    const auto st = keep.stats();
+    check(st.stores_by_kind[1] == 1 && st.hits_by_kind[1] == 1 && st.hit_tokens[1] == 6, "reply_end stats");
+    auto other = c;
+    other.id = 2;
+    other.ids[0] = 100;
+    check(keep.make_room(64, other.identity, other.ids), "second conversation fits beside the first");
+    check(keep.prepare(other, std::vector<std::uint8_t>(64, 2)), "stage the second conversation");
+    keep.commit(keep.pending_fits());
+    keep.touch(1);
+    check(keep.acquire(1), "hold the first conversation during restore");
+    check(!keep.make_room(64, c.identity, c.ids) && keep.state(1) && keep.state(2), "leased replacement frees nothing");
+    keep.release(1);
+    check(keep.make_room(64, c.identity, c.ids) && !keep.state(1) && keep.state(2), "make room by releasing only the replaced payload");
+    c.id = 3;
+    check(keep.prepare(c, std::vector<std::uint8_t>(64, 3)), "stage the new reply in the released space");
+    keep.commit(keep.pending_fits());
+    const auto* refreshed = keep.lookup(who, followup);
+    check(refreshed && refreshed->id == 3 && keep.state(3)->front() == 3, "the replacement supplies the follow-up");
+    check(keep.stats().bytes == 2 * charge && keep.stats().evictions == 1 && keep.stats().refused == 0,
+          "replace one snapshot within the full grant");
+    c.id = 4;
+    check(!keep.prepare(c, {}), "empty snapshot refuses at staging");
+    check(keep.stats().refused == 1 && keep.pending_bytes() == 0, "failed staging counts one refusal");
+    std::cout << "PASS reply end: frontier, strict extension, variant, full grant replacement and stats\n";
+}
 }  // namespace
 
-int main() {
-    try { planner(); identity(); store_usage(); slab_pool(); batched_capture(); std::cout << "PASS qwen_prefix_cache_host_test\n"; return 0; }
-    catch (const std::exception& ex) { std::cerr << "FAIL " << ex.what() << '\n'; return 1; }
+int main(int argc, char** argv) {
+    try {
+        if (argc == 2 && std::string(argv[1]) == "--reply-end") {
+            reply_end();
+            return 0;
+        }
+        planner();
+        reply_end();
+        identity();
+        store_usage();
+        slab_pool();
+        batched_capture();
+        std::cout << "PASS qwen_prefix_cache_host_test\n";
+        return 0;
+    } catch (const std::exception& ex) {
+        std::cerr << "FAIL " << ex.what() << '\n';
+        return 1;
+    }
 }

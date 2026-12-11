@@ -1,6 +1,7 @@
 // DAYAUDIT 5 (P1): after run_group the single sequence is discarded (rows 0, local rows 0, last row "local"); the
 // single-sequence export_state() then read idx_count at local_rows - 1 (out of bounds). The production export_state()
 // is extracted verbatim; extract.py asserts the run_group / import transitions and the export_sequence guard.
+#include "strix/prefill_dense_plan.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -9,6 +10,7 @@
 
 struct AttentionState {
     std::uint32_t position = 0;
+    std::uint8_t prompt_route = 0;
 };
 struct DevicePrefill {
     struct Impl {
@@ -17,6 +19,7 @@ struct DevicePrefill {
         std::uint32_t rows_done = 0, local_rows_done = 0;
         bool last_row_local = false;
         std::vector<int> attn;
+        strix::prefill_plan::PromptRouteSequence prompt_seq;
     };
     std::unique_ptr<Impl> impl_ = std::make_unique<Impl>();
     AttentionState export_state() const;
@@ -42,6 +45,9 @@ int main() try {
     if (!refused || exports != 1) throw std::runtime_error("export_state() after run_group must refuse before reading");
     m.solo_discarded = false, m.rows_done = 64, m.local_rows_done = 0, m.last_row_local = false;  // after import_state
     if (pre.export_state().position != 64U || exports != 2) throw std::runtime_error("export after an import");
+    // the export records the sequence's whole-prompt route pin (the imported state's, kept by its continuation)
+    m.prompt_seq.import(strix::prefill_plan::PromptRoutePin::tile);
+    if (pre.export_state().prompt_route != 1U) throw std::runtime_error("export without the sequence's route pin");
     std::puts("dayaudit5 export after group: ok");
     return 0;
 } catch (const std::exception& e) {

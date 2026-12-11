@@ -1,5 +1,7 @@
 #include "strix/device/gate.hpp"
 #include "strix/device/hip_gate.hpp"
+#include "strix/device/profiles.hpp"
+#include "strix/hip/arch.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -118,6 +120,11 @@ void listing() {
     require(cards[1].memory_bytes == (24564ULL << 20U) && cards[1].name == "NVIDIA GeForce RTX 4090" && cards[1].vendor == Vendor::nvidia,
             "listing memory and name");
     require(parse_nvidia_smi("").empty(), "empty listing");
+    const auto with_arch = parse_nvidia_smi_with_arch(
+        "0, GPU-11111111-2222-3333-4444-555555555555, 00000000:01:00.0, 1, 12.0, Device, with comma\n"
+        "1, GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee, 00000000:05:00.0, 1, [N/A], Device\n");
+    require(with_arch.size() == 2 && with_arch[0].arch == "120" && with_arch[0].name == "Device, with comma" &&
+            with_arch[1].arch.empty() && cards[0].arch.empty(), "optional compute capability");
     rejects([] { (void)parse_nvidia_smi("No devices were found\n"); }, "nvidia-smi", "listing without fields");
     rejects([] { (void)parse_nvidia_smi("0, not-a-uuid, 00000000:01:00.0, 1, card\n"); }, "nvidia-smi", "listing with a bad uuid");
     rejects([] { (void)parse_nvidia_smi("x, GPU-11111111-2222-3333-4444-555555555555, 00000000:01:00.0, 1, card\n"); }, "nvidia-smi",
@@ -259,6 +266,74 @@ void gate() {
     require(resolve(&node, {dgpu, igpu}, want(Vendor::amd)).device.id == "igpu", "PCI selection with an undeclared second device");
     rejects([&] { (void)resolve(&node, {dgpu}, want(Vendor::amd)); }, "undeclared", "undeclared second HIP device");
     require(resolve(&node, {igpu}, want(Vendor::amd, {}, -1, "prefill")).device.id == "igpu", "integrated prefill needs no rate");
+}
+
+void hip_profiles_and_admission() {
+    namespace arch = strix::hip::arch;
+    struct Case {
+        const char* arch;
+        unsigned reported_units;
+        unsigned wave;
+        bool integrated;
+        const char* profile;
+        bool wave32;
+        bool rdna3_layout;
+    };
+    constexpr Case cases[] = {
+        {"gfx1151:xnack-", 20, 32, true, "strix-halo-128", true, true},
+        {"gfx1151", 16, 32, true, "strix-halo-32cu", true, true},
+        {"gfx1151", 14, 32, true, "generic-hip", true, true},
+        {"gfx1150", 8, 32, true, "generic-hip", true, true},
+        {"gfx1152", 8, 32, true, "gorgon-gfx1152", true, true},
+        {"gfx1153", 4, 32, true, "gorgon-gfx1153", true, true},
+        {"gfx1100", 48, 32, false, "generic-hip", true, true},
+        {"gfx1101", 30, 32, false, "generic-hip", true, true},
+        {"gfx1102", 16, 32, false, "generic-hip", true, true},
+        {"gfx1103", 6, 32, true, "generic-hip", true, true},
+        {"gfx1200", 16, 32, false, "generic-hip", true, false},
+        {"gfx1201", 32, 32, false, "rx-9070-xt-16", true, false},
+        {"gfx1201", 28, 32, false, "generic-hip", true, false},
+        {"gfx942", 304, 64, false, "amd-gfx942", false, false},
+        {"gfx950", 256, 64, false, "amd-gfx950", false, false},
+        {"gfx11510", 20, 32, false, "generic-hip", false, false},
+        {"gfx1151", 20, 64, true, "strix-halo-128", false, false},
+        {"future-gpu", 32, 32, false, "generic-hip", false, false},
+    };
+    Request mode;
+    mode.profile = "generic-hip";
+    for (const auto& c : cases) {
+        auto gpu = amd(0, "03:00.0", c.integrated, c.arch);
+        gpu.name = "arbitrary runtime name";
+        gpu.compute_units = arch::compute_units_from(c.arch, c.reported_units);
+        gpu.wave_size = c.wave;
+        const auto& p = describe_hip_profile(gpu.arch, gpu.compute_units, gpu.integrated);
+        require(p.name == c.profile, c.arch);
+        require(arch::launch_refusal(gpu.arch, gpu.wave_size, arch::LaunchRequirement::Rdna3Layout).empty() ==
+                c.rdna3_layout, "RDNA3 fragment layout admission");
+        const auto try_bind = [&] { return resolve(nullptr, {gpu}, mode); };
+        if (c.wave32) {
+            const auto bound = try_bind();
+            require(!bound.budget.device_capped() && bound.device.lowbit_rows.small_rows == 0,
+                    "generic admission applies no sizing cap or measured schedule");
+            if (p.unmeasured)
+                require(receipt_line(bound).find("hardware_profile=" + std::string(p.name) + " (unmeasured") != std::string::npos,
+                        "receipt explains the unmeasured hardware profile");
+        } else {
+            rejects([&] { (void)try_bind(); }, "generic HIP admission", "unsupported capabilities refused");
+        }
+    }
+
+    auto discrete = amd(0, "03:00.0", false, "gfx1100");
+    discrete.wave_size = 32;
+    rejects([&] { (void)resolve(nullptr, {discrete}, Request{}); }, "no device declaration", "discrete default stays fail closed");
+    mode.ordinal = 1;
+    rejects([&] { (void)resolve(nullptr, {discrete}, mode); }, "no device declaration", "generic opt-in respects explicit ordinal");
+    mode.ordinal = -1;
+    rejects([&] { (void)resolve(nullptr, {discrete, amd(1, "04:00.0", false)}, mode); }, "no device declaration",
+            "generic opt-in refuses an ambiguous host");
+    const auto denied = parse_declaration("schema = \"strix-devices-v1\"\n[device_policies.no-gpu]\n"
+                                          "name_contains = \"radeon\"\nexcluded = true\n");
+    rejects([&] { (void)resolve(&denied, {discrete}, mode); }, "denied by policy", "generic opt-in cannot override an existing declaration");
 }
 
 void entry_points() {
@@ -434,6 +509,39 @@ void code_load() {
     require(split_process_arguments(std::string_view("a\0\0b\0", 5)) == std::vector<std::string>{"a", "", "b"} &&
                 split_process_arguments("cut").empty(), "code load: restart arguments");
 }
+void cuda_code_load() {
+    // CUDA start gate policy (bind_cuda): EAGER unless STRIX_EAGER_CODE_LOAD=0 or CUDA_MODULE_LOADING is already set.
+    std::vector<std::string> puts;
+    auto put = [&](const char* name, const char* value) { puts.push_back(std::string(name) + "=" + value); return true; };
+    auto env = [](const char* strix, const char* cuda) {
+        return [=](const char* name) -> const char* {
+            return std::string(name) == "STRIX_EAGER_CODE_LOAD" ? strix : std::string(name) == "CUDA_MODULE_LOADING" ? cuda : nullptr;
+        };
+    };
+    require(apply_eager_cuda_module_loading(env(nullptr, nullptr), put) && puts == std::vector<std::string>{"CUDA_MODULE_LOADING=EAGER"},
+        "cuda code load: default sets CUDA_MODULE_LOADING=EAGER");
+    require(apply_eager_cuda_module_loading(env("1", nullptr), put) && puts.size() == 2U, "cuda code load: STRIX_EAGER_CODE_LOAD=1 is eager");
+    require(!apply_eager_cuda_module_loading(env("0", nullptr), put), "cuda code load: STRIX_EAGER_CODE_LOAD=0 declines");
+    require(!apply_eager_cuda_module_loading(env(nullptr, "LAZY"), put), "cuda code load: an explicit LAZY wins");
+    require(!apply_eager_cuda_module_loading(env("1", ""), put), "cuda code load: an explicit (empty) value is never overwritten");
+    require(puts.size() == 2U, "cuda code load: declined calls set nothing");
+    rejects([&] { (void)apply_eager_cuda_module_loading(env(nullptr, nullptr), [](const char*, const char*) { return false; }); },
+        "cannot configure", "cuda code load: a refused setenv is an error");
+    require(cuda_code_load_receipt(env(nullptr, "EAGER"), true) == "code load: eager (CUDA_MODULE_LOADING=EAGER, start gate)",
+        "cuda code load: gate receipt");
+    require(cuda_code_load_receipt(env(nullptr, "LAZY"), false) == "code load: CUDA_MODULE_LOADING=LAZY (environment)",
+        "cuda code load: environment receipt");
+    require(cuda_code_load_receipt(env("0", nullptr), false) == "code load: lazy (STRIX_EAGER_CODE_LOAD=0)", "cuda code load: declined receipt");
+    require(cuda_code_load_receipt(env(nullptr, nullptr), false) == "code load: lazy (driver default)", "cuda code load: default receipt");
+    // The real process environment: the gate's put (set_process_environment) makes the value visible to the driver's getenv.
+    set_env("CUDA_MODULE_LOADING", "");
+    set_env("STRIX_EAGER_CODE_LOAD", "");
+    const auto real = [](const char* name) -> const char* { const char* v = strix::envcfg::text(name); return v && *v ? v : nullptr; };
+    require(apply_eager_cuda_module_loading(real, [](const char* name, const char* value) { set_process_environment(name, value); return true; }) &&
+                real("CUDA_MODULE_LOADING") && std::string(real("CUDA_MODULE_LOADING")) == "EAGER", "cuda code load: process environment holds EAGER");
+    require(!apply_eager_cuda_module_loading(real, put), "cuda code load: second call keeps the value");
+    set_env("CUDA_MODULE_LOADING", "");
+}
 } // namespace
 
 int main() {
@@ -447,10 +555,12 @@ int main() {
         listing();
         parser();
         gate();
+        hip_profiles_and_admission();
         entry_points();
         units();
         host_wait();
         code_load();
+        cuda_code_load();
     } catch (const std::exception& e) {
         std::cerr << "device gate tests: " << e.what() << '\n';
         return 1;

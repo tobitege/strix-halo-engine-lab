@@ -121,6 +121,7 @@ void enqueue_wait_gather(const TierDev&, std::uint32_t rows, float* rawdots, std
 
 struct WorkerStats {
     std::uint64_t jobs = 0, misses = 0;
+    std::uint64_t prefetched = 0;  // expert weight hints issued by the CPU service
     double cpu_ms = 0;  // executor time summed over jobs
 };
 
@@ -140,7 +141,7 @@ private:
     std::vector<strix::cpu::expert::LayerWeights> layers_;
     strix::cpu::expert::Executor& executor_;
     std::atomic<bool> stop_{false}, failed_{false};
-    std::atomic<std::uint64_t> jobs_{0}, misses_{0}, cpu_ns_{0};
+    std::atomic<std::uint64_t> jobs_{0}, misses_{0}, cpu_ns_{0}, prefetched_{0};
     std::thread thread_;
 };
 

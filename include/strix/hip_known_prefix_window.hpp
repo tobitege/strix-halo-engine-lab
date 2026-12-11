@@ -2,7 +2,7 @@
 
 #include "strix/hip_launcher_catalog.hpp"
 #include "strix/hip_launch_context.hpp"
-#include "strix/speculative_verify_runtime.hpp"
+#include "strix/spec/verify/speculative_verify_runtime.hpp"
 #include "strix/q51_known_rows.hpp"
 #include "strix/known_prefix_prefill.hpp"
 
@@ -15,8 +15,11 @@
 
 namespace strix {
 struct HipGreedyRowsReply;
+struct GdnRowSpanControl;
+struct HipMtpResidentDraft;
 class HipMtpTargetWindowCapture;
 struct HipMtpTargetWindowCapturePolicy;
+struct HipMtpResidentDraft;
 struct HipMtpTargetWindowExecution;
 class HipKnownPrefixWindow;
 // One session's window in a cohort: its own idle closed owner of the session's row count, its
@@ -26,6 +29,7 @@ struct HipKnownPrefixCohortMember {
     SerialSessionContext* session = nullptr;
     std::span<const std::uint32_t> tokens;
     std::shared_ptr<HipMtpTargetWindowCapture> capture;
+    std::uint32_t active_rows = 0;  // nonzero limits this window's contributions to the round-wide expert union
 };
 struct HipKnownPrefixUnionObservation {
     std::uint64_t first_position = 0;
@@ -57,7 +61,7 @@ public:
         ExecutionMemoryBinding window_scratch, HipLaunchContext scope,
         std::shared_ptr<const void> actual_owner,
         q51_known_rows::Workspace routed_union_workspace = {});
-    // Explicit T16..16384 (known_prefill_max_rows) step-major owner. Closed window construction above
+    // Explicit T16..32768 (known_prefill_max_rows) step-major owner. Closed window construction above
     // retains its original guards and identities. Every projection tile still
     // uses a closed native 8/2 entry; this is not a general GEMM backend.
     HipKnownPrefixWindow(CompiledKnownPrefixPrefill prefill,
@@ -82,7 +86,8 @@ public:
     void preflight_admission(const SerialSessionContext& session, std::span<const std::uint32_t> tokens);
     // Tiled setup only: no prompt reads, launches, PLE lookup or session/state mutation.
     // The owner retains static admission; live token/position checks remain in execute().
-    void prepare_prefill_geometry(const SerialSessionContext& session);
+    // A deferred scratch reservation leaves the setup to the first live block.
+    bool prepare_prefill_geometry(const SerialSessionContext& session);
     // Tiled prefill block whose logits are not needed: runs every step but the terminal head.
     [[nodiscard]] KnownWindowResult execute_without_head(SerialSessionContext& session,
         std::span<const std::uint32_t> tokens);
@@ -115,6 +120,9 @@ public:
     [[nodiscard]] HipMtpTargetWindowExecution execute_mtp_captured(SerialSessionContext&,
         std::span<const std::uint32_t>,std::shared_ptr<HipMtpTargetWindowCapture>,
         const std::function<void()>& before_publish = {},std::uint32_t active_rows = 0);
+    [[nodiscard]] bool supports_mtp_resident_inputs() const noexcept;
+    [[nodiscard]] HipMtpTargetWindowExecution execute_mtp_resident(SerialSessionContext&,
+        std::uint32_t pending,const HipMtpResidentDraft&,std::shared_ptr<HipMtpTargetWindowCapture>);
     // active_rows (2..logical_rows, 0 = all): rows from active_rows on are padding. They run the dense
     // projections but stay out of the routed expert union (zero routed output), so the caller must not
     // accept them; every committed prefix must end before active_rows.
@@ -123,6 +131,8 @@ public:
     // successful execute, replies[r] (host-mapped coherent, logical_rows entries)
     // holds row r's first-max finite token/status with no extra copy or sync.
     // partials is retained device scratch of hip_greedy_rows_scratch_bytes(T, vocab).
+    // Whether the window has the multi-row head that greedy rows run after (attach_greedy_rows' admission).
+    [[nodiscard]] bool greedy_rows_available() const noexcept;
     void attach_greedy_rows(ExecutionBufferAddress partials, HipGreedyRowsReply* replies);
     // Tiled prefill owners only: observer called after each step of every later block is enqueued
     // (see KnownWindowExecutionHooks::after_step). Set while idle; an empty function removes it.
@@ -153,9 +163,16 @@ public:
     // Prefix acceptance (deferred GDN / PLE rows windows). The window executed all rows but only
     // [0, n_keep) are committed; the caller rewinds its session frontier to match.
     [[nodiscard]] bool defers_state() const noexcept;
+    // The forward leaves all recurrent state recoverable at the old frontier.
+    [[nodiscard]] bool supports_empty_slot_commit() const noexcept;
+    // Every dense row family a cohort chunk shares also runs wide over a step wider than one owner
+    // (strix::cohort_plan_step_rows picks the planned cohort step from it).
+    [[nodiscard]] bool cohort_wide_rows_complete() const;
     [[nodiscard]] bool policy_selection_admitted() const noexcept;
     [[nodiscard]] std::string arithmetic_witness() const;
-    void commit_prefix(std::uint32_t n_keep);
+    void commit_prefix(std::uint32_t n_keep, const GdnRowSpanControl* planned = nullptr);
+    // Snapshot the retained bank before committing its next prefix.
+    [[nodiscard]] GdnRowSpanControl deferred_gdn_control() const noexcept;
     // Host-only query of the deferred GDN record shared by this session's owners.
     [[nodiscard]] bool deferred_pending() const noexcept;
     // Applies pending GDN rows before any ordinary serial token touches GDN state.
@@ -178,10 +195,11 @@ public:
     // Several cohorts in one stream of steps: chunk c is chunk_members[c] consecutive members, run as a
     // cohort on primaries[c] (an idle owner of the chunk's total rows) when it has two or more members, or
     // as the member's own window (primaries[c] null) when it has one. Step i of every chunk is enqueued
-    // before step i + 1 of any; each member's arithmetic is exactly its window alone.
+    // before step i + 1 of any; each member's arithmetic is exactly its window alone. With tiled_wide, the
+    // existing cohort operators run on bounded tiles inside the same step traversal and publication fence.
     [[nodiscard]] static std::vector<HipMtpTargetWindowExecution> execute_mtp_cohort_chunks(
         std::span<HipKnownPrefixWindow* const> primaries, std::span<const std::size_t> chunk_members,
-        std::span<const HipKnownPrefixCohortMember> members);
+        std::span<const HipKnownPrefixCohortMember> members, bool tiled_wide = false);
     // Segmented tiled prefill (several requests' prompt blocks in one run): segment s is a block of
     // members[s].tokens rows of members[s].session: the rows of members[s].own, or the first 16..T rows of it in
     // multiples of 8 (a partial block, as execute_partial runs alone); own is that
@@ -199,6 +217,8 @@ public:
         bool head = false;
         PrefillStepObserver observer;
     };
+    // Static compatibility with this group's compiled owner. Live session and stream checks run at launch.
+    [[nodiscard]] bool supports_prefill_segment(const HipKnownPrefixWindow& member, std::size_t rows, bool head) const;
     [[nodiscard]] std::vector<KnownWindowResult> execute_prefill_segments(std::span<const PrefillSegmentRequest> members,
         bool stage_ple = false);
 private:

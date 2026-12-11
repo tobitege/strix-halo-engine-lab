@@ -6,6 +6,7 @@
 // DirectLane / AlignedLane readers, the former moe_core lane and fragment readers, the former Gemma column, lane-tile
 // and cooperative readers, and each one's codebook arithmetic). All images must be bit-identical, and their hashes
 // must equal the values recorded from the replaced implementations before they were removed.
+#include "strix/hip/legacy_intrinsics.hpp"
 #include "core/trellis_codec.hpp"
 
 #include <cmath>
@@ -98,7 +99,7 @@ inline std::uint16_t moe_codebook_v2(std::uint32_t state) {  // Exl3Trellis::cod
     const unsigned sum = byte_sum(state * 0x83dcd12dU);
     return rn16(std::fmaf(__builtin_bit_cast(float, 0x44800000U | (sum << 13U)), f16(0x1eee), f16(0xc931)));
 }
-// ---- src/gemma4/exl3/device.hip
+// ---- src/core/lowprec_hip/exl3_device.hip
 inline std::uint16_t gemma_native_codebook(std::uint32_t s) {  // native_codebook: separate multiply and add, RN32 then RN16
     volatile float product = static_cast<float>(1024U + byte_sum(s * 0x83dcd12dU)) * f16(0x1eee);
     volatile float value = product + f16(0xc931);

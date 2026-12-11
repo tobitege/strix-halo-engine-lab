@@ -1,4 +1,5 @@
 #include "strix/moe_q4k_a8_contract.hpp"
+#include "strix/q51_known_rows.hpp"
 #include "strix/low_precision.hpp"
 #include "q4k_a8_oracle.hpp"
 #include <algorithm>
@@ -29,6 +30,16 @@ void reject_quant(std::span<const float> values) {
     expect(a && b,"production and independent quantizer reject invalid group");
 }
 void tests(bool exhaustive) {
+    expect(wmma_window_supported(2048U, 512U, 16U, 12U, 12U, 7U) &&
+           wmma_window_supported(2560U, max_rows, 128U, 13U, 13U, 8U) &&
+           wmma_window_supported(2048U, 512U, 16U, 12U, 12U, 0U),
+           "whole native A8 window tiles select integer WMMA, with or without A8 down");
+    expect(!wmma_window_supported(2048U, 512U, 15U, 12U, 12U, 7U) &&
+           !wmma_window_supported(2112U, 512U, 16U, 12U, 12U, 7U) &&
+           !wmma_window_supported(2048U, 384U, 16U, 12U, 12U, 7U) &&
+           !wmma_window_supported(2048U, 512U, 16U, 12U, 13U, 7U) &&
+           !wmma_window_supported(2048U, 512U, 16U, 12U, 12U, 14U),
+           "small windows, partial tiles and other weight formats retain their window body");
     require_f32_environment();
     const int original_round=std::fegetround();
     expect(std::fesetround(FE_UPWARD)==0,"test can set rounding mode");
@@ -200,11 +211,11 @@ void tests(bool exhaustive) {
         if (change == 10) q.shape.hidden=2816;
         if (change == 11) q.shape.rows=0;
         if (change == 12) q.shape.rows=31;
-        if (change == 13) q.shape.rows=672;
+        if (change == 13) q.shape.rows=c1_max_rows+32U;  // C1 envelope (model-B preset I = 1536)
         if (change == 14) q.shape.experts=0;
         if (change == 15) q.shape.experts=513;
         if (change == 16) q.shape.top_k=0;
-        if (change == 17) q.shape.top_k=11;
+        if (change == 17) q.shape.top_k=c1_max_top_k+1U;  // C1 envelope (model-B preset top-16)
         if (change == 18) q.input=static_cast<InputKind>(99);
         if (change == 19) ++v.gate.bytes;
         if (change == 20) --v.routes.bytes;
@@ -218,6 +229,27 @@ void tests(bool exhaustive) {
                 "invalid dimensions must reject at dimension gate before incidental byte mismatch");
         }
         expect(rejected,"invalid probe admission fails before enqueue");
+    }
+    expect(compact_union_plan_bytes(1U, 4U, 16U) == 18U * sizeof(unsigned),
+           "one compact tile per assignment leaves a start sentinel");
+    expect(compact_union_plan_bytes(64U, 4U, 16U) == 576U * sizeof(unsigned),
+           "wide compact view has room for split experts and both assignment arrays");
+    expect(compact_union_plan_bytes(0U, 4U, 16U) == 0U &&
+           compact_union_plan_bytes(64U, c1_max_top_k + 1U, 16U) == 0U &&
+           compact_union_plan_bytes(64U, 4U, max_experts + 1U) == 0U,
+           "compact scratch rejects invalid shapes");
+    // f16x K-quant prefill envelope (model-B top-16): the prefill CSR layout admits top_k <= 16 and stays linear in rows x top_k;
+    // decode windows keep top_k <= 10; the SwiGLU clamp defaults to none.
+    {
+        namespace kr51=strix::q51_known_rows;
+        expect(kr51::prefill_max_top_k==c1_max_top_k,"prefill CSR top_k bound = the C1 envelope");
+        const auto l16=kr51::scratch_layout(4096U,512U,16U,true),l10=kr51::scratch_layout(4096U,512U,10U,true);
+        expect(l16.slots-l16.rows>=4ULL*4096U*16U&&l16.bytes>l10.bytes,"prefill CSR layout holds rows x 16 assignments");
+        bool refused17=false,refused_window=false;
+        try { (void)kr51::scratch_layout(4096U,512U,17U,true); } catch (const std::invalid_argument&) { refused17=true; }
+        try { (void)kr51::scratch_layout(8U,512U,11U,false); } catch (const std::invalid_argument&) { refused_window=true; }
+        expect(refused17&&refused_window,"prefill CSR refuses top_k 17 and the window CSR keeps top_k <= 10");
+        expect(std::isinf(Request{}.swiglu_limit)&&Request{}.swiglu_limit>0.0F,"Request clamp defaults to none (+inf)");
     }
 }
 }

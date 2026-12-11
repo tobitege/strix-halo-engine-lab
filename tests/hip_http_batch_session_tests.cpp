@@ -1,6 +1,7 @@
 // The real fixed-session batch HTTP adapter, with inert slots and a scripted
 // session runner. No device query, allocation, model weights or GPU execution.
 #include "../apps/hip_http_serve.hpp"
+#include "strix/dist/communicator.hpp"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -171,9 +172,77 @@ void run_policy(bool off) {
         "storage-free decline/OFF preserves main unsupported stats route");
 }
 
+void run_resident_loopback() {
+    Options options;
+    options.http_serve = true;
+    options.http_port = free_port();
+    options.http_model_id = "test";
+    options.context_tokens = 64;
+    options.pair_form = deploy::resident::Form::layer_pair_serve;
+    resolve_http_route(options);
+    auto tokenizer = serve::BpeTokenizer::from_parts({"a", "b", "<|endoftext|>"}, {1, 1, 3}, {}, "qwen35");
+    auto [front_link, peer_link] = dist::memory_pair();
+    deploy::resident::Admission route;
+    route.admitted = true;
+    route.form = *options.pair_form->requested;
+    route.digest = "0123456789abcdef";
+    deploy::resident::Session front(0, route, [&](auto out, auto in) { front_link->exchange(out, in); });
+    deploy::resident::Session peer(1, route, [&](auto out, auto in) { peer_link->exchange(out, in); });
+    using qwen_resident::DecodePair;
+    DecodePair runner(0, front, [&](auto bytes) { front_link->send(bytes); }, [&](auto bytes) { front_link->receive(bytes); },
+        64, 3, [](auto) { return std::nullopt; }, [](auto) { return std::nullopt; });
+    std::vector<std::uint32_t> prompts;
+    unsigned peer_steps = 0;
+    DecodePair worker(1, peer, [&](auto bytes) { peer_link->send(bytes); }, [&](auto bytes) { peer_link->receive(bytes); },
+        64, 3, [&](auto prompt) { prompts.push_back(prompt.back()); return 1U - prompt.back(); },
+        [&](auto token) { ++peer_steps; return token; });
+    std::exception_ptr peer_error, server_error;
+    std::thread server;
+    std::thread remote([&] {
+        try { require(peer.open(), "peer opened resident session"); worker.serve_peer(); }
+        catch (...) { peer_error = std::current_exception(); }
+    });
+    struct Join {
+        std::thread& server;
+        std::thread& remote;
+        DecodePair& runner;
+        dist::Transport& link;
+        void finish() {
+            http_serve_stop_requested().store(true);
+            if (server.joinable()) server.join();
+            if (remote.joinable()) {
+                try { runner.shutdown(); } catch (...) { link.abort("resident test shutdown"); }
+                remote.join();
+            }
+        }
+        ~Join() { finish(); }
+    } join{server, remote, runner, *front_link};
+    require(front.open(), "rank 0 opened resident session");
+    const MtpServeRunner run = [&](const auto& job) { return run_resident_http_request(runner, job); };
+    auto serve = make_http_serve(options, "resident test", {}, {}, {}, {}, {}, nullptr, tokenizer);
+    server = std::thread([&] {
+        try { serve(run, false); } catch (...) { server_error = std::current_exception(); }
+    });
+    std::string first;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (first.empty() && std::chrono::steady_clock::now() < deadline) {
+        first = request(options.http_port, R"({"prompt":[0],"max_tokens":2})");
+        if (first.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    require(first.find("200 OK") != std::string::npos, "first resident HTTP request");
+    const auto second = request(options.http_port, R"({"prompt":[1],"max_tokens":1})");
+    require(second.find("200 OK") != std::string::npos, "second resident HTTP request");
+    join.finish();
+    if (server_error) std::rethrow_exception(server_error);
+    if (peer_error) std::rethrow_exception(peer_error);
+    require(prompts == std::vector<std::uint32_t>{0, 1} && peer_steps == 1 && front.epoch() == 1 && peer.epoch() == 1,
+            "real HTTP adapter drives peer decode and reopens its epoch");
+}
+
 }
 int main() try {
     receipt_compatibility();
+    run_resident_loopback();
     // Explicitly disable every constructor option that can query a device.
     ::setenv("STRIX_BATCH_SERVICE_MS","0",1);
     ::setenv("STRIX_BATCH_CANCEL_POINTS","0",1);

@@ -1,4 +1,6 @@
 // Device MTP sessions: shared immutable DeviceModel, reusable drafters (no per-request state besides one hidden row).
+#include "strix/env_flags.hpp"
+#include "strix/spec/mtp/mtp_defer.hpp"
 #include "device.hpp"
 #include "session.hpp"
 
@@ -9,7 +11,7 @@
 namespace strix::gemma4::eagle::mtp {
 namespace {
 bool enabled(const char* name) {
-    const auto* v = std::getenv(name);
+    const auto* v = strix::envcfg::lookup_unrecorded(name);
     return !v || std::string_view(v) != "0";
 }
 struct Assets {
@@ -32,8 +34,9 @@ struct Assets {
     std::unique_ptr<Drafter> acquire() {
         std::lock_guard lock(mutex);
         if (!resident && !storage.size()) {
-            storage.resize(std::size_t(embedding.outputs) * embedding.row_bytes);
-            storage.upload(embedding.data, storage.size());
+            gpu::Buffer uploaded(std::size_t(embedding.outputs) * embedding.row_bytes);
+            uploaded.upload(embedding.data, uploaded.size());
+            storage = std::move(uploaded);
             embedding.data = storage.as<std::uint8_t>();
         }
         if (!model) model = std::make_shared<DeviceModel>(weights, tables, embedding);
@@ -57,10 +60,14 @@ engine::DraftFactory device_drafts(const Weights& weights, Tables tables, Linear
                                    bool prepare) {
     if (!backend) throw std::invalid_argument("mtp device drafts need the device backend (target KV views)");
     auto assets = std::make_shared<Assets>(weights, tables, host_embedding, backend);
-    if (prepare) assets->release(assets->acquire());
-    return [assets] {
-        return std::make_unique<Session>(assets->acquire(), assets->layers,
-                                         [assets](std::unique_ptr<Drafter> d) { assets->release(std::move(d)); });
+    const bool defer = spec::mtp_defer::decode_phase_priming();
+    if (prepare && !defer) assets->release(assets->acquire());
+    return [assets, defer] {
+        const auto release = [assets](std::unique_ptr<Drafter> d) { assets->release(std::move(d)); };
+        if (defer)
+            return std::make_unique<Session>(assets->weights.config, assets->layers,
+                                             [assets] { return assets->acquire(); }, release);
+        return std::make_unique<Session>(assets->acquire(), assets->layers, release);
     };
 }
 

@@ -1,4 +1,4 @@
-#include "strix/mtp_draft_state_memory.hpp"
+#include "strix/spec/mtp/mtp_draft_state_memory.hpp"
 
 #include "strix/model_contract.hpp"
 

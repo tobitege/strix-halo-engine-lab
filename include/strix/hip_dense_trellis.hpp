@@ -22,11 +22,12 @@ struct HipDenseTrellisWorkspace {
     std::uint64_t transformed_bytes = 0, partial_bytes = 0;
 };
 
-// Native GDN/QSA row views. Outputs are BF16-rounded values stored in F32, as
-// those input projections require; no gather/scatter allocation or kernel.
+// Native GDN/QSA row views. Outputs are BF16-rounded values, with the
+// physical container supplied by the calling projection site.
 struct HipDenseTrellisRows {
     std::array<const std::uint16_t*, 8> input{};
     std::array<float*, 8> output{};
+    bool compact_output = false;
 };
 void launch_hip_dense_trellis_rows(const HipDenseTrellisWeights& weights,
     const HipDenseTrellisRows& views, std::uint32_t rows,

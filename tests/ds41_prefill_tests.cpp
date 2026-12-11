@@ -33,7 +33,7 @@ void test_routes() {
         ids.insert(ids.end(), all.begin(), all.begin() + top_k);
     }
     for (const std::uint32_t batch : {16U, 32U}) {
-        const auto r = build_prefill_routes(ids, rows, top_k, experts, split, batch);
+        const auto r = build_prefill_expert_assignments(ids, rows, top_k, experts, split, batch);
         bool ordered = r.begins.front() == 0U && r.begins.back() == rows * top_k;
         for (std::uint32_t e = 0; e < experts; ++e)
             for (auto i = r.begins[e]; i < r.begins[e + 1U]; ++i) {
@@ -64,8 +64,8 @@ void test_routes() {
     // An expert range keeps exactly the entries of those experts (renumbered from first), the same
     // batches, and the global combine order.
     {
-        const auto all = build_prefill_routes(ids, rows, top_k, experts, split, 16U);
-        const auto half = build_prefill_routes(ids, rows, top_k, experts, split, 16U, split, experts);
+        const auto all = build_prefill_expert_assignments(ids, rows, top_k, experts, split, 16U);
+        const auto half = build_prefill_expert_assignments(ids, rows, top_k, experts, split, 16U, split, experts);
         bool same = half.begins.size() == experts - split + 1U && half.order == all.order && half.low_counts == all.low_counts;
         for (std::uint32_t e = 0; same && e < experts - split; ++e) {
             const auto b0 = all.begins[split + e], n = all.begins[split + e + 1U] - b0;
@@ -79,7 +79,7 @@ void test_routes() {
         expect(same, "prefill routes: an expert range is the filtered, renumbered full routes");
     }
     bool rejected = false;
-    try { (void)build_prefill_routes(std::vector<std::uint32_t>{1, 1}, 1, 2, 4, 2, 16); } catch (const std::invalid_argument&) { rejected = true; }
+    try { (void)build_prefill_expert_assignments(std::vector<std::uint32_t>{1, 1}, 1, 2, 4, 2, 16); } catch (const std::invalid_argument&) { rejected = true; }
     expect(rejected, "prefill routes reject a repeated expert");
 }
 

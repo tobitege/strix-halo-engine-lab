@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/hip_gdn_launcher.hpp"
-#include "strix/q8_projection_organization.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 #include "strix/qpf2k_defaults.hpp"
 
 #include <bit>
@@ -51,10 +51,12 @@ inline std::string kernel_id(
         std::string(gdn_recurrent_layout_marker(config.recurrent_layout)) +
         std::string(gdn_recurrent_storage_marker(config.recurrent_storage)) +
         (config.model.recurrent_state != RecurrentStateType::f32
-             ? std::string(".state-") + recurrent_state_type_name(config.model.recurrent_state) + "-rne-v1" : std::string()) +
-        (config.wave8_q8_input_projections ? std::string(q8_projection_organization::gdn_wave8_marker) : "") +
-        (config.wave8_q8_output_projection ? std::string(q8_projection_organization::gdn_output_wave8_marker) : "") +
-        (config.dense_a8_projections ? std::string(q8_projection_organization::dense_a8_marker) : "") +
+             ? std::string(".state-") + recurrent_state_type_name(config.model.recurrent_state) +
+                   (config.model.recurrent_state_cadence == RecurrentStateCadence::window ? "-window-rne-v1" : "-rne-v1")
+             : std::string()) +
+        (config.wave8_q8_input_projections ? std::string(q8_weight_projection_organization::gdn_wave8_marker) : "") +
+        (config.wave8_q8_output_projection ? std::string(q8_weight_projection_organization::gdn_output_wave8_marker) : "") +
+        (config.dense_a8_projections ? std::string(q8_weight_projection_organization::dense_a8_marker) : "") +
         (config.dense_trellis_projections ? ".trellis-g1-fp32-s4-v1" : "") +
         (config.prefetch_q8_input_projections ? ".prefetch8" : "") +
         (config.virtual_q8_input_projections ? ".virtual256.q8-input" : "") +

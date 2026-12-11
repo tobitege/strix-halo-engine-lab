@@ -43,8 +43,8 @@ exact and the emitted tokens are bit-identical to serial decode.
 3. QSA: append K/V and indexer keys for all T cells first; each row attends with n_kv = pos+1. There is no KV
    rollback: stale cells are overwritten later. The indexer partial-block tail is snapshotted before the window;
    at commit it is restored and only the accepted keys are re-appended. **Done** (`--mtp-window-qsa-rows`).
-4. GDN (`gdn_window_enqueue` / `gdn_window_commit_enqueue`): the window never commits its own rows. It first
-   applies the previous window's accepted rows (count and slot read from a device `GdnWindowControl`) to the
+4. GDN (`gdn_row_span_enqueue` / `gdn_row_span_commit_enqueue`): the window never commits its own rows. It first
+   applies the previous window's accepted rows (count and slot read from a device `GdnRowSpanControl`) to the
    recurrent + conv state and writes it once. It then runs its T rows in registers from that state and saves
    per-row pre-conv BF16 qkv, normalized k, v, beta and gate (52.5 KiB/row/layer, two slots). The state is read
    once and written once per cycle, with no checkpoint copy. A standalone commit applies pending rows before a
@@ -58,8 +58,8 @@ exact and the emitted tokens are bit-identical to serial decode.
    [docs/decisions/decision-register.md](../../decisions/decision-register.md)).
 8. MTP teacher forcing from the window's final residual rows, catching up only the accepted rows; Q4_0 copies
    of the MTP draft projections; window length chosen from draft probability (`--mtp-spec-min-p`) and an online
-   tokens-per-ms cost model. **Done.** Q4_0 draft copies are on by default (`STRIX_MTP_DRAFT_Q4_ALL=0`
-   disables them).
+   tokens-per-ms cost model. **Done.** Q4_0 draft copies are the default of drafters without a measured
+   storage; Qwen4-35B-A3B keeps its loaded Q8_0 (`STRIX_MTP_DRAFT_Q4_ALL=0|1` overrides).
 
 ## Result
 

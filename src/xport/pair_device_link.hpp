@@ -1,19 +1,28 @@
 #pragma once
 // The link of a two-stage pair pipe (strix/pair/pipe.hpp): ordered control bytes on the host transport and, when a
-// device exchange is open, seam pieces moved device snapshot to device snapshot in one direction only.
+// device exchange is open, seam pieces moved device snapshot to device snapshot. Each piece moves one way; the tags
+// carry the sending direction and one sequence per direction (strix/pair/seam_tag.hpp), so a link may route pieces
+// both ways and the link-rank-0 -> 1 direction keeps its single-sequence tags.
 //
 // Control (headers, piece CRCs, whole-frame CRC, consumption ACK) keeps its order and bytes. A piece above the eager
-// size goes through dist::Communicator::transfer(): the sender posts no receive and the receiver no transmit, the
-// receiving GPU checks the frame's in-band identity and checksum, and no early receive is posted, so no scratch
+// size goes through dist::Communicator::transfer() on every route (a mixed route's host head too): the sender posts no
+// receive and the receiver no transmit, the receiver checks the identity and checksum (in-band on the GPU for the
+// device part, the trailer for a host part), and no early receive is posted, so no scratch
 // payload ever travels in the unused direction. With device CRC the staging computes the seam CRC-32C on the device
 // at both ends (PipeStaging::route_device with device_checked()), so the piece is never copied to the host.
-//   STRIX_PAIR_LINK_ONE_WAY=0     the symmetric exchange (a full-size scratch payload in the unused direction);
-//                                 both ranks the same
-//   STRIX_PAIR_LINK_DEVICE_CRC=0  host CRC of each piece on this rank (the sender copies it to the host, the
-//                                 receiver reads it back); the wire is the same, so the ranks may differ
+//   STRIX_PAIR_LINK_ONE_WAY=0     the symmetric exchange (a full-size scratch payload in the unused direction); this
+//                                 is only this rank's REQUEST: the ranks agree the mode at the wire-mode exchange or
+//                                 at agree_link() (wire_mode.hpp: one-way only when both allow it) and the link uses
+//                                 the agreed mode
+//   STRIX_PAIR_LINK_DEVICE_CRC=0  host CRC of each routed piece (the sender copies it to the host, the receiver reads
+//                                 it back). A request too: the device CRC runs only when both ranks allow it, else
+//                                 both compute the host CRC of a routed piece (and the seam keeps its CRC)
+#include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/pipe.hpp"
+#include "strix/pair/seam_tag.hpp"
+#include "strix/pair/wire_mode.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -28,7 +37,12 @@ public:
     // Pieces of this size or less stay on the host transport.
     static constexpr std::size_t eager_bytes = 65536U;
     // `plan`: the communicator's group plan word (both ranks the same); `label`: stderr prefix of the receipts.
-    DeviceLink(unsigned rank, std::uint64_t plan, dist::OpenedTransport opened, std::string label) : label_(std::move(label)) {
+    DeviceLink(unsigned rank, std::uint64_t plan, dist::OpenedTransport opened, std::string label)
+        : DeviceLink(dist::Group{rank, 2U, 0U, plan}, std::move(opened), std::move(label)) {}
+    // One pipe edge in a larger group, with global rank and peer in the device envelope.
+    DeviceLink(dist::Group group, dist::OpenedTransport opened, std::string label)
+        : label_(std::move(label)), tags_(group.valid_link() ? group.link_rank() : 0U) {
+        if (!group.valid_link() || !opened.host) throw std::invalid_argument("pair link: invalid link");
         if (!opened.receipt.empty()) std::fprintf(stderr, "%s transport: %s\n", label_.c_str(), opened.receipt.c_str());
         if (!opened.direct) {
             host_ = std::move(opened.host);
@@ -40,7 +54,6 @@ public:
         // outlives its queued copies, including failure teardown.
         check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
         try {
-            dist::Group group{rank, 2U, 0U, plan};
             comm_ = std::make_unique<dist::Communicator>(group, std::move(opened.host), std::move(opened.direct), seam_piece_bytes);
         } catch (...) { (void)hipStreamDestroy(stream_); throw; }
         std::fprintf(stderr, "%s transport routes: %s; seam pieces %s, %s CRC\n", label_.c_str(), comm_->route_text().c_str(),
@@ -52,7 +65,7 @@ public:
         std::fprintf(stderr, "%s transport routes: host-only (deployment link)\n", label_.c_str());
     }
     ~DeviceLink() {
-        if (comm_) (void)hipSetDevice(device_);
+        if (comm_) { (void)hipSetDevice(device_); comm_->retire_cancelled(); }
         if (stream_) (void)hipStreamSynchronize(stream_);
         comm_.reset();
         if (stream_) (void)hipStreamDestroy(stream_);
@@ -62,10 +75,41 @@ public:
     DeviceLink& operator=(const DeviceLink&) = delete;
     void send(std::span<const std::byte> data) { transport().send(data); }
     void receive(std::span<std::byte> data) { transport().receive(data); }
-    void abort(const std::string& why) { if (comm_) comm_->cancel_pending(why); else host_->abort(why); }
+    // Use the host channel before a pipe starts consuming its control stream.
+    void exchange_control(std::span<const std::byte> out, std::span<std::byte> in) { transport().exchange(out, in); }
+    // Phase 1 of cancellation: poison and wake only. The pipe worker may still be inside the communicator; the storage is
+    // retired by retire() after the pipe joined (finish() or the destructor).
+    void abort(const std::string& why) { if (comm_) comm_->signal_cancel(why); else host_->abort(why); }
+    // Phase 2: after every thread that used this link joined. Idempotent.
+    void retire() noexcept { if (comm_) comm_->retire_cancelled(); }
+    // This rank's transfer-mode request for the wire-mode agreement, and the agreed mode (set before any worker starts).
+    [[nodiscard]] TransferMode requested_transfer() const noexcept {
+        return !comm_ ? TransferMode::host_only : one_way_ ? TransferMode::one_way : TransferMode::symmetric;
+    }
+    // This rank's device-CRC request (STRIX_PAIR_LINK_DEVICE_CRC); meaningful only with a device route.
+    [[nodiscard]] bool requested_device_crc() const noexcept { return comm_ && device_crc_; }
+    // The agreed link facts, before any worker starts: transfer mode and where a routed piece's CRC is computed.
+    void use_agreement(const LinkAgreement& agreed) {
+        if ((agreed.transfer == TransferMode::host_only) != !comm_) throw std::logic_error("pair link: agreed transfer mode does not match the route");
+        if (comm_) one_way_ = agreed.transfer == TransferMode::one_way;
+        device_crc_ = comm_ && agreed.device_crc;
+    }
+    // Every byte of send() / receive() is checked below this link (dist::Transport::verifies_delivery, the usb4
+    // integrity links): a pipe on it skips its own host piece CRC (PipeOptions::delivery_verified).
+    [[nodiscard]] bool verifies_delivery() { return transport().verifies_delivery(); }
+    // A pair session without a WireMode descriptor agrees the same two link facts once, at the same program point on
+    // both ranks, before any pipe (wire_mode.hpp agree_link): the link takes the agreed transfer mode, the caller the
+    // agreed CRC elision. Never the local STRIX_PAIR_LINK_ONE_WAY alone.
+    LinkAgreement agree_link() {
+        const auto agreed = pair::agree_link(LinkOffer{requested_transfer(), verifies_delivery(), requested_device_crc()},
+            [this](std::span<const std::byte> out, std::span<std::byte> in) { exchange_control(out, in); });
+        use_agreement(agreed);
+        return agreed;
+    }
     // After the pipe joined: retires what the device route still holds and prints the link's byte receipt.
     void finish() {
         if (!comm_) return;
+        comm_->retire_cancelled();
         check(hipSetDevice(device_));
         check(hipStreamSynchronize(stream_));
         comm_->release_transport(nullptr);
@@ -87,14 +131,15 @@ public:
         void* device = staging.device_piece(offset);
         if (!device) throw std::logic_error("pair prefill routed transfer requires device staging on both ranks");
         check(hipSetDevice(device_));
-        const dist::Tag tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), 0U, sequence_++};
+        const dist::Tag tag = tags_.next(sending);
         if (one_way_ && comm_->transfer(stream_, sending, device, bytes, tag)) {
             // The sender does not wait: its snapshot is immutable until the consumption ACK and the receiver's GPU
             // checks the frame. The receiver completes the gather before the CRC and before the slot is reused.
             if (!sending) check(hipStreamSynchronize(stream_));
         } else {
-            // Symmetric fallback (switched off, or this size has no pure device route): scratch in the unused
-            // direction. Its early receive is retired once, after the pipe joins (finish()).
+            // Symmetric fallback (STRIX_PAIR_LINK_ONE_WAY=0, or a device engine without a one-way form): scratch in the
+            // unused direction. Its early receive is retired once, after the pipe joins (finish()). Every route of
+            // transfer() (host, device, mixed head + tail) is one way, so the default path never gets here.
             if (!scratch_) {
                 check(hipMalloc(&scratch_, seam_piece_bytes));
                 check(hipMemset(scratch_, 0, seam_piece_bytes));
@@ -115,7 +160,7 @@ private:
     bool device_crc_ = envcfg::flag("STRIX_PAIR_LINK_DEVICE_CRC", true);
     std::unique_ptr<dist::Transport> host_;
     std::unique_ptr<dist::Communicator> comm_;
-    std::uint64_t sequence_ = 0;
+    SeamTags tags_{0U};
     dist::Transport& transport() { return comm_ ? comm_->transport() : *host_; }
     static void check(hipError_t status) {
         if (status != hipSuccess) throw std::runtime_error(std::string("pair link: ") + hipGetErrorString(status));

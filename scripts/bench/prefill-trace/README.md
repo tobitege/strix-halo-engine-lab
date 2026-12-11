@@ -50,3 +50,23 @@ compares two single-prefill traces whose prompts differ by `--mult` in length (e
 phase and per kernel kind, the time in each and `LONG - mult x SHORT`: the work that grows faster than the prompt
 (attention, indexer scoring and selection). Default phases are the Qwen prefill kernels; pass `--phase` for other
 families. CPU only; the trace paths are the only inputs.
+
+## PLE host exposure
+
+Run `ple_host_exposure.py HOST KERNEL_CSV COPY_CSV --begin-ns BEGIN --end-ns END
+--offset-ns OFFSET --uncertainty-ns ERROR` on a trace scoped to one prefill and
+one device. Use HIP correlation and clock anchors to establish the bounds
+and offset. Include all hardware queues. The tool checks that the host hash
+and gather records cover every prompt position (32,768 by default).
+
+The upper bound is the union of inline hash, inline gather and stage-join
+intervals intersected with kernel-idle time. Each host interval is expanded
+by the clock uncertainty. The report shows copy overlap for review and lists
+candidate idle intervals. A staged gather is a candidate only where the
+same block's join overlaps it. Use the trace to check which consumer waited
+for the data and how much I/O the proposed device path would still do.
+A candidate interval alone does not establish a causal delay.
+
+The fixture uses synthetic timestamps. Run
+`python3 -B -m unittest discover -s scripts/bench/prefill-trace -p 'test_ple_host_exposure.py'`
+from the repository root.

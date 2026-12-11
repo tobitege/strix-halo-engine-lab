@@ -16,6 +16,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import receipt  # noqa: E402
+from serve_request_ids import collect  # noqa: E402
 
 
 def main(argv=None):
@@ -28,6 +29,7 @@ def main(argv=None):
     p.add_argument("--client", type=int, default=0, help="1: a --client-cmd run; one server-validity receipt")
     p.add_argument("--min-avail-gb", type=float, default=float(os.environ.get("KIT_MIN_AVAIL_GB", "2")))
     p.add_argument("--client-rc", type=int)
+    p.add_argument("--capture-cold", action="store_true", help="label the first measured burst as cold")
     p.add_argument("--expected", default="", help="comma-separated class-round names, including unstarted work")
     p.add_argument("--concurrency", type=lambda x: [int(n) for n in x.split(",")], default=[1, 4, 8])
     p.add_argument("--peer", help="downloaded peer receipt; required when a peer was launched")
@@ -41,6 +43,15 @@ def main(argv=None):
     base = receipt.process_reasons(meta) + receipt.telemetry_reasons(
         rows, args.min_avail_gb, receipt.growth(ev), klog,
         receipt.read_text(os.path.join(sdir, "sampler.error")))
+    stderr = os.path.join(sdir, "stderr")
+    if os.path.isfile(stderr):
+        try:
+            collect(stderr, os.path.join(args.dir, "req_ids.txt"))
+        except (OSError, ValueError) as error:
+            base.append("per-request IDs: %s" % error)
+    preflight = meta.get("host_preflight")
+    if preflight is not None:
+        base.extend(preflight["failures"])
     if not meta.get("intentional_shutdown"):
         base.append("server exited before intentional shutdown")
     if not args.server_up:
@@ -72,7 +83,10 @@ def main(argv=None):
             for b in bursts:
                 n, c, steady = b["concurrency"], b.get("client", {}), b.get("steady", {})
                 for key, val in (("agg", steady.get("aggregate_tok_s")), ("e2e", c.get("end_to_end_tok_s")),
-                                 ("req", c.get("per_request_tok_s_p50")), ("ttft", c.get("ttft_p50_s")), ("fail", c.get("failed"))):
+                                 ("req", c.get("per_request_tok_s_p50")), ("ttft", c.get("ttft_p50_s")),
+                                 ("ttft_p95_s", c.get("ttft_p95_s")), ("ttft_p99_s", c.get("ttft_p99_s")),
+                                 ("latency_p50_s", c.get("latency_p50_s")), ("latency_p95_s", c.get("latency_p95_s")),
+                                 ("latency_p99_s", c.get("latency_p99_s")), ("fail", c.get("failed"))):
                     if val is not None:
                         metrics["%s_C%d" % (key, n)] = round(float(val), 3)
                 if c.get("failed") != 0 or c.get("requests") != n or c.get("output_tokens", 0) <= 0:
@@ -81,11 +95,17 @@ def main(argv=None):
                    round=rnd, workload=cls, host=meta.get("host"), bin_sha=meta.get("bin_sha"),
                    device_bindings=meta.get("device_bindings", []),
                    rc=meta.get("rc"), client_rc=args.client_rc, intentional_shutdown=meta.get("intentional_shutdown", False),
+                   teardown=receipt.teardown_class(meta),
                    wall_ms=meta.get("wall_ms"), mem_start=meta.get("mem"), prefills=0, prefill_ms_cold=0.0,
                    prefill_ms_warm=0.0, tokens=0, tok_s_cold=0.0, tok_s_warm=0.0, sclk_mhz=round(sclk), busy_pct=round(busy, 1),
                    gpu_clocks_per_token=None, logits_sha="-", gen_sha="-", identity=None, metrics=metrics,
                    evicted_ms_run=(receipt.growth(ev) if ev else -1), avail_min_gb=(round(min(avail) / 2 ** 20, 1) if avail else -1),
                    klog_events=len(klog), valid=not reasons, invalid_reasons=reasons)
+        if preflight is not None:
+            rec["host_preflight"] = preflight
+        if args.capture_cold:
+            rec["phase"] = "cold" if name == names[0] else "repeat"
+            rec["arm"] += "-" + rec["phase"]
         dest = os.path.join(args.dir, name)
         os.makedirs(dest, exist_ok=True)
         with open(os.path.join(dest, "receipt.json"), "w") as stream:

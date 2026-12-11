@@ -1,6 +1,7 @@
 // Host tests of the serving cycle receipt and ledger (no device).
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/serve/json.hpp"
+#include "../src/serve/cycle_host_usage.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -11,6 +12,9 @@
 
 #if defined(_MSC_VER)
 #include <crtdbg.h>
+#endif
+#if defined(_WIN32)
+#undef near
 #endif
 
 using namespace strix::serve;
@@ -24,6 +28,64 @@ void check(bool value, const char* label) {
     }
 }
 bool near(double a, double b, double tolerance) { return std::fabs(a - b) <= tolerance; }
+
+void cycle_log_batches_complete_lines() {
+    std::FILE* sink = nullptr;
+#if defined(_MSC_VER)
+    if (::tmpfile_s(&sink) != 0) sink = nullptr;
+#else
+    sink = std::tmpfile();
+#endif
+    check(sink != nullptr, "open receipt log fixture");
+    if (sink == nullptr) return;
+
+    CycleReceiptLog log(sink);
+    std::string expected;
+    for (unsigned index = 0; index < 256; ++index) {
+        log.append("strix-lane-cost/v1 step=%u\n", index);
+        log.append("serve cycle seq=%u\n", index);
+        expected += "strix-lane-cost/v1 step=" + std::to_string(index) +
+            "\nserve cycle seq=" + std::to_string(index) + "\n";
+    }
+    check(std::ftell(sink) == 0, "small run performs no per-cycle writes");
+
+    const std::string payload(1023, 'x');
+    for (unsigned index = 0; index < 64; ++index) {
+        log.append("%s\n", payload.c_str());
+        expected += payload + "\n";
+    }
+    check(std::ftell(sink) > 0, "long run flushes at the batch limit");
+    check(std::ftell(sink) < static_cast<long>(expected.size()), "long run keeps the last partial batch");
+
+    const std::string oversized(4096, 'z');
+    log.append("%s\n", oversized.c_str());
+    expected += oversized + "\n";
+    log.append("serve cycle seq=257\n");
+    expected += "serve cycle seq=257\n";
+    log.flush();
+    log.flush();
+    std::rewind(sink);
+    std::string actual(expected.size(), '\0');
+    const auto read = std::fread(actual.data(), 1, actual.size(), sink);
+    check(read == expected.size() && actual == expected && std::fgetc(sink) == EOF,
+        "flush preserves receipt bytes and order without duplicating lines");
+    std::fclose(sink);
+}
+
+void host_usage_delta() {
+    const auto sample = cycle_host_usage_delta({10, 30, 2}, {13, 30, 9});
+    check(sample.majflt == 3 && sample.minflt == 0 && sample.nivcsw == 7, "thread counters are per cycle");
+    const auto missing = cycle_host_usage_delta({10, -1, 2}, {8, 30, -1});
+    check(missing.majflt == -1 && missing.minflt == -1 && missing.nivcsw == -1, "invalid samples are unavailable");
+#if defined(_WIN32)
+    const auto wrap = cycle_host_usage_delta({-1, -1, -1, 0xffffffff, 7}, {-1, -1, -1, 2, 9});
+    check(wrap.process_page_faults == 3 && wrap.thread_context_switches == 2, "Windows counter wrap");
+#elif defined(__linux__)
+    const auto live = sample_cycle_host_usage();
+    check(live.majflt >= 0 && live.minflt >= 0 && live.nivcsw >= 0, "RUSAGE_THREAD sample");
+#endif
+}
+
 const Json& at(const Json& j, const char* key) {
     const auto* value = j.find(key);
     if (!value) throw std::runtime_error(std::string("missing ") + key);
@@ -264,12 +326,32 @@ void log_line_format() {
     check(format_cycle_receipt(r, 7) ==
         "serve cycle seq=7 lanes=4 rows=16 useful=13 pad=3 emitted=14 draft_rows=0/4/0/0/0/0/0/0 draft_ms=20.500000 "
         "verify_ms=138.000000 host_ms=2.750000 ms=161.250000 prompt=1 begin_ns=123 end_ns=456 admitted=6 forwards=2 "
-        "solo=0/1/0/0/0/0",
+        "solo=0/1/0/0/0/0 tokens_per_pass=7.000000",
         "log line format");
     check(std::string(cycle_solo_reason_name(1)) == "no_rows" && std::string(cycle_solo_reason_name(99)) == "unknown",
         "solo reason names");
     CycleLedger ledger(4);
+    const std::array<std::uint32_t, 2> ids{13, 17};
+    r.record_slot(3, 27, ids, 41);
+    auto other = r;
+    other.slot_digest.reset();
+    other.rng_digest.reset();
+    other.record_slot(4, 27, ids, 41);
+    check(r.slot_digest && r.rng_digest && r.slot_digest != other.slot_digest && r.rng_digest != other.rng_digest,
+          "cycle digests encode physical slot binding");
+    r.prompt_unit_ran = false;
     check(ledger.add(r), "receipt with forwards accepted");
+    auto legacy = r;
+    legacy.forwards = 0;
+    CycleLedger coverage;
+    check(coverage.add(legacy) && coverage.add(r), "mixed pass coverage accepted");
+    const auto bucket = coverage.lanes(4);
+    check(bucket.cycles == 2 && bucket.emitted == 28 && bucket.passes == 2 && bucket.pass_cycles == 1 &&
+          bucket.pass_emitted == 14 && !legacy.tokens_per_pass(), "missing pass counts excluded on both sides");
+    const auto recent = parse_json(ledger.json(1));
+    const auto& cycle = at(recent, "recent").as_array().at(0);
+    check(at(cycle, "slot_digest").as_string().size() == 16 && at(cycle, "rng_digest").as_string().size() == 16 &&
+          at(cycle, "tokens_per_pass").as_double() == 7.0, "recent receipt carries conformance fields");
     const auto j = parse_json(ledger.json());
     const auto& totals = at(j, "totals");
     check(at(totals, "forwards").as_int() == 2 && at(totals, "admitted").as_int() == 6, "ledger totals carry admitted and forwards");
@@ -332,6 +414,47 @@ void run_window_partition_and_rates() {
     check(line.size() > 16 && line.compare(line.size() - 15, 15, "pack=p draft=on") == 0, "run line identity");
 }
 
+// Capture split: a step that recorded device graphs counts in its class AND in that class's capture part; a larger
+// cohort moves the earlier capture parts into the ramp with their steps; the partition of the wall is unchanged.
+void run_window_capture_split() {
+    using strix::serve::RunStepWork;
+    using strix::serve::RunWindow;
+    const std::int64_t ms = 1000000;
+    RunWindow w;
+    std::int64_t t = 1000 * ms;
+    w.request(t);
+    w.planned_step(t, t + 40 * ms, RunStepWork{.rows = 32, .prompt_rows = 32, .decode_lanes = 0, .captures = 1}, 1);
+    t += 40 * ms;
+    w.planned_step(t, t + 90 * ms, RunStepWork{.rows = 8, .prompt_rows = 0, .decode_lanes = 2, .captures = 2}, 4);
+    t += 90 * ms;  // a 2-lane capture step: full now, ramp once 4 lanes step together
+    w.planned_step(t, t + 120 * ms, RunStepWork{.rows = 16, .prompt_rows = 0, .decode_lanes = 4, .captures = 1}, 8);
+    t += 120 * ms;  // the first 4-lane step captured
+    for (int i = 0; i < 5; ++i, t += 20 * ms)
+        w.planned_step(t, t + 20 * ms, RunStepWork{.rows = 16, .prompt_rows = 0, .decode_lanes = 4, .captures = 0}, 8);
+    w.planned_step(t, t + 30 * ms, RunStepWork{.rows = 4, .prompt_rows = 0, .decode_lanes = 1, .captures = 1}, 1);
+    t += 30 * ms;
+    const auto r = w.close(t);
+    check(r.consistent() && r.other_ns() == 0, "capture split keeps the partition");
+    check(r.admission_capture_steps == 1 && r.admission_captures == 1 && r.admission_capture_ns == 40 * ms,
+          "admission capture part");
+    check(r.ramp.steps == 1 && r.ramp.capture_steps == 1 && r.ramp.captures == 2 && r.ramp.capture_ns == 90 * ms,
+          "ramp inherits the earlier capture step");
+    check(r.full.steps == 6 && r.full.capture_steps == 1 && r.full.capture_ns == 120 * ms && r.full.capture_outputs == 8,
+          "full capture part");
+    check(r.partial.capture_steps == 1 && r.partial.capture_ns == 30 * ms, "partial capture part");
+    check(r.capture_steps() == 4 && r.captures() == 5 && r.capture_ns() == 280 * ms, "capture totals");
+    check(near(r.steady_rate(), 48.0 / 0.220, 1e-9), "steady rate still counts capture steps");
+    check(near(r.steady_nocap_rate(), 40.0 / 0.100, 1e-9), "steady rate without capture steps");
+    const std::string line = strix::serve::format_run_receipt(r, "id=x");
+    check(line.find(" full_steps=6 full_outputs=48 full_rows=96 full_ms=220.000") != std::string::npos,
+          "class fields unchanged");
+    check(line.find(" capture_steps=4 captures=5 capture_ms=280.000 admission_capture_ms=40.000 ramp_capture_ms=90.000 "
+                    "full_capture_steps=1 full_capture_ms=120.000 partial_capture_ms=30.000 mixed_capture_ms=0.000 "
+                    "steady_nocap_tok_s=400.000") != std::string::npos,
+          "capture fields");
+    check(line.size() > 4 && line.compare(line.size() - 4, 4, "id=x") == 0, "identity stays last");
+}
+
 // Cancelled lanes, held proposals (a step that commits nothing) and a first event with several tokens.
 void run_window_edges() {
     using strix::serve::RunWindow;
@@ -369,6 +492,28 @@ void run_window_edges() {
     check(a.digest != b.digest && a.digest != strix::serve::RunReceipt{}.digest, "digest orders lanes and tokens");
     check(a.steady_rate() == 0.0 && a.whole_rate() == 0.0, "empty window has no rate");
 }
+void request_output_identity() {
+    const std::uint32_t ids[] = {7, 0, 0xffffffffU, 9};
+    const std::uint32_t reordered[] = {0, 7, 0xffffffffU, 9};
+    const auto solo = parse_json_unique(format_request_receipt(4, "stop", ids));
+    const auto cohort = parse_json_unique(format_request_receipt(19, "stop", ids));
+    const auto changed = parse_json_unique(format_request_receipt(4, "stop", reordered));
+    const auto shortened = parse_json_unique(format_request_receipt(4, "length", std::span(ids).first(3)));
+    check(at(solo, "request_id").as_int() == 4 && at(cohort, "request_id").as_int() == 19,
+          "request key is captured independently of the digest");
+    check(at(solo, "ids_digest").as_string() == at(cohort, "ids_digest").as_string() &&
+          at(solo, "ids_digest").as_string() != at(changed, "ids_digest").as_string() &&
+          at(solo, "ids_digest").as_string() != at(shortened, "ids_digest").as_string(),
+          "request digest tracks the complete sequence in order");
+    const auto& output = at(solo, "generated_ids").as_array();
+    check(output.size() == 4 && output[0].as_int() == 7 && output[1].as_int() == 0 &&
+          output[2].as_int() == 0xffffffffU && output[3].as_int() == 9 &&
+          at(solo, "finish").as_string() == "stop", "receipt includes every output and the stop ID");
+    const auto cancelled = parse_json_unique(format_request_receipt(4, "cancelled", {}));
+    check(at(cancelled, "generated_ids").as_array().empty() && at(cancelled, "finish").as_string() == "cancelled",
+          "cancelled request can have an empty output");
+}
+
 int main() {
 #if defined(_MSC_VER)
     // A failed assertion or abort must fail the test, never open a dialog.
@@ -379,13 +524,28 @@ int main() {
     _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
 #endif
     try {
+        host_usage_delta();
+        VerifyWallByRows verify;
+        check(verify.json() == "{}", "disabled verification receipt has no samples");
+        verify.observe(0, 2.0);
+        verify.observe(1, 3.0);
+        verify.observe(4, 7.0);
+        const auto measured = parse_json_unique(verify.json());
+        const auto& serial = at(measured, "1");
+        check(at(serial, "cycles").as_int() == 2 && at(serial, "ms").as_double() == 5.0,
+            "serial verification samples share one bucket");
+        check(at(at(measured, "4"), "ms").as_double() == 7.0 && !measured.find("2"),
+            "window verification reports only sampled rows");
         fit_recovers_planted_coefficients();
         fit_degenerate_inputs();
         rows_identity_and_totals();
         json_round_trip();
         log_line_format();
+        cycle_log_batches_complete_lines();
         run_window_partition_and_rates();
+        run_window_capture_split();
         run_window_edges();
+        request_output_identity();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception: " << e.what() << '\n';
         return 1;

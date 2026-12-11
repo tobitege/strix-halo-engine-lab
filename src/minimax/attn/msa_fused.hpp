@@ -1,7 +1,7 @@
 #pragma once
 // minimax-m3 MSA decode, fused and batched (gfx1151, wave32). Same declared arithmetic as strix/minimax_msa.hpp and
 // the K1-K4 kernels of strix/hip_minimax_msa.hpp, so every output equals theirs bit for bit
-// (src/minimax/attn/msa_fused_tests.hip); only the launch structure and the memory schedule change:
+// (tools/bench/minimax/msa_fused_tests.hip); only the launch structure and the memory schedule change:
 //
 //   index launch  = K1 (K/V/index-key rows to the caches, index q norm + RoPE) + K2 (block scores)
 //                   persistent grid over (sequence, key block) items, coalesced key tiles staged in LDS, the next

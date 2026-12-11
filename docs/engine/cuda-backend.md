@@ -84,7 +84,7 @@ shape. Order:
    `router_v2`, `core_moe`; Qwen `moe` (already includes the HIP route storage `.inc`); GLM `native.cu` +
    `cutlass_path.inl` + `c1_layout.cuh` (expert order and epilogue kept); MiniMax calls its FP32 variant.
 5. **Trellis decode** (`core/trellis/`, mirrors `src/core/trellis_codec.hpp`, `trellis_format.hpp`,
-   `src/moe_core/exl3_trellis.hpp`): `core/trellis.cu` split into decode / linear; the GLM decoder and staging
+   `src/moe_core/exl3_trellis.hpp`): `core/lowprec/trellis.cu` split into decode / linear; the GLM decoder and staging
    (`trellis.cuh`, `native.cu`) join with their own descriptor once bit equality is shown.
 6. **Attention pieces** (`core/attention/`, mirrors `src/attn_core/flash_core.hpp`, `online_softmax.hpp`,
    `masks.hpp`, `select.hpp`, `index_score_*.hpp`, `sparse_flash_*.hpp`): ds41 `fast_attention` (sparse flash),
@@ -112,13 +112,17 @@ captured graph; each replay first copies the 12 maps from pinned memory. The MTP
 the same way (positions and the pending token from pinned memory, maps 12..18). Kernel bodies and their operation order
 are unchanged, so the logits are bit-identical. Switches: `STRIX_QRTX_QSA_GRAPH=0` (cut graphs, eager cores) and
 `STRIX_QRTX_DRAFT_GRAPH=0` (eager draft chain), both default on.
+`STRIX_QRTX_COMMIT_ASYNC=1` (opt-in, not yet measured) returns from the decode commit without synchronising: the
+recurrent-state replay, conv rollback and MTP cache rows of the accepted rows finish on the stream while the host does
+its between-step work. The draft queues behind them, the next window synchronises first, and the launches and their
+order are unchanged (shared protocol `include/strix/spec/verify/commit_tail.hpp`).
 The C1 draft chain runs as two graph segments [0, a) and [a, depth): the second only when no draft of the first fell
 below min_p (the verify would discard its steps). Kept drafts and verified tokens are unchanged; `a` comes from a
-histogram of kept drafts (shared chooser `include/strix/mtp_draft_split.hpp`, expected steps a + P(kept > a) (depth - a
+histogram of kept drafts (shared chooser `include/strix/spec/mtp/mtp_draft_split.hpp`, expected steps a + P(kept > a) (depth - a
 + 0.25)). `STRIX_QRTX_DRAFT_SPLIT=0` = one segment, `N` = fixed a. Measured (#680, 3 ABAB pairs): prose C1 +7.3 %, json
 +1.9 %, edit +-0.2 %, window 16.1 -> 14.5 ms at 1.86 tokens/window.
 Context drafter (`STRIX_QRTX_CONTEXT_DRAFT=first|off|ctx|copy`, default `first`, printed in the server's start line): the shared host drafter
-`include/strix/mtp_context_draft.hpp` (the HIP engine's `--mtp-ngram-draft=ctx|copy`) bound into `qwen_cohort::step`.
+`include/strix/spec/lookup/mtp_context_draft.hpp` (the HIP engine's `--mtp-ngram-draft=ctx|copy`) bound into `qwen_cohort::step`.
 `copy`: a gated context span (long unanimous anchor, learned acceptance above the MTP cycle's) supplies the window's rows
 with no predictor forward; otherwise context rows extend or replace the confident MTP prefix. The commit writes the MTP
 teacher rows of every committed position, so skipping the predictor leaves its cache as after a drafted window; every

@@ -9,6 +9,18 @@
 #include <string>
 
 namespace strix::xport {
+// Ready wins over cancellation. Check stop on every poll and the clock only
+// periodically to keep hot polling off the clock path.
+template<class Pending, class Stop, class Pause>
+bool wait_host_until(std::chrono::steady_clock::time_point deadline, Pending&& pending, Stop&& stop, Pause&& pause) {
+    unsigned polls = 0;
+    while (pending()) {
+        if (stop() || ((++polls & 1023U) == 0 && std::chrono::steady_clock::now() > deadline)) return false;
+        pause();
+    }
+    return true;
+}
+
 inline std::string staging_env(const char* name) {
 #ifdef _MSC_VER
     char* value = nullptr;

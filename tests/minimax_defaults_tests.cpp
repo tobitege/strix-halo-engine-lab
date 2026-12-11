@@ -7,11 +7,14 @@
 #include "minimax/engine/mm_defaults.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/dist/transport_spec.hpp"
+#include "strix/minimax/model_assets.hpp"
 #include "strix/minimax/session_startup.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <filesystem>
@@ -21,6 +24,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 #include <type_traits>
 
@@ -38,6 +42,26 @@ void check(bool ok, const std::string& what) {
         ++g_failures;
         std::cerr << "FAIL: " << what << "\n";
     }
+}
+
+void test_draft_discovery() {
+    namespace assets = strix::minimax::assets;
+    namespace fs = std::filesystem;
+    const auto model = fs::temp_directory_path() /
+        ("strix-minimax-drafts-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto draft = model / "dspark";
+    const auto impostor = draft / "unpacked.safetensors";
+    check(assets::discover_draft_dir(model).empty(), "plain when the draft directory is absent");
+    fs::create_directories(impostor);
+    check(assets::discover_draft_dir(model).empty(), "a directory is not a draft shard");
+    const auto shard = draft / "model.safetensors";
+    std::ofstream(shard).put('x');
+    check(assets::discover_draft_dir(model) == draft, "find the packaged DSpark directory");
+    check(assets::draft_files(draft) == std::vector<fs::path>{shard}, "discovery and loader agree on real shards");
+    fs::remove(shard);
+    fs::remove(impostor);
+    fs::remove(draft);
+    fs::remove(model);
 }
 
 using EnvMap = std::map<std::string, std::string>;
@@ -116,7 +140,7 @@ const std::map<std::string, std::string> kFormer = {
     {"STRIX_MM_PF_IDX_ROWS", "32"},        {"STRIX_MMX_MOE_GU_INTERLEAVE", "0"}, {"STRIX_MMX_MOE_SINGLE", "0"},
     {"STRIX_MMX_MOE_DOWN_SPLIT", "0"},    {"STRIX_MM_ATTEND_DIET", "0"},
     {"STRIX_MM_ATTEND4_DECODE", "0"},      {"STRIX_MM_SELECT_ONCE", "0"},
-    {"STRIX_MMX_PREFILL_GATHER_TOK", "0"}, {"STRIX_MM_PF_DENSE_QKV", "0"},
+    {"STRIX_MMX_PREFILL_GATHER_TOK", "0"}, {"STRIX_MMX_PREFILL_GATHER_PREFETCH", "0"}, {"STRIX_MM_PF_DENSE_QKV", "0"},
     {"STRIX_MMX_PREFILL_TAIL_STREAM", "0"}, {"STRIX_MMX_PREFILL_PIPE_PAIR", "0"}, {"STRIX_MMX_PREFILL_PIPE_TAIL", "0"},
     {"STRIX_MM_PF_ROUTER_ROWS", "8"}, {"STRIX_MM_PF_MSA_SCRATCH_MB", "512"}, {"STRIX_MM_PF_DENSE_O", "0"},
     {"STRIX_MM_XB_WARM_O", "0"},           {"STRIX_MMX_MOE_TIGHT_GRID", "0"},
@@ -223,9 +247,9 @@ void test_off_switches() {
             if (cli.app == "rank") {
                 std::size_t diff = 0;
                 for (const auto& l : off_lines) if (!l.starts_with("session_")) diff += on_lines.count(l) == 0 ? 1 : 0;
-                // The linear order also prints its request / effective inspection and names its cache identity, so its
-                // off form changes those three lines too.
-                const std::size_t want = std::strcmp(it.env, "STRIX_MMX_PF_ORDER") == 0 ? 4 : 1;
+                // The linear order also prints its request / effective / batch-invariant inspection and names its cache
+                // identity, so its off form changes those four lines too.
+                const std::size_t want = std::strcmp(it.env, "STRIX_MMX_PF_ORDER") == 0 ? 5 : 1;
                 check(diff == want, std::string(it.env) + " off changes one rank line (plus inspection + identity for the order)");
             }
         }
@@ -358,8 +382,13 @@ void test_session_inspection() {
 void test_session_defaults() {
     // Exercise the same shared negotiated-name helper as the serving app.
     for (const bool direct_live : {false, true}) {
-        auto negotiated = md::parse_cli("serve", {});
-        check(negotiated.transport == "usb4gpu", "serve requests GPU transport by default");
+        // The default serve route is the host route even where gpu_direct streams exist (layout 2bq).
+        const auto defaulted = md::parse_cli("serve", {});
+        check(defaulted.transport == "usb4-auto", "serve requests the host transport by default");
+        check(strix::dist::negotiated_transport(defaulted.transport, direct_live, md::kRouteHost, md::kRouteGpu) ==
+                  "usb4-auto", "the default serve route stays host with or without a live direct exchange");
+        auto negotiated = md::parse_cli("serve", {"M", "--transport", "usb4gpu"});
+        check(negotiated.transport == "usb4gpu", "an explicit GPU transport is kept");
         negotiated.transport = strix::dist::negotiated_transport(negotiated.transport,
             direct_live, md::kRouteHost, md::kRouteGpu);
         for (const EnvMap& request : {EnvMap{}, EnvMap{{"STRIX_SESSION_CACHE", "1"}}}) {
@@ -402,6 +431,15 @@ void test_session_defaults() {
     auto c = md::session_config(cli, lookup(env), 100ULL << 30);
     check(c.enabled && c.reason.empty() && c.route == "serve/usb4-auto/fixed-width-one-session-v1" &&
           c.ram_bytes == (8ULL << 30) && c.max_parked == 8 && !c.disk, "qualified serve route admits by default");
+    {
+        // Shared host floor (4 GiB minimum): a quarter of 31 GB is unchanged; a short node is clamped to
+        // MemAvailable - floor, and the capture-peak check then declines the pool instead of eating the floor.
+        check(md::session_config(cli, lookup(env), 31ULL << 30).ram_bytes == (31ULL << 30) / 4, "floor leaves 31 GiB unchanged");
+        const auto short_node = md::session_config(cli, lookup(env), 5ULL << 30);
+        check(short_node.ram_bytes == (1ULL << 30) && !short_node.enabled &&
+              short_node.reason == "budget/MemAvailable below one session capture peak", "short node clamped to the floor");
+        check(md::session_config(cli, lookup(env), 3ULL << 30).ram_bytes == 0, "below the floor: no pool");
+    }
     {
         md::Cli tcp = cli; tcp.transport = "tcp-listen:9000";
         const auto other = md::session_config(tcp, lookup(env), 100ULL << 30);
@@ -504,7 +542,7 @@ void test_cli() {
     check(lines(md::effective_config(override_cli, lookup(bad_mode))).count("serve.dspark_mode=on") == 1,
           "CLI overrides env and baseline before validation");
     const auto d = md::parse_cli("serve", {"M"});
-    check(d.transport == "usb4gpu" && d.slots == 8, "serve routed transport default");
+    check(d.transport == "usb4-auto" && d.slots == 8, "serve host transport default");
     check(md::parse_cli("serve", {"M", "--transport", "usb4-auto"}).transport == "usb4-auto", "serve host override");
     const EnvMap none;
     for (const char* session : {"named:prompt.u32:16", "./prompt.u32", "fast", "default"}) {
@@ -523,6 +561,9 @@ void test_serve_preflight() {
     for (const char* line : {"serve.sched=interleave", "serve.service_ms=250", "serve.gap_ms=1500",
                              "serve.short_first=1", "serve.nest=1", "serve.dspark_mode=auto", "serve.dspark_effective=per_request_if_assets", "serve.dspark_prior=structural-v1", "dspark.prior=structural-v1", "serve.dspark_inflight=1"})
         check(defaults.count(line) == 1, std::string("resolved policy: ") + line);
+    const EnvMap explicit_inflight = {{"STRIX_MM_SERVE_DSPARK_INFLIGHT", "8"}};
+    check(lines(md::effective_config(cli, lookup(explicit_inflight))).count("serve.dspark_inflight=8") == 1,
+          "eight DSpark contexts remain an explicit opt-in");
     const EnvMap prior_env = {{"STRIX_MM_DSPARK_PRIOR", "unqualified-v1"}};
     check(lines(md::effective_config(cli, lookup(prior_env))).count("serve.dspark_reason=plain:prior_unqualified") == 1, "prior env fallback");
     for (const char* app : {"serve", "rank"}) {
@@ -569,6 +610,11 @@ void test_apply() {
     for (const md::Item& it : md::items()) (void)::unsetenv(it.env);
     (void)::unsetenv(md::kBaselineEnv);
     (void)::setenv("STRIX_MM_XB_PUBLISH", "0", 1);  // a user value
+#ifndef _WIN32
+    // POSIX keeps empty environment variables present. The CRT's
+    // _putenv_s removes them instead.
+    (void)::setenv("STRIX_MM_ATTEND_DIET", "", 1);
+#endif
     char flag[] = "--print-effective-config", app[] = "strix-minimax-rank", m[] = "M", r0[] = "0", tr[] = "usb4-auto", out[] = "OUT";
     char* argv[] = {app, m, r0, tr, out, flag};
     check(md::print_or_apply("rank", 6, argv), "print_or_apply with the flag");
@@ -577,6 +623,11 @@ void test_apply() {
         if (std::strcmp(it.env, "STRIX_MM_XB_PUBLISH") == 0) {
             check(v != nullptr && std::strcmp(v, "0") == 0, "user value kept");
             check(!md::from_defaults(it.env), "user value is not from the defaults");
+#ifndef _WIN32
+        } else if (std::strcmp(it.env, "STRIX_MM_ATTEND_DIET") == 0) {
+            check(v != nullptr && *v == '\0', "explicit empty value kept");
+            check(!md::from_defaults(it.env), "explicit empty value is not from the defaults");
+#endif
         } else {
             check(v != nullptr && std::strcmp(v, it.on) == 0, std::string("apply exported ") + it.env);
             check(md::from_defaults(it.env), std::string("from_defaults ") + it.env);
@@ -614,12 +665,25 @@ void test_apply() {
     }
     char* argv2[] = {app, m, r0, tr, out};
     check(!md::print_or_apply("rank", 5, argv2), "print_or_apply without the flag");
-    // Both argv orders resolve OFF. --session-cache is the CLI form of ON.
+    // Both native entry points export the attached word before resolving the engine profile.
+    char turbo_word[] = "--profile=turbo", rank_flag[] = "--rank";
+    char* rank_turbo[] = {app, m, r0, tr, out, turbo_word};
+    char* serve_turbo[] = {app, m, rank_flag, r0, turbo_word};
+    for (const auto& [entry, count, args] : {std::tuple{"rank", 6, rank_turbo}, std::tuple{"serve", 5, serve_turbo}}) {
+        (void)::setenv(md::kProductProfileEnv, "exact", 1);
+        check(!md::print_or_apply(entry, count, args), "turbo: native startup");
+        const auto selected = md::profile_resolution([](const char* key) { return std::getenv(key); });
+        check(selected.is_turbo() && selected.find("msa_flash")->value == "1" &&
+              selected.find("router_wmma")->value == "1", "turbo: native startup selects the inherited FAST cells");
+    }
+    (void)::unsetenv(md::kProductProfileEnv);
+    // Both argv orders resolve OFF with an admissible serving order. --session-cache is the CLI form of ON.
     char baseline[] = "--baseline", cache[] = "--session-cache", on[] = "on";
     char* baseline_first[] = {app, m, baseline, cache, on};
     char* baseline_last[] = {app, m, cache, on, baseline};
     for (auto args : {baseline_first, baseline_last}) {
         (void)::unsetenv(md::kBaselineEnv);
+        (void)::setenv("STRIX_MMX_PF_ORDER", "invariant", 1);
         check(!md::print_or_apply("serve", 5, args), "baseline ordinary startup");
         auto config = md::session_config(md::Cli{}, [](const char* key) { return std::getenv(key); }, 100ULL << 30);
         check(!config.enabled && config.reason == "baseline", "--baseline wins in either argv order");
@@ -628,13 +692,20 @@ void test_apply() {
             []() -> std::unique_ptr<int> { throw std::runtime_error("must not initialize"); },
             [&](const std::string& line) { log = line; });
         check(!runtime && log == "session cache: off (baseline)", "--baseline continues ordinary serving");
+        const char* order = ::strix::levers::raw("STRIX_MMX_PF_ORDER");
+        check(order != nullptr && std::strcmp(order, "invariant") == 0, "explicit invariant order survives baseline startup");
     }
+    (void)::unsetenv(md::kBaselineEnv);
 }
 
 // TURBO product profile: '--profile turbo' of rank and serve (exported as STRIX_MM_PRODUCT_PROFILE by print_or_apply)
 // resolves once; its cache identity is minimax-turbo-v1 even with every row off; the timing session moved to
 // --timing-profile with the old spelling kept; an unhonoured weight request is visible and refused.
 void test_turbo_product_profile() {
+    const EnvMap inherited_fast{{md::kProductProfileEnv, "fast"}};
+    const auto kv = md::rank_kv_resolution({}, lookup(inherited_fast));
+    check(kv.tier == strix::profile::Name::fast && kv.precision == md::kKvCaps.native && !kv.changes_output(),
+          "rank KV receipt uses the inherited product tier while keeping native storage");
     const EnvMap plain, turbo{{md::kProductProfileEnv, "turbo"}};
     const auto pr = md::profile_resolution(lookup(turbo));
     check(pr.is_turbo() && pr.versioned() == "minimax-turbo-v1", "turbo: versioned name");
@@ -660,6 +731,10 @@ void test_turbo_product_profile() {
     std::vector<std::string> values{"turbo"};
     auto next = [&]() { auto v = values.back(); values.pop_back(); return v; };
     check(md::product_option("--profile", next, &timing) && timing.empty(), "turbo: --profile NAME is the product profile");
+    check(md::product_option("--profile=turbo", next, &timing) && timing.empty(),
+          "turbo: rank accepts the attached product profile without consuming another argument");
+    check(md::product_option("--profile=turbo", next, nullptr),
+          "turbo: serve accepts the same attached product profile");
     values = {"s:prompt.u32:8"};
     check(md::product_option("--profile", next, &timing) && timing == "s:prompt.u32:8", "turbo: old timing spelling kept");
     values = {"t:prompt.u32:4"};
@@ -713,16 +788,81 @@ void test_fast_prefill_profile() {
               "fast profile: plain invocation runs nothing");
         // The chunk-invariant linear order is the table default (pf_order): a plain invocation names it; the
         // baseline switch and the explicit off form keep the legacy (empty) identity.
-        check(md::prefill_identity(lookup(off)) == "prefill_order=mmx-pf-linear-s1-v1" && md::linear_order(lookup(off)) == "invariant",
+        check(md::prefill_identity(lookup(off)) == kOrderId && md::linear_order(lookup(off)) == "invariant",
               "fast profile: plain cache identity names the default invariant order");
         const EnvMap base{{md::kBaselineEnv, "1"}};
         check(md::prefill_identity(lookup(base)).empty() && md::linear_order(lookup(base)) == "adaptive",
               "linear order: baseline restores the adaptive order and the legacy cache identity");
         EnvMap inv{{"STRIX_MMX_PF_ORDER", "invariant"}}, ada{{"STRIX_MMX_PF_ORDER", "adaptive"}};
-        check(md::prefill_identity(lookup(inv)) == "prefill_order=mmx-pf-linear-s1-v1" && md::linear_order(lookup(inv)) == "invariant",
+        check(md::prefill_identity(lookup(inv)) == kOrderId && md::linear_order(lookup(inv)) == "invariant",
               "linear order: invariant names its cache identity");
         check(md::prefill_identity(lookup(ada)).empty() && md::linear_order(lookup(ada)) == "adaptive",
               "linear order: adaptive keeps the legacy cache identity");
+        // Dense MLP tails on the fixed order are an explicit lever with their own identity; the default keeps v1.
+        check(!md::dense_tail_fixed(lookup(off)) && md::invariant_order_id(lookup(off)) == std::string(md::kInvariantOrderId),
+              "dense tail: the default keeps the library tails (v1)");
+        const EnvMap tail{{"STRIX_MM_PF_DENSE_TAIL_FIXED", "1"}};
+        check(md::prefill_identity(lookup(tail)) == "prefill_order=mmx-pf-linear-s1-v2",
+              "dense tail: the opt-in names its cache identity");
+        for (const char* app : {"rank", "serve"})
+            check(md::effective_config(md::parse_cli(app, {}), lookup(tail))
+                          .find("STRIX_MMX_PF_ORDER.scope=exl3-prefill-k-order:q/k/v/o,routed/shared/dense-gate/up/down\n") !=
+                      std::string::npos,
+                  std::string("dense tail: the opt-in scope is printed by ") + app);
+        // The opt-in exists only inside the invariant order and outside the FP32 prefill identity: every reader
+        // (cache identity, effective config of rank and serve) refuses instead of stamping v2 on another route.
+        for (const EnvMap& bad : {EnvMap{{"STRIX_MM_PF_DENSE_TAIL_FIXED", "1"}, {"STRIX_MMX_PF_ORDER", "adaptive"}},
+                                  EnvMap{{"STRIX_MM_PF_DENSE_TAIL_FIXED", "1"}, {md::kBaselineEnv, "1"}},
+                                  EnvMap{{"STRIX_MM_PF_DENSE_TAIL_FIXED", "1"}, {"STRIX_MM_PREFILL_IDENTITY", "fp32"}}}) {
+            for (const char* app : {"rank", "serve"}) {
+                bool rejected = false;
+                try { (void)md::effective_config(md::parse_cli(app, {}), lookup(bad)); }
+                catch (const std::invalid_argument& e) {
+                    rejected = std::string(e.what()).find("STRIX_MM_PF_DENSE_TAIL_FIXED=1") != std::string::npos;
+                }
+                check(rejected, std::string("dense tail: conflicting order / FP32 identity refused by ") + app);
+            }
+            bool rejected = false;
+            try { (void)md::prefill_identity(lookup(bad)); } catch (const std::invalid_argument&) { rejected = true; }
+            check(rejected, "dense tail: no v2 cache identity for a conflicting order / FP32 identity");
+            // The shared resolution itself is the one authority: it refuses, so dispatch, fingerprint and rank
+            // agreement can never record an explicit ON beside a route that does not run it.
+            for (const bool via_dispatch : {false, true}) {
+                bool refused = false;
+                try {
+                    if (via_dispatch) (void)md::dense_tail_fixed(lookup(bad));
+                    else (void)md::profile_resolution(lookup(bad));
+                } catch (const std::invalid_argument& e) {
+                    refused = std::string(e.what()).find("STRIX_MM_PF_DENSE_TAIL_FIXED=1") != std::string::npos;
+                }
+                check(refused, via_dispatch ? "dense tail: the dispatch reader refuses a conflicting request"
+                                            : "dense tail: the shared resolution refuses a conflicting request");
+            }
+        }
+        for (const char* junk : {"2", "on"}) {
+            bool refused = false;
+            try { (void)md::profile_resolution(lookup(EnvMap{{"STRIX_MM_PF_DENSE_TAIL_FIXED", junk}})); }
+            catch (const std::invalid_argument&) { refused = true; }
+            check(refused, std::string("dense tail: the resolution refuses value '") + junk + "'");
+        }
+        // The lever is a row of the shared profile table: resolved, fingerprinted and agreed by both ranks when ON.
+        {
+            const auto pr = md::profile_resolution(lookup(tail));
+            const auto* row = pr.find("pf_dense_tail_fixed");
+            check(row != nullptr && row->value == "1" && row->status == strix::profile::Status::explicit_env &&
+                      fp(tail) != none_fp,
+                  "dense tail: explicit row of the shared profile table, part of the agreement fingerprint");
+            check(md::dense_tail_fixed(lookup(tail)), "dense tail: the dispatch reader returns the resolved ON row");
+            const auto off_pr = md::profile_resolution(lookup(off));  // keep the resolution alive while its row is read
+            const auto* off_row = off_pr.find("pf_dense_tail_fixed");
+            check(off_row != nullptr && off_row->value == "0" && off_row->status == strix::profile::Status::builtin,
+                  "dense tail: default OFF builtin row");
+            const EnvMap zero{{"STRIX_MM_PF_DENSE_TAIL_FIXED", "0"}};
+            const auto zero_pr = md::profile_resolution(lookup(zero));
+            const auto* zero_row = zero_pr.find("pf_dense_tail_fixed");
+            check(zero_row != nullptr && zero_row->value == "0" && !md::dense_tail_fixed(lookup(zero)),
+                  "dense tail: explicit 0 resolves OFF");
+        }
         check(fp(off) == none_fp, "fast profile: rows at builtin leave the legacy fingerprint unchanged");
         for (const auto& e : md::profile_resolution(lookup(off)).entries)
             check(e.status == strix::profile::Status::builtin && e.value == e.lever->builtin, "fast profile: builtin row " + std::string(e.lever->name));
@@ -1035,9 +1175,41 @@ void test_entry_points_host_defaults() {
         if (row.optimization) check(md::host_default_value(row, "rank", lookup(base)) == nullptr, std::string(row.name) + " off under the baseline");
 }
 
+// FAST and TURBO select the qualified bundle mm-fast-pf-v2: the product profile selects STRIX_MM_FAST_PREFILL only while
+// the switch is unset (a set switch, "0" included, wins). After print_or_apply's export the run is the switch's run:
+// same members and cache identity; the receipt rows carry both members (the switch is provenance, not a table row).
+void test_fast_product_profile_bundle() {
+    const char* pp = md::kProductProfileEnv;
+    check(!md::fast_profile_selects_bundle(lookup(EnvMap{})), "product bundle: no profile, no bundle");
+    for (const char* name : {"default", "quality", "junk"})
+        check(!md::fast_profile_selects_bundle(lookup(EnvMap{{pp, name}})), "product bundle: inactive outside fast and turbo");
+    for (const char* name : {"fast", "turbo"}) {
+        check(md::fast_profile_selects_bundle(lookup(EnvMap{{pp, name}})), "product bundle: fast and turbo select it");
+        check(!md::fast_profile_selects_bundle(lookup(EnvMap{{pp, name}, {"STRIX_MM_FAST_PREFILL", "0"}})),
+              "product bundle: explicit 0 wins");
+        check(!md::fast_profile_selects_bundle(lookup(EnvMap{{pp, name}, {"STRIX_MM_FAST_PREFILL", "1"}})),
+              "product bundle: a set switch needs no export");
+    }
+    const EnvMap exported{{pp, "fast"}, {"STRIX_MM_FAST_PREFILL", "1"}};  // what print_or_apply leaves for --profile fast
+    const EnvMap switched{{"STRIX_MM_FAST_PREFILL", "1"}};
+    const auto p = md::prefill_policy(lookup(exported));
+    check(p.msa_flash == 1 && p.policies == "msa-flash-bf16-l40-v1" && p.router_wmma && p.router_wmma_layers == "40-59",
+          "product bundle: fast runs both qualified members");
+    check(md::prefill_identity(lookup(exported)) == md::prefill_identity(lookup(switched)),
+          "product bundle: same cache identity as the switch");
+    {   // The fingerprint names the profile; the governed rows carry both members, as for the switch.
+        const auto r = md::profile_resolution(lookup(exported));
+        check(r.find("msa_flash") != nullptr && r.find("msa_flash")->value == "1" && r.find("router_wmma") != nullptr &&
+                  r.find("router_wmma")->value == "1" && r.qualification() == "qualified",
+              "product bundle: receipt rows carry both members");
+    }
+    const auto q = md::prefill_policy(lookup(EnvMap{{pp, "fast"}, {"STRIX_MM_FAST_PREFILL", "0"}}));
+    check(q.msa_flash == 0 && !q.router_wmma, "product bundle: opt-out under fast runs exact");
+}
+
 // Shared TP2 exchange format (xport/exchange_format.hpp) through the one MiniMax resolver: default f32 everywhere with
 // the legacy identity and fingerprint; an explicit f16 is the named FAST policy tp2-xchg-f16-v0 (identity field,
-// fingerprint input, effective-config line); the exact baseline refuses it; bf16 / junk are refused.
+// fingerprint input, effective-config line); the exact baseline refuses either packed format.
 void test_tp2_exchange_format() {
     const auto fp = [](const EnvMap& m) { return md::profile_resolution(lookup(m)).fingerprint(); };
     const EnvMap off;
@@ -1056,14 +1228,172 @@ void test_tp2_exchange_format() {
     check(ps.policies == "msa-flash-bf16-l40-v1+tp2-xchg-f16-v0", "tp2 exchange: joins the bundle's policy list: " + ps.policies);
     check(md::prefill_identity(lookup(stack)) == "prefill_msa=msa-flash-bf16-l40-v1;tp2_exchange_fmt=f16;prefill_router=mm-pf-router-wmma-v1-l40-59;" + kOrderId,
           "tp2 exchange: bundle identity keeps its MSA field: " + md::prefill_identity(lookup(stack)));
+    const EnvMap bf16{{"STRIX_TP2_EXCHANGE_FMT", "bf16"}, {md::kProductProfileEnv, "fast"},
+                     {"STRIX_MM_FAST_PREFILL", "0"}};
+    const auto pb = md::prefill_policy(lookup(bf16));
+    check(pb.exchange_fmt == strix::xport::ExchangeFormat::bf16 && pb.policies == "tp2-xchg-bf16-rne-v1",
+          "tp2 exchange: opt-in BF16 uses its own named policy");
+    check(md::prefill_identity(lookup(bf16)) == "tp2_exchange_fmt=bf16;" + kOrderId && fp(bf16) != fp(f16) && fp(bf16) != fp(off),
+          "tp2 exchange: BF16 enters the cache identity and peer fingerprint");
+    check(strix::xport::exchange_payload_bytes(pb.exchange_fmt, 3, 6144) == 3U * 6144U * 2U,
+          "tp2 exchange: BF16 uses two wire bytes per element");
+    using strix::xport::round_exchange_bf16;
+    using strix::xport::exchange_bf16_overflow;
+    check(round_exchange_bf16(0x3f808000U) == 0x3f80U && round_exchange_bf16(0x3f818000U) == 0x3f82U,
+          "tp2 exchange: BF16 ties to even in both directions");
+    check(round_exchange_bf16(0x80000000U) == 0x8000U && round_exchange_bf16(0x7f800001U) == 0x7fc0U,
+          "tp2 exchange: BF16 preserves signed zero and quiets NaNs");
+    check(!exchange_bf16_overflow(0x7f7f7fffU) && exchange_bf16_overflow(0xff7f8000U) &&
+          !exchange_bf16_overflow(0x7f800000U) && !exchange_bf16_overflow(0x7f800001U),
+          "tp2 exchange: only finite inputs that round to infinity signal overflow");
     for (const auto& bad : {EnvMap{{"STRIX_TP2_EXCHANGE_FMT", "f16"}, {"STRIX_MM_BASELINE", "1"}},
-                            EnvMap{{"STRIX_TP2_EXCHANGE_FMT", "bf16"}}, EnvMap{{"STRIX_TP2_EXCHANGE_FMT", "F16"}}}) {
+                            EnvMap{{"STRIX_TP2_EXCHANGE_FMT", "bf16"}},
+                            EnvMap{{"STRIX_TP2_EXCHANGE_FMT", "bf16"}, {md::kProductProfileEnv, "fast"}, {"STRIX_MM_BASELINE", "1"}},
+                            EnvMap{{"STRIX_TP2_EXCHANGE_FMT", "F16"}}}) {
         bool threw = false;
         try { (void)md::prefill_policy(lookup(bad)); } catch (const std::invalid_argument&) { threw = true; }
         check(threw, "tp2 exchange: refused (baseline f16 / unknown format)");
     }
     check(md::effective_config(md::Cli{}, lookup(f16)).find("prefill.tp2_exchange_fmt=f16 (explicit f16 under tp2-xchg-f16-v0") != std::string::npos,
           "tp2 exchange: effective-config line");
+
+    constexpr const char* fmt_key = "STRIX_TP2_EXCHANGE_FMT";
+    const EnvMap turbo{{md::kProductProfileEnv, "turbo"}};
+    check(md::prefill_policy(lookup(turbo)).exchange_fmt == strix::xport::ExchangeFormat::f32, "TURBO keeps incumbent format");
+    auto previous = fp(turbo);
+    for (const std::string value : {"i8b64", "i6b64", "i4b64"}) {
+        auto on = turbo;
+        on[fmt_key] = value;
+        const auto cfg = md::effective_config(md::Cli{}, lookup(on));
+        check(cfg.find("prefill.tp2_exchange_fmt=" + value + " (explicit " + value + " under turbo") != std::string::npos,
+              "both MiniMax entry points report the explicit format");
+        check(md::prefill_identity(lookup(on)).find("tp2_exchange_fmt=" + value) != std::string::npos,
+              "block format enters cache identity");
+        const auto hash = fp(on);
+        check(hash != fp(turbo) && hash != previous, "block format enters peer agreement");
+        previous = hash;
+        for (const EnvMap& bad : {EnvMap{{fmt_key, value}}, EnvMap{{fmt_key, value}, {md::kProductProfileEnv, "exact"}},
+                                  EnvMap{{fmt_key, value}, {md::kProductProfileEnv, "fast"}},
+                                  EnvMap{{fmt_key, value}, {md::kProductProfileEnv, "quality"}},
+                                  EnvMap{{fmt_key, value}, {md::kProductProfileEnv, "turbo"}, {"STRIX_MM_BASELINE", "1"}},
+                                  EnvMap{{fmt_key, value}, {md::kProductProfileEnv, "turbo"}, {"STRIX_BASELINE", "1"}},
+                                  EnvMap{{fmt_key, value}, {md::kProductProfileEnv, "turbo"}, {"STRIX_MM_PFX", "off"}},
+                                  EnvMap{{fmt_key, value}, {md::kProductProfileEnv, "turbo"}, {"STRIX_MM_PF_INTERLEAVE", "comm"}}}) {
+            bool refused = false;
+            try { (void)md::profile_resolution(lookup(bad)); } catch (const std::invalid_argument&) { refused = true; }
+            check(refused, "block format refused outside the eligible TP2 TURBO prefill route");
+        }
+    }
+}
+
+// STRIX_MINIMAX_XPORT_FMT (xport/pair_exchange_adapter.hpp): the engine switch selects the format the packed prefill
+// route already runs, so every value has the policy, cache identity and fingerprint of the same STRIX_TP2_EXCHANGE_FMT
+// value; unset changes nothing; the tier, the baseline and a disagreeing second switch refuse.
+void test_xport_format() {
+    using strix::xport::ExchangeFormat;
+    constexpr const char* own = "STRIX_MINIMAX_XPORT_FMT";
+    constexpr const char* shared = "STRIX_TP2_EXCHANGE_FMT";
+    const auto fp = [](const EnvMap& m) { return md::profile_resolution(lookup(m)).fingerprint(); };
+    const auto refused = [](const EnvMap& m) {
+        try {
+            (void)md::prefill_policy(lookup(m));
+            (void)md::profile_resolution(lookup(m));
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    check(std::string_view(md::kPrefillWire.env) == own && md::kPrefillWire.engine == "minimax", "xport fmt: binding row");
+    const EnvMap off;
+    check(md::prefill_wire_request(lookup(off)) == nullptr, "xport fmt: unset reads nothing");
+    for (const char* profile : {"", "fast", "turbo"}) {
+        EnvMap base;
+        if (*profile != 0) base[md::kProductProfileEnv] = profile;
+        auto f32 = base;
+        f32[own] = "f32";
+        const auto p = md::prefill_policy(lookup(f32));
+        check(p.exchange_fmt == ExchangeFormat::f32 && md::prefill_identity(lookup(f32)) == md::prefill_identity(lookup(base)) &&
+                  fp(f32) == fp(base) && p.policies == md::prefill_policy(lookup(base)).policies,
+              "xport fmt: explicit f32 keeps the identity, the fingerprint and the policies");
+    }
+    struct Row {
+        const char* value;
+        ExchangeFormat format;
+        const char* profile;
+    };
+    for (const Row& row : {Row{"bf16", ExchangeFormat::bf16, "fast"}, Row{"bf16", ExchangeFormat::bf16, "turbo"},
+                           Row{"i8b64", ExchangeFormat::i8b64, "turbo"}, Row{"i4b64", ExchangeFormat::i4b64, "turbo"}}) {
+        const EnvMap mine{{own, row.value}, {md::kProductProfileEnv, row.profile}};
+        const EnvMap theirs{{shared, row.value}, {md::kProductProfileEnv, row.profile}};
+        const auto a = md::prefill_policy(lookup(mine));
+        const auto b = md::prefill_policy(lookup(theirs));
+        check(a.exchange_fmt == row.format && a.exchange_fmt == b.exchange_fmt && a.policies == b.policies,
+              std::string("xport fmt: same format and policy as the shared switch: ") + row.value);
+        check(md::prefill_identity(lookup(mine)) == md::prefill_identity(lookup(theirs)),
+              std::string("xport fmt: same cache identity as the shared switch: ") + row.value);
+        check(fp(mine) == fp(theirs) && fp(mine) != fp(EnvMap{{md::kProductProfileEnv, row.profile}}),
+              std::string("xport fmt: same fingerprint as the shared switch, not the default's: ") + row.value);
+        check(std::string_view(md::prefill_wire_request(lookup(mine))) == row.value, "xport fmt: the one request");
+        const auto cfg = md::effective_config(md::Cli{}, lookup(mine));
+        check(cfg.find(std::string("prefill.tp2_exchange_fmt=") + row.value + " (explicit " + row.value) != std::string::npos &&
+                  cfg.find("; STRIX_MINIMAX_XPORT_FMT)") != std::string::npos,
+              std::string("xport fmt: effective-config names the format and the switch: ") + row.value);
+        auto agree = mine;
+        agree[shared] = row.value;
+        check(md::prefill_policy(lookup(agree)).exchange_fmt == row.format && fp(agree) == fp(mine),
+              "xport fmt: both switches with one value agree");
+        auto differ = mine;
+        differ[shared] = std::string_view(row.value) == "bf16" ? "f16" : "bf16";
+        check(refused(differ), "xport fmt: two switches naming different formats refuse");
+        auto base = mine;
+        base["STRIX_MM_BASELINE"] = "1";
+        check(refused(base), "xport fmt: the baseline refuses a packed wire");
+        auto global = mine;
+        global["STRIX_BASELINE"] = "1";
+        check(refused(global), "xport fmt: the shared baseline refuses a packed wire");
+    }
+    for (const EnvMap& bad : {EnvMap{{own, "bf16"}}, EnvMap{{own, "i8b64"}, {md::kProductProfileEnv, "fast"}},
+                              EnvMap{{own, "i4b64"}, {md::kProductProfileEnv, "fast"}},
+                              EnvMap{{own, "bf16"}, {md::kProductProfileEnv, "quality"}},
+                              EnvMap{{own, "f16"}, {md::kProductProfileEnv, "turbo"}},
+                              EnvMap{{own, "i6b64"}, {md::kProductProfileEnv, "turbo"}},
+                              EnvMap{{own, "BF16"}, {md::kProductProfileEnv, "turbo"}},
+                              EnvMap{{own, "f32"}, {shared, "f16"}},
+                              EnvMap{{own, "i8b64"}, {md::kProductProfileEnv, "turbo"}, {"STRIX_MM_PFX", "off"}},
+                              EnvMap{{own, "i8b64"}, {md::kProductProfileEnv, "turbo"}, {"STRIX_MM_PF_INTERLEAVE", "comm"}}})
+        check(refused(bad), "xport fmt: refused (tier, unlisted format, disagreeing switch, route without PFX)");
+}
+
+void test_declines() {
+    using strix::profile::DeclineOrigin;
+    const EnvMap conflict{{md::kProductProfileEnv, "fast"}, {"STRIX_MM_PF_MSA_REWORK", "0"},
+                          {"STRIX_MM_PF_IDX_WMMA", "1"}, {"STRIX_MM_PF_IDX_WMMA_LAYERS", "none"},
+                          {"STRIX_MM_PF_ROUTER_WMMA_LAYERS", "none"}};
+    const auto env = lookup(conflict);
+    const auto resolution = md::profile_resolution(env, 1U);
+    // Conflicts only: a pending column (decode_sp4) is a resolver decline of its own.
+    const auto conflicts = [](const strix::profile::Resolution& r) {
+        std::vector<strix::profile::Decline> rows;
+        for (auto& row : r.declines())
+            if (row.origin == DeclineOrigin::conflict) rows.push_back(std::move(row));
+        return rows;
+    };
+    const auto declines = conflicts(resolution);
+    check(declines.size() == 3U && declines[0].lever == "msa_flash" && declines[1].lever == "idx_wmma" &&
+              declines[2].lever == "router_wmma",
+          "static guards record each requested but inactive MiniMax lever");
+    for (const auto& row : declines)
+        check(row.requested == "1" && row.effective == "0" && row.origin == DeclineOrigin::conflict &&
+                  row.regime.find("rank=1") != std::string::npos && !row.reason.empty(),
+              "conflict declines carry requested, effective, reason and rank");
+    const auto cli = md::parse_cli("rank", {"M", "1", "usb4-auto", "OUT"});
+    const auto serve = md::parse_cli("serve", {"M", "--rank", "1"});
+    const auto line = "declined_levers=" + resolution.declined_levers_json();
+    check(md::effective_config(cli, env).find(line) != std::string::npos &&
+              md::effective_config(serve, env).find(line) != std::string::npos,
+          "rank and HTTP startup use the same decline receipt");
+    const EnvMap off{{md::kProductProfileEnv, "fast"}, {"STRIX_MM_FAST_PREFILL", "0"}};
+    check(conflicts(md::profile_resolution(lookup(off))).empty(), "an explicit off is not a decline");
 }
 
 int main(int argc, char** argv) {
@@ -1073,6 +1403,7 @@ int main(int argc, char** argv) {
     }
     try {
         test_table();
+        test_draft_discovery();
         test_receipts(argv[1]);
         test_off_switches();
         test_pair_pipeline_declaration();
@@ -1089,7 +1420,10 @@ int main(int argc, char** argv) {
         test_entry_points_host_defaults();
         test_split_frame();
         test_fast_prefill_profile();
+        test_fast_product_profile_bundle();
         test_tp2_exchange_format();
+        test_xport_format();
+        test_declines();
         test_router_wmma();
         test_turbo_product_profile();
     } catch (const std::exception& e) {

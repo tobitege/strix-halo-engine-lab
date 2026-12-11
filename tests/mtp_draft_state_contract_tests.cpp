@@ -1,4 +1,4 @@
-#include "strix/mtp_draft_state_contract.hpp"
+#include "strix/spec/mtp/mtp_draft_state_contract.hpp"
 
 #include <iostream>
 #include <stdexcept>

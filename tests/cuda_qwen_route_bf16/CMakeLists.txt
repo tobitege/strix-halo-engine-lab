@@ -33,18 +33,22 @@ if(MSVC)
 endif()
 
 # Existing real prefix identity/store regressions, without a CUDA runtime.
+include("../../cmake/StrixSession.cmake")
 add_executable(qwen-route-bf16-prefix-host
     ../cuda/qwen_prefix_cache_host_test.cpp
-    ../../src/cuda/models/qwen/qwen_prefix_identity.cpp ../../src/prefix_state_cache.cpp
-    ../../src/model_content_hash.cpp ../../src/model_runtime_binding.cpp)
+    ../../src/cuda/models/qwen/qwen_prefix_identity.cpp
+    ../../src/serve/conversation_keep.cpp
+    ../../src/serve/prefix_directory.cpp)
 target_compile_features(qwen-route-bf16-prefix-host PRIVATE cxx_std_20)
-target_include_directories(qwen-route-bf16-prefix-host PRIVATE ../../include)
+target_link_libraries(qwen-route-bf16-prefix-host PRIVATE strix_session)
+target_include_directories(qwen-route-bf16-prefix-host PRIVATE ../../src)
 target_compile_definitions(qwen-route-bf16-prefix-host PRIVATE
     STRIX_PREFIX_TEST_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/../.." NOMINMAX _CRT_SECURE_NO_WARNINGS)
 if(MSVC)
     target_compile_options(qwen-route-bf16-prefix-host PRIVATE /EHsc /utf-8 /Zc:preprocessor)
 endif()
 add_test(NAME qwen-route-bf16-prefix-host COMMAND qwen-route-bf16-prefix-host)
+add_test(NAME qwen-route-bf16-reply-host COMMAND qwen-route-bf16-prefix-host --reply-end)
 
 foreach(mode checks ndebug)
     add_executable(qwen-mtp-${mode} mtp_host.cpp)

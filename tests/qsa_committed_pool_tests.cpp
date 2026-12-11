@@ -40,6 +40,11 @@ struct Oracle {
 }
 int main() {
     using namespace strix;
+    // The service holds kMtpQsaTargetRoles target entries plus the predictor: 1..12 QSA layers (Qwen4 10, Qwen3.8 12) fit.
+    require(kMtpQsaTargetRoles+1U==mtp_qsa_pool_plan(4).entries,"target roles plus predictor are the plan entries");
+    require(!mtp_qsa_pool_target_layers_admitted(0) && mtp_qsa_pool_target_layers_admitted(1) &&
+        mtp_qsa_pool_target_layers_admitted(10) && mtp_qsa_pool_target_layers_admitted(12) &&
+        !mtp_qsa_pool_target_layers_admitted(13),"target-layer admission is exactly 1..12");
     for(std::uint32_t u=0;u<65536;++u) {
         const auto bits=u<<16U;const auto value=std::bit_cast<float>(bits);
         require((std::bit_cast<std::uint32_t>(value)>>16U)==u,"exhaustive BF16 pack/widen words including NaN payloads");

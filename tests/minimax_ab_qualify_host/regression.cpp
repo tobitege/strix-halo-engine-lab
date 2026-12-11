@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -7,7 +8,10 @@
 #include <string>
 #include <vector>
 
+#include "core/trellis_tile_policy.hpp"
 #include "strix/prefill_headless.hpp"
+
+namespace kv_tile = strix::core::trellis_tile;
 
 struct Engine {
     struct Impl { std::uint64_t pf_dense_mlp_calls = 0; } storage;
@@ -20,6 +24,9 @@ struct Engine {
     // These dense-MLP scenarios never execute headless prefill.
     std::uint64_t prefill_headless_chunks() const { return 0; }
     std::size_t prefill_headless_expected(std::size_t) const { return 0; }
+    // ... nor the K/V tile arm (the pfkvtile witness stays off).
+    int prefill_kv_tile() const { return kv_tile::kOff; }
+    std::array<std::uint64_t, 2> prefill_kv_tile_counts() const { return {}; }
     unsigned rank() const { return rank_; }
     std::uint32_t prefill(int, const std::vector<std::uint32_t>&, int) {
         if (enabled != (next % 2 == 1)) throw std::runtime_error("wrong arm order");

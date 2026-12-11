@@ -1,7 +1,30 @@
 #include "session_replay/legacy_reference.hpp"
 #include <condition_variable>
+#include <cstdlib>
 #include <future>
+#include <new>
 #include <thread>
+
+// Test-only allocation fault injection: when session_test_fail_after >= 0, the allocation it counts down to throws
+// std::bad_alloc once (0 = the next allocation on this thread).
+thread_local int session_test_fail_after = -1;
+void* operator new(std::size_t bytes) {
+    if (session_test_fail_after >= 0 && session_test_fail_after-- == 0) throw std::bad_alloc();
+    if (auto* p = std::malloc(bytes ? bytes : 1)) return p;
+    throw std::bad_alloc();
+}
+// Out of line, so the compiler does not pair an inlined free() with a visible operator new (mismatched-new-delete).
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void session_test_free(void* p) noexcept { std::free(p); }
+void* operator new[](std::size_t bytes) { return ::operator new(bytes); }
+void operator delete(void* p) noexcept { session_test_free(p); }
+void operator delete(void* p, std::size_t) noexcept { ::operator delete(p); }
+void operator delete[](void* p) noexcept { ::operator delete(p); }
+void operator delete[](void* p, std::size_t) noexcept { ::operator delete(p); }
 
 using namespace session_fixture;
 namespace {
@@ -9,7 +32,7 @@ namespace {
 // supply native planners; this fixture deliberately reuses the scripted state.
 struct MixedFixture final : ss::Engine {
     FakeEngine model;
-    bool lane_error = false;
+    bool lane_error = false, nonfinite = false;
     std::function<void()> after_first;
     void prefill(std::span<const std::uint32_t> t,ss::KvHandle& h) override {model.prefill(t,h);}
     ss::StepResult decode(ss::KvHandle& h,const ss::SamplerState& s) override {return model.decode(h,s);}
@@ -23,7 +46,7 @@ struct MixedFixture final : ss::Engine {
             else {
                 const auto before=r.output.before;model.prefill(item.prompt,item.state);r.input_tokens=item.prompt.size();
                 r.output=model.decode(item.state,item.sampler);r.output.before=before;
-                if(lane_error && i==0)r.error="injected lane failure after commit";
+                if(lane_error && i==0){r.error="injected lane failure after commit";r.nonfinite=nonfinite;}
             }
             results.push_back(std::move(r));if(i==0 && after_first)after_first();
         }return results;
@@ -225,6 +248,52 @@ int main() {
             auto out = execute(r, q, job()); CHECK(!out.error.empty() && out.stats.generated_tokens == 3 && out.ids.size() == 3);
             CHECK(e.releases == 1);
         }
+        // cx-revcache10 HIGH 1: the runtime's own failure reports. A receipt hook that throws (mode 0) or a release
+        // that throws (mode 1, slot quarantined): from that point every host allocation fails in turn (N = 0, 1, ...;
+        // one-shot), including the allocation of the failure message itself. The request ends exactly once and as a
+        // failure (nonempty error), never as a success, and a slot whose release failed is never reused.
+        for (int mode = 0; mode < 2; ++mode) {
+            bool more = true;
+            for (int n = 0; more; ++n) {
+                CHECK(n < 10000);
+                FakeEngine e; e.fail_release = mode == 1;
+                sv::GenerationQueue q; ss::Policy p; p.enabled = false;
+                auto h = runtime_hooks(e);
+                bool armed = false; // the first request only
+                h.receipt = [&armed, mode, n](const sv::SessionView&, sv::GenerationStats&) {
+                    if (armed) return;
+                    armed = true;
+                    session_test_fail_after = n;
+                    if (mode == 0) throw 7;
+                };
+                sv::SessionRuntime r(q, e, e.store, p, h);
+                auto ticket = q.submit(job());
+                bool escaped_open = false;
+                for (int k = 0; k < 20; ++k) {
+                    try { r.step(); }
+                    catch (const std::bad_alloc&) {
+                        const auto s = q.snapshot();
+                        if (s.running || s.queued) escaped_open = true;
+                    }
+                    const auto s = q.snapshot();
+                    if (!s.running && !s.queued) break;
+                }
+                more = session_test_fail_after < 0;
+                session_test_fail_after = -1;
+                CHECK(!escaped_open); // an allocation failure never escapes before the request has ended
+                const auto totals = q.snapshot();
+                CHECK(totals.failed == 1 && totals.completed == 0 && totals.cancelled == 0 && !totals.running);
+                const auto out = drain(ticket);
+                CHECK(!out.error.empty()); // a failure whose message could not be allocated is still a failure
+                if (mode == 1) {
+                    const auto next = execute(r, q, job()); // slot 1
+                    if (!next.error.empty())
+                        throw std::runtime_error("release loop n=" + std::to_string(n) + ": " + next.error);
+                    auto held = e.store.acquire(); // the only other slot is the quarantined one
+                    CHECK(!execute(r, q, job()).error.empty()); e.store.release(held);
+                }
+            }
+        }
         {
             FakeEngine e; sv::GenerationQueue q;
             auto h = runtime_hooks(e); h.schedule = [](std::span<const sv::SessionView>) -> std::vector<sv::SessionWork> { throw 7; };
@@ -383,6 +452,14 @@ int main() {
             CHECK(failed.error.find("injected lane failure")!=std::string::npos &&
                 failed.ids==std::vector<std::uint32_t>({65,66,0}) && failed.stats.generated_tokens==3);
             CHECK(peer.error.empty() && peer.ids==failed.ids && e.model.releases==2);
+            CHECK(runtime.cache_stats().nonfinite_lanes==0);
+        }
+        {
+            MixedFixture e;e.lane_error=true;e.nonfinite=true;sv::GenerationQueue q;ss::Policy p;p.enabled=false;
+            sv::SessionRuntime runtime(q,e,e.model.store,p,mixed_hooks());
+            auto a=q.submit(job()),b=q.submit(job());runtime.step();
+            CHECK(!drain(a).error.empty() && drain(b).error.empty());
+            CHECK(runtime.cache_stats().nonfinite_lanes==1);  // the generic result reaches the shared purge
         }
         {
             MixedFixture e;sv::GenerationQueue q;ss::Policy p;p.enabled=false;
@@ -390,6 +467,44 @@ int main() {
             auto a=q.submit(job()),b=q.submit(job());e.after_first=[&]{b->cancel();};runtime.step();
             CHECK(drain(a).error.empty());const auto cancelled=drain(b);
             CHECK(cancelled.ids.empty() && cancelled.stats.finish=="cancelled" && e.model.suffixes.size()==1);
+        }
+        {
+            // Critical host memory pressure declines NEW retention only; the reply is unchanged and retention resumes
+            // when the pressure falls.
+            FakeEngine e; sv::GenerationQueue q;
+            auto level = strix::host_memory::Pressure::critical;
+            auto h = runtime_hooks(e); h.memory_pressure = [&level] { return level; };
+            sv::SessionRuntime r(q, e, e.store, {}, h);
+            const auto hot = execute(r, q, job());
+            CHECK(hot.error.empty() && hot.ids == std::vector<std::uint32_t>({65, 66, 0}));
+            CHECK(r.cache_entries() == 0 && e.captures == 0 && r.cache_stats().pressure_refused == 1);
+            level = strix::host_memory::Pressure::warning;
+            CHECK(execute(r, q, job()).ids == hot.ids && r.cache_entries() == 1 && r.cache_stats().pressure_refused == 1);
+        }
+        {
+            // Non-finite logits on a lane purge every cached state on its prompt path (the entry it restored from and
+            // the checkpoint it stored on the way), keep unrelated entries, and retain nothing more for the lane.
+            FakeEngine e; sv::GenerationQueue q;
+            bool poison = false; sv::SessionRuntime* owner = nullptr;
+            auto h = runtime_hooks(e);
+            const auto receipt = h.receipt;
+            h.receipt = [&, receipt](const sv::SessionView& v, sv::GenerationStats& s) {
+                if (poison) owner->purge_nonfinite(v.state);
+                receipt(v, s);
+            };
+            sv::SessionRuntime r(q, e, e.store, {}, h); owner = &r;
+            CHECK(execute(r, q, job({20, 21})).error.empty() && execute(r, q, job()).error.empty() && r.cache_entries() == 2);
+            poison = true;
+            const auto bad = execute(r, q, job({10, 11, 12, 13}));
+            CHECK(bad.stats.cached_tokens == 3);  // it restored from the {10,11,12} entry
+            const auto stats = r.cache_stats();
+            CHECK(stats.nonfinite_lanes == 1 && stats.nonfinite_purged >= 1 && r.cache_entries() == 1);
+            poison = false;
+            CHECK(execute(r, q, job({20, 21, 22})).stats.cached_tokens == 2);  // the unrelated entry survived
+            CHECK(execute(r, q, job({10, 11, 12, 14})).stats.cached_tokens == 0);  // the poisoned path is gone
+            bool stale = false;
+            try { r.purge_nonfinite(ss::KvHandle{}); } catch (const std::invalid_argument&) { stale = true; }
+            CHECK(stale);
         }
         {
             // Named sessions require explicit family validation, for both forms.

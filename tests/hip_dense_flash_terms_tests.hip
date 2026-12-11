@@ -11,6 +11,8 @@
 // the model's operand / product bounds (each WMMA step assumed to round up to 16 times: the internal order is not
 // documented); the device is closer to the model of its own variant than to the other variant's; two terms beat one
 // term by >= 8x on normal and cancel data and are no worse on tiny data. Needs a GPU: not a CTest test.
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "attn_core/dense_flash_prefill.hpp"
 #include "attn_core/two_term_model.hpp"
 
@@ -37,10 +39,11 @@ struct TArgs {
     unsigned* failure;
     unsigned n, heads, vstride;
 };
-template <unsigned DP, unsigned D, unsigned Terms>
+template <unsigned DP, unsigned D, unsigned Terms, bool QueryTwo = false>
 struct TPolicy {
     using Args = TArgs;
     static constexpr unsigned kTerms = Terms;
+    static constexpr bool kQueryTwo = QueryTwo;
     using Shape = dense::Shape<DP, 1, 1, 64>;
     static constexpr float kScaleLog2 = static_cast<float>(1.0 / (D == 64U ? 8.0 : 8.48528137423857)) * 1.44269504088896341F;
     static constexpr tile::Operand kOp = tile::Operand::f16;
@@ -106,7 +109,7 @@ Problem make(unsigned n, unsigned dp, unsigned d, Data kind, std::uint64_t seed)
     return p;
 }
 
-template <unsigned DP, unsigned D, unsigned Terms>
+template <unsigned DP, unsigned D, unsigned Terms, bool QueryTwo = false>
 std::vector<float> run_device(const Problem& p, unsigned& failure) {
     const unsigned npad = (p.n + 15U) & ~15U, hw = p.heads * DP;
     std::vector<std::uint16_t> k(std::size_t(npad) * hw, 0), klo(k.size(), 0), vt(std::size_t(hw) * npad, 0), vtlo(vt.size(), 0);
@@ -138,7 +141,7 @@ std::vector<float> run_device(const Problem& p, unsigned& failure) {
     ok(hipMemset(dout, 0xFF, qbytes), "out fill");  // NaN: a row the core does not write fails the finite check
     ok(hipMemset(df, 0, 4U), "failure clear");
     const TArgs a{dq, dout, dk, dvt, Terms == 2U ? dklo : nullptr, Terms == 2U ? dvtlo : nullptr, df, p.n, p.heads, npad};
-    dense::launch<TPolicy<DP, D, Terms>>(a, p.heads, nullptr);
+    dense::launch<TPolicy<DP, D, Terms, QueryTwo>>(a, p.heads, nullptr);
     ok(hipGetLastError(), "launch");
     ok(hipDeviceSynchronize(), "sync");
     std::vector<float> out(p.q.size());
@@ -287,12 +290,19 @@ void run_all() {
             unsigned f1 = 0, f2 = 0;
             const std::vector<float> d1 = run_device<DP, D, 1>(p, f1), d2 = run_device<DP, D, 2>(p, f2);
             const Stat s1 = measure(p, d1, r, b1, 1U), s2 = measure(p, d2, r, b2, 2U);
+            unsigned fq2 = 0;
+            const auto dq2 = run_device<DP, D, 1, true>(p, fq2);
+            const auto sq2 = measure(p, dq2, r, b1, 1U);
             char tag[64];
             std::snprintf(tag, sizeof tag, "D%u/DP%u rows %u %s", D, DP, n, name(kind));
             std::printf("%-26s terms1 err %.3g bound-ratio %.3f own %.3g other %.3g | terms2 err %.3g bound-ratio %.3f own %.3g other %.3g | gain %.1fx\n",
                         tag, s1.err, s1.ratio, s1.to_own, s1.to_other, s2.err, s2.ratio, s2.to_own, s2.to_other,
                         s2.err > 0.0 ? s1.err / s2.err : 0.0);
             check(f1 == 0U && f2 == 0U, "failure word", tag);
+            std::printf("  query-only terms2 err %.3g bound-ratio %.3f\n", sq2.err, sq2.ratio);
+            check(fq2 == 0U && sq2.finite && sq2.ratio <= 1.0, "two query terms within one-term bound", tag);
+            if (n > 1U && kind == Data::normal)
+                check(d1 != dq2, "the query residual reaches the output", tag);
             check(s1.finite && s2.finite, "finite outputs", tag);
             check(s1.ratio <= 1.0, "terms 1 within the a-priori bound", tag);
             check(s2.ratio <= 1.0, "terms 2 within the a-priori bound", tag);

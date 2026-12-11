@@ -22,13 +22,13 @@ namespace {
 constexpr std::size_t qk_k = 256;
 
 constexpr std::uint64_t iq2s_grid[1024] = {
-#include "strix/qwen_iq2_s_grid.inc"
+#include "strix/ggml_iq2_s_grid.inc"
 };
 constexpr std::uint32_t iq3xxs_grid[256] = {
-#include "strix/qwen_iq3_xxs_grid.inc"
+#include "strix/ggml_iq3_xxs_grid.inc"
 };
 constexpr std::uint32_t iq3s_grid[512] = {
-#include "strix/qwen_iq3_s_grid.inc"
+#include "strix/ggml_iq3_s_grid.inc"
 };
 constexpr std::array<std::uint8_t, 8> kmask_iq2xs{1, 2, 4, 8, 16, 32, 64, 128};
 constexpr std::array<std::int8_t, 16> kvalues_iq4nl{-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};

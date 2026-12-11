@@ -141,7 +141,7 @@ struct Choice {
 // --print-effective-config lists the lever with the value it resolved to.
 [[nodiscard]] inline Choice select(const Decl& row, const Inputs& in, bool gate_open = false) {
     const std::string env(row.env);
-    const char* raw = std::getenv(env.c_str());
+    const char* raw = envcfg::lookup_unrecorded(env.c_str());
     const Choice choice = select(row, in, raw, gate_open);
     envcfg::record(env.c_str(), raw != nullptr && *raw != '\0' ? raw : nullptr, choice.on ? "1" : "0");
     return choice;
@@ -173,6 +173,96 @@ inline void require_consistent(std::span<const Decl> table, On&& on) {
     if (const Conflict c = conflict(table, on))
         throw std::invalid_argument(std::string(c.first->env) + " and " + std::string(c.second->env) +
                                     " are declared incompatible and are both on");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Multi-valued levers: a switch that takes an integer or a word, not only 0/1 (for example --loop off|N|auto).
+// One row states the accepted words, the integer range and the builtin; `resolve_value` is the one decision rule
+// shared by the CLI, the server and the environment twin:
+//
+//   CLI option  >  environment switch  >  profile cell  >  builtin
+//
+// Each source is validated with the same parser, so a value means the same thing wherever it is given.
+struct ValueDecl {
+    std::string_view name{};                     // receipt key
+    std::string_view env{};                      // STRIX_* twin of the option
+    std::string_view option{};                   // CLI / server option ("--loop")
+    std::span<const std::string_view> words{};   // accepted words ("off", "auto")
+    std::uint64_t min = 0, max = 0;              // accepted integers (min > max: none)
+    std::string_view builtin{};                  // value with every source unset
+    std::string_view source{};
+};
+
+enum class ValueOrigin { builtin, profile, environment, option };
+
+[[nodiscard]] constexpr const char* value_origin_name(ValueOrigin origin) {
+    switch (origin) {
+    case ValueOrigin::builtin: return "default";
+    case ValueOrigin::profile: return "profile";
+    case ValueOrigin::environment: return "environment";
+    case ValueOrigin::option: return "explicit";
+    }
+    return "default";
+}
+
+struct Value {
+    std::string word;            // the accepted word, or the integer in decimal
+    bool numeric = false;
+    std::uint64_t number = 0;    // numeric only
+    ValueOrigin origin = ValueOrigin::builtin;
+    friend bool operator==(const Value&, const Value&) = default;
+};
+
+// Validates one value of the row; `from` names the source in the error ("--loop", "STRIX_LOOP", "profile").
+[[nodiscard]] inline Value parse_value(const ValueDecl& row, std::string_view text, std::string_view from,
+                                       ValueOrigin origin) {
+    for (const std::string_view w : row.words)
+        if (text == w) return {std::string(text), false, 0, origin};
+    std::uint64_t n = 0;
+    bool digits = !text.empty() && text.size() <= 19;
+    for (const char c : text) {
+        if (c < '0' || c > '9') { digits = false; break; }
+        n = n * 10U + static_cast<std::uint64_t>(c - '0');
+    }
+    if (digits && text.size() > 1 && text.front() == '0') digits = false;
+    if (digits && row.min <= row.max && n >= row.min && n <= row.max) return {std::string(text), true, n, origin};
+    std::string accepted;
+    for (const std::string_view w : row.words) accepted += (accepted.empty() ? "" : "|") + std::string(w);
+    if (row.min <= row.max)
+        accepted += (accepted.empty() ? "" : "|") + std::to_string(row.min) + ".." + std::to_string(row.max);
+    throw std::invalid_argument(std::string(from) + "=" + std::string(text) + ": expected " + accepted);
+}
+
+// The decision from explicit sources (nullptr or empty: unset).
+[[nodiscard]] inline Value resolve_value(const ValueDecl& row, const char* option, const char* env,
+                                         std::string_view profile_cell = {}) {
+    if (option != nullptr && *option != '\0') return parse_value(row, option, row.option, ValueOrigin::option);
+    if (env != nullptr && *env != '\0') return parse_value(row, env, row.env, ValueOrigin::environment);
+    if (!profile_cell.empty()) return parse_value(row, profile_cell, "profile", ValueOrigin::profile);
+    return parse_value(row, row.builtin, "builtin", ValueOrigin::builtin);
+}
+
+// Reads the environment twin and records the resolved value for --print-effective-config.
+[[nodiscard]] inline Value resolve_value(const ValueDecl& row, const char* option, std::string_view profile_cell = {}) {
+    const std::string env(row.env);
+    const char* raw = envcfg::lookup_unrecorded(env.c_str());
+    Value value = resolve_value(row, option, raw, profile_cell);
+    envcfg::record(env.c_str(), raw != nullptr && *raw != '\0' ? raw : nullptr, value.word.c_str());
+    return value;
+}
+
+// Row well-formedness (static_assert-able): a STRIX_* twin, an option, the builtin accepted, words unique.
+[[nodiscard]] constexpr bool valid_value_decl(const ValueDecl& row) {
+    if (row.name.empty() || row.env.substr(0, 6) != "STRIX_" || row.env.size() == 6) return false;
+    if (row.option.substr(0, 2) != "--" || row.option.size() == 2) return false;
+    if (row.words.empty() && row.min > row.max) return false;
+    bool builtin = false;
+    for (std::size_t i = 0; i < row.words.size(); ++i) {
+        if (row.words[i].empty()) return false;
+        for (std::size_t j = 0; j < i; ++j) if (row.words[j] == row.words[i]) return false;
+        builtin |= row.words[i] == row.builtin;
+    }
+    return builtin;
 }
 
 }  // namespace strix::lever

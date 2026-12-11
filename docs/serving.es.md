@@ -6,6 +6,15 @@ Cada motor incluye un servidor. Esta página es el punto de entrada: qué servid
 exponerlo con seguridad. Los resultados medidos del servicio están en las páginas de los modelos; los contratos de
 petición, las opciones y las puertas están en [docs/engine/serving/serving.md](engine/serving/serving.md).
 
+Usa `strix-serve --model MODELO` para una familia con una fábrica de servicio
+enlazada. El lanzador lee el registro de modelos e inicia el servicio HTTP
+compartido con el adaptador elegido. `--list-models` y `--inspect` muestran las
+entradas registradas y la disponibilidad de sus fábricas. `--family-inspect`
+delega la validación en la familia enlazada. La CLI y el servidor usan el mismo
+resolvedor de perfiles. Con las mismas entradas, modelo, backend, tier y valores
+efectivos de palancas, ambos puntos de entrada deben producir la misma salida.
+[Lanzador compartido](engine/session-layer.es.md) · [Especificación del modelo](model-specification.es.md)
+
 | Motor | Servidor | Funciones de servicio | Resultados medidos |
 |---|---|---|---|
 | Qwen3.8-Flash-Next | `strix-hip-decode-token --http-serve` | rutas de chat, completions y Responses sin estado compatibles con OpenAI/Anthropic; slots de petición dimensionados según la memoria (`--http-batch N`); prefill por tiles automático (primero T8192, tiles menores bajo presión de memoria); el decode sigue transmitiendo dentro de los bloques de prompt largos y las peticiones cortas se anidan en un prompt largo en pausa; caché certificada de estado de prefijo; JSON restringido, presupuestos de razonamiento, logprobs, transformaciones de logits, progreso SSE; pool MTP de QSA en el runner único; dos réplicas tras el router TensorMeld | [página de Qwen](models/qwen3.8/README.es.md#how-fast) |
@@ -78,6 +87,114 @@ los clientes remotos tras un front end que autentique, como el router de [Tensor
 o su canal de control; los ranks DeepSeek de dos nodos intercambian tensores por el enlace USB4, y la división RTX
 (puerto TCP de la etapa del pipeline) y los servidores de expertos usan TCP sin más: ninguno de ellos lleva autenticación, por lo que deben
 permanecer en un cable directo o en una red privada.
+
+## Residencia de la KV residente
+
+`STRIX_SERVE_KV_LAZY` elige la KV residente perezosa del decodificador residente compartido (hoy lo enlaza
+Inkling 2): los carriles servidos se reservan cuando una petición los necesita y no todos al cargar, y los
+presupuestos que los sirven leen la memoria libre acotada por la del host. El valor por defecto sigue al backend:
+activado en HIP/Linux con un dispositivo integrado gfx1151 (la KV vive en la memoria del host), desactivado en CUDA
+(KV ansiosa y su política de capacidad INT8 sin cambios) y en cualquier otro dispositivo HIP. Un `0` o `1` explícito
+manda en todos los backends. Al arrancar se imprime una línea con el valor y su origen, p. ej.
+`[serve] STRIX_SERVE_KV_LAZY=1 origin=default:hip-gfx1151-integrated` (`env` si está fijado, `default:eager` en otro
+caso). Los tokens generados son los mismos; el interruptor solo cambia la residencia en memoria.
+
+## Ronda especulativa de profundidad completa
+
+`STRIX_SERVE_FIXED_ROUND=1` (apagado por defecto) compone la ronda especulativa ancha existente en una sola ruta
+servida en CUDA FAST/TURBO: cada carril propone 7 tokens en cada ronda, la cohorte verifica carriles x 8 filas
+rellenadas a la escalera de cubos anchos (hasta 512 filas) con programas reproducidos, y el borrador sucesor corre
+en el mismo programa encadenado. Pone a `1` por defecto `STRIX_SERVE_WIDE_VERIFY`, `STRIX_CUDA_FAST_GROUPED_MOE` y
+`STRIX_SERVE_SPECULATIVE_REPLAY` (un `0` o `1` explícito de cualquiera sigue mandando) y concede la profundidad
+completa en vez de ponerle precio a cada ronda. CUDA admite la verificación ancha con el paso residente de decode
+y una cabeza tensor fija. El interruptor pone `STRIX_RESIDENT_DECODE_STEP=1` por defecto, desactiva de forma
+predeterminada la cabeza W8A8 del paso y solicita la cabeza tensor del modelo. FAST suele seleccionar A16 fija.
+La cabeza de TURBO, que varía según el número de filas, impide la verificación ancha. Una cabeza W8A8 fija
+explícita puede cumplir el requisito. El interruptor enlaza la imagen MoE agrupada con cualquier número de
+carriles configurados. `STRIX_CUDA_FAST_GROUPED_MOE=0` explícito desactiva la ronda fija con `moe-regime-packed`.
+La primera ronda rellenada de cada cubo imprime `strix-wide-verify-round/v1 ... missing=none engaged=1`.
+EXACT no cambia e HIP rechaza la ronda fija. El servicio seleccionado imprime `strix-fixed-round/v2 state=... reason=...`
+después de admitir la verificación ancha. Si el plan admitido no admite dos carriles de profundidad fija, el recibo
+indica `state=off reason=wide-verify-unavailable` y el servicio usa su planificación habitual. Las filas de verificación usan la misma aritmética fija por fila que
+el decode normal, así que los ids no dependen del ancho vivo.
+
+`STRIX_SERVE_FIXED_ROUND=shape` usa el grafo ancho de CUDA cuando cada carril activo puede verificar ocho filas
+en una pasada con borradores residentes. Los tramos cortos pasan por el planificador de profundidad habitual.
+El grafo admite carriles vacíos dentro de la banda de filas de la cabeza activa. Por defecto la cabeza usa
+`STRIX_INK_TENSOR_HEAD=1` con la banda INT8 en los programas anchos: FAST fija `STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=wide`
+(W8A8 por encima de 16 filas; las pasadas estrechas de 16 filas o menos conservan la cabeza BF16 y su criba, así una
+petición de un carril hace el trabajo del control sin la opción). TURBO en CUDA usa por defecto la misma forma `wide`;
+`STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=1` vuelve a la cabeza INT8 en todas las filas (W8A16 hasta 16 filas y W8A8 por
+encima). Una banda de profundidad fija con nombre que cubre todos los carriles
+configurados (`STRIX_SERVE_FIXED_DEPTH=512`, fijada por el programa CUDA TURBO `STRIX_SERVE_PRESET=wide`) ya ejecuta
+cada carril a profundidad 7 en el programa de cohorte mixto; entonces la opción queda apagada
+(`reason=named-depth-band`).
+El paso residente de decode se controla de forma independiente. CUDA requiere atención dividida por filas,
+verificación agrupada y una continuación DFlash reproducible. Con un solo carril configurado, la opción se rechaza
+antes de aplicar esos valores predeterminados. El servicio registra la admisión y los cambios de forma con
+`strix-fixed-round-shape/v1 width=... status=captured|narrow reason=...`. Para comparar la aritmética con la ronda
+desactivada, comprueba las identidades de la cabeza, los expertos, la atención y la KV.
+
+## Profundidad servida fija
+
+`STRIX_SERVE_FIXED_DEPTH=1` (desactivado por defecto) aplica la regla de especulacion de referencia a la ronda
+ordinaria del cohorte servido: cada carril vivo de una ronda por lotes (dos o mas carriles) recibe 7 borradores en
+cada paso, limitados solo por los limites estructurales (filas de verificacion, filas fisicas por pasada, ventana,
+posiciones y tokens restantes de cada carril). Se omiten la puerta de coste medida, la tabla de precios de arranque,
+el selector de profundidad y el suelo de especulacion. Las rondas anchas siguen con `STRIX_SERVE_FIXED_ROUND`; EXACT conserva su forma de ronda. El
+arranque imprime `strix-fixed-depth/v1 fixed_depth=on depth=7 cap=structural cost_gate=bypassed served_block=<0|1>
+round_proposer=<0|1>`; las rondas estables muestran `reason=fixed-depth` en `strix-lane-cost/v1`. Solo planificacion:
+los tokens generados son los del modelo objetivo.
+Un numero de filas de al menos 16 sustituye la banda del motor (`[drafter.policy.fixed_depth_rows]`) por esa banda:
+un programa de servicio fija su limite de ancho con un solo valor, p. ej. `STRIX_SERVE_FIXED_DEPTH=512` da 7
+borradores a cada carril de toda ronda por lotes de hasta 64 carriles vivos (64 x 8 filas) y conserva el precio por
+encima; `strix-fixed-depth-band/v1` muestra `band_rows=512 max_width=64 source=env-band`. Las rondas fijas nunca
+consultan la guarda del suelo de especulacion.
+Bandas de modelo: Qwen4 35B-A3B fija `[drafter.policy.fixed_depth_rows] hip = 512` en la ruta cohorte HTTP HIP en FAST
+y TURBO (EXACT, quality y la ruta baseline conservan el precio): su ventana de verificacion incumbente calcula todo
+borrador ofrecido y rellena un carril sin borrador hasta un propietario de dos filas, asi que un borrador descartado por
+precio se calcula y se tira. `STRIX_SERVE_FIXED_DEPTH=0` restaura el precio.
+
+Rondas de cola (`STRIX_SERVE_TAIL_DEPTH`, activado por defecto con la profundidad fija, `0` conserva 7 siempre):
+cuando los carriles vivos ya no llenan la ronda fisica (vivos x 8 < filas fisicas), la ronda propone una sola
+profundidad para todos sus carriles, la de mas tokens esperados por milisegundo. Los tokens esperados salen de la
+aceptacion verificada de cada carril por posicion; el precio de una forma es su tiempo real de ronda en esta
+ejecucion, o la cotizacion de arranque de esa anchura escalada por real/arranque en una forma de la misma anchura
+ya ejecutada. Una forma sin precio no es candidata y 7 sigue siendo la opcion por defecto. Estas rondas indican
+`reason=fixed-depth-tail`. Con `STRIX_SERVE_RECEIPT=1` cada ventana ocupada termina con una linea `serve run`:
+`steady_tok_s` (rondas del cohorte maximo), `tail_tok_s` y `tail_share` (rondas menores posteriores), `whole_tok_s`
+sobre `wall_ms`, `steady_basis=step_wall` y `tail_rounds` / `tail_trimmed`. Nunca EXACT; solo planificacion.
+
+## Ronda servida encadenada
+
+`STRIX_SERVE_ROUND_CHAIN=1` (apagado por defecto, FAST/TURBO) hace que una ronda de profundidad fija ya estable de la
+cohorte servida corra como un solo programa capturado: filas del objetivo, cabeza, prefijo voraz en el dispositivo,
+respuesta, avance en el dispositivo de la frontera del drafter de cada carril y el draft sucesor. Las propuestas de la
+ronda siguiente se calculan mientras el host lee la respuesta, confirma y planifica. Requiere una banda explicita de
+`STRIX_SERVE_FIXED_DEPTH` y entra cuando los mismos carriles verificaron las mismas filas tres rondas completas
+seguidas; una cohorte que admite o vacia carriles conserva la ronda de dos envios. El arranque imprime
+`strix-round-chain/v1 state=<on|off> reason=...`; al cerrar, la misma etiqueta informa `rounds`, `chained`,
+`prepared`, `launched`, `reused`, `missed` y `stretches`. Solo CUDA. Solo planificacion: las filas de verify corren el mismo programa.
+
+## Grupos de prompts junto a carriles que decodifican
+
+`STRIX_SERVE_DECODING_GROUP_ROWS=<filas>` (0 por defecto = desactivado; el programa CUDA TURBO wide fija 8192; EXACT
+nunca lo usa) permite que un grupo de prompts separado, formado mientras hay carriles decodificando, use las pasadas
+de grupo del ejecutor (pasadas x filas por miembro, como maximo `<filas>`) y hasta 64 miembros, como la rafaga en
+frio. Sin el, ese grupo contiene un solo trozo de prompt (128 filas por defecto en CUDA), y una rafaga de prompts
+cortos se prellena de uno o dos por ronda. El arranque imprime
+`strix-decoding-group/v1 rows=<n> reason=<bound|exact|rolling-prefill>`. Solo planificacion: cada miembro ejecuta su
+clase de ruta en solitario, como en cualquier grupo de prompts.
+
+## Drenaje de prellenado
+
+`STRIX_SERVE_PREFILL_DRAIN=<tokens>` (0 por defecto = desactivado; solo opcional hasta repetir su recibo CUDA TURBO junto a los grupos de prompts; EXACT nunca
+lo usa) permite que las pasadas de prompt separadas gasten hasta ese numero de filas de prompt antes de la siguiente
+ronda de decodificacion. Sin el, un prompt que no viaja en el forward de decodificacion ni entra en un grupo recibe
+una pasada por ronda, y una rafaga de 64 peticiones necesita unas 64 rondas para llenar el cohorte. Con el, la ronda
+espera mientras otro prompt admitido cabe en el presupuesto restante, y la rafaga entra en una iteracion. El arranque
+imprime `strix-prefill-drain/v1 tokens=<n> reason=<bound|exact|rolling-prefill>`. Solo planificacion: cada prompt
+ejecuta la misma pasada que ejecutaria solo; solo se mueve el limite del paso.
 
 ## Lecturas adicionales
 

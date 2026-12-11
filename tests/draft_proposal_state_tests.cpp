@@ -1,4 +1,4 @@
-#include "strix/draft_proposal_state.hpp"
+#include "strix/spec/draft/draft_proposal_state.hpp"
 
 #include <iostream>
 #include <limits>

@@ -16,12 +16,18 @@
 //   Timing (informational, only after a clean gate).
 // usage: hip_glm_prefill_tests CASES_DIR [--no-timing]
 // Fixture-free dense gate: STRIX_GLM_PF_TEST_ONLY=dense; opt-in 8K paired timing: STRIX_GLM_PF_DENSE_BENCH=1.
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "glm/prefill/glm_pf_mla_wmma.hpp"
 #include "glm/kernels/glm_dsa.hpp"
 #include "glm/kernels/glm_tier_a.hpp"
 #include "glm/prefill/glm_prefill.hpp"
+#include "core/hc_prompt_wmma.hpp"
+#include "strix/hc/hc_coeff_bank.hpp"
+#include "strix/numeric/f16_bits.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -232,8 +238,8 @@ void kda_case(const KdaW& kw, const std::vector<unsigned>& chunks, std::mt19937&
             rconv_at.push_back(cv);
         }
     }
-    // prefill, every scan version (same bits)
-    for (unsigned sv : {1U, 3U, 5U}) {
+    // prefill, every scan version (same bits); v6 fuses the prep, so it writes no scratch / beta (they stay poisoned)
+    for (unsigned sv : {1U, 3U, 5U, 6U}) {
         P::set_kda_scan_version(sv);
         const unsigned CMAX = *std::max_element(chunks.begin(), chunks.end());
         float *pS = zalloc<float>(SN), *pconv = zalloc<float>(CN);
@@ -253,7 +259,8 @@ void kda_case(const KdaW& kw, const std::vector<unsigned>& chunks, std::mt19937&
                 const auto a1 = down(pscr, static_cast<std::size_t>(C) * SCR), a2 = down(rSCR + static_cast<std::size_t>(t0) * SCR, static_cast<std::size_t>(C) * SCR);
                 const auto b1 = down(pbeta, static_cast<std::size_t>(C) * H), b2 = down(rB + static_cast<std::size_t>(t0) * H, static_cast<std::size_t>(C) * H);
                 const auto o1 = down(pO, static_cast<std::size_t>(C) * CH), o2 = down(rOall + static_cast<std::size_t>(t0) * CH, static_cast<std::size_t>(C) * CH);
-                inter &= bits_eq(a1, a2) && bits_eq(b1, b2) && bits_eq(o1, o2) && all_finite(a1) && all_finite(b1) && all_finite(o1);
+                const bool prep = sv == 6 || (bits_eq(a1, a2) && bits_eq(b1, b2) && all_finite(a1) && all_finite(b1));
+                inter &= prep && bits_eq(o1, o2) && all_finite(o1);
             }
             t0 += C;
         }
@@ -1099,6 +1106,102 @@ void test_hc_rows_v2(const std::string& cases, std::mt19937& g) {
     hok(hipGetLastError(), "mHC zero rows");
 }
 
+// One nonzero, exactly representable weight per output, including the last
+// K stage and the second output tile. The padding lanes must leave z untouched.
+void test_hc_prompt_wmma() {
+    constexpr unsigned cols = kHc * kHidden;
+    constexpr unsigned rows = 129;
+    constexpr std::size_t live = std::size_t{rows} * kHcMix;
+    constexpr float guard = -123.0F;
+    const auto* x = up(std::vector<float>(std::size_t{rows} * cols, 1.0F));
+    std::vector<float> fn(std::size_t{kHcMix} * cols);
+    for (unsigned o = 0; o < kHcMix; ++o)
+        fn[std::size_t{o} * cols + cols - 1U - 127U * o] = static_cast<float>(o + 1U);
+    const auto* w = up(fn);
+    const auto* base = zalloc<float>(kHcMix);
+    const auto* scale = up(std::vector<float>{1.0F, 1.0F, 1.0F});
+    auto* f = zalloc<float>(std::size_t{rows} * cols);
+    auto* mix = zalloc<float>(live);
+    auto* xc = zalloc<float>(std::size_t{rows} * kHidden);
+    std::vector<float> rr(rows);
+    for (unsigned r = 0; r < rows; ++r) rr[r] = r % 2U ? 0.25F : 0.5F;
+    const auto* factors = up(rr);
+    for (const bool normed : {false, true}) {
+        auto* z = up(std::vector<float>(live + 16U, guard));
+        if (normed)
+            P::hc_pre_rows_normed(x, w, base, scale, factors, z, mix, xc, rows, nullptr, P::HcProjection(true));
+        else
+            P::hc_pre_rows_v2(x, w, base, scale, f, z, mix, xc, rows, nullptr, P::HcProjection(true));
+        const auto host = down(z, live + 16U);
+        bool match = true;
+        for (unsigned r = 0; r < rows; ++r)
+            for (unsigned o = 0; o < kHcMix; ++o)
+                match &= host[std::size_t{r} * kHcMix + o] == static_cast<float>(o + 1U) * (normed ? rr[r] : 1.0F);
+        for (std::size_t i = live; i < host.size(); ++i) match &= host[i] == guard;
+        check(match, normed ? "mHC prompt WMMA with inverse RMS, row and column tails"
+                            : "mHC prompt WMMA materialized RMS, row and column tails");
+    }
+    free_all();
+}
+
+// Resident FP16 coefficient bank (STRIX_GLM_PF_HC_BANK=1): the device narrowing writes the host reference bits, only
+// the slot's own bytes, and the projection that reads the image gives z bit for bit equal to the per-CTA narrowing arm
+// (random coefficients with exact ties, subnormal and overflowing values; 129 rows for the row tail).
+void test_hc_prompt_bank() {
+    std::mt19937 g(20261206);  // own stream: the full run keeps the inputs of the later tests
+    namespace cb = strix::hc::coeff_bank;
+    constexpr unsigned cols = kHc * kHidden;
+    constexpr unsigned rows = 129;
+    constexpr std::size_t elems = std::size_t{kHcMix} * cols, live = std::size_t{rows} * kHcMix;
+    std::uniform_real_distribution<float> u(-1.0F, 1.0F);
+    std::vector<float> fn(elems), xs(std::size_t{rows} * cols), rr(rows);
+    for (std::size_t i = 0; i < elems; ++i) {
+        fn[i] = u(g) * 0.05F;
+        if (i % 11U == 0U) {  // exact FP16 tie
+            std::uint32_t b;
+            std::memcpy(&b, &fn[i], 4);
+            b = (b & ~0x1fffU) | 0x1000U;
+            std::memcpy(&fn[i], &b, 4);
+        }
+    }
+    fn[5] = 0x1p-25F;
+    fn[6] = 0x3p-25F;
+    fn[7] = 70000.0F;
+    for (auto& v : xs) v = u(g);
+    for (auto& v : rr) v = 0.25F + 0.5F * (u(g) + 1.0F);
+    const auto* w = up(fn);
+    const auto* x = up(xs);
+    const auto* factors = up(rr);
+    const std::size_t bank_bytes = cb::align_up(elems * 2U) + 256U;
+    auto* bank = up(std::vector<std::uint16_t>(bank_bytes / 2U, 0xa5a5));
+    strix::core::hc::prompt_wmma::narrow_bank(w, bank, elems, nullptr);
+    hok(hipDeviceSynchronize(), "mHC bank narrow");
+    const auto img = down(bank, bank_bytes / 2U);
+    bool bytes = true;
+    for (std::size_t i = 0; i < elems; ++i) bytes &= img[i] == strix::numeric::f16_bits::f32_to_f16_bits(fn[i]);
+    for (std::size_t i = elems; i < img.size(); ++i) bytes &= img[i] == 0xa5a5;
+    check(bytes, "mHC bank: device narrowing equals the host bits, guard untouched");
+    const auto* base = zalloc<float>(kHcMix);
+    const auto* scale = up(std::vector<float>{1.0F, 1.0F, 1.0F});
+    auto* f = zalloc<float>(std::size_t{rows} * cols);
+    auto* mix = zalloc<float>(live);
+    auto* xc = zalloc<float>(std::size_t{rows} * kHidden);
+    for (const bool normed : {false, true}) {
+        std::vector<float> out[2];
+        for (const bool resident : {false, true}) {
+            auto* z = up(std::vector<float>(live + 16U, -123.0F));
+            const P::HcProjection proj(true, resident ? bank : nullptr);
+            if (normed) P::hc_pre_rows_normed(x, w, base, scale, factors, z, mix, xc, rows, nullptr, proj);
+            else P::hc_pre_rows_v2(x, w, base, scale, f, z, mix, xc, rows, nullptr, proj);
+            out[resident ? 1 : 0] = down(z, live + 16U);
+        }
+        check(std::memcmp(out[0].data(), out[1].data(), out[0].size() * sizeof(float)) == 0,
+              normed ? "mHC bank: inverse-RMS projection bitwise equal to per-CTA narrowing"
+                     : "mHC bank: materialized-RMS projection bitwise equal to per-CTA narrowing");
+    }
+    free_all();
+}
+
 // Strict bitwise comparison of every output, guard and flag. The one allowance: with distinct NaN payloads fed into the
 // shared R6 (stress 2), which payload propagates may differ; NaN positions and all other bits must still match.
 void test_hc_mixnorm(std::mt19937& g) {
@@ -1145,7 +1248,7 @@ void test_hc_mixnorm(std::mt19937& g) {
             hok(hipDeviceSynchronize(), "mixnorm setup");  // poison memsets run on the null stream; s is non-blocking
             P::hc_norm_factor_rows(dX, rr, R, s);
             for (unsigned mode = 0; mode < 3; ++mode) {  // isolated tail, full v2, already-normalized v2
-                if (const char* v = std::getenv("STRIX_GLM_PF_HC"); mode == 2 && v && std::string(v) == "1") continue;
+                if (const char* v = ::strix::levers::raw("STRIX_GLM_PF_HC"); mode == 2 && v && std::string(v) == "1") continue;
                 float *ma[2], *mb[2], *ya[2], *yb[2];
                 unsigned *fla[2], *flb[2];
                 std::vector<unsigned> flags(R + guard, 0xA5A5A5A5U);
@@ -1735,7 +1838,7 @@ void test_hc_expand_norm(std::mt19937& g) {
                 for (auto& v : Q1) v = hc_special(g);
             float* dQ1 = up(Q1);
             float* dS = poison<float>(nx + guard);
-            t_sum2_kernel<<<static_cast<unsigned>((nx + 255) / 256), 256>>>(dY, dQ1, dS, nx);
+            STRIX_HIP_LAUNCH(Rdna3Layout, t_sum2_kernel<<<static_cast<unsigned>((nx + 255) / 256), 256>>>(dY, dQ1, dS, nx));
             hok(hipGetLastError(), "test sum2");
             float *Xr = poison<float>(nf + guard), *Xs = poison<float>(nf + guard);
             float *fr = poison<float>(R + guard), *fs = poison<float>(R + guard);
@@ -1826,7 +1929,7 @@ void test_hc_expand_norm(std::mt19937& g) {
 void bench_hc_seam(std::mt19937& g) {
     constexpr unsigned n = kHc * kHidden;
     unsigned R = 4096;
-    if (const char* e = std::getenv("STRIX_GLM_PF_HCBENCH_ROWS")) R = static_cast<unsigned>(std::strtoul(e, nullptr, 10));
+    if (const char* e = ::strix::levers::raw("STRIX_GLM_PF_HCBENCH_ROWS")) R = static_cast<unsigned>(std::strtoul(e, nullptr, 10));
     const std::size_t nf = static_cast<std::size_t>(R) * n, nx = static_cast<std::size_t>(R) * kHidden;
     float *dX = up(rnd(nf, g, 1.0F)), *dY = up(rnd(nx, g, 1.0F));
     const auto Q1 = rnd(nx, g, 1.0F);
@@ -1851,7 +1954,7 @@ void bench_hc_seam(std::mt19937& g) {
     constexpr int reps = 30;
     for (int mem = 0; mem < 2; ++mem) {
         const float* p1 = mem ? hQd : dQ;
-        t_sum2_kernel<<<static_cast<unsigned>((nx + 255) / 256), 256>>>(dY, p1, S, nx);
+        STRIX_HIP_LAUNCH(Rdna3Layout, t_sum2_kernel<<<static_cast<unsigned>((nx + 255) / 256), 256>>>(dY, p1, S, nx));
         P::hc_expand_norm_rows_h(0, dX, mix, S, Xref, rref, fl, R, nullptr);
         const auto Hx = down(Xref, nf), Hr = down(rref, R);
         for (unsigned h = 0; h < 3; ++h) {
@@ -1859,7 +1962,7 @@ void bench_hc_seam(std::mt19937& g) {
                 auto run = [&] {
                     if (pr) P::hc_sum_expand_norm_rows_h(h, dX, mix, dY, p1, Xo, rr, fl, R, nullptr);
                     else {
-                        t_sum2_kernel<<<static_cast<unsigned>((nx + 255) / 256), 256>>>(dY, p1, S, nx);
+                        STRIX_HIP_LAUNCH(Rdna3Layout, t_sum2_kernel<<<static_cast<unsigned>((nx + 255) / 256), 256>>>(dY, p1, S, nx));
                         P::hc_expand_norm_rows_h(h, dX, mix, S, Xo, rr, fl, R, nullptr);
                     }
                 };
@@ -1885,7 +1988,7 @@ void bench_hc_seam(std::mt19937& g) {
         float best = 1e30F;
         for (int i = 0; i < reps; ++i) {
             hok(hipEventRecord(a, nullptr), "ev");
-            t_sum2_kernel<<<static_cast<unsigned>((nx + 255) / 256), 256>>>(dY, p1, S, nx);
+            STRIX_HIP_LAUNCH(Rdna3Layout, t_sum2_kernel<<<static_cast<unsigned>((nx + 255) / 256), 256>>>(dY, p1, S, nx));
             hok(hipEventRecord(b, nullptr), "ev");
             best = std::min(best, ms_between(a, b));
         }
@@ -1894,7 +1997,7 @@ void bench_hc_seam(std::mt19937& g) {
     hok(hipHostFree(hQ), "host free");
     free_all();
 }
-#include "hip_glm_hc_expand_cta_fixture.inc"
+#include "hip_glm_hc_expand_fixture.inc"
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -1903,45 +2006,55 @@ int main(int argc, char** argv) {
     }
     const bool want_timing = !(argc > 2 && std::string(argv[2]) == "--no-timing");
     std::mt19937 g(20261025);
-    if (const char* only = std::getenv("STRIX_GLM_PF_TEST_ONLY"); only != nullptr) {
+    if (const char* only = ::strix::levers::raw("STRIX_GLM_PF_TEST_ONLY"); only != nullptr) {
         const std::string mode(only);
         if (mode == "hcexpand-config") {
-            try { std::printf("hc-expand-rows=%u\n", P::hc_expand_cta_rows()); }
+            try { std::printf("hc-expand-bw=%d\n", P::hc_expand_bw_enabled() ? 1 : 0); }
             catch (const std::invalid_argument& e) { std::fprintf(stderr, "%s\n", e.what()); return 2; }
             return 0;  // no allocation or device work
         }
+        if (mode == "hc-wmma") {
+            test_hc_prompt_wmma();
+            test_hc_prompt_bank();
+            return failures ? 1 : 0;
+        }
+        if (mode == "kda") {  // KDA prefill vs decode only, every scan version (bounded single-ticket gate)
+            test_kda(argv[1], g);
+            std::printf("checks: %d failures: %d\n", checks, failures);
+            return failures ? 1 : 0;
+        }
         if (mode == "hcexpand" || mode == "hcexpandbench") {
-            test_hc_expand_cta(g, false);
-            if (failures == 0 && want_timing && mode == "hcexpandbench") test_hc_expand_cta(g, true);
+            test_hc_expand(g, false);
+            if (failures == 0 && want_timing && mode == "hcexpandbench") test_hc_expand(g, true);
             std::printf("checks: %d failures: %d\n", checks, failures);
             return failures ? 1 : 0;
         }
     }
-    const char* dense_bench = std::getenv("STRIX_GLM_PF_DENSE_BENCH");
+    const char* dense_bench = ::strix::levers::raw("STRIX_GLM_PF_DENSE_BENCH");
     const bool bench_dense = want_timing && dense_bench != nullptr && std::string(dense_bench) == "1";
-    if (const char* only = std::getenv("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "dense") {
+    if (const char* only = ::strix::levers::raw("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "dense") {
         test_dense_rows_v2(g, bench_dense);  // fixture-free; CASES_DIR may be a placeholder
         test_dense_rows_v3(g, bench_dense);
         std::printf("checks: %d failures: %d\n", checks, failures);
         return failures ? 1 : 0;
     }
-    if (const char* only = std::getenv("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "mixnorm") {
+    if (const char* only = ::strix::levers::raw("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "mixnorm") {
         test_hc_mixnorm(g);  // fixture-free; bitwise except stress-2 NaN payloads
         std::printf("checks: %d failures: %d\n", checks, failures);
         return failures ? 1 : 0;
     }
-    if (const char* only = std::getenv("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "hcfuse") {
+    if (const char* only = ::strix::levers::raw("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "hcfuse") {
         test_hc_expand_norm(g);  // fixture-free
         std::printf("checks: %d failures: %d\n", checks, failures);
         return failures ? 1 : 0;
     }
-    if (const char* only = std::getenv("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "hcbench") {
+    if (const char* only = ::strix::levers::raw("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "hcbench") {
         test_hc_expand_norm(g);  // the bitwise gate first (all stress inputs, hoist 0 / 1 / 2)
         if (failures == 0) bench_hc_seam(g);
         std::printf("checks: %d failures: %d\n", checks, failures);
         return failures ? 1 : 0;
     }
-    if (const char* only = std::getenv("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "mla") {
+    if (const char* only = ::strix::levers::raw("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "mla") {
         g_only_mla = true;
         test_dsa(argv[1], g);
         std::printf("checks: %d failures: %d\n", checks, failures);
@@ -1952,9 +2065,11 @@ int main(int argc, char** argv) {
     test_dense_rows_v3(g, bench_dense);
     test_hc_rows(argv[1], g);
     test_hc_rows_v2(argv[1], g);
+    test_hc_prompt_wmma();
+    test_hc_prompt_bank();
     test_hc_mixnorm(g);
     test_hc_expand_norm(g);
-    if (const char* only = std::getenv("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "hc") g_only_hc = true;
+    if (const char* only = ::strix::levers::raw("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "hc") g_only_hc = true;
     if (!g_only_hc) {
         test_kda(argv[1], g);
         test_dsa(argv[1], g);

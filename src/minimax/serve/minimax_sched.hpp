@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/serve/step_planner.hpp"
+
 // Rank-0 scheduling arithmetic. All times are milliseconds; no device or wall-clock reads.
 #include <algorithm>
 #include <array>
@@ -102,6 +104,7 @@ inline bool reorder_prompts(Sched sched, bool enabled, bool head_protected) {
 }
 
 enum class Command : std::uint32_t { heartbeat = 1, prefill = 2, step = 3, shutdown = 4, unit = 5, cancel = 6, draft = 7, taps = 8, park = 9, nest = 10, resume_parked = 11, check = 12, retire = 13, session = 14, state = 15, input = 16 };
+inline constexpr std::uint32_t kSampleOutput = 1U << 31; // unit requests sampling, step also carries a sampled-row mask
 
 // A follower only replays the lead's payload. No policy, cancellation ticket or clock is consulted.
 template<class Control, class Engine, class Runner, class Receive>
@@ -138,7 +141,11 @@ bool replay_command(const Control& c, Engine& eng, Runner& run, Receive receive)
         if (c.layers == 0) throw std::runtime_error("control channel: zero unit layers");
         std::uint32_t next = 0;
         run.require_active(c.task_id, c.bank);
-        (void)run.prefill_unit(c.layers, &next);
+        const bool done = run.prefill_unit(c.layers, &next);
+        if (done && (c.pflags & kSampleOutput) != 0U) {
+            if constexpr (requires { run.sample_outputs(1U, 1U); }) run.sample_outputs(1U, 1U);
+            else throw std::runtime_error("control channel: sampling unavailable");
+        }
         break;
     }
     case Command::cancel: run.prefill_cancel(c.task_id); break;
@@ -164,10 +171,17 @@ bool replay_command(const Control& c, Engine& eng, Runner& run, Receive receive)
         if constexpr(requires {run.input_control(c);})run.input_control(c);
         else throw std::runtime_error("control channel: native input OFF");
         break;
-    case Command::step:
+    case Command::step: {
         if (c.rows > std::size(c.row)) throw std::runtime_error("control channel: step count");
+        const auto mask = (c.pflags & kSampleOutput) != 0U ? c.pflags & ~kSampleOutput : 0U;
+        if (mask >> c.rows) throw std::runtime_error("control channel: sampling row mask");
         (void)run.step(std::span(c.row, c.rows), c.append);
+        if (mask) {
+            if constexpr (requires { run.sample_outputs(c.rows, mask); }) run.sample_outputs(c.rows, mask);
+            else throw std::runtime_error("control channel: sampling unavailable");
+        }
         break;
+    }
     default: throw std::runtime_error("control channel: unknown command");
     }
     return true;
@@ -214,30 +228,11 @@ inline double gap_ms(const char* value) {
         throw std::invalid_argument("STRIX_MM_SERVE_GAP_MS: finite milliseconds >= 1 required");
     return n;
 }
-// No service target may override a decoder deadline. Margin covers control/setup and host tail;
-// these are predictions, not a hard bound on an indivisible device operation.
+// Per-engine margin for paired control and the host tail.
 inline constexpr double control_margin_ms = 20;
-inline double remaining_ms(double gap, double cycle, double waited, double margin = 0) {
-    if (!std::isfinite(gap) || !std::isfinite(cycle) || !std::isfinite(waited) || !std::isfinite(margin)) return 0;
-    return std::max(0.0, gap - std::max(0.0, cycle) - std::max(0.0, waited) - std::max(0.0, margin));
-}
-inline bool runs_whole(bool fresh, double predicted, double service, bool decoding, double gap, double cycle,
-                       double waited, double margin = 0) {
-    if (!std::isfinite(predicted) || predicted < 0) return false;
-    if (!decoding && service <= 0) return true;
-    const double budget = decoding ? remaining_ms(gap, cycle, waited, margin) : service;
-    return fresh && predicted <= budget;
-}
-inline unsigned unit_layers(double service, bool decoding, double gap, double cycle,
-                            double fixed, double layer, double waited = 0, double margin = 0) {
-    const double budget = decoding ? remaining_ms(gap, cycle, waited, margin) :
-                          service > 0 ? service : std::numeric_limits<double>::infinity();
-    if (!std::isfinite(budget)) return ~0U;
-    // Zero means decode first. Only the caller may force one indivisible layer AFTER a decode
-    // when even a fresh deadline cannot fit it (a documented unavoidable target overrun).
-    const double n = std::floor(std::max(0.0, budget - fixed) / std::max(0.001, layer));
-    return static_cast<unsigned>(std::clamp(n, 0.0, static_cast<double>(std::numeric_limits<unsigned>::max())));
-}
+using ::strix::serve::remaining_ms;
+using ::strix::serve::runs_whole;
+using ::strix::serve::unit_layers;
 // One level, two children, and a returned parent unit between children. No clock reads.
 struct NestQuota {
     unsigned children = 0;

@@ -26,7 +26,14 @@ class RecurrentStateBoundaries(unittest.TestCase):
     def test_policy_uses_governed_environment_reader(self):
         source = (ROOT / "include/strix/recurrent_state_policy.hpp").read_text()
         self.assertNotIn("std::getenv", source)
-        self.assertIn("envcfg::text(kRecurrentStateEnv)", source)
+        # Literal names at the governed read: the lever registry scans literals, and both switches change bits.
+        self.assertIn('envcfg::text("STRIX_RECURRENT_STATE")', source)
+        self.assertIn('envcfg::text("STRIX_RECURRENT_STATE_ACCUM")', source)
+
+    def test_bit_changing_switches_have_registry_rows(self):
+        registry = (ROOT / "include/strix/levers_registry.inc").read_text()
+        self.assertIn('{"STRIX_RECURRENT_STATE", "text", "site", "fast",', registry)
+        self.assertIn('{"STRIX_RECURRENT_STATE_ACCUM", "text", "site", "turbo",', registry)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,6 @@
 #include "strix/ds41_moe.hpp"
+#include "strix/moe/combine.hpp"
+#include "strix/moe/router_logit_projection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -6,6 +8,16 @@
 #include <stdexcept>
 
 namespace strix::ds41 {
+
+namespace {
+// The DS41 router: sqrt(softplus) scores, selection bias, serial float keys, selection order, renormalised, and a
+// single pick keeps its raw score. Experts, top-k and scale are the checkpoint's, read at load (reference_router;
+// HIP route_block_topk in hip_ds41_formats.hip; CUDA ds41_core_moe.cu).
+constexpr strix::moe::RoutePolicy route_policy(std::uint32_t experts, std::uint32_t top_k, float scale) {
+    return {strix::moe::RouteScore::sqrt_softplus, true, strix::moe::RouteKey::float_serial,
+            strix::moe::RouteOrder::selection, experts, top_k, 1U, 1U, true, false, 1e-20F, scale};
+}
+}  // namespace
 
 WindowRoutes build_window_routes(std::span<const std::uint32_t> ids, std::uint32_t rows, std::uint32_t top_k, std::uint32_t split) {
     if (rows == 0U || top_k == 0U || ids.size() != static_cast<std::size_t>(rows) * top_k)
@@ -66,46 +78,20 @@ RouterOutput reference_router(std::span<const float> x, std::uint32_t rows, std:
         weight.size() < static_cast<std::size_t>(experts) * hidden || bias.size() < experts ||
         (!image_rows.empty() && (image_rows.size() < rows || bias_image.size() < experts)))
         throw std::invalid_argument("ds41 router inputs are inconsistent");
+    // Scores, selection and weights: the shared projected router (include/strix/moe/router_logit_projection.hpp: unfused lane
+    // chain, router_score, per-row bias class, policy from the model description).
+    struct Math {
+        static float exp(float v) { return declared_exp(v); }
+        static float log1p(float v) { return declared_log1p(v); }
+        static float sqrt(float v) { return declared_sqrt(v); }
+    };
     RouterOutput out;
     out.scores.resize(static_cast<std::size_t>(rows) * experts);
-    for (std::uint32_t r = 0; r < rows; ++r)
-        for (std::uint32_t e = 0; e < experts; ++e) {
-            std::array<float, product_lanes> lanes{};
-            for (std::uint32_t i = 0; i < hidden; ++i)
-                lanes[i % product_lanes] = lanes[i % product_lanes] + weight[static_cast<std::size_t>(e) * hidden + i] *
-                    x[static_cast<std::size_t>(r) * hidden + i];
-            for (unsigned d = 16U; d; d /= 2U) {
-                std::array<float, product_lanes> next{};
-                for (unsigned l = 0; l < product_lanes; ++l) next[l] = lanes[l] + lanes[l ^ d];
-                lanes = next;
-            }
-            out.scores[static_cast<std::size_t>(r) * experts + e] = router_score(lanes[0]);
-        }
     out.ids.resize(static_cast<std::size_t>(rows) * top_k);
     out.weights.resize(static_cast<std::size_t>(rows) * top_k);
-    for (std::uint32_t r = 0; r < rows; ++r) {
-        const auto* scores = out.scores.data() + static_cast<std::size_t>(r) * experts;
-        const auto& b = !image_rows.empty() && image_rows[r] ? bias_image : bias;
-        std::vector<bool> taken(experts, false);
-        for (std::uint32_t k = 0; k < top_k; ++k) {
-            std::uint32_t best = experts;
-            float best_value = 0.0F;
-            for (std::uint32_t e = 0; e < experts; ++e) {
-                if (taken[e]) continue;
-                const float v = scores[e] + b[e];
-                if (best == experts || v > best_value) { best = e; best_value = v; }
-            }
-            taken[best] = true;
-            out.ids[static_cast<std::size_t>(r) * top_k + k] = best;
-        }
-        float sum = 0.0F;
-        for (std::uint32_t k = 0; k < top_k; ++k) sum = sum + scores[out.ids[static_cast<std::size_t>(r) * top_k + k]];
-        const float denominator = sum + 1e-20F;
-        for (std::uint32_t k = 0; k < top_k; ++k) {
-            const float s = scores[out.ids[static_cast<std::size_t>(r) * top_k + k]];
-            out.weights[static_cast<std::size_t>(r) * top_k + k] = (top_k > 1U ? s / denominator : s) * route_scale;
-        }
-    }
+    strix::moe::router_logit_projection_rows_ref<strix::moe::RouteLaneDot<strix::moe::RouteAccMulAdd, product_lanes>, Math>(
+        route_policy(experts, top_k, route_scale), x, rows, hidden, weight, bias, bias_image, image_rows, out.scores,
+        out.ids, out.weights);
     return out;
 }
 
@@ -119,7 +105,7 @@ std::vector<float> reference_half_sum(const WindowRoutes& routes, std::span<cons
             float sum = 0.0F;
             for (auto k = first; k < end; ++k) {
                 const std::size_t slot = routes.order[r * top_k + k];
-                sum = sum + weights[slot] * raw[slot * hidden + o];
+                sum = moe::add_weighted_expert_f32(sum, weights[slot], raw[slot * hidden + o]);
             }
             out[static_cast<std::size_t>(r) * hidden + o] = sum;
         }
@@ -168,9 +154,8 @@ WindowReference reference_window(const ExpertTensors& t, const std::vector<A8Act
             float low = 0.0F, high = 0.0F;
             for (std::uint32_t k = 0; k < top_k; ++k) {
                 const auto slot = routes.order[r * top_k + k];
-                const float term = weights[slot] * out.raw[slot * t.hidden + o];
-                if (k < routes.low_counts[r]) low = low + term;
-                else high = high + term;
+                auto& sum = k < routes.low_counts[r] ? low : high;
+                sum = moe::add_weighted_expert_f32(sum, weights[slot], out.raw[slot * t.hidden + o]);
             }
             out.y[r * t.hidden + o] = (shared[r * t.hidden + o] + low) + high;
         }

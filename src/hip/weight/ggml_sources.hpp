@@ -1,5 +1,6 @@
 #pragma once
 #include <hip/hip_fp16.h>
+#include "strix/q8_decode_layout.hpp"
 #include "arch/gfx1151_sources.hpp"
 #include "../../hip_q6p_weights.hpp"
 #include <cstring>
@@ -28,14 +29,28 @@ template<> struct OperandSource<Q8_0Tag,F16TileTag,Gfx1151,DenseQ8A8F16V1> {
         const auto* p=v.blocks+static_cast<std::size_t>(c.row)*v.row_stride_bytes+c.k_bytes+(c.unit/2U)*34U;
         stage<Core::form>(p,fragment);
     }
+    // stage() in two steps for the tall core's split schedule (f16_dense_tall.hpp ColsStageSplit): stage_load issues the
+    // 68-byte loads of two Q8_0 blocks, stage_decode is the decode on those words. stage() is their composition (same
+    // bits). Named vector members, not an array, so the words stay in registers while the core's WMMAs run.
+    struct StageRaw {
+        U4 q0, q1, q2, q3;
+        std::uint32_t q4;
+    };
+    __device__ __forceinline__ static StageRaw stage_load(const std::uint8_t* p) {
+        return {*(gfx1151::GlobalBytes16*)(p), *(gfx1151::GlobalBytes16*)(p + 16U), *(gfx1151::GlobalBytes16*)(p + 32U),
+                *(gfx1151::GlobalBytes16*)(p + 48U), *(gfx1151::GlobalBytes4*)(p + 64U)};
+    }
     template<unsigned Form> __device__ __forceinline__ static void stage(const std::uint8_t* p,U4* nb) {
+        stage_decode<Form>(stage_load(p), nb);
+    }
+    template<unsigned Form> __device__ __forceinline__ static void stage_decode(const StageRaw& r,U4* nb) {
         std::uint32_t d[17];
 #pragma unroll
         for (unsigned i = 0; i < 4U; ++i) {
-            const U4 t = *(gfx1151::GlobalBytes16*)(p + 16U * i);
+            const U4 t = i == 0U ? r.q0 : i == 1U ? r.q1 : i == 2U ? r.q2 : r.q3;
             d[4U * i] = t[0], d[4U * i + 1U] = t[1], d[4U * i + 2U] = t[2], d[4U * i + 3U] = t[3];
         }
-        d[16] = *(gfx1151::GlobalBytes4*)(p + 64U);
+        d[16] = r.q4;
         if constexpr ((Form & 1U) != 0U) {
             std::uint32_t x[17];
 #pragma unroll
@@ -75,15 +90,56 @@ template<> struct OperandSource<Q8_0Tag,F16TileTag,Gfx1151,DenseQ8A8F16V1> {
             }
         }
     }
-    __device__ __forceinline__ static Fragment activation_fragment(const std::int8_t* codes,const float* deltas,
-                                                                   unsigned stride,unsigned row,unsigned unit) {
+    // Lower-register panel stager. The block's code bytes are loaded independently
+    // of its two-byte scale. The existing per-code conversions define the bits.
+    template<unsigned Form> __device__ __forceinline__ static void stage_block(const std::uint8_t* p,U4* lds) {
+        std::uint16_t scale_bits;
+        __builtin_memcpy(&scale_bits,p,sizeof(scale_bits));
+        const auto d=static_cast<std::uint32_t>(scale_bits);
+        [[maybe_unused]] const gfx1151::Half2 scale2=__builtin_bit_cast(gfx1151::Half2,d|(d<<16U));
+        [[maybe_unused]] const float scale=static_cast<float>(__builtin_bit_cast(_Float16,scale_bits));
+#pragma unroll
+        for(unsigned x=0;x<2U;++x) {
+            const U4 code=*(gfx1151::GlobalBytes16*)(p+2U+16U*x);
+#pragma unroll
+            for(unsigned q=0;q<2U;++q) {
+                U4 words;
+#pragma unroll
+                for(unsigned j=0;j<4U;++j) {
+                    const unsigned i=4U*q+j,raw=code[i/2U];
+                    if constexpr((Form&1U)!=0U) {
+                        words[j]=__builtin_bit_cast(std::uint32_t,gfx1151::w16_pair(raw^0x80808080U,i%2U,scale2));
+                    } else {
+                        const _Float16 lo=gfx1151::w16_scalar(raw,2U*(i%2U),scale);
+                        const _Float16 hi=gfx1151::w16_scalar(raw,2U*(i%2U)+1U,scale);
+                        words[j]=__builtin_bit_cast(std::uint32_t,gfx1151::Half2{lo,hi});
+                    }
+                }
+                lds[2U*x+q]=words;
+            }
+        }
+    }
+    // A fragment in two steps for the core's A schedule (f16_dense_tall.hpp ColsFragmentSplit): activation_load issues
+    // the 16 code bytes and the block delta, activation_half decodes them. activation_fragment is their composition.
+    struct ActivationRaw {
+        U4 codes;
+        float delta;
+    };
+    __device__ __forceinline__ static ActivationRaw activation_load(const std::int8_t* codes,const float* deltas,
+                                                                    unsigned stride,unsigned row,unsigned unit) {
         const std::size_t at = static_cast<std::size_t>(row) * stride + 16U * unit;
-        const float delta = deltas[static_cast<std::size_t>(row) * (stride / 32U) + unit / 2U];
-        const U4 t = *(gfx1151::GlobalBytes16*)(reinterpret_cast<const std::uint8_t*>(codes) + at);
+        return {*(gfx1151::GlobalBytes16*)(reinterpret_cast<const std::uint8_t*>(codes) + at),
+                deltas[static_cast<std::size_t>(row) * (stride / 32U) + unit / 2U]};
+    }
+    __device__ __forceinline__ static Fragment activation_half(const ActivationRaw& r) {
         Fragment h;
 #pragma unroll
-        for (unsigned i = 0; i < 16U; ++i) h[i] = gfx1151::a16_value(t[i / 4U], i % 4U, delta);
+        for (unsigned i = 0; i < 16U; ++i) h[i] = gfx1151::a16_value(r.codes[i / 4U], i % 4U, r.delta);
         return h;
+    }
+    __device__ __forceinline__ static Fragment activation_fragment(const std::int8_t* codes,const float* deltas,
+                                                                   unsigned stride,unsigned row,unsigned unit) {
+        return activation_half(activation_load(codes, deltas, stride, row, unit));
     }
 };
 template <unsigned Outs> struct Q8Fetch {
@@ -99,6 +155,65 @@ template <unsigned Outs> struct Q8Fetch {
     }
 };
 
+
+struct Q8Planes4Row {
+    const unsigned char* codes;
+    const unsigned char* scales;
+    std::uint32_t stride;
+    // For a native row, codes points to the first block and stride is zero.
+};
+
+struct Q8Planes4Block {
+    const std::int8_t* codes;
+    std::uint16_t scale;
+};
+
+__device__ __forceinline__ Q8Planes4Block q8_planes4_block(const void* weights, std::uint32_t width,
+    std::uint32_t outputs, std::uint32_t row, std::uint32_t block) {
+    const q8_decode::Matrix matrix{width / 32U, outputs};
+    const auto offset = matrix.planes_block(row, block);
+    const auto* data = static_cast<const unsigned char*>(weights);
+    return {reinterpret_cast<const std::int8_t*>(data + offset.codes),
+            *reinterpret_cast<const std::uint16_t*>(data + offset.scale)};
+}
+
+template <unsigned Outs> struct Q8Planes4Fetch : Q8Fetch<Outs> {
+    __device__ __forceinline__ void load(const Q8Planes4Row (&rows)[Outs], std::uint32_t base) {
+#pragma unroll
+        for (unsigned o = 0; o < Outs; ++o) {
+            const auto row = rows[o];
+            if (row.stride) {
+                const auto block = static_cast<std::uint64_t>(base / 32U) * row.stride;
+                this->scale[o] = *reinterpret_cast<const std::uint16_t*>(row.scales + 2U * block);
+                this->codes[o] = *reinterpret_cast<const std::uint64_t*>(row.codes + 32U * block + base % 32U);
+            } else {
+                const auto* block = row.codes + (base / 32U) * 34ULL;
+                this->scale[o] = *reinterpret_cast<const std::uint16_t*>(block);
+                std::memcpy(&this->codes[o], block + 2U + base % 32U, 8U);
+            }
+        }
+    }
+};
+
+// Expose the same signed dot4 operands as the native A8 packet reader.
+template <unsigned Outs> struct Q8Planes4SignedWeights {
+    int words[Outs][8];
+    std::uint16_t d[Outs];
+    __device__ __forceinline__ void load(const Q8Planes4Row (&rows)[Outs], std::uint32_t block) {
+#pragma unroll
+        for (unsigned o = 0; o < Outs; ++o) {
+            const auto row = rows[o];
+            const auto* base = row.codes + static_cast<std::uint64_t>(block) * (row.stride ? 32U * row.stride : 34U);
+            const auto* scale = row.stride ? row.scales + 2ULL * block * row.stride : base;
+            d[o] = *reinterpret_cast<const std::uint16_t*>(scale);
+            std::memcpy(words[o], base + (row.stride ? 0U : 2U), sizeof(words[o]));
+        }
+    }
+    __device__ __forceinline__ void codes(unsigned out, int (&result)[8]) const {
+#pragma unroll
+        for (unsigned k = 0; k < 8U; ++k) result[k] = words[out][k];
+    }
+};
 
 template <unsigned Outs> struct Q6Fetch {
     ::strix::q6p::Group group[Outs];
@@ -138,10 +253,10 @@ template<class Arithmetic> struct OperandSource<Q8_0Tag,NativeScalarTag,Gfx1151,
         return coefficient(*reinterpret_cast<const std::uint16_t*>(p),static_cast<std::int8_t>(p[2U+k%32U]));
     }
     __device__ __forceinline__ static std::uint8_t code_at(const unsigned char* row,unsigned feature) {
-        return row[(feature/32U)*34U+2U+feature%32U];
+        return row[q8_decode::Matrix::native_block(feature / 32U).codes + feature % 32U];
     }
     __device__ __forceinline__ static std::uint16_t scale_at(const unsigned char* row,unsigned group) {
-        return *reinterpret_cast<const std::uint16_t*>(row+group*34U);
+        return *reinterpret_cast<const std::uint16_t*>(row + q8_decode::Matrix::native_block(group).scale);
     }
     template<class Codes,class Scales> __device__ __forceinline__ static void load_lane(const unsigned char* pcodes,
         const std::uint16_t* pscales,std::uint32_t at,std::uint32_t chunks,Codes& codes,Scales& scales) {

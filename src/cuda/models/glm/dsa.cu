@@ -1,8 +1,18 @@
-#include "dsa.cuh"
-#include "paired_index_model.hpp"
+#include "cuda/core/compressed_index_attention.cuh"
+#include "cuda/models/glm/indexed_mtp_bind.hpp"
+#include "cuda/core/few_row_schedule.hpp"
+#include "cuda/core/norms/bf16_halving.cuh"
+#include "cuda/core/router_logit_projection_serial.cuh"
+#include "cuda/core/paired_half_dot.hpp"
+#include "moe_core/expert_gemm_select.hpp"
+// Shared expert GEMM table (moe_core/expert_gemm_select.hpp): the GLM CUDA MoE expert storage has no table row on any backend
+// or regime (no block-scaled body for it), so every launch keeps the incumbent kernels of this file.
+static_assert(!::strix::moe_core::expert_gemm::has_body(::strix::moe_core::expert_gemm::ExpertWeights::exl3_trellis,
+                  ::strix::lowprec::capabilities(::strix::lowprec::Device::sm_120)),
+              "GLM CUDA MoE: a shared expert GEMM body now exists for exl3_trellis; bind it here (expert_tile_plan + launch_small_m)");
 #include <cuda_bf16.h>
 #include <math_constants.h>
-#include "row_mma.cuh"
+#include "cuda/core/dense/trellis_row_mma.cuh"
 #include <mma.h>
 #include <cutlass/gemm/device/gemm_grouped.h>
 #include <cutlass/gemm/kernel/default_gemm_grouped.h>
@@ -10,57 +20,10 @@
 #include <algorithm>
 #include <vector>
 #include <cstring>
-namespace strix::glm::rtxpf {
+namespace strix::cuda::core::trellis_ops {
 namespace {
-#include "projection.inl"
-// CUTLASS FastF32 decomposes both operands into TF32 high/residual terms,
-// accumulating high*high, high*low and low*high on tensor cores.
-template<class Layout>
-using AccurateKernel=typename cutlass::gemm::kernel::DefaultGemmGrouped<
-    float,Row,cutlass::ComplexTransform::kNone,4,
-    float,Layout,cutlass::ComplexTransform::kNone,4,
-    float,Row,float,cutlass::arch::OpClassTensorOp,cutlass::arch::Sm80,
-    cutlass::gemm::GemmShape<64,64,16>,cutlass::gemm::GemmShape<32,32,16>,
-    cutlass::gemm::GemmShape<16,8,8>,
-    cutlass::epilogue::thread::LinearCombination<float,4,float,float>,
-    cutlass::gemm::threadblock::GemmBatchedIdentityThreadblockSwizzle,
-    3,cutlass::gemm::kernel::GroupScheduleMode::kDeviceOnly,
-    cutlass::arch::OpMultiplyAddFastF32>::GemmKernel;
-template<class L>using Accurate=cutlass::gemm::device::GemmGrouped<AccurateKernel<L>>;
-struct AccurateProblem {cutlass::gemm::GemmCoord size;float *a,*b,*d;int64_t lda,ldb,ldd;};
-__global__ void accurate_problem(AccurateProblem* p,const float* a,const float* b,float* d,unsigned r,unsigned in,unsigned out,bool row) {
-    if(threadIdx.x==0){p->size={int(r),int(out),int(in)};p->a=(float*)a;p->b=(float*)b;p->d=d;p->lda=in;p->ldb=row?out:in;p->ldd=out;}
-}
-__global__ void widen(const U16* a,float* b,std::size_t n){auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j<n)b[j]=hf(a[j]);}
-template<class L>
-cudaError_t accurate_gemm(const float* x,const float* w,float* y,unsigned r,unsigned in,unsigned out,AccurateProblem* p,cudaStream_t s) {
-    accurate_problem<<<1,1,0,s>>>(p,x,w,y,r,in,out,std::is_same_v<L,Row>);
-    using G=Accurate<L>;using K=typename G::GemmKernel;
-    typename G::Arguments args(&p->size,1,256,{1.f,0.f},&p->a,&p->b,&p->d,&p->d,&p->lda,&p->ldb,&p->ldd,&p->ldd);
-    typename K::Params params(args);
-    cutlass::Kernel<K><<<256,K::kThreadCount,sizeof(typename K::SharedStorage),s>>>(params);
-    return cudaGetLastError();
-}
-// Independent IEEE paired-half model: binary16 products are exact in binary64.
-// One RN32 after the three-term sum; no claim about AMD DOT2 truncation.
-__global__ void paired_projection(const U16* a,const U16* w,float* y,unsigned rows,unsigned in,unsigned out) {
-    auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j>=std::size_t(rows)*out)return;
-    unsigned r=j/out,n=j%out,tiles=in/16,splits=(out<=1024?32:(out<=4096&&in>=4096?16:4));
-    float total=0;
-    for(unsigned sp=0;sp<splits;++sp){float v[4]={0,0,0,0};
-        unsigned begin=tiles*sp/splits,end=tiles*(sp+1)/splits;
-        for(unsigned kt=begin;kt<end;++kt)for(unsigned lane=0;lane<4;++lane){
-            unsigned k=kt*16+lane*2;
-            v[lane]=paired_half_model(hf(a[std::size_t(r)*in+k]),hf(w[std::size_t(k)*out+n]),
-                hf(a[std::size_t(r)*in+k+1]),hf(w[std::size_t(k+1)*out+n]),v[lane]);
-            k+=8;
-            v[lane]=paired_half_model(hf(a[std::size_t(r)*in+k]),hf(w[std::size_t(k)*out+n]),
-                hf(a[std::size_t(r)*in+k+1]),hf(w[std::size_t(k+1)*out+n]),v[lane]);
-        }
-        total=__fadd_rn(total,__fadd_rn(__fadd_rn(v[0],v[2]),__fadd_rn(v[1],v[3])));
-    }
-    y[j]=total;
-}
+#include "cuda/core/dense/trellis_projection.inl"
+#include "cuda/core/dense/trellis_index_projection.inl"
 using BF=__nv_bfloat16;
 using namespace nvcuda;
 struct Arena {
@@ -75,18 +38,16 @@ struct Arena {
         std::size_t off=0;auto take=[&](std::size_t n){auto old=off;off+=(n+255)&~std::size_t(255);return p?static_cast<char*>(p)+old:nullptr;};
         problem=(Problem*)take(sizeof(Problem));
         accurate_problem=(AccurateProblem*)take(sizeof(AccurateProblem));
-        accurate_operand=(float*)take(std::size_t(dsa_tile)*4096*4);
-        const unsigned wide_sizes[5]={4096*1536,1536*4096,128*4096,128*4096,32*4096};
-        for(unsigned j=0;j<5;++j)accurate_weights[j]=(float*)take(std::size_t(wide_sizes[j])*4);
-        const unsigned ins[5]={4096,1536,4096,16384,1536},outs[5]={1536,16384,512,4096,4096};
-        for(unsigned j=0;j<5;++j)weights[j]=(U16*)take(std::size_t(ins[j])*outs[j]*2);
-        decoded=nullptr;operand=(U16*)take(std::size_t(dsa_tile)*16384*2);raw=(float*)take(std::size_t(dsa_tile)*16384*4);
+        accurate_operand=(float*)take(std::size_t(dsa_tile)*dsa_hidden*4);
+        for(unsigned j=0;j<dsa_projection_count;++j)accurate_weights[j]=(float*)take(std::size_t(dsa_accurate_sizes[j])*4);
+        for(unsigned j=0;j<dsa_projection_count;++j)weights[j]=(U16*)take(std::size_t(dsa_projections[j].input)*dsa_projections[j].output*2);
+        decoded=nullptr;operand=(U16*)take(std::size_t(dsa_tile)*dsa_head_width*2);raw=(float*)take(std::size_t(dsa_tile)*dsa_head_width*4);
         auto floats=[&](std::size_t n){return (float*)take(n*4);};
-        qa=floats(dsa_tile*1536);qr=floats(dsa_tile*1536);lat=floats(dsa_tile*512);
-        key=floats(dsa_tile*128);gate=floats(dsa_tile*128);wh=floats(dsa_tile*32);iq=floats(dsa_tile*4096);
-        q=floats(dsa_tile*16384);qt=floats(dsa_tile*64*512);ob=floats(dsa_tile*64*512);o=floats(dsa_tile*16384);
+        qa=floats(dsa_tile*dsa_q_lora);qr=floats(dsa_tile*dsa_q_lora);lat=floats(dsa_tile*dsa_kv_lora);
+        key=floats(dsa_tile*dsa_index_dim);gate=floats(dsa_tile*dsa_index_dim);wh=floats(dsa_tile*dsa_index_heads);iq=floats(dsa_tile*dsa_index_width);
+        q=floats(dsa_tile*dsa_head_width);qt=floats(dsa_tile*dsa_heads*dsa_kv_lora);ob=floats(dsa_tile*dsa_heads*dsa_kv_lora);o=floats(dsa_tile*dsa_head_width);
         scores=floats(std::size_t(dsa_tile)*(cap/4));keys=(U32*)take(std::size_t(dsa_tile)*(cap/4)*4);
-        qt_bf=(U16*)take(std::size_t(dsa_tile)*64*512*2);
+        qt_bf=(U16*)take(std::size_t(dsa_tile)*dsa_heads*dsa_kv_lora*2);
         partial=floats(std::size_t(dsa_tile)*dsa_splits*64*512);
         stats=floats(std::size_t(dsa_tile)*dsa_splits*64*2);
         ref_scores=floats(std::size_t(dsa_tile)*64*dsa_max_tokens);
@@ -97,49 +58,10 @@ __device__ U16 tobf(float f){return __bfloat16_as_ushort(__float2bfloat16_rn(f))
 __device__ U32 ordered(float f){U32 b=__float_as_uint(f);if((b&0x7fffffff)==0)b=0;return b&0x80000000?~b:b|0x80000000;}
 __device__ void finite(float f,unsigned* flag){if(!isfinite(f))atomicOr(flag,1u);}
 __global__ void rms(const float* x,const U16* w,float* y,unsigned width,bool mimic=false) {
-    __shared__ float sums[256];unsigned r=blockIdx.x,l=threadIdx.x;float sum=0;
-    for(unsigned j=l;j<width;j+=256)sum=__fmaf_rn(x[std::size_t(r)*width+j],x[std::size_t(r)*width+j],sum);
-    sums[l]=sum;__syncthreads();for(unsigned k=128;k;k/=2){if(l<k)sums[l]+=sums[l+k];__syncthreads();}
-    float arg=sums[0]/width+1.e-5f;
-    float scale=1.f/(mimic?float(__dsqrt_rn(double(arg))):sqrtf(arg));
-    for(unsigned j=l;j<width;j+=256)y[std::size_t(r)*width+j]=x[std::size_t(r)*width+j]*scale*bf(w[j]);
+    __shared__ float sums[256];
+    row_math::rms_bf16_halving_row<false>(x, w, y, width, 1.e-5F, mimic, sums);
 }
-__global__ void store(DsaState st,unsigned first,const float* lat,const float* key,const float* gate,const U16* nw,const U16* nb,unsigned* flag,bool mimic,bool skip_latent) {
-    __shared__ float sums[128];unsigned r=blockIdx.x,i=threadIdx.x;auto at=std::size_t(r)*128+i;float k=key[at];sums[i]=k;__syncthreads();
-    for(unsigned off=64;off;off/=2){if(i<off)sums[i]+=sums[i+off];__syncthreads();}float mean=sums[0]/128;__syncthreads();
-    float d=k-mean;sums[i]=d*d;__syncthreads();for(unsigned off=64;off;off/=2){if(i<off)sums[i]+=sums[i+off];__syncthreads();}
-    float arg=sums[0]/128+1.e-6f;
-    float norm=mimic?__fmul_rn(d,__fdiv_rn(1.f,float(__dsqrt_rn(double(arg))))):d/sqrtf(arg);
-    U16 kb=tobf(norm*hf(nw[i])+hf(nb[i])),gb=tobf(gate[at]);
-    finite(bf(kb),flag);finite(bf(gb),flag);auto dst=std::size_t(first+r)*128+i;st.key[dst]=kb;st.gate[dst]=gb;
-    for(unsigned j=i;!skip_latent&&j<512;j+=128){U16 lb=tobf(lat[std::size_t(r)*512+j]);finite(bf(lb),flag);st.latent[std::size_t(first+r)*512+j]=lb;}
-}
-__global__ void pool(DsaState st,unsigned base,const float* ape,unsigned* flag) {
-    unsigned p=base+blockIdx.x,i=threadIdx.x;float g[4],k[4],e[4];
-    for(unsigned j=0;j<4;++j){auto at=std::size_t(p*4+j)*128+i;g[j]=bf(st.gate[at])+ape[j*128+i];k[j]=bf(st.key[at]);}
-    float m=g[0];for(unsigned j=1;j<4;++j)m=fmaxf(m,g[j]);for(unsigned j=0;j<4;++j)e[j]=declared_exp(g[j]-m);
-    float den=((e[0]+e[1])+e[2])+e[3];for(unsigned j=0;j<4;++j)e[j]/=den;
-    float v=((e[0]*k[0]+e[1]*k[1])+e[2]*k[2])+e[3]*k[3];finite(v,flag);st.pooled[std::size_t(p)*128+i]=v;
-}
-// Batched head-wise q*K / ob*V, using original F16 kv_b rows [head,2,256,512].
-// Query contraction is over 256; value contraction over 512. One warp/tile.
-template<bool Value,bool Ref>
-__global__ void absorb(const float* x,const U16* w,float* y,unsigned rows) {
-    unsigned h=blockIdx.z,r0=blockIdx.x*16,n0=blockIdx.y*16,l=threadIdx.x;
-    constexpr unsigned in=Value?512:256,out=Value?256:512;
-    if constexpr(Ref){for(unsigned j=l;j<256;j+=32){unsigned r=r0+j/16,n=n0+j%16;if(r>=rows)continue;float v=0;
-        for(unsigned k=0;k<in;++k){auto wi=(std::size_t(h)*512+(Value?256+n:k))*512+(Value?k:n);v=__fmaf_rn(x[(std::size_t(r)*64+h)*in+k],hf(w[wi]),v);}y[(std::size_t(r)*64+h)*out+n]=v;} }
-    else {
-        __shared__ __align__(32) __half a[256],b[256];__shared__ __align__(32) float c[256];
-        wmma::fragment<wmma::matrix_a,16,16,16,__half,wmma::row_major> af;wmma::fragment<wmma::matrix_b,16,16,16,__half,wmma::row_major> bf0;
-        wmma::fragment<wmma::accumulator,16,16,16,float> cf;wmma::fill_fragment(cf,0.f);
-        for(unsigned k0=0;k0<in;k0+=16){for(unsigned j=l;j<256;j+=32){unsigned r=r0+j/16,k=k0+j%16;
-            a[j]=__float2half_rn(r<rows?x[(std::size_t(r)*64+h)*in+k]:0);unsigned kk=k0+j/16,n=n0+j%16;
-            b[j]=__ushort_as_half(w[(std::size_t(h)*512+(Value?256+n:kk))*512+(Value?kk:n)]);}
-            __syncwarp();wmma::load_matrix_sync(af,a,16);wmma::load_matrix_sync(bf0,b,16);wmma::mma_sync(cf,af,bf0,cf);__syncwarp();}
-        wmma::store_matrix_sync(c,cf,16,wmma::mem_row_major);__syncwarp();for(unsigned j=l;j<256;j+=32){unsigned r=r0+j/16;if(r<rows)y[(std::size_t(r)*64+h)*out+n0+j%16]=c[j];}
-    }
-}
+#include "cuda/core/compressed_index_state.inl"
 // Bounded [64,capacity/4] folded scores only, never [C,C].
 // Default: FP32 operands and ascending-k FMA, then RN32 scale/ReLU and
 // ascending-h FMA fold, matching the node formula. BF16 MMA is opt-in.
@@ -380,146 +302,8 @@ __global__ __launch_bounds__(1024) void select_rows(const U32* keys_all, unsigne
     }
 }
 
-// One CTA per query/chunk, all 64 heads share each gathered latent tile.
-// QK uses eight warp-level 16x16x16 products; PV uses sixteen warps,
-// each retaining 16x128 FP32 outputs in registers across the online loop.
-// Selected keys are split into fixed 256-key chunks; combine visits chunks
-// in ascending order. No atomics, whole-prefix scores or expanded K/V.
-struct __align__(32) AttentionShared {
-    // Padding avoids shared-bank conflicts in both HMMA operand layouts.
-    BF latent[32*520],prob[64*40];
-    float score[68*32],m[64],den[64],alpha[64];
-};
-__global__ void attention_queries(const float* qt,U16* out,unsigned rows) {
-    auto i=std::size_t(blockIdx.x)*256+threadIdx.x;
-    if(i<std::size_t(rows)*64*512)out[i]=tobf(qt[i]);
-}
-__device__ unsigned pair_bf(const BF* p,unsigned stride=1) {
-    return unsigned(__bfloat16_as_ushort(p[0]))|(unsigned(__bfloat16_as_ushort(p[stride]))<<16);
-}
-__device__ void mma_pv(float (&c)[4],unsigned a0,unsigned a1,unsigned a2,unsigned a3,unsigned b0,unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(c[0]),"+f"(c[1]),"+f"(c[2]),"+f"(c[3])
-        : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
-}
-__global__ __launch_bounds__(512) void sparse_mma(DsaState st,const U32* tokens,const U32* counts,const U16* qt,
-                                                float* partial,float* stats) {
-    extern __shared__ __align__(32) unsigned char storage[];
-    auto& sh=*reinterpret_cast<AttentionShared*>(storage);
-    unsigned r=blockIdx.x,split=blockIdx.y,tid=threadIdx.x,l=tid%32,warp=tid/32;
-    unsigned begin=split*dsa_chunk,end=min(begin+dsa_chunk,counts[r]);
-    // Empty splits are never read by combine.
-    if(begin>=end)return;
-    unsigned hg=warp/4,dc=(warp%4)*128,g=l/4,t=l%4;
-    float out[16][4]{};
-    if(tid<64){sh.m[tid]=-CUDART_INF_F;sh.den[tid]=0;}__syncthreads();
-    for(unsigned base=begin;base<end;base+=32){
-        // Direct 16-byte async copies: BF16 state is already the MMA operand.
-        // src-size=0 zero-fills masked keys without accessing a future row.
-        for(unsigned j=tid;j<32*64;j+=512){
-            unsigned key=base+j/64,d=(j%64)*8;
-            unsigned tok=key<end?tokens[std::size_t(r)*dsa_max_tokens+key]:0;
-            unsigned dst=static_cast<unsigned>(__cvta_generic_to_shared(sh.latent+(j/64)*520+d));
-            const U16* src=st.latent+std::size_t(tok)*512+d;
-            unsigned bytes=key<end?16:0;
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"::"r"(dst),"l"(src),"r"(bytes));
-        }
-        asm volatile("cp.async.commit_group;"::);
-        asm volatile("cp.async.wait_group 0;"::);
-        __syncthreads();
-        if(warp<8){
-            wmma::fragment<wmma::matrix_a,16,16,16,BF,wmma::row_major> af;
-            wmma::fragment<wmma::matrix_b,16,16,16,BF,wmma::col_major> bf0;
-            wmma::fragment<wmma::accumulator,16,16,16,float> cf;
-            wmma::fill_fragment(cf,0.f);
-            unsigned head=(warp/2)*16,key=(warp%2)*16;
-            for(unsigned k=0;k<512;k+=16){
-                wmma::load_matrix_sync(af,reinterpret_cast<const BF*>(qt)+(std::size_t(r)*64+head)*512+k,512);
-                wmma::load_matrix_sync(bf0,sh.latent+key*520+k,520);
-                wmma::mma_sync(cf,af,bf0,cf);
-            }
-            wmma::store_matrix_sync(sh.score+head+key*68,cf,68,wmma::mem_col_major);
-        }
-        __syncthreads();
-        // Eight lanes/head; four exponents/lane. The XOR max/sum trees
-        // have fixed offsets 4,2,1 and never cross a head boundary.
-        unsigned h=tid/8,l8=tid%8;float mx=-CUDART_INF_F;
-        #pragma unroll
-        for(unsigned j=0;j<4;++j){unsigned key=l8+j*8;
-            if(base+key<end)mx=fmaxf(mx,sh.score[key*68+h]*0.0625f);
-        }
-        for(unsigned off=4;off;off/=2)mx=fmaxf(mx,__shfl_xor_sync(0xffffffff,mx,off,8));
-        float m=fmaxf(sh.m[h],mx),alpha=declared_exp(sh.m[h]-m),sum=0;
-        #pragma unroll
-        for(unsigned j=0;j<4;++j){unsigned key=l8+j*8;
-            float p=base+key<end?declared_exp(sh.score[key*68+h]*0.0625f-m):0;
-            sum=__fadd_rn(sum,p);sh.prob[h*40+key]=__float2bfloat16_rn(p);
-        }
-        for(unsigned off=4;off;off/=2)sum=__fadd_rn(sum,__shfl_xor_sync(0xffffffff,sum,off,8));
-        if(l8==0){sh.m[h]=m;sh.den[h]=__fmaf_rn(sh.den[h],alpha,sum);sh.alpha[h]=alpha;}
-        __syncthreads();
-        float a0=sh.alpha[hg*16+g],a1=sh.alpha[hg*16+g+8];
-        #pragma unroll
-        for(unsigned col=0;col<16;++col){
-            out[col][0]*=a0;out[col][1]*=a0;out[col][2]*=a1;out[col][3]*=a1;
-        }
-        #pragma unroll
-        for(unsigned k=0;k<32;k+=16){
-            const BF* pa=sh.prob+hg*16*40+g*40+k+2*t;
-            unsigned aa0=pair_bf(pa),aa1=pair_bf(pa+8*40),aa2=pair_bf(pa+8),aa3=pair_bf(pa+8*40+8);
-            #pragma unroll
-            for(unsigned col=0;col<16;++col){
-                const BF* pb=sh.latent+(k+2*t)*520+dc+col*8+g;
-                mma_pv(out[col],aa0,aa1,aa2,aa3,pair_bf(pb,520),pair_bf(pb+8*520,520));
-            }
-        }
-        __syncthreads();
-    }
-    auto slot=(std::size_t(r)*dsa_splits+split)*64;
-    if(tid<64){stats[(slot+tid)*2]=sh.m[tid];stats[(slot+tid)*2+1]=sh.den[tid];}
-    #pragma unroll
-    for(unsigned col=0;col<16;++col){
-        unsigned d=dc+col*8+2*t;
-        partial[(slot+hg*16+g)*512+d]=out[col][0];
-        partial[(slot+hg*16+g)*512+d+1]=out[col][1];
-        partial[(slot+hg*16+g+8)*512+d]=out[col][2];
-        partial[(slot+hg*16+g+8)*512+d+1]=out[col][3];
-    }
-}
-__global__ void sparse_combine(const U32* counts,const float* partial,const float* stats,float* ob,unsigned* flag) {
-    __shared__ float alpha[dsa_splits][16],beta[dsa_splits][16],denom[16];
-    unsigned r=blockIdx.x,h0=blockIdx.y*16,tid=threadIdx.x,splits=(counts[r]+dsa_chunk-1)/dsa_chunk;
-    // Softmax statistics are shared across all 512 value channels of a head.
-    if(tid<16){float m=-CUDART_INF_F,den=0;
-        for(unsigned s=0;s<splits;++s){auto at=(std::size_t(r)*dsa_splits+s)*64+h0+tid;
-            float sm=stats[at*2],next=fmaxf(m,sm),a=declared_exp(m-next),b=declared_exp(sm-next);
-            alpha[s][tid]=a;beta[s][tid]=b;den=__fmaf_rn(stats[at*2+1],b,den*a);m=next;
-        }
-        denom[tid]=den;
-    }
-    __syncthreads();
-    for(unsigned j=tid;j<16*512;j+=256){unsigned h=j/512,d=j%512;float v=0;
-        for(unsigned s=0;s<splits;++s){auto at=(std::size_t(r)*dsa_splits+s)*64+h0+h;
-            v=__fmaf_rn(partial[at*512+d],beta[s][h],v*alpha[s][h]);
-        }
-        v/=denom[h];finite(v,flag);ob[(std::size_t(r)*64+h0+h)*512+d]=v;
-    }
-}
-// Independent scalar-FMA reference: chronological score chain and online
-// softmax. First stage one lane/key, second stage one lane/latent channel.
-__global__ void sparse_reference_scores(DsaState st,const U32* tokens,const U32* counts,const float* qt,float* scores) {
-    unsigned r=blockIdx.x,h=blockIdx.y,l=threadIdx.x,n=counts[r];
-    for(unsigned j=l;j<n;j+=256){float v=0;unsigned tok=tokens[std::size_t(r)*dsa_max_tokens+j];
-        for(unsigned k=0;k<512;++k)v=__fmaf_rn(qt[(std::size_t(r)*64+h)*512+k],bf(st.latent[std::size_t(tok)*512+k]),v);
-        scores[(std::size_t(r)*64+h)*dsa_max_tokens+j]=v*0.0625f;}
-}
-__global__ void sparse_reference_pv(DsaState st,const U32* tokens,const U32* counts,const float* scores,float* ob,unsigned* flag) {
-    unsigned r=blockIdx.x,h=blockIdx.y,d=threadIdx.x,n=counts[r];float m=-CUDART_INF_F,den=0,v=0;
-    for(unsigned j=0;j<n;++j){float score=scores[(std::size_t(r)*64+h)*dsa_max_tokens+j],next=fmaxf(m,score),alpha=declared_exp(m-next),p=declared_exp(score-next);
-        v=__fmaf_rn(p,bf(st.latent[std::size_t(tokens[std::size_t(r)*dsa_max_tokens+j])*512+d]),v*alpha);den=__fmaf_rn(den,alpha,p);m=next;}
-    v/=den;finite(v,flag);ob[(std::size_t(r)*64+h)*512+d]=v;
-}
+// One CTA per query/chunk
+#include "cuda/core/compressed_index_selected_attention.inl"
 __device__ bool has_pool(const U32* tok,unsigned n,unsigned p){unsigned lo=0,hi=n/4;while(lo<hi){unsigned mid=(lo+hi)/2,v=tok[mid*4]/4;if(v<p)lo=mid+1;else hi=mid;}return lo<n/4&&tok[lo*4]/4==p;}
 __global__ void compare_sets(const float* scores,unsigned cap,unsigned first,const U32* tokens,const U32* counts,const U32* native,const U32* native_counts,DsaDiagnostics* diag,float abs,float rel) {
     unsigned r=blockIdx.x,l=threadIdx.x,P=(first+r+1)/4;
@@ -558,8 +342,8 @@ cudaError_t enqueue_dsa(const DsaCall& v,void* workspace,std::size_t bytes,cudaS
     const auto& w=v.w;unsigned cap=v.state.capacity;
     if(!valid(v.rows,cap)||v.first>cap||v.rows>cap-v.first||!workspace||(reinterpret_cast<std::uintptr_t>(workspace)&255)||!v.x||!v.y||!v.nonfinite||!v.state.latent||!v.state.key||!v.state.gate||!v.state.pooled)return cudaErrorInvalidValue;
     if(!w.qa_norm||!w.kv_norm||!w.kvb||!w.key||!w.gate||!w.head_weight||!w.key_norm||!w.key_bias||!w.ape)return cudaErrorInvalidValue;
-    Matrix matrices[5]={w.qa,w.qb,w.kva,w.out,w.iq};const unsigned ins[5]={4096,1536,4096,16384,1536},outs[5]={1536,16384,512,4096,4096};
-    for(unsigned j=0;j<5;++j){auto m=matrices[j];if(m.input!=ins[j]||m.output!=outs[j]||!m.packed||!m.suh||!m.svh||m.bits<3||m.bits>6)return cudaErrorInvalidValue;}
+    Matrix matrices[dsa_projection_count]={w.qa,w.qb,w.kva,w.out,w.iq};
+    for(unsigned j=0;j<dsa_projection_count;++j){auto m=matrices[j];if(m.input!=dsa_projections[j].input||m.output!=dsa_projections[j].output||!m.packed||!m.suh||!m.svh||m.bits<3||m.bits>6)return cudaErrorInvalidValue;}
     if((v.tokens==nullptr)!=(v.counts==nullptr)||(v.compare_tokens==nullptr)!=(v.compare_counts==nullptr)||(v.compare_tokens&&(!ref||!v.diagnostics))||(v.compare2_tokens&&(!ref||!v.diagnostics2||!v.compare2_counts))||!std::isfinite(v.near_tie_abs)||!std::isfinite(v.near_tie_rel)||v.near_tie_abs<0||v.near_tie_rel<0)return cudaErrorInvalidValue;
     if((v.node_mimic&&(!ref||!v.index_only))||(v.index_only&&!ref)||(v.compare2_tokens==nullptr)!=(v.compare2_counts==nullptr))return cudaErrorInvalidValue;
     Arena a(workspace,cap);if(bytes<a.size)return cudaErrorInvalidValue;
@@ -578,12 +362,11 @@ cudaError_t enqueue_dsa(const DsaCall& v,void* workspace,std::size_t bytes,cudaS
     const bool rowk=v.row_kernels&&!ref&&!accurate&&!v.node_mimic&&v.rows<=32;
     DSA_TRY(mark(0,0,false));for(unsigned j=0;j<5;++j){
         if(j==4)DSA_TRY(iqmark(0,false));
-        if((!rowk||j==0||j==4)&&!(skip_index&&j==4))layer_decode<<<ins[j]/16*(outs[j]/16),256,0,s>>>(matrices[j],a.weights[j]);
+        if((!rowk||j==0||j==4)&&!(skip_index&&j==4))layer_decode<<<dsa_projections[j].input/16*(dsa_projections[j].output/16),256,0,s>>>(matrices[j],a.weights[j]);
         if(j==4)DSA_TRY(iqmark(0,true));
     }DSA_TRY(cudaGetLastError());if(accurate){
         const U16* src[5]={a.weights[0],a.weights[4],w.key,w.gate,w.head_weight};
-        const unsigned sizes[5]={4096*1536,1536*4096,128*4096,128*4096,32*4096};
-        for(unsigned j=0;j<5;++j)widen<<<(sizes[j]+255)/256,256,0,s>>>(src[j],a.accurate_weights[j],sizes[j]);
+        for(unsigned j=0;j<dsa_projection_count;++j)widen<<<(dsa_accurate_sizes[j]+255)/256,256,0,s>>>(src[j],a.accurate_weights[j],dsa_accurate_sizes[j]);
     }
     DSA_TRY(mark(0,0,true));
     auto proj=[&](unsigned j,const float* x,float* y,unsigned rows,bool f32=false){a.decoded=a.weights[j];return project(matrices[j],x,y,rows,a,s,ref||f32,!ref&&f32&&!v.legacy_fp32_index,rowk&&(!f32||(v.row_r2&r2_idx)),v.row_r2);}; // rowk: strips (non-FP32), with r2_idx also the FP32 row chains
@@ -603,22 +386,22 @@ cudaError_t enqueue_dsa(const DsaCall& v,void* workspace,std::size_t bytes,cudaS
         return cudaGetLastError();
     };
     auto index_ordinary=[&](const float* x,const U16* w,float* y,unsigned n,unsigned out,unsigned slot){
-        return accurate?accurate_gemm<Col>(x,a.accurate_weights[slot],y,n,4096,out,a.accurate_problem,s):ordinary(x,w,y,n,4096,out,a,s,index_fp32,!ref&&index_fp32&&!v.legacy_fp32_index,rowk&&(v.row_r2&(index_fp32?r2_idx:r2_dense)));
+        return accurate?accurate_gemm<Col>(x,a.accurate_weights[slot],y,n,dsa_hidden,out,a.accurate_problem,s):ordinary(x,w,y,n,dsa_hidden,out,a,s,index_fp32,!ref&&index_fp32&&!v.legacy_fp32_index,rowk&&(v.row_r2&(index_fp32?r2_idx:r2_dense)));
     };
-    for(unsigned base=0,window=0;base<v.rows;base+=dsa_tile,++window){unsigned n=std::min(dsa_tile,v.rows-base);const float* x=v.x+std::size_t(base)*4096;
-        DSA_TRY(mark(1,window,false));if(!v.index_only){DSA_TRY(proj(2,x,a.lat,n));rms<<<n,256,0,s>>>(a.lat,w.kv_norm,a.lat,512);}
-        DSA_TRY(index_ordinary(x,w.key,a.key,n,128,2));DSA_TRY(index_ordinary(x,w.gate,a.gate,n,128,3));
+    for(unsigned base=0,window=0;base<v.rows;base+=dsa_tile,++window){unsigned n=std::min(dsa_tile,v.rows-base);const float* x=v.x+std::size_t(base)*dsa_hidden;
+        DSA_TRY(mark(1,window,false));if(!v.index_only){DSA_TRY(proj(2,x,a.lat,n));rms<<<n,256,0,s>>>(a.lat,w.kv_norm,a.lat,dsa_kv_lora);}
+        DSA_TRY(index_ordinary(x,w.key,a.key,n,dsa_index_dim,2));DSA_TRY(index_ordinary(x,w.gate,a.gate,n,dsa_index_dim,3));
         store<<<n,128,0,s>>>(v.state,v.first+base,a.lat,a.key,a.gate,w.key_norm,w.key_bias,v.nonfinite,v.node_mimic,v.index_only);DSA_TRY(cudaGetLastError());DSA_TRY(mark(1,window,true));
     }
     DSA_TRY(mark(2,0,false));unsigned p0=v.first/4,p1=(v.first+v.rows)/4;if(p1>p0)pool<<<p1-p0,128,0,s>>>(v.state,p0,w.ape,v.nonfinite);DSA_TRY(cudaGetLastError());DSA_TRY(mark(2,0,true));
-    for(unsigned base=0,window=0;base<v.rows;base+=dsa_tile,++window){unsigned n=std::min(dsa_tile,v.rows-base);const float* x=v.x+std::size_t(base)*4096;
+    for(unsigned base=0,window=0;base<v.rows;base+=dsa_tile,++window){unsigned n=std::min(dsa_tile,v.rows-base);const float* x=v.x+std::size_t(base)*dsa_hidden;
         DSA_TRY(mark(3,window,false));
         // V2 attention q-A stays on CUTLASS FP16; preserve historical shared
         // scalar q-A for the v1 FP32 identity and split the v2 index branch.
-        if(v.node_mimic){DSA_TRY(index_project(0,x,a.qa,n));}else {DSA_TRY(proj(0,x,a.qa,n,mode==DsaIndex::fp32&&index_fp32));}rms<<<n,256,0,s>>>(a.qa,w.qa_norm,a.qr,1536,v.node_mimic);
+        if(v.node_mimic){DSA_TRY(index_project(0,x,a.qa,n));}else {DSA_TRY(proj(0,x,a.qa,n,mode==DsaIndex::fp32&&index_fp32));}rms<<<n,256,0,s>>>(a.qa,w.qa_norm,a.qr,dsa_q_lora,v.node_mimic);
         if(!v.index_only){DSA_TRY(proj(1,a.qr,a.q,n));}
-        if(!ref&&((index_fp32&&mode!=DsaIndex::fp32)||accurate)){DSA_TRY(index_project(0,x,a.qa,n));rms<<<n,256,0,s>>>(a.qa,w.qa_norm,a.qr,1536,v.node_mimic);}
-        DSA_TRY(iqmark(1,false));if(!skip_index){DSA_TRY(index_project(4,a.qr,a.iq,n));DSA_TRY(index_ordinary(x,w.head_weight,a.wh,n,32,4));}DSA_TRY(iqmark(1,true));DSA_TRY(mark(3,window,true));
+        if(!ref&&((index_fp32&&mode!=DsaIndex::fp32)||accurate)){DSA_TRY(index_project(0,x,a.qa,n));rms<<<n,256,0,s>>>(a.qa,w.qa_norm,a.qr,dsa_q_lora,v.node_mimic);}
+        DSA_TRY(iqmark(1,false));if(!skip_index){DSA_TRY(index_project(4,a.qr,a.iq,n));DSA_TRY(index_ordinary(x,w.head_weight,a.wh,n,dsa_index_heads,4));}DSA_TRY(iqmark(1,true));DSA_TRY(mark(3,window,true));
         DSA_TRY(mark(4,window,false));if(v.index_only){}else if(ref)absorb<false,true><<<dim3((n+15)/16,32,64),32,0,s>>>(a.q,w.kvb,a.qt,n);else absorb<false,false><<<dim3((n+15)/16,32,64),32,0,s>>>(a.q,w.kvb,a.qt,n);DSA_TRY(cudaGetLastError());DSA_TRY(mark(4,window,true));
         DSA_TRY(mark(5,window,false));DSA_TRY(iqmark(2,false));if(skip_index){}else if(accurate){
             tiled_index<<<dim3(std::max(1u,((v.first+base+n)/4+31)/32),(n+1)/2),128,sizeof(TiledIndexShared),s>>>(v.state.pooled,a.iq,a.wh,a.scores,a.keys,cap/4,v.first+base,n,v.nonfinite);
@@ -634,11 +417,11 @@ cudaError_t enqueue_dsa(const DsaCall& v,void* workspace,std::size_t bytes,cudaS
         DSA_TRY(cudaGetLastError());DSA_TRY(mark(6,window,true));
         if(v.index_only)continue;
         DSA_TRY(mark(7,window,false));if(ref){sparse_reference_scores<<<dim3(n,64),256,0,s>>>(v.state,a.tokens,a.counts,a.qt,a.ref_scores);sparse_reference_pv<<<dim3(n,64),512,0,s>>>(v.state,a.tokens,a.counts,a.ref_scores,a.ob,v.nonfinite);}
-        else {attention_queries<<<(n*64*512+255)/256,256,0,s>>>(a.qt,a.qt_bf,n);
+        else {attention_queries<<<(n*dsa_heads*dsa_kv_lora+255)/256,256,0,s>>>(a.qt,a.qt_bf,n);
             sparse_mma<<<dim3(n,dsa_splits),512,sizeof(AttentionShared),s>>>(v.state,a.tokens,a.counts,a.qt_bf,a.partial,a.stats);
             sparse_combine<<<dim3(n,4),256,0,s>>>(a.counts,a.partial,a.stats,a.ob,v.nonfinite);}DSA_TRY(cudaGetLastError());DSA_TRY(mark(7,window,true));
         DSA_TRY(mark(8,window,false));if(ref)absorb<true,true><<<dim3((n+15)/16,16,64),32,0,s>>>(a.ob,w.kvb,a.o,n);else absorb<true,false><<<dim3((n+15)/16,16,64),32,0,s>>>(a.ob,w.kvb,a.o,n);DSA_TRY(cudaGetLastError());DSA_TRY(mark(8,window,true));
-        DSA_TRY(mark(9,window,false));DSA_TRY(proj(3,a.o,v.y+std::size_t(base)*4096,n));DSA_TRY(mark(9,window,true));
+        DSA_TRY(mark(9,window,false));DSA_TRY(proj(3,a.o,v.y+std::size_t(base)*dsa_hidden,n));DSA_TRY(mark(9,window,true));
     }
     #undef DSA_TRY
     return cudaGetLastError();
@@ -660,7 +443,7 @@ cudaError_t self_check_dsa_index(const DsaCall& v,void* workspace,std::size_t by
     };
     for(auto item:{std::pair<Matrix,U16*>{v.w.qa,a.weights[0]},{v.w.iq,a.weights[4]}})
         layer_decode<<<item.first.input/16*(item.first.output/16),256,0,s>>>(item.first,item.second);
-    for(unsigned base=0;base<v.rows;base+=64){unsigned n=std::min(64u,v.rows-base);const float* x=v.x+std::size_t(base)*4096;
+    for(unsigned base=0;base<v.rows;base+=64){unsigned n=std::min(64u,v.rows-base);const float* x=v.x+std::size_t(base)*dsa_hidden;
         auto projection=[&](Matrix m,U16* decoded,const float* src,float* dst)->cudaError_t{
             input_transform<<<(n*(m.input/128)+7)/8,256,0,s>>>(src,a.operand,m.suh,n,m.input);
             EXACT_TRY(compare([&]{projection_reference<<<(n*m.output+255)/256,256,0,s>>>(nullptr,a.operand,decoded,a.raw,n,m.input,m.output,false);},
@@ -669,12 +452,12 @@ cudaError_t self_check_dsa_index(const DsaCall& v,void* workspace,std::size_t by
             report.projection_elements+=std::size_t(n)*m.output;
             output_transform<<<(n*(m.output/128)+7)/8,256,0,s>>>(a.raw,dst,m.svh,n,m.output);return cudaSuccess;
         };
-        EXACT_TRY(projection(v.w.qa,a.weights[0],x,a.qa));rms<<<n,256,0,s>>>(a.qa,v.w.qa_norm,a.qr,1536);
+        EXACT_TRY(projection(v.w.qa,a.weights[0],x,a.qa));rms<<<n,256,0,s>>>(a.qa,v.w.qa_norm,a.qr,dsa_q_lora);
         EXACT_TRY(projection(v.w.iq,a.weights[4],a.qr,a.iq));
-        for(auto item:{std::pair<const U16*,unsigned>{v.w.key,128},{v.w.gate,128},{v.w.head_weight,32}}){
-            float* dst=item.second==32?a.wh:a.raw;
-            EXACT_TRY(compare([&]{projection_reference<<<(n*item.second+255)/256,256,0,s>>>(x,nullptr,item.first,dst,n,4096,item.second,true);},
-                [&]{projection_fp32_tiled<<<dim3((item.second+31)/32,(n+7)/8),128,0,s>>>(x,nullptr,item.first,dst,n,4096,item.second,true);},
+        for(auto item:{std::pair<const U16*,unsigned>{v.w.key,dsa_index_dim},{v.w.gate,dsa_index_dim},{v.w.head_weight,dsa_index_heads}}){
+            float* dst=item.second==dsa_index_heads?a.wh:a.raw;
+            EXACT_TRY(compare([&]{projection_reference<<<(n*item.second+255)/256,256,0,s>>>(x,nullptr,item.first,dst,n,dsa_hidden,item.second,true);},
+                [&]{projection_fp32_tiled<<<dim3((item.second+31)/32,(n+7)/8),128,0,s>>>(x,nullptr,item.first,dst,n,dsa_hidden,item.second,true);},
                 dst,std::size_t(n)*item.second,report.projection_differing));
             report.projection_elements+=std::size_t(n)*item.second;
         }
@@ -696,62 +479,36 @@ cudaError_t self_check_dsa_index(const DsaCall& v,void* workspace,std::size_t by
 }
 
 // Layer-45 MTP composition, full heads/experts. No vocabulary head or trunk MHC.
-#include "mtp.cuh"
-namespace strix::glm::rtxpf {
+#include "cuda/core/indexed_mtp.cuh"
+namespace strix::cuda::core::trellis_ops {
 namespace {
-struct MtpArena {
-    Problem* problem;U16 *decoded,*operand;float* raw;
-    float *cat,*z,*xn,*part,*residual,*routed,*shared,*logits,*rates;
-    U32* ids;void *dsa,*moe;std::size_t dsa_bytes,moe_bytes,size;
-    MtpArena(void* p,unsigned rows,unsigned cap){std::size_t off=0;auto take=[&](std::size_t n){auto at=off;off+=(n+255)&~std::size_t(255);return p?static_cast<char*>(p)+at:nullptr;};
-        problem=(Problem*)take(sizeof(Problem));decoded=(U16*)take(std::size_t(8192)*4096*2);operand=(U16*)take(std::size_t(rows)*8192*2);raw=(float*)take(std::size_t(rows)*4096*4);
-        cat=(float*)take(std::size_t(rows)*8192*4);
-        auto hidden=[&](){return (float*)take(std::size_t(rows)*4096*4);};
-        z=hidden();xn=hidden();part=hidden();residual=hidden();routed=hidden();shared=hidden();
-        logits=(float*)take(std::size_t(rows)*288*4);rates=(float*)take(std::size_t(rows)*8*4);ids=(U32*)take(std::size_t(rows)*8*4);
-        dsa_bytes=dsa_workspace_bytes(rows,cap);dsa=take(dsa_bytes);
-        moe_bytes=std::max({workspace_bytes_cutlass(rows,288,4096,2048),workspace_bytes_cutlass(rows,1,4096,2048),workspace_bytes(rows,288,4096,2048),workspace_bytes_dense(rows,4096,2048)});moe=take(moe_bytes);size=off;
-    }
-};
-__global__ void mtp_cat(const float* e,const float* h,float* cat,unsigned rows) {auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j<std::size_t(rows)*4096){unsigned r=j/4096,d=j%4096;cat[std::size_t(r)*8192+d]=e[j];cat[std::size_t(r)*8192+4096+d]=h[j];}}
-__global__ void mtp_add(const float* a,const float* b,float* y,unsigned rows,unsigned* flag){auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j<std::size_t(rows)*4096){float v=a[j]+b[j];finite(v,flag);y[j]=v;}}
-__global__ void router_logits(const float* x,const U16* w,float* logits,unsigned* flag) {
-    unsigned r=blockIdx.x,e=threadIdx.x;if(e>=288)return;float v=0;for(unsigned k=0;k<4096;++k)v=__fmaf_rn(x[std::size_t(r)*4096+k],hf(w[std::size_t(e)*4096+k]),v);finite(v,flag);logits[std::size_t(r)*288+e]=v;
-}
-__global__ void router_select(const float* logits,const float* bias,U32* ids,float* rates) {
-    __shared__ float sg[288];__shared__ U32 keys[288];unsigned r=blockIdx.x,e=threadIdx.x;
-    if(e<288){float v=sig(logits[std::size_t(r)*288+e]);sg[e]=v;keys[e]=ordered(v+bias[e]);}__syncthreads();if(e!=0)return;
-    bool used[288]{};unsigned pick[8];for(unsigned j=0;j<8;++j){unsigned best=288;for(unsigned k=0;k<288;++k)if(!used[k]&&(best==288||keys[k]>keys[best]))best=k;pick[j]=best;used[best]=true;}
-    for(unsigned j=1;j<8;++j)for(unsigned k=j;k&&pick[k-1]>pick[k];--k){unsigned t=pick[k-1];pick[k-1]=pick[k];pick[k]=t;}
-    float den=0;for(unsigned j=0;j<8;++j)den+=sg[pick[j]];den+=1.e-20f;
-    for(unsigned j=0;j<8;++j){ids[std::size_t(r)*8+j]=pick[j];rates[std::size_t(r)*8+j]=sg[pick[j]]/den*2.5f;}
-}
+#include "cuda/core/indexed_mtp_body.inl"
 }
 std::size_t mtp_workspace_bytes(unsigned rows,unsigned cap){return valid(rows,cap)?MtpArena(nullptr,rows,cap).size:0;}
 cudaError_t enqueue_mtp(const MtpCall& v,void* workspace,std::size_t bytes,cudaStream_t s,const CutlassExecution& exec,bool ref){
     const auto& w=v.w;unsigned rows=v.rows;
-    if(!valid(rows,v.state.capacity)||v.first>v.state.capacity||rows>v.state.capacity-v.first||w.layer!=45||!workspace||(reinterpret_cast<std::uintptr_t>(workspace)&255)||!v.embedding||!v.hidden||!v.y||!v.nonfinite||!w.enorm||!w.hnorm||!w.input_norm||!w.post_norm||!w.head_norm||!w.router||!w.router_bias||!w.experts||!w.shared||!w.eh.packed||!w.eh.suh||!w.eh.svh||w.eh.input!=8192||w.eh.output!=4096||w.eh.bits<3||w.eh.bits>6)return cudaErrorInvalidValue;
+    if(!valid(rows,v.state.capacity)||v.first>v.state.capacity||rows>v.state.capacity-v.first||!workspace||(reinterpret_cast<std::uintptr_t>(workspace)&255)||!v.embedding||!v.hidden||!v.y||!v.nonfinite||!w.enorm||!w.hnorm||!w.input_norm||!w.post_norm||!w.head_norm||!w.router||!w.router_bias||!w.experts||!w.shared||!w.eh.packed||!w.eh.suh||!w.eh.svh||w.eh.input!=mtp_cat_width||w.eh.output!=mtp_hidden||w.eh.bits<3||w.eh.bits>6)return cudaErrorInvalidValue;
     MtpArena a(workspace,rows,v.state.capacity);if(bytes<a.size)return cudaErrorInvalidValue;
     #define MTP_TRY(expr) do {auto status=(expr);if(status!=cudaSuccess)return status;} while(0)
     if(v.phase>2||(v.phase==1&&!v.route_ids))return cudaErrorInvalidValue;
-    unsigned blocks=unsigned((std::size_t(rows)*4096+255)/256);
+    unsigned blocks=unsigned((std::size_t(rows)*mtp_hidden+255)/256);
     if(v.phase!=2){
-    rms<<<rows,256,0,s>>>(v.embedding,w.enorm,a.xn,4096);rms<<<rows,256,0,s>>>(v.hidden,w.hnorm,a.part,4096);
-    mtp_cat<<<unsigned((std::size_t(rows)*4096+255)/256),256,0,s>>>(a.xn,a.part,a.cat,rows);
+    rms<<<rows,256,0,s>>>(v.embedding,w.enorm,a.xn,mtp_hidden);rms<<<rows,256,0,s>>>(v.hidden,w.hnorm,a.part,mtp_hidden);
+    mtp_cat<<<unsigned((std::size_t(rows)*mtp_hidden+255)/256),256,0,s>>>(a.xn,a.part,a.cat,rows);
     const bool rowk=v.row_proj&&!ref&&row_project_fits(w.eh,rows);
-    if(!rowk)layer_decode<<<8192/16*(4096/16),256,0,s>>>(w.eh,a.decoded);MTP_TRY(project(w.eh,a.cat,a.z,rows,a,s,ref,false,rowk,v.row_r2));
-    rms<<<rows,256,0,s>>>(a.z,w.input_norm,a.xn,4096);
+    if(!rowk)layer_decode<<<mtp_cat_width/16*(mtp_hidden/16),256,0,s>>>(w.eh,a.decoded);MTP_TRY(project(w.eh,a.cat,a.z,rows,a,s,ref,false,rowk,v.row_r2));
+    rms<<<rows,256,0,s>>>(a.z,w.input_norm,a.xn,mtp_hidden);
     DsaCall d{};d.rows=rows;d.first=v.first;d.w=w.attention;d.state=v.state;d.x=a.xn;d.y=a.part;d.nonfinite=v.nonfinite;d.index=v.index;d.legacy_fp32_index=v.legacy_fp32_index;d.row_kernels=v.row_proj;d.row_r2=v.row_r2;d.short_skip=v.dsa_short_skip;d.index_query_profile=v.index_query_profile;
     MTP_TRY(enqueue_dsa(d,a.dsa,a.dsa_bytes,s,ref));
-    mtp_add<<<blocks,256,0,s>>>(a.z,a.part,a.residual,rows,v.nonfinite);rms<<<rows,256,0,s>>>(a.residual,w.post_norm,a.xn,4096);
-    router_logits<<<rows,320,0,s>>>(a.xn,w.router,a.logits,v.nonfinite);router_select<<<rows,320,0,s>>>(a.logits,w.router_bias,a.ids,a.rates);
-    if(v.phase==1){MTP_TRY(cudaMemcpyAsync(v.route_ids,a.ids,std::size_t(rows)*8*4,cudaMemcpyDeviceToDevice,s));return cudaGetLastError();}
+    mtp_add<<<blocks,256,0,s>>>(a.z,a.part,a.residual,rows,v.nonfinite);rms<<<rows,256,0,s>>>(a.residual,w.post_norm,a.xn,mtp_hidden);
+    MTP_TRY((strix::cuda::route::enqueue_route_serial<strix::moe::RouteAccFma,strix::cuda::route::WeightF16,mtp_hidden>(a.xn,w.router,rows,mtp_moe_experts,MtpRouteLogit{a.logits,v.nonfinite},s)));router_select<<<rows,mtp_router_threads,0,s>>>(a.logits,w.router_bias,a.ids,a.rates);
+    if(v.phase==1){MTP_TRY(cudaMemcpyAsync(v.route_ids,a.ids,std::size_t(rows)*mtp_moe_top_k*4,cudaMemcpyDeviceToDevice,s));return cudaGetLastError();}
     }
-    Call moe{rows,288,4096,2048,a.xn,a.ids,a.rates,w.experts,a.routed};moe.row_gemv=v.row_moe;moe.row_r2=v.row_r2;
+    Call moe{rows,mtp_moe_experts,mtp_hidden,mtp_moe_intermediate,mtp_moe_top_k,a.xn,a.ids,a.rates,w.experts,a.routed};moe.row_gemv=v.row_moe;moe.row_r2=v.row_r2;
     if(ref)MTP_TRY(enqueue_reference(moe,a.moe,a.moe_bytes,s));else MTP_TRY(enqueue_cutlass(moe,a.moe,a.moe_bytes,s,exec));
-    Call shared{rows,1,4096,2048,a.xn,nullptr,nullptr,w.shared,a.shared};shared.row_gemv=v.row_moe;shared.row_r2=v.row_r2;
+    Call shared{rows,mtp_shared_experts,mtp_hidden,mtp_shared_intermediate,1,a.xn,nullptr,nullptr,w.shared,a.shared};shared.row_gemv=v.row_moe;shared.row_r2=v.row_r2;
     if(ref)MTP_TRY(enqueue_reference(shared,a.moe,a.moe_bytes,s));else MTP_TRY(enqueue_cutlass(shared,a.moe,a.moe_bytes,s,exec));
-    mtp_add<<<blocks,256,0,s>>>(a.routed,a.shared,a.part,rows,v.nonfinite);mtp_add<<<blocks,256,0,s>>>(a.residual,a.part,a.z,rows,v.nonfinite);rms<<<rows,256,0,s>>>(a.z,w.head_norm,v.y,4096);
+    mtp_add<<<blocks,256,0,s>>>(a.routed,a.shared,a.part,rows,v.nonfinite);mtp_add<<<blocks,256,0,s>>>(a.residual,a.part,a.z,rows,v.nonfinite);rms<<<rows,256,0,s>>>(a.z,w.head_norm,v.y,mtp_hidden);
     #undef MTP_TRY
     return cudaGetLastError();
 }

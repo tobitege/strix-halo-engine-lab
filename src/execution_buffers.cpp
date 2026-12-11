@@ -1,5 +1,7 @@
 #include "strix/execution_buffers.hpp"
 
+#include "moe_core/route_validation.hpp"
+
 #include "strix/indexed_attention_workspace.hpp"
 #include "strix/moe_q4k_a8_runtime.hpp"
 
@@ -65,6 +67,11 @@ ExecutionBufferPlan build_serial_execution_buffer_plan(
          model.num_experts != 512 || model.num_experts_per_token != 10))
         throw std::invalid_argument("A8 down workspace requires canonical one-row Q4K A8 topology");
 
+    if ((request.stream_element_bytes != 0U && request.stream_element_bytes != 2U && request.stream_element_bytes != 4U) ||
+        ((request.stream_element_bytes > request.activation_element_bytes || request.fp32_router_input) &&
+         model.hc_count <= 1U))
+        throw std::invalid_argument("residual precision requires 2- or 4-byte HC streams of a hyper-connection model");
+
     ExecutionBufferPlan plan;
     plan.logical_rows = request.logical_rows;
 
@@ -72,13 +79,14 @@ ExecutionBufferPlan build_serial_execution_buffer_plan(
         product(
             request.logical_rows,
             checked_mul(model.hidden_size, model.hc_count),
-            request.activation_element_bytes);
+            request.stream_element_bytes ? request.stream_element_bytes : request.activation_element_bytes);
 
     plan.hidden_bytes =
         product(
             request.logical_rows,
             model.hidden_size,
-            request.activation_element_bytes);
+            request.fp32_router_input ? std::max<std::uint32_t>(request.activation_element_bytes, 4U)
+                                      : request.activation_element_bytes);
 
     plan.injection_weight_bytes =
         product(
@@ -92,11 +100,20 @@ ExecutionBufferPlan build_serial_execution_buffer_plan(
             model.num_experts_per_token,
             request.index_element_bytes);
 
+    if (moe_core::serial_route_validation(request.moe_route_validation, request.parallel_moe_router,
+            request.logical_rows, 1U) && request.index_element_bytes == sizeof(std::uint32_t))
+        plan.route_index_bytes = checked_add(moe_core::route_status_offset(model.num_experts_per_token),
+            moe_core::route_status_bytes);
+
     plan.route_weight_bytes =
         product(
             request.logical_rows,
             model.num_experts_per_token,
             request.control_element_bytes);
+
+    if (request.shared_router_gate && request.logical_rows == 1U && request.parallel_moe_router &&
+        request.control_element_bytes == sizeof(float))
+        plan.route_weight_bytes = checked_add(plan.route_weight_bytes, sizeof(float));
 
     plan.logits_bytes =
         product(
@@ -119,6 +136,15 @@ ExecutionBufferPlan build_serial_execution_buffer_plan(
         checked_add(checked_mul(checked_add(checked_mul(model.moe_intermediate_size, 2ULL),
                                            model.hidden_size), model.bytes_fp32), 4ULL));
     plan.mlp_intermediate_bytes = std::max(plan.mlp_intermediate_bytes, routed_workspace_bytes);
+    if (request.moe_wave_rows) {
+        // hip_moe_experts_launcher wave_rows_slots_offset + top_k x 2I floats (one serial row).
+        const auto block = (checked_add(checked_mul(checked_add(checked_mul(model.moe_intermediate_size, 2ULL),
+            model.hidden_size), model.bytes_fp32), 4ULL) + 15ULL) & ~15ULL;
+        const auto slots = checked_mul(checked_mul(checked_mul(model.num_experts_per_token, 2ULL),
+            model.moe_intermediate_size), model.bytes_fp32);
+        plan.mlp_intermediate_bytes = std::max(plan.mlp_intermediate_bytes,
+            checked_mul(request.logical_rows, checked_add(block, slots)));
+    }
     if (request.q4k_a8g32_gate_up) {
         if (request.logical_rows != 1 || request.control_element_bytes != 4 ||
             request.index_element_bytes != 4 || request.mlp_intermediate_element_bytes != 4 ||
@@ -169,9 +195,10 @@ ExecutionBufferPlan build_serial_execution_buffer_plan(
             request.logical_rows,
             ple_workspace.total_bytes);
 
-    const auto indexed_workspace =
+    auto indexed_workspace =
         build_indexed_attention_workspace_layout(
             model, 256, request.qsa_hierarchical_selection, request.qsa_gqa_heads_per_block);
+    if (request.qsa_split_partials) indexed_workspace = append_qsa_split_partials(indexed_workspace, model);
     plan.indexed_attention_workspace_bytes =
         checked_mul(
             request.logical_rows,

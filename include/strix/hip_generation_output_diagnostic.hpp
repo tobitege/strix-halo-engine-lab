@@ -19,7 +19,10 @@ enum class HipGreedyOutputDiagnosticFault {
     corrupt_position,
     corrupt_identity,
     corrupt_status,
-    corrupt_token
+    corrupt_token,
+    // Omit a stage without reporting a failure (stale-reply freshness proof).
+    skip_finish,
+    skip_readback
 };
 void arm_hip_greedy_output_diagnostic_fault(HipGreedyOutputDiagnosticFault fault);
 void clear_hip_greedy_output_diagnostic_fault() noexcept;

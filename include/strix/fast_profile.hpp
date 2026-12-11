@@ -7,6 +7,7 @@
 //             (strix/engine_profile.hpp), its rank agreement, its cache identity and its effective-config printing.
 // Header-only and host-only. The bundle switch is on only for exactly "1".
 #include "strix/env_flags.hpp"
+#include "strix/profile/member_override.hpp"
 
 #include <functional>
 #include <map>
@@ -29,6 +30,10 @@ struct Bundle {
     const char* env;            // the one switch
     const char* profile;        // named profile id, e.g. "ds41-fast-pf-v1"
     std::span<const Member> members;
+    // Receipt that qualifies the bundle for the product word `--profile fast` (public docs anchor); nullptr: the switch
+    // only. When set, every member must be a qualified fast cell of the engine's profile table with the member's value
+    // (tests/profile_fast_set_tests.cpp), so the word cannot silently stop selecting a gated bundle.
+    const char* profile_receipt = nullptr;
 };
 
 using Getenv = std::function<const char*(const char*)>;
@@ -67,8 +72,9 @@ inline std::string canonical(const Member& m, std::string_view raw) { return acc
 
 // Device-side reader: the explicit member value if set, else the bundle's value when the bundle is on, else "".
 inline const char* lever(const Bundle& b, const Member& m) {
-    if (const char* e = strix::envcfg::text(m.env); set(e)) return e;
-    return switch_on(strix::envcfg::text(b.env)) ? m.value : "";
+    return profile::resolve_member_override(strix::envcfg::text(m.env), profile::EmptyOverride::unset, [&] {
+        return switch_on(strix::envcfg::text(b.env)) ? m.value : "";
+    }).value;
 }
 
 // Host resolver: canonical bundle switch and member values. A set member is canonicalized; an unset member takes
@@ -79,10 +85,30 @@ inline Overrides expand(const Bundle& b, const Getenv& raw, const Admit& admit =
     const bool on = switch_on(sw);
     if (set(sw)) out.emplace(b.env, on ? "1" : "0");
     for (const auto& m : b.members) {
-        if (const char* v = raw(m.env); set(v)) out.emplace(m.env, canonical(m, v));
-        else if (on && (!admit || admit(m))) out.emplace(m.env, m.value);
+        const auto choice = profile::resolve_member_override(raw(m.env), profile::EmptyOverride::unset, [&] {
+            return on && (!admit || admit(m)) ? m.value : nullptr;
+        });
+        if (choice.explicit_value) out.emplace(m.env, canonical(m, choice.value));
+        else if (choice.value) out.emplace(m.env, choice.value);
     }
     return out;
+}
+
+// TURBO nests FAST (strix/engine_profile.hpp nest_turbo_over_fast): a configuration admission that keeps a member out
+// of FAST (e.g. its FAST gate failed on another weight base) does not drop it under TURBO; only an explicit member value
+// does. `turbo`: the run resolves the TURBO tier. The quality of the combination is its TURBO lever's gate.
+inline Admit nest_admit(bool turbo, Admit admit) { return turbo ? Admit{} : std::move(admit); }
+
+// The environment a bundle expands from once the product profile is known: when the bundle switch is unset and
+// `selected` (the value the resolved profile column applies to the switch row; empty: none) is not empty, the switch
+// reads `selected`; an explicitly set switch ("0" included) and every other variable read `raw`. A product profile
+// that selects the bundle therefore runs the same members and canonical values as setting the switch.
+inline Getenv profile_switch(const Bundle& b, std::string selected, Getenv raw) {
+    return [key = std::string(b.env), selected = std::move(selected), raw = std::move(raw)](const char* name) -> const char* {
+        const char* v = raw(name);
+        if (!set(v) && !selected.empty() && key == name) return selected.c_str();
+        return v;
+    };
 }
 
 // The lookup the profile resolution reads: overrides first, then the raw environment (empty = unset).

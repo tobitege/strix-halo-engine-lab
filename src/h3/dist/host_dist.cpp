@@ -1,6 +1,7 @@
 // Host reference of the two-node schedule (see host_dist.hpp).
 #include "h3/dist/host_dist.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
@@ -16,11 +17,22 @@ using block::kNormEps;
 
 ForwardTables ForwardTables::build(const block::GlobalWeights& g, const block::PackedLayout& L, const block::ForwardPlan& p) {
     ForwardTables t;
-    t.t_emb = block::curve_t_emb(g, p.t_vals);
-    t.n_t = p.n_t();
-    t.rope = block::rope_table(block::rope_angles(L.position_ids, g.inv_freq));
-    t.mod_row = block::mod_row_of(p.mod_segments, L.seq_len);
+    t.update(g, L, p);
     return t;
+}
+
+void ForwardTables::update(const block::GlobalWeights& g, const block::PackedLayout& L, const block::ForwardPlan& p) {
+    t_emb = block::curve_t_emb(g, p.t_vals);
+    n_t = p.n_t();
+    // Vector == compares element values; a NaN position never matches, so it recomputes (never a stale table).
+    if (!rope_id || rope_pos != L.position_ids || rope_freq != g.inv_freq) {
+        static std::atomic<std::uint64_t> next_rope_id{0};
+        rope = block::rope_table(block::rope_angles(L.position_ids, g.inv_freq));
+        rope_pos = L.position_ids;
+        rope_freq = g.inv_freq;
+        rope_id = ++next_rope_id;
+    }
+    mod_row = block::mod_row_of(p.mod_segments, L.seq_len);
 }
 
 std::shared_ptr<const block::BlockWeights> SharedBlockSource::block(std::uint32_t i) {
@@ -52,7 +64,7 @@ void dist_blocks_host(block::BlockSource& blocks, std::uint32_t nblocks, const F
     if (role.world == 2U) {
         for (int j = 0; j < 2; ++j) { tx[j].assign(msg_elems, 0); rx[j].assign(msg_elems, 0); }
     } else {
-        kloc.assign(std::size_t{sp.S} * kInner, 0);
+        kloc.assign(::strix::attn::cache_rows::row_offset(kKeyRows, sp.S), 0);
         vtloc.assign(std::size_t{kInner} * pitch1, 0);
     }
     std::vector<attn::Partial> parts[2];
@@ -98,11 +110,12 @@ void dist_blocks_host(block::BlockSource& blocks, std::uint32_t nblocks, const F
         }
         block::parallel_for(n, [&](std::uint64_t r) {
             const std::uint16_t* row = qkv.data() + r * 3U * kInner;
+            auto* key_row = kdst + ::strix::attn::cache_rows::row_offset(kKeyRows, r);
             const std::uint16_t* c = t.rope.c.data() + (r0 + r) * 48U;
             const std::uint16_t* s = t.rope.s.data() + (r0 + r) * 48U;
             for (std::uint32_t hh = 0; hh < kHeads; ++hh) {
                 block::qk_norm_rope_head(row + hh * kHeadDim, b->q_norm.data(), c, s, q.data() + r * kInner + hh * kHeadDim);
-                block::qk_norm_rope_head(row + kInner + hh * kHeadDim, b->k_norm.data(), c, s, kdst + r * kInner + hh * kHeadDim);
+                block::qk_norm_rope_head(row + kInner + hh * kHeadDim, b->k_norm.data(), c, s, key_row + hh * kHeadDim);
                 for (std::uint32_t d = 0; d < kHeadDim; ++d)
                     vtdst[(std::size_t{hh} * kHeadDim + d) * pitch + r] = row[2U * kInner + hh * kHeadDim + d];
             }
@@ -121,9 +134,11 @@ void dist_blocks_host(block::BlockSource& blocks, std::uint32_t nblocks, const F
             const std::uint16_t* rk = rx[i & 1U].data();
             host_partials(q.data(), n, KeyView{rk, rk + sp.k_bytes() / 2U, sp.vt_pitch(), sp.rows(peer)}, parts[peer].data());
         } else {
-            for (unsigned kb = 0; kb < 2; ++kb)
-                host_partials(q.data(), n, KeyView{kdst + std::size_t{sp.first(kb)} * kInner, vtdst + sp.first(kb), pitch, sp.rows(kb)},
-                    parts[kb].data());
+            for (unsigned kb = 0; kb < 2; ++kb) {
+                const auto row = sp.first(kb);
+                const auto offset = ::strix::attn::cache_rows::row_offset(kKeyRows, row);
+                host_partials(q.data(), n, KeyView{kdst + offset, vtdst + row, pitch, sp.rows(kb)}, parts[kb].data());
+            }
         }
         merged[0] = parts[0].data();
         merged[1] = parts[1].data();

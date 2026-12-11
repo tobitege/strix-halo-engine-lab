@@ -8,6 +8,7 @@
 // Real dims, synthetic inputs. The math tables only feed expf(gate) (identical on every arm); a missing table dir falls back
 // to zeroed tables, which keeps every comparison valid.
 #include <cuda_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -23,6 +24,7 @@
 
 #include "strix/cuda/qwen_gdn.hpp"
 #include "strix/cuda/amd_math_tables.hpp"
+#include <cuda_fp16.h>
 #include "../../src/attn_core/recurrent_state.hpp"
 
 namespace am = strix::cuda::amdmath;
@@ -347,7 +349,7 @@ int main(int argc, char** argv) {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     _CrtSetReportMode(_CRT_ASSERT, 0); _CrtSetReportMode(_CRT_ERROR, 0);
 #endif
-    std::string tables = std::getenv("STRIX_QWEN_TABLES") ? std::getenv("STRIX_QWEN_TABLES") : "qrtx-build\\tables";
+    std::string tables = ::strix::levers::raw("STRIX_QWEN_TABLES") ? ::strix::levers::raw("STRIX_QWEN_TABLES") : "qrtx-build\\tables";
     for (int i = 1; i + 1 < argc; ++i) if (std::string(argv[i]) == "--tables") tables = argv[++i];
     try { g_tables = am::load_tables(tables); std::printf("math tables: %s\n", tables.c_str()); }
     catch (const std::exception& e) { std::printf("math tables unavailable (%s): zeroed tables, comparisons stay valid\n", e.what()); g_tables = zero_tables(); }

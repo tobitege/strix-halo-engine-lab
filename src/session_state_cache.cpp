@@ -1,3 +1,4 @@
+#include "strix/qpf2k_defaults.hpp"
 #include "strix/session_state_cache.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/unbuffered_file.hpp"
@@ -88,7 +89,9 @@ ModelContentIdentity session_cached_file_hash(const std::filesystem::path& path,
         w.u64(static_cast<std::uint64_t>(st.st_ino)); w.u64(static_cast<std::uint64_t>(st.st_dev));
         w.u64(static_cast<std::uint64_t>(st.st_mtime)); w.u64(static_cast<std::uint64_t>(st.st_ctime));
         w.u64(static_cast<std::uint64_t>(std::filesystem::last_write_time(absolute).time_since_epoch().count()));
-#ifndef _WIN32
+#if defined(__APPLE__)
+        w.u64(static_cast<std::uint64_t>(st.st_mtimespec.tv_nsec)); w.u64(static_cast<std::uint64_t>(st.st_ctimespec.tv_nsec));
+#elif !defined(_WIN32)
         w.u64(static_cast<std::uint64_t>(st.st_mtim.tv_nsec)); w.u64(static_cast<std::uint64_t>(st.st_ctim.tv_nsec));
 #endif
         return model_content_identity_hex(sha256_bytes(w.b));
@@ -107,45 +110,68 @@ static std::string numerical_config(std::string_view cli, const RotaryIdentity& 
 #else
     auto p=environ;
 #endif
-    for(;p && *p;++p) {
-        const std::string_view value(*p);
+    const auto bind = [&](std::string_view value) {
         // Policy/provenance is metadata; applied arithmetic switches remain bound.
         if (value.starts_with("STRIX_QWEN_PROFILE_ALLOW_PENDING=") ||
-            value.starts_with("STRIX_QWEN_PROFILE_OWNED_")) continue;
+            value.starts_with("STRIX_QWEN_PROFILE_OWNED_")) return;
         // Model-description admission is a refusal-only metadata check, never arithmetic.
-        if (value.starts_with("STRIX_QWEN_MODEL_DESCRIPTION")) continue;
+        if (value.starts_with("STRIX_QWEN_MODEL_DESCRIPTION")) return;
         // Operational, per-process values: the GPU-turn wrapper's ids and the hash-cache directory.
         if (value.starts_with("STRIX_QPF2K_T16K=") || value.starts_with("STRIX_QPF2K_INDEX_BATCH=") ||
             value.starts_with("STRIX_EAGER_CODE_LOAD=") || value.starts_with("HIP_ENABLE_DEFERRED_LOADING=") ||
             value.starts_with("STRIX_QPF2K_EARLY_SETUP=") || value.starts_with("STRIX_QPF2K_HC_LOWBAND=") ||
-            value.starts_with("STRIX_QPF2K_COMPACT_IMAGES=")) continue;
+            value.starts_with("STRIX_QPF2K_HC_WEIGHT_CACHE=") || value.starts_with("STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES=") ||
+            value.starts_with("STRIX_QPF2K_COMPACT_IMAGES=") ||
+            value.starts_with("STRIX_QPF2K_COMPACT_INPUTS=")) return;
         // The last-layer cache-only QSA step writes the same persistent state as the full step.
-        if (value.starts_with("STRIX_QSA_CACHE_ONLY=")) continue;
+        if (value.starts_with("STRIX_QSA_CACHE_ONLY=")) return;
+        // Opt-in schedules without a device state-digest receipt yet: the terminal-row QSA cone, the cache-only
+        // query skip, the vec8 HC out16 recompute loads, the GDN output/core16 tiled prefix and the single-pass
+        // T16384 tile. A request for one (the value its reader takes as ON) stays in the identity, so state written
+        // with it is never reused by a run without it. Unset and any other value select nothing and leave the
+        // identity as it was, so existing caches stay valid.
+        for (const std::string_view opt_in : {"STRIX_QSA_FINAL_CONE=", "STRIX_QSA_CACHE_ONLY_SKIP_Q=",
+                                              "STRIX_QPF2K_HC_OUT16_VEC8=", "STRIX_QPF2K_GDN_OUT_TILED_PREFIX="})
+            if (value.starts_with(opt_in) && !value.substr(opt_in.size()).starts_with('1')) return;
+        if (constexpr std::string_view single_pass = "STRIX_QPF2K_T16K_SINGLE_PASS=";
+            value.starts_with(single_pass) && value.substr(single_pass.size()) != "1") return;
         // The final-block cone skips rows nothing reads; the host wait policy only changes how the host waits.
-        if (value.starts_with("STRIX_PREFILL_FINAL_CONE=") || value.starts_with("STRIX_HOST_WAIT=")) continue;
-        if (value.starts_with("GPU_TURN_") || value.starts_with("GPU_WINDOW=") || value.starts_with("STRIX_HASH_CACHE=")) continue;
-        // Startup provenance of injected defaults (qpf2k::pre_injected_env); the values themselves stay bound.
-        if (value.starts_with("STRIX_QPF2K_PRE_INJECTED=")) continue;
+        if (value.starts_with("STRIX_PREFILL_FINAL_CONE=") || value.starts_with("STRIX_HOST_WAIT=")) return;
+        if (value.starts_with("GPU_TURN_") || value.starts_with("GPU_WINDOW=") || value.starts_with("STRIX_HASH_CACHE=")) return;
+        // Ignore the old startup provenance marker and the serial catalogue selector.
+        if (value.starts_with("STRIX_QPF2K_PRE_INJECTED=") || value.starts_with("STRIX_HIP_CATALOGUE_STEP=")) return;
         // This observer does not alter the single tiled-MTP execution/flush order.
         // PROMPT_STATE, PREFIX_CACHE, SERIAL_LOGITS and FINAL_STATE remain in the match:
         // their consumers can flush pending windows or synchronize a device readback.
-        if (family && value.starts_with("STRIX_PREFILL_LOGITS_DIGEST=")) continue;
+        if (family && value.starts_with("STRIX_PREFILL_LOGITS_DIGEST=")) return;
         if (value.starts_with("STRIX_PREFIX_CACHE_INFLIGHT=") || value.starts_with("STRIX_PREFIX_CACHE_DISK=") ||
             value.starts_with("STRIX_PREFIX_CACHE_DURABLE=") ||
-            value.starts_with("STRIX_PREFIX_FAIR_RECLAIM_IDLE=")) continue;
+            value.starts_with("STRIX_PREFIX_FAIR_RECLAIM_IDLE=")) return;
         // State-file I/O mode (page cache, read-ahead, streamed verification): same bytes.
         if (value.starts_with("STRIX_SESSION_DIRECT_IO=") || value.starts_with("STRIX_SESSION_READAHEAD=") ||
-            value.starts_with("STRIX_SESSION_CHUNKED=")) continue;
+            value.starts_with("STRIX_SESSION_CHUNKED=")) return;
+        // Stderr observers: the serve receipt lines (timers, counters, the sampler's draw digest) and the slot
+        // construction timers print what ran and decide nothing. Every other variable stays bound.
+        if (value.starts_with("STRIX_SERVE_RECEIPT=") || value.starts_with("STRIX_HTTP_SLOT_TIMING=")) return;
         for (const auto prefix : {"STRIX_", "HIP_", "HSA_", "AMD_", "ROCR_", "GPU_"})
             if (value.starts_with(prefix)) {
                 const auto it = std::find_if(replace.begin(), replace.end(), [&](const std::string& r) {
                     const auto equal = r.find('=');
                     return equal != std::string::npos && value.starts_with(std::string_view(r).substr(0, equal + 1U));
                 });
-                if (it != replace.end()) env.emplace_back(*it); else env.emplace_back(*p);
+                if (it != replace.end()) env.emplace_back(*it); else env.emplace_back(value);
                 break;
             }
+    };
+    for (; p && *p; ++p) {
+        const std::string_view value(*p);
+        if (qpf2k::resolved_levers &&
+            qpf2k::resolved_levers->values.get(value.substr(0, value.find('=')))) continue;
+        bind(value);
     }
+    if (qpf2k::resolved_levers)
+        for (const auto& entry : qpf2k::resolved_levers->values.entries)
+            bind(entry.name + "=" + entry.value);
     std::sort(env.begin(),env.end());
     Writer w; w.str("qwen-effective-execution-v3");
     const auto& descriptor=rotary.descriptor();

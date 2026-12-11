@@ -1,9 +1,15 @@
+#include "strix/pair/producer_publish_hip.hpp"
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
+#include "moe_core/compact_route_plan.hpp"
 #include "moe_core/decode.hpp"
 // GLM-5.3-Flash decode MoE (identity and launch structure: glm_moe.hpp).
 #include "glm/moe/glm_moe.hpp"
+#include "strix/levers.hpp"
 
 #include "glm/common/glm_math.hpp"
 #include "glm/moe/glm_trellis_device.hpp"
+#include "ops/glu/glu.hpp"
 #ifndef STRIX_GLM_FAST_I4_CORE
 #define STRIX_GLM_FAST_I4_CORE 0
 #endif
@@ -45,7 +51,10 @@ constexpr std::size_t kOffPart = kOffY + align256(std::size_t{kMaxPairs} * kHidd
 constexpr std::size_t kOffLogits = kOffPart + align256(std::size_t{kMaxPairs} * 2 * kGateSplits * kInter * 4);
 constexpr std::size_t kOffCount = kOffLogits + align256(std::size_t{kMaxRows} * kExperts * 4);
 constexpr unsigned kCounters = kMaxSlots * kInterBlocks + kDnGroups + 1;
-constexpr std::size_t kMoeBytes = kOffCount + align256(std::size_t{kCounters} * 4);
+namespace grouped = strix::moe_core::expert_batch_decode;
+using RouteTable = grouped::CompactStorage<kMaxRows * kTopE>;
+constexpr std::size_t kOffRouteTable = kOffCount + align256(std::size_t{kCounters} * 4);
+constexpr std::size_t kMoeBytes = kOffRouteTable + align256(sizeof(RouteTable));
 
 struct Args {
     unsigned rows;
@@ -62,6 +71,8 @@ struct Args {
     float* dbg_gu;  // MoeView::debug_gate_up
     I4Experts i4;   // MoeView::i4 (fast_i4: routed slots on the W4A16 core; read only by the I4 kernel instantiations)
     strix::pair::ProducerPublish pub;  // MoeView::publish (down_kernel; the core path publishes with one more launch)
+    bool wide_down_stage = false;
+    RouteTable* routes = nullptr;
     __device__ _Float16* at(unsigned pair) const {
         return reinterpret_cast<_Float16*>(ws + kOffAt) + static_cast<std::size_t>(pair) * kInter;
     }
@@ -112,6 +123,28 @@ struct SlotInfo {
 __device__ __forceinline__ void slot_info(const Args& a, unsigned slot, bool use_ids, SlotInfo& si, std::uint32_t* ids /* LDS, 64 */,
                           std::uint32_t* mask /* LDS, kMaskWords */) {
     const unsigned t = threadIdx.x, n = a.rows * kTopE;
+    if (use_ids && a.routes) {
+        if (t == 0U) {
+            const RouteTable& plan = *a.routes;
+            si.count = plan.count;
+            si.active = slot <= plan.count ? 1U : 0U;
+            si.expert = kExperts;
+            if (slot == 0U) {
+                si.nrows = a.rows;
+                si.first = 0U;
+                for (unsigned r = 0; r < a.rows; ++r) si.row[r] = r;
+            } else if (si.active) {
+                const unsigned group = slot - 1U;
+                const unsigned first = plan.begins[group];
+                si.expert = plan.experts[group];
+                si.nrows = plan.begins[group + 1U] - first;
+                si.first = a.rows + first;
+                for (unsigned r = 0; r < si.nrows; ++r) si.row[r] = plan.rows[first + r];
+            }
+        }
+        __syncthreads();
+        return;
+    }
     if (use_ids) {
         if (t < kMaskWords) mask[t] = 0;
         if (t < n) ids[t] = a.ids[t];
@@ -400,12 +433,6 @@ __device__ __forceinline__ void wide_rows(const Exl3 w, unsigned output, unsigne
     else run(std::integral_constant<int, 4>{});
 }
 
-__device__ __forceinline__ float swiglu(float g, float u) {  // R15, as glm_tier_a.hip swiglu_kernel
-    const float gg = g > kClamp ? kClamp : g;
-    const float uu = u > kClamp ? kClamp : (u < -kClamp ? -kClamp : u);
-    return silu(gg) * uu;
-}
-
 // By value: a reference that may point into the kernel argument would force Args onto the stack (scratch).
 __device__ __forceinline__ Exl3 slot_matrix(const Args& a, const SlotInfo& si, unsigned slot, unsigned m /* 0 gate, 1 up, 2 down */) {
     if (slot == 0) return m == 0 ? a.shared.gate : (m == 1 ? a.shared.up : a.shared.down);
@@ -436,14 +463,20 @@ struct DecodeTraits {
     template <class... T> static __device__ __forceinline__ decltype(auto) load_agent(T&&... values) {
         return strix::glm::moe::load_agent(static_cast<T&&>(values)...);
     }
-    template <class... T> static __device__ __forceinline__ decltype(auto) swiglu(T&&... values) {
-        return strix::glm::moe::swiglu(static_cast<T&&>(values)...);
+    static __device__ __forceinline__ float swiglu(float g, float u) {
+        namespace glu = strix::ops::glu;
+        return glu::swiglu<GlmDeclaredExp, glu::Round::none, glu::Form::mul_recip>(g, u, kClamp);
     }
     template <class... T> static __device__ __forceinline__ decltype(auto) slot_matrix(T&&... values) {
         return strix::glm::moe::slot_matrix(static_cast<T&&>(values)...);
     }
     template <class... T> static __device__ __forceinline__ decltype(auto) slot_info(T&&... values) {
         return strix::glm::moe::slot_info(static_cast<T&&>(values)...);
+    }
+    static __device__ bool planned_pair(const Args& a, unsigned assignment, unsigned& pair) {
+        if (!a.routes) return false;
+        pair = a.rows + a.routes->inverse[assignment];
+        return true;
     }
     template <auto A, auto B, auto C, auto D, class... T> static __device__ __forceinline__ decltype(auto) wide_rows(T&&... values) {
         return strix::glm::moe::wide_rows<A, B, C, D>(static_cast<T&&>(values)...);
@@ -460,100 +493,69 @@ struct DecodeTraits {
     template <class... T> static __device__ __forceinline__ decltype(auto) materialize(T&&... values) {
         return d::materialize(static_cast<T&&>(values)...);
     }
+    // fast_i4 (AltOperand): W4A16 routed gate/up into the same raw split partials (part layout).
+    template <int MaxR, unsigned SG>
+    static __device__ __forceinline__ bool alt_gate_up(const Args& a, const SlotInfo& si, unsigned slot, unsigned m, unsigned sg,
+                                                       unsigned col0, _Float16* xs, unsigned lane) {
+#if STRIX_GLM_FAST_I4_CORE
+        if (slot < 1) return false;
+        const unsigned nrows = si.nrows, first = si.first;
+        const unsigned k0 = sg * SG * kGateKps;
+        float* const part0 = a.part(first, m, sg * SG);
+        constexpr std::size_t row_stride = std::size_t{2} * kGateSplits * kInter;
+        strix::core::w4a16::wave_rows<MaxR, kGateKps, SG * 2U>(
+            a.i4.wq[m] + std::size_t{si.expert} * (std::size_t{kHidden} * kInter / 2U),
+            a.i4.ws[m] + std::size_t{si.expert} * kInter * (kHidden / 64U), kInter, kHidden, k0, k0 + SG * kGateKps, col0, xs,
+            SG * kSplitCh, lane, nrows, [&](unsigned split, unsigned r, unsigned col, float v) {
+                if (r < nrows) part0[std::size_t{split} * kInter + r * row_stride + col] = v;
+            });
+        return true;
+#else
+        (void)a, (void)si, (void)slot, (void)m, (void)sg, (void)col0, (void)xs, (void)lane;
+        return false;
+#endif
+    }
+    // fast_i4 scope all (AltOperand): W4A16 routed down; fin = the 4 splits accumulated in ascending order.
+    template <int MaxR>
+    static __device__ __forceinline__ bool alt_down(const Args& a, const SlotInfo& si, unsigned slot, unsigned cg, unsigned col0,
+                                                    _Float16* xs, float* fin, unsigned lane) {
+#if STRIX_GLM_FAST_I4_CORE
+        if (slot < 1 || a.i4.wq[2] == nullptr) return false;
+        const unsigned nrows = si.nrows;
+        strix::core::w4a16::wave_rows<MaxR, kDownKps, kDownKt / 4U>(
+            a.i4.wq[2] + std::size_t{si.expert} * (std::size_t{kInter} * kHidden / 2U),
+            a.i4.ws[2] + std::size_t{si.expert} * kHidden * (kInter / 64U), kHidden, kInter, 0, kDownKt, col0, xs, kInter, lane, nrows,
+            [&](unsigned split, unsigned r, unsigned col, float v) {
+                if (r >= nrows) return;
+                float* pf = fin + r * 256U + (col - cg * 256U);
+                *pf = split == 0 ? 0.0F + v : *pf + v;
+            });
+        return true;
+#else
+        (void)a, (void)si, (void)slot, (void)cg, (void)col0, (void)xs, (void)fin, (void)lane;
+        return false;
+#endif
+    }
+    // One R16 workgroup per 256-output group stores the partial: the last of the frame's groups publishes it.
+    static __device__ __forceinline__ void publish_down(const Args& a, unsigned groups) {
+        if (a.pub.on()) strix::pair::producer_publish(a.pub, groups);
+    }
 };
 using DecodeCore = strix::moe_core::Decode<DecodeTraits>;
 
 // ---------------------------------------------------------------- gate + up (+ R15 + down input transform)
 // CTA = 4 waves x 4 columns (2 output blocks) of matrix m over SG library splits starting at split sg * SG.
 template <int MaxR, unsigned SG, bool Pipe> constexpr std::size_t kGuSmem = std::size_t{MaxR} * SG * kSplitCh * 2 + 4 * kRowbufStride<Pipe> * 16;
-template <int MaxR, unsigned SG, bool Pipe, bool I4 = false>
-__device__ __forceinline__ void gate_up_body(const Args& a, const SlotInfo& si, unsigned slot, unsigned cg, unsigned sg, unsigned m,
-                             unsigned char* smem) {
-    auto* xs = reinterpret_cast<_Float16*>(smem);
-    auto* rowbuf = reinterpret_cast<WideV4*>(smem + std::size_t{MaxR} * SG * kSplitCh * 2);
-    const unsigned wave = threadIdx.x >> 5U, lane = threadIdx.x & 31U;
-    const Exl3 w = slot_matrix(a, si, slot, m);
-    const unsigned nrows = si.nrows, first = si.first;
-    for (unsigned job = wave; job < nrows * SG; job += 4) {  // input transform of the CTA's SG H128 blocks per row
-        const unsigned lr = job / SG, b = job % SG;
-        d::transform_block_at(a.y + static_cast<std::size_t>(si.row[lr]) * kHidden, w.suh, xs + lr * SG * kSplitCh,
-                              (sg * SG + b) * kSplitCh, b * kSplitCh, lane);
-    }
-    __syncthreads();
-    const unsigned col0 = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(cg * 16U + wave * 4U)));
-    const unsigned k0 = sg * SG * kGateKps;
-    bool routed_i4 = false;
-#if STRIX_GLM_FAST_I4_CORE
-    if constexpr (I4) {
-        if (slot >= 1) {  // fast_i4: W4A16 routed gate/up into the same raw split partials (part layout)
-            routed_i4 = true;
-            float* const part0 = a.part(first, m, sg * SG);
-            constexpr std::size_t row_stride = std::size_t{2} * kGateSplits * kInter;
-            strix::core::w4a16::wave_rows<MaxR, kGateKps, SG * 2U>(
-                a.i4.wq[m] + std::size_t{si.expert} * (std::size_t{kHidden} * kInter / 2U),
-                a.i4.ws[m] + std::size_t{si.expert} * kInter * (kHidden / 64U), kInter, kHidden, k0, k0 + SG * kGateKps, col0, xs,
-                SG * kSplitCh, lane, nrows, [&](unsigned split, unsigned r, unsigned col, float v) {
-                    if (r < nrows) part0[std::size_t{split} * kInter + r * row_stride + col] = v;
-                });
-        }
-    }
-#endif
-    if (!routed_i4)
-        wide_rows<MaxR, kGateKps, true, Pipe>(w, kInter, k0, k0 + SG * kGateKps, col0, xs, SG * kSplitCh, nrows, wave, lane, rowbuf,
-                                        a.part(first, m, sg * SG), std::size_t{2} * kGateSplits * kInter, nullptr, 0, 0);
-    auto finish = [&](unsigned block) {
-        const std::uint16_t* gsvh = slot_matrix(a, si, slot, 0).svh;
-        const std::uint16_t* usvh = slot_matrix(a, si, slot, 1).svh;
-        const std::uint16_t* dsuh = slot_matrix(a, si, slot, 2).suh;
-        for (unsigned lr = wave; lr < nrows; lr += 4) {
-            float g[4], u[4];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) g[j] = u[j] = 0.0F;
-            for (unsigned sp = 0; sp < kGateSplits; ++sp) {
-                const float* pg = a.part(first + lr, 0, sp) + block * 128 + lane;
-                const float* pu = a.part(first + lr, 1, sp) + block * 128 + lane;
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    g[j] += load_agent(pg + 32 * j);
-                    u[j] += load_agent(pu + 32 * j);
-                }
-            }
-            d::hadamard128(g, lane);
-            d::hadamard128(u, lane);
-            float v[4];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const unsigned i = block * 128 + lane + 32U * static_cast<unsigned>(j);
-                const float gl = g[j] * d::half_bits(gsvh[i]), ul = u[j] * d::half_bits(usvh[i]);
-                if (a.dbg_gu != nullptr) {
-                    a.dbg_gu[(static_cast<std::size_t>(first + lr) * 2) * kInter + i] = gl;
-                    a.dbg_gu[(static_cast<std::size_t>(first + lr) * 2 + 1) * kInter + i] = ul;
-                }
-                const float act = swiglu(gl, ul);
-                const float scaled = d::materialize(act * d::half_bits(dsuh[i]));
-                v[j] = static_cast<float>(static_cast<_Float16>(scaled));
-            }
-            d::hadamard128(v, lane);
-            _Float16* out = a.at(first + lr);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) out[block * 128 + lane + 32U * static_cast<unsigned>(j)] = static_cast<_Float16>(v[j]);
-        }
-    };
-#pragma unroll
-    for (unsigned h = 0; h < 2; ++h)
-        if (last_arrival(a.gu_counter(slot, cg * 2U + h), 2 * (kGateSplits / SG))) finish(cg * 2U + h);
-}
-
 // grid (kGuGroups x 32 / SG, slots, 2 matrices); FirstSlot 0 (shared included) or 1 (routed only).
 template <int MaxR, unsigned SG, unsigned FirstSlot, bool Pipe, bool I4 = false>
 __global__ __launch_bounds__(128) void gate_up_kernel(Args a) {
-    __shared__ alignas(16) unsigned char smem[kGuSmem<MaxR, SG, Pipe>];
+    alignas(16) __shared__ unsigned char smem[kGuSmem<MaxR, SG, Pipe>];
     __shared__ SlotInfo si;
     __shared__ std::uint32_t ids[kMaxRows * kTopE], mask[kMaskWords];
     const unsigned slot = blockIdx.y + FirstSlot;
     slot_info(a, slot, true, si, ids, mask);
     if (!si.active) return;
-    gate_up_body<MaxR, SG, Pipe, I4>(a, si, slot, blockIdx.x % kGuGroups, blockIdx.x / kGuGroups, blockIdx.z, smem);
+    DecodeCore::gate_up4_body<MaxR, SG, Pipe, I4>(a, si, slot, blockIdx.x % kGuGroups, blockIdx.x / kGuGroups, blockIdx.z, smem);
 }
 
 // ---------------------------------------------------------------- router (R1 logits, R14 / R5) + shared gate/up
@@ -698,7 +700,7 @@ constexpr std::size_t kRsSmem = kGuSmem<MaxR, SG, Pipe> > kRouterSmem ? kGuSmem<
 // grid kRouterCtas + kGuGroups x 32 / SG x 2 (the shared expert's gate/up, slot 0).
 template <int MaxR, unsigned SG, bool Pipe>
 __global__ __launch_bounds__(128) void router_shared_kernel(Args a) {
-    __shared__ alignas(16) unsigned char smem[kRsSmem<MaxR, SG, Pipe>];
+    alignas(16) __shared__ unsigned char smem[kRsSmem<MaxR, SG, Pipe>];
     __shared__ SlotInfo si;
     if (blockIdx.x < kRouterCtas) {
         router_cta(a, smem);
@@ -706,7 +708,7 @@ __global__ __launch_bounds__(128) void router_shared_kernel(Args a) {
     }
     const unsigned local = blockIdx.x - kRouterCtas, per_m = kGuGroups * (kGateSplits / SG);
     slot_info(a, 0, false, si, nullptr, nullptr);
-    gate_up_body<MaxR, SG, Pipe>(a, si, 0, (local % per_m) % kGuGroups, (local % per_m) / kGuGroups, local / per_m, smem);
+    DecodeCore::gate_up4_body<MaxR, SG, Pipe>(a, si, 0, (local % per_m) % kGuGroups, (local % per_m) / kGuGroups, local / per_m, smem);
 }
 
 // ---------------------------------------------------------------- down (+ output transform, + R16 combine)
@@ -719,124 +721,12 @@ __global__ __launch_bounds__(128) void router_shared_kernel(Args a) {
 // row stride 2048 each) and publishes with kDnGroups / 2 arrivals. Every element's sum order is that of Part 0.
 template <int MaxR, bool Pipe, bool I4 = false, unsigned Part = 0>
 __global__ __launch_bounds__(128) void down_kernel(Args a) {
-    __shared__ _Float16 xs[MaxR * kInter];
+    alignas(16) __shared__ _Float16 xs[MaxR * kInter];
     __shared__ WideV4 rowbuf[4 * kRowbufStride<Pipe>];
     __shared__ float fin[MaxR * 256];
     __shared__ SlotInfo si;
     __shared__ std::uint32_t ids[kMaxRows * kTopE], mask[kMaskWords], pairs[kMaxRows * kTopE];
-    const unsigned slot = blockIdx.y, cg = Part == 2 ? blockIdx.x + kDnGroups / 2U : blockIdx.x;
-    slot_info(a, slot, true, si, ids, mask);
-    if (!si.active) return;
-    const unsigned wave = threadIdx.x >> 5U, lane = threadIdx.x & 31U;
-    const Exl3 w = slot_matrix(a, si, slot, 2);
-    const unsigned nrows = si.nrows, first = si.first;
-    for (unsigned q = threadIdx.x; q < nrows * (kInter / 2); q += 128) {
-        const unsigned lr = q / (kInter / 2), c = q % (kInter / 2);
-        reinterpret_cast<std::uint32_t*>(xs)[lr * (kInter / 2) + c] = reinterpret_cast<const std::uint32_t*>(a.at(first + lr))[c];
-    }
-    __syncthreads();
-    const unsigned col0 = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(cg * 16U + wave * 4U)));
-    bool routed_i4 = false;
-#if STRIX_GLM_FAST_I4_CORE
-    if constexpr (I4) {
-        if (slot >= 1 && a.i4.wq[2] != nullptr) {  // fast_i4 scope all: W4A16 routed down; fin = the 4 splits accumulated in ascending order (as below)
-            routed_i4 = true;
-            strix::core::w4a16::wave_rows<MaxR, kDownKps, kDownKt / 4U>(
-                a.i4.wq[2] + std::size_t{si.expert} * (std::size_t{kInter} * kHidden / 2U),
-                a.i4.ws[2] + std::size_t{si.expert} * kHidden * (kInter / 64U), kHidden, kInter, 0, kDownKt, col0, xs, kInter, lane, nrows,
-                [&](unsigned split, unsigned r, unsigned col, float v) {
-                    if (r >= nrows) return;
-                    float* pf = fin + r * 256U + (col - cg * 256U);
-                    *pf = split == 0 ? 0.0F + v : *pf + v;
-                });
-        }
-    }
-#endif
-    if (!routed_i4)
-        wide_rows<MaxR, kDownKps, false, Pipe>(w, kHidden, 0, kDownKt, col0, xs, kInter, nrows, wave, lane, rowbuf, nullptr, 0, fin, 256,
-                                         wave * 4U);
-    __syncthreads();
-    for (unsigned job = wave; job < nrows * 2; job += 4) {  // output transform per (row, 128-output block)
-        const unsigned lr = job / 2, b = job % 2;
-        float v[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) v[j] = fin[lr * 256 + b * 128 + lane + 32U * static_cast<unsigned>(j)];
-        d::hadamard128(v, lane);
-        float* y = a.yslot(first + lr);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const unsigned o = cg * 256 + b * 128 + lane + 32U * static_cast<unsigned>(j);
-            y[o] = v[j] * d::half_bits(w.svh[o]);
-        }
-    }
-    if (!last_arrival(a.dn_counter(cg), si.count + 1)) return;
-    // R16 for the group's 256 outputs: pairs of (row, k-th expert ascending), from the same ids rule as slot_info.
-    const unsigned R = a.rows, n = R * kTopE;
-    if (threadIdx.x < n) {
-        const unsigned r = threadIdx.x / kTopE, e = ids[threadIdx.x];
-        unsigned below = 0, before = 0;
-        for (unsigned j = 0; j < n; ++j) {
-            below += ids[j] < e ? 1U : 0U;
-            before += (ids[j] == e && j / kTopE < r) ? 1U : 0U;
-        }
-        pairs[threadIdx.x] = R + below + before;
-    }
-    __syncthreads();
-    for (unsigned r = wave; r < R; r += 4) {
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const unsigned o = cg * 256 + lane + 32U * static_cast<unsigned>(j);
-            float acc = 0.0F;
-            for (unsigned k = 0; k < kTopE; ++k)
-                acc = __builtin_fmaf(a.weights[r * kTopE + k], load_agent(a.yslot(pairs[r * kTopE + k]) + o), acc);
-            if constexpr (Part == 0) a.out[static_cast<std::size_t>(r) * kHidden + o] = acc + load_agent(a.yslot(r) + o);
-            else a.out[static_cast<std::size_t>(r) * (kHidden / 2U) + (Part == 2 ? o - kHidden / 2U : o)] = acc + load_agent(a.yslot(r) + o);
-        }
-    }
-    // One R16 workgroup per 256-output group stores the partial: the last of the kDnGroups publishes it.
-    if (a.pub.on()) strix::pair::producer_publish(a.pub, Part == 0 ? kDnGroups : kDnGroups / 2U);
-}
-
-// The core down path does not publish in-kernel: one thread raises the flag after it (same message, one more launch).
-__global__ void publish_after_kernel(strix::pair::ProducerPublish t) {
-    if (threadIdx.x == 0) {
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
-        __hip_atomic_store(t.flag, t.sequence, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-}
-
-template <int MaxR, unsigned SG, unsigned FirstSlot, bool Pipe>
-__global__ __launch_bounds__(128) void core_gate_up_kernel(Args a) {
-    __shared__ alignas(16) unsigned char smem[kGuSmem<MaxR, SG, Pipe>];
-    __shared__ SlotInfo si;
-    __shared__ std::uint32_t ids[kMaxRows * kTopE], mask[kMaskWords];
-    const unsigned slot = blockIdx.y + FirstSlot;
-    slot_info(a, slot, true, si, ids, mask);
-    if (!si.active) return;
-    DecodeCore::gate_up4_body<MaxR, SG, Pipe>(a, si, slot, blockIdx.x % kGuGroups, blockIdx.x / kGuGroups, blockIdx.z, smem);
-}
-
-template <int MaxR, bool Pipe>
-__global__ __launch_bounds__(128) void core_down_kernel(Args a) {
-    __shared__ _Float16 xs[MaxR * kInter];
-    __shared__ WideV4 rowbuf[4 * kRowbufStride<Pipe>];
-    __shared__ float fin[MaxR * 256];
-    __shared__ SlotInfo si;
-    __shared__ std::uint32_t ids[kMaxRows * kTopE], mask[kMaskWords], pairs[kMaxRows * kTopE];
-    DecodeCore::down4_cta<MaxR, Pipe>(a, xs, rowbuf, fin, si, ids, mask, pairs);
-}
-
-template <int MaxR, unsigned SG, bool Pipe>
-__global__ __launch_bounds__(128) void core_router_shared_kernel(Args a) {
-    __shared__ alignas(16) unsigned char smem[kRsSmem<MaxR, SG, Pipe>];
-    __shared__ SlotInfo si;
-    if (blockIdx.x < kRouterCtas) {
-        router_cta(a, smem);
-        return;
-    }
-    const unsigned local = blockIdx.x - kRouterCtas, per_m = kGuGroups * (kGateSplits / SG);
-    slot_info(a, 0, false, si, nullptr, nullptr);
-    DecodeCore::gate_up4_body<MaxR, SG, Pipe>(a, si, 0, (local % per_m) % kGuGroups, (local % per_m) / kGuGroups, local / per_m, smem);
+    DecodeCore::down4_cta<MaxR, Pipe, I4, Part, true>(a, xs, rowbuf, fin, si, ids, mask, pairs);
 }
 
 Args make_args(const MoeView& v, bool router) {
@@ -851,7 +741,9 @@ Args make_args(const MoeView& v, bool router) {
         throw std::invalid_argument("glm moe: shared expert must be 4096 -> 1024 -> 4096 at K4 or K6");
     auto* ws = static_cast<unsigned char*>(v.ws.base);
     float* logits = v.logits != nullptr ? v.logits : reinterpret_cast<float*>(ws + kOffLogits);
-    return {v.rows, v.y, v.router_w, v.bias, v.ids, v.weights, logits, v.experts, v.shared, v.out, ws, v.debug_gate_up, v.i4, v.publish};
+    return {v.rows, v.y, v.router_w, v.bias, v.ids, v.weights, logits, v.experts, v.shared, v.out, ws, v.debug_gate_up,
+            v.i4, v.publish, strix::moe_core::decode_wide_down_stage(v.rows),
+            v.rows > 1U && grouped::selected() ? reinterpret_cast<RouteTable*>(ws + kOffRouteTable) : nullptr};
 }
 
 // SG (library splits per gate_up CTA; bitwise at every value). Default = the measurement (node 0, cold synthetic
@@ -859,7 +751,7 @@ Args make_args(const MoeView& v, bool router) {
 // R8 (1199 vs 1221); SG4 / SG8 never fastest. STRIX_GLM_MOE_SG overrides for every row count.
 unsigned split_group(unsigned max_rows) {
     static const unsigned forced = [] {
-        const char* s = std::getenv("STRIX_GLM_MOE_SG");
+        const char* s = ::strix::levers::raw("STRIX_GLM_MOE_SG");
         const unsigned v = s != nullptr && *s != '\0' ? static_cast<unsigned>(std::stoul(s)) : 0U;
         if (v != 0 && v != 1 && v != 2 && v != 4 && v != 8) throw std::invalid_argument("STRIX_GLM_MOE_SG must be 1, 2, 4 or 8");
         return v;
@@ -874,60 +766,43 @@ void check_launch(const char* what) {
 
 unsigned routed_slots(unsigned rows) { return rows * kTopE < kExperts ? rows * kTopE : kExperts; }
 
+void enqueue_grouped_routes(const Args& a, hipStream_t stream) {
+    if (!a.routes) return;
+    const auto status = grouped::enqueue_compact<kExperts>(
+        {a.ids, nullptr, a.rows * kTopE, kTopE, 0U, kExperts}, a.routes->view(), stream);
+    if (status != hipSuccess) throw std::runtime_error(std::string("glm moe: route plan: ") + hipGetErrorString(status));
+}
+
 template <int MaxR, unsigned SG, bool Pipe>
 void launch_rows_sg(const Args& a, bool router, hipStream_t stream, hipEvent_t* marks, const MoeSplit* sp) {
     const unsigned routed = routed_slots(a.rows);
-    static const bool core_enabled = [] {
-        const char* value = std::getenv("STRIX_GLM_MOE_CORE");
-        return value != nullptr && std::string(value) == "1";
-    }();
-    if constexpr (MaxR == 1) {
-        if (core_enabled) {
-            if (sp != nullptr) throw std::invalid_argument("glm moe: split down is the default path only (not the core path)");
-            if (router) {
-                core_router_shared_kernel<MaxR, SG, Pipe><<<kRouterCtas + kGuGroups * (kGateSplits / SG) * 2, 128, 0, stream>>>(a);
-                check_launch("router_shared");
-                if (marks != nullptr) (void)hipEventRecord(marks[0], stream);
-                core_gate_up_kernel<MaxR, SG, 1, Pipe><<<dim3(kGuGroups * (kGateSplits / SG), routed, 2), 128, 0, stream>>>(a);
-            } else {
-                core_gate_up_kernel<MaxR, SG, 0, Pipe><<<dim3(kGuGroups * (kGateSplits / SG), routed + 1, 2), 128, 0, stream>>>(a);
-            }
-            check_launch("core_gate_up");
-            if (marks != nullptr) (void)hipEventRecord(marks[router ? 1 : 0], stream);
-            core_down_kernel<MaxR, Pipe><<<dim3(kDnGroups, routed + 1), 128, 0, stream>>>(a);
-            check_launch("core_down");
-            if (a.pub.on()) {
-                publish_after_kernel<<<1, 32, 0, stream>>>(a.pub);
-                check_launch("core_down publish");
-            }
-            return;
-        }
-    }
     if (router) {
-        router_shared_kernel<MaxR, SG, Pipe><<<kRouterCtas + kGuGroups * (kGateSplits / SG) * 2, 128, 0, stream>>>(a);
+        STRIX_HIP_LAUNCH(Rdna3Layout, router_shared_kernel<MaxR, SG, Pipe><<<kRouterCtas + kGuGroups * (kGateSplits / SG) * 2, 128, 0, stream>>>(a));
         check_launch("router_shared");
         if (marks != nullptr) (void)hipEventRecord(marks[0], stream);
-        gate_up_kernel<MaxR, SG, 1, Pipe><<<dim3(kGuGroups * (kGateSplits / SG), routed, 2), 128, 0, stream>>>(a);
+        enqueue_grouped_routes(a, stream);
+        STRIX_HIP_LAUNCH(Rdna3Layout, gate_up_kernel<MaxR, SG, 1, Pipe><<<dim3(kGuGroups * (kGateSplits / SG), routed, 2), 128, 0, stream>>>(a));
     } else {
-        gate_up_kernel<MaxR, SG, 0, Pipe><<<dim3(kGuGroups * (kGateSplits / SG), routed + 1, 2), 128, 0, stream>>>(a);
+        enqueue_grouped_routes(a, stream);
+        STRIX_HIP_LAUNCH(Rdna3Layout, gate_up_kernel<MaxR, SG, 0, Pipe><<<dim3(kGuGroups * (kGateSplits / SG), routed + 1, 2), 128, 0, stream>>>(a));
     }
     check_launch("gate_up");
     if (marks != nullptr) (void)hipEventRecord(marks[router ? 1 : 0], stream);
     if (sp == nullptr) {
-        down_kernel<MaxR, Pipe><<<dim3(kDnGroups, routed + 1), 128, 0, stream>>>(a);
+        STRIX_HIP_LAUNCH(Rdna3Layout, down_kernel<MaxR, Pipe><<<dim3(kDnGroups, routed + 1), 128, 0, stream>>>(a));
         check_launch("down");
     } else if constexpr (MaxR == 1 || Pipe) {
         throw std::invalid_argument("glm moe: split down is the default path only (not the pipe path, rows >= 2)");
     } else {
         // Split-producer chunk frame: the down projection as two launches on the column-group halves; mid() (Channel::split_head)
         // runs on the host between them.
-        down_kernel<MaxR, Pipe, false, 1><<<dim3(kDnGroups / 2, routed + 1), 128, 0, stream>>>(a);
+        STRIX_HIP_LAUNCH(Rdna3Layout, down_kernel<MaxR, Pipe, false, 1><<<dim3(kDnGroups / 2, routed + 1), 128, 0, stream>>>(a));
         check_launch("down head");
         sp->mid(sp->mid_ctx);
         Args t = a;
         t.out = sp->tail_out;
         t.pub = sp->tail;
-        down_kernel<MaxR, Pipe, false, 2><<<dim3(kDnGroups / 2, routed + 1), 128, 0, stream>>>(t);
+        STRIX_HIP_LAUNCH(Rdna3Layout, down_kernel<MaxR, Pipe, false, 2><<<dim3(kDnGroups / 2, routed + 1), 128, 0, stream>>>(t));
         check_launch("down tail");
     }
 }
@@ -937,16 +812,18 @@ void launch_rows_i4(const Args& a, bool router, hipStream_t stream, hipEvent_t* 
 #if STRIX_GLM_FAST_I4_CORE
     const unsigned routed = routed_slots(a.rows);
     if (router) {
-        router_shared_kernel<MaxR, SG, false><<<kRouterCtas + kGuGroups * (kGateSplits / SG) * 2, 128, 0, stream>>>(a);
+        STRIX_HIP_LAUNCH(Rdna3Layout, router_shared_kernel<MaxR, SG, false><<<kRouterCtas + kGuGroups * (kGateSplits / SG) * 2, 128, 0, stream>>>(a));
         check_launch("router_shared");
         if (marks != nullptr) (void)hipEventRecord(marks[0], stream);
-        gate_up_kernel<MaxR, SG, 1, false, true><<<dim3(kGuGroups * (kGateSplits / SG), routed, 2), 128, 0, stream>>>(a);
+        enqueue_grouped_routes(a, stream);
+        STRIX_HIP_LAUNCH(Rdna3Layout, gate_up_kernel<MaxR, SG, 1, false, true><<<dim3(kGuGroups * (kGateSplits / SG), routed, 2), 128, 0, stream>>>(a));
     } else {
-        gate_up_kernel<MaxR, SG, 0, false, true><<<dim3(kGuGroups * (kGateSplits / SG), routed + 1, 2), 128, 0, stream>>>(a);
+        enqueue_grouped_routes(a, stream);
+        STRIX_HIP_LAUNCH(Rdna3Layout, gate_up_kernel<MaxR, SG, 0, false, true><<<dim3(kGuGroups * (kGateSplits / SG), routed + 1, 2), 128, 0, stream>>>(a));
     }
     check_launch("i4 gate_up");
     if (marks != nullptr) (void)hipEventRecord(marks[router ? 1 : 0], stream);
-    down_kernel<MaxR, false, true><<<dim3(kDnGroups, routed + 1), 128, 0, stream>>>(a);
+    STRIX_HIP_LAUNCH(Rdna3Layout, down_kernel<MaxR, false, true><<<dim3(kDnGroups, routed + 1), 128, 0, stream>>>(a));
     check_launch("i4 down");
 #else
     (void)a, (void)router, (void)stream, (void)marks;
@@ -1002,7 +879,7 @@ void enqueue_moe_pipe(const MoeView& v, hipStream_t stream, hipEvent_t* marks) {
 void enqueue_experts_pipe(const MoeView& v, hipStream_t stream, hipEvent_t* marks) { launch<true>(v, false, stream, marks); }
 bool pipe_enabled() {
     static const bool enabled = [] {
-        const char* v = std::getenv("STRIX_GLM_MOE_PIPE");
+        const char* v = ::strix::levers::raw("STRIX_GLM_MOE_PIPE");
         return v != nullptr && std::string(v) == "1";
     }();
     return enabled;

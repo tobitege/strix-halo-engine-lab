@@ -1,6 +1,8 @@
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/qwen_prefill_pair.hpp"
 #include "strix/qwen_prefill_balance.hpp"
 #include "strix/qwen_prefill_stages.hpp"
+#include "strix/pair/layer_pipeline.hpp"
 #include "xport/crc32c_fold.hpp"
 #include <atomic>
 #include <algorithm>
@@ -167,7 +169,7 @@ void balance_checks() {
     bool rejected = false;
     try { (void)parse_cut("25", legal); } catch (const std::invalid_argument&) { rejected = true; }
     require(rejected);
-    LayerCosts costs; costs.layers.fill(1); costs.lm_head = 8;
+    LayerCosts costs; std::fill(costs.layers.begin(), costs.layers.end(), 1); costs.lm_head = 8;
     require(choose_cut(costs, legal).cut == 28U);
     legal[28] = false; require(choose_cut(costs, legal).cut == 27U);
     auto prediction = predict_cut(costs, 24);
@@ -245,11 +247,11 @@ void half_cut_checks() {
     require(whole[1] && !whole[2] && half[1] && !half[2] && !half[3]);
     // Costs: 48 equal layers of 2 units whose attention sub-block is 1 unit, tail 1: whole cuts give 48/49 at best,
     // the half cut 24.5 gives 49/48; with a cheaper attention (0.5) the half cut balances to 48.5/48.5.
-    LayerCosts costs; costs.layers.fill(2.0); costs.lm_head = 1.0;
+    LayerCosts costs; std::fill(costs.layers.begin(), costs.layers.end(), 2.0); costs.lm_head = 1.0;
     legal_half.fill(true);
     require(!choose_cut(costs, legal, legal_half).half);            // no attention costs: whole cuts only
     require(choose_cut(costs, legal).cut == 24U);
-    costs.attention.fill(0.5); costs.has_attention = true;
+    std::fill(costs.attention.begin(), costs.attention.end(), 0.5); costs.has_attention = true;
     const auto chosen = choose_cut(costs, legal, legal_half);
     require(chosen.cut == 24U && chosen.half && chosen.a == 48.5 && chosen.b == 48.5);
     require(chosen.stage() == StageCut(24U, true));
@@ -263,6 +265,9 @@ void half_cut_checks() {
     for (int layer = 0; layer < 48; ++layer) json += (layer ? ",\"" : "\"") + std::to_string(layer) + "\":0.5";
     const auto parsed = parse_costs(json + "}}]}", 32768);
     require(parsed.has_attention && parsed.attention[47] == 0.5 && choose_cut(parsed, legal, legal_half).half);
+    require(parsed.causal_ms_per_pair == 0.0);
+    const auto causal = parse_costs(json + "},\"causal_ms_per_pair\":0.0001}]}", 32768);
+    require(causal.causal_ms_per_pair == 0.0001);
     bool rejected = false;
     try { (void)parse_costs(json + ",\"48\":1}}]}", 32768); } catch (const std::invalid_argument&) { rejected = true; }
     require(rejected);
@@ -298,10 +303,25 @@ void route_checks() {
     require(r.route.prefix == 0U && r.chunk.rows == 4096U && r.tile_rows == 8192U && std::string_view(r.policy) == "fixed");
     r = resolve_pair_route(8192, 8192, nullptr, nullptr, prediction, false, false);
     require(r.route.prefix == 0U && r.tile_rows == 4096U);
+    // The MTP hand-off runs the resolver's route, cut back to the rows its tiled plan carries. At 8K the length
+    // policy pipelines (4 x 2,048) where the old fixed rule the hand-off used to apply declined (< 28,672 rows).
+    r = length(8192, 8192);
+    const auto handed = handoff_route(r.route, 8192U, r.tile_rows);
+    require(handed.prefix == 8192U && std::string_view(handed.reason) == "pipeline-length-model");
+    require(choose_prompt_route(8192, r.tile_rows, nullptr, prediction).prefix == 0U);
+    require(handoff_route(r.route, 6144U, r.tile_rows).prefix == 6144U);  // serial / window tail stays with rank 0
+    require(handoff_route(r.route, 2048U, r.tile_rows).prefix == 0U);     // one tile or less: one node
+    r = length(16384, 16384);
+    require(r.route.prefix != 0U && handoff_route(r.route, 16384U, r.tile_rows).prefix == r.route.prefix);
+    r = resolve_pair_route(8192, 8192, nullptr, nullptr, prediction, false, true);  // fixed policy: single stays single
+    require(handoff_route(r.route, 8192U, r.tile_rows).prefix == 0U);
+    r = length(32768, 16384);  // from 28,672 rows both rules agree
+    require(handoff_route(r.route, 32768U, r.tile_rows).prefix ==
+            choose_prompt_route(32768, r.tile_rows, nullptr, prediction).prefix);
     r = resolve_pair_route(32768, 16384, nullptr, nullptr, prediction, false, true);
     require(r.route.prefix == 32768U && r.chunk.rows == 4096U && r.tile_rows == 4096U);
     // A transfer-bearing cost file keeps the cost-model route under either policy.
-    LayerCosts costs; costs.layers.fill(0.001); costs.has_transfer = true;
+    LayerCosts costs; std::fill(costs.layers.begin(), costs.layers.end(), 0.001); costs.has_transfer = true;
     costs.transfer_ms_per_row = 0.01; costs.fixed_ms = 20;
     const auto cut = predict_cut(costs, 24);
     const auto with_costs = resolve_pair_route(32768, 16384, nullptr, &costs, cut, true, true);
@@ -310,6 +330,15 @@ void route_checks() {
     costs.has_transfer = false;
     const auto layer_only = resolve_pair_route(8192, 8192, nullptr, &costs, cut, true, true);
     require(std::string_view(layer_only.policy) == "length" && layer_only.route.prefix == 8192U);
+    costs.causal_ms_per_pair = 0.0001;
+    const auto base_long = length(43008, 16384);
+    const auto causal_long = resolve_pair_route(43008, 16384, nullptr, &costs, cut, true, true);
+    require(std::string_view(causal_long.policy) == "length-causal" && causal_long.chunk.rows < base_long.chunk.rows);
+    require(causal_long.route.prefix == 43008U && causal_long.model.pipeline_ms > base_long.model.pipeline_ms);
+    const auto causal_fixed = resolve_pair_route(43008, 16384, "4096", &costs, cut, true, true);
+    require(causal_fixed.chunk.rows == 4096U && std::string_view(causal_fixed.chunk.reason) == "explicit");
+    const auto causal_off = resolve_pair_route(43008, 16384, nullptr, &costs, cut, false, true);
+    require(std::string_view(causal_off.policy) == "fixed");
     // Defaults: the length policy from 8,192 context tokens, single-route tiles always; "0"/"1" override.
     namespace lv = strix::lever;
     require(!lv::select(chunk_policy_lever, {0U, 4096U, 0U}, nullptr).on);
@@ -326,7 +355,7 @@ void route_checks() {
 }
 void chunk_checks() {
     using namespace strix::qwen_pp;
-    LayerCosts costs; costs.layers.fill(0.001); costs.has_transfer = true;
+    LayerCosts costs; std::fill(costs.layers.begin(), costs.layers.end(), 0.001); costs.has_transfer = true;
     costs.transfer_ms_per_row = 0.01; costs.fixed_ms = 20;
     const auto prediction = predict_cut(costs, 24);
     require(choose_chunk("auto", 16384, 32768, &costs, prediction).rows == 2048);
@@ -404,8 +433,8 @@ void blocked_send_overlap_checks() {
     for (std::uint64_t i = 0; i < 2U; ++i) {
         auto& frame = producer.acquire(i);
         frame.header[0] = Seam::magic; frame.header[1] = i;
-        frame.header[3] = 16; frame.header[4] = 24; frame.header[41] = 2;
-        frame.bytes.assign(16U * Seam::row_bytes, static_cast<std::byte>(i));
+        frame.header[3] = 16; frame.header[4] = 24; frame.header[41] = 2; frame.header[strix::qwen_pp::seam_row_bytes_slot] = 25616U;
+        frame.bytes.assign(16U * strix::qwen_pp::SeamGeometry::flash_next().row_bytes(), static_cast<std::byte>(i));
         producer.release(i);
         std::unique_lock lock(gate);
         if (i == 0U) require(cv.wait_for(lock, std::chrono::seconds(5), [&] { return sending; }));
@@ -450,8 +479,8 @@ void fault_checks() {
         Pipe consumer(1, 1, [&](auto bytes) { backward.send(bytes); }, [&](auto bytes) { forward.receive(bytes); }, abort,
             fault == 2U ? 24U : 28U);
         auto& sent = producer.acquire(0);
-        sent.header[0] = Seam::magic; sent.header[1] = 0; sent.header[3] = 700; sent.header[4] = 28; sent.header[41] = 1;
-        sent.bytes.assign(700U * Seam::row_bytes, std::byte{37}); producer.release(0);
+        sent.header[0] = Seam::magic; sent.header[1] = 0; sent.header[3] = 700; sent.header[4] = 28; sent.header[41] = 1; sent.header[strix::qwen_pp::seam_row_bytes_slot] = 25616U;
+        sent.bytes.assign(700U * strix::qwen_pp::SeamGeometry::flash_next().row_bytes(), std::byte{37}); producer.release(0);
         bool rejected = false;
         try {
             auto& received = consumer.acquire(0);
@@ -505,8 +534,8 @@ void routed_piece_checks() {
         Pipe consumer(1, 1, [&](auto bytes) { backward.send(bytes); }, [&](auto bytes) { forward.receive(bytes); }, abort,
             24, [] { return std::make_shared<Staging>(); }, {}, routed);
         auto& sent = producer.acquire(0);
-        sent.header[0] = Seam::magic; sent.header[1] = 0; sent.header[3] = 700; sent.header[4] = 24; sent.header[41] = 1;
-        sent.resize(700U * Seam::row_bytes);
+        sent.header[0] = Seam::magic; sent.header[1] = 0; sent.header[3] = 700; sent.header[4] = 24; sent.header[41] = 1; sent.header[strix::qwen_pp::seam_row_bytes_slot] = 25616U;
+        sent.resize(700U * strix::qwen_pp::SeamGeometry::flash_next().row_bytes());
         std::fill(sent.payload.begin(), sent.payload.end(), std::byte{71});
         sent.staging->seal(sent.payload.size()); producer.release(0);
         bool rejected = false;
@@ -602,8 +631,8 @@ void device_checked_piece_checks() {
         Pipe consumer(1, 1, [&](auto bytes) { backward.send(bytes); }, [&](auto bytes) { forward.receive(bytes); }, abort,
             24, make, {}, routed);
         auto& sent = producer.acquire(0);
-        sent.header[0] = Seam::magic; sent.header[1] = 0; sent.header[3] = 700; sent.header[4] = 24; sent.header[41] = 1;
-        sent.resize(700U * Seam::row_bytes);
+        sent.header[0] = Seam::magic; sent.header[1] = 0; sent.header[3] = 700; sent.header[4] = 24; sent.header[41] = 1; sent.header[strix::qwen_pp::seam_row_bytes_slot] = 25616U;
+        sent.resize(700U * strix::qwen_pp::SeamGeometry::flash_next().row_bytes());
         auto& source = static_cast<Staging&>(*sent.staging);
         for (std::size_t n = 0; n < source.device.size(); ++n) source.device[n] = static_cast<std::byte>(n * 131U + (n >> 9U));
         const auto expected = source.device;
@@ -701,9 +730,9 @@ void timeline_checks() {
     std::thread stage_a([&] {
         for (std::uint64_t sequence = 0; sequence < 3U; ++sequence) {
             auto& frame = producer.acquire(sequence);
-            frame.header[0] = strix::qwen_pp::Seam::magic; frame.header[1] = sequence; frame.header[41] = 3U;
+            frame.header[0] = strix::qwen_pp::Seam::magic; frame.header[1] = sequence; frame.header[41] = 3U; frame.header[strix::qwen_pp::seam_row_bytes_slot] = 25616U;
             frame.header[2] = sequence * 16U; frame.header[3] = 1U; frame.header[4] = 24U;
-            frame.bytes.assign(strix::qwen_pp::Seam::row_bytes, std::byte{1});
+            frame.bytes.assign(strix::qwen_pp::SeamGeometry::flash_next().row_bytes(), std::byte{1});
             producer.release(sequence);
         }
         producer.finish(3);
@@ -720,8 +749,116 @@ void timeline_checks() {
         require(lines.find(needle) != std::string::npos);
 }
 // PR-3: stage ranges, the one-node interleaved order and the per-stage lineage fold.
+// Two-rank v > 1 driver pieces (k-pf2xd): the wire-4 seam validator and the shared step loop.
+void stage_driver_checks() {
+    using namespace strix::qwen_pp;
+    const auto map = strix::pair::StageMap::parse("0,6,12,19,26,33,40", 40U);
+    const auto seam = SeamGeometry::of(2048U, 4U);
+    const auto validate = stage_seam_validator(map, seam);
+    strix::pair::PipeHeader header{};
+    header[0] = Seam::magic; header[1] = 5U; header[3] = 2048U; header[7] = 3U; header[43] = 2U;
+    header[4] = map.cuts[3].wire(); header[seam_row_bytes_slot] = seam.row_bytes();
+    require(validate(header, 5U) == 2048U * seam.row_bytes());
+    const auto refused = [&](strix::pair::PipeHeader bad, std::uint64_t sequence) {
+        try { (void)validate(bad, sequence); } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    auto bad = header; bad[4] = map.cuts[2].wire();      // cut of another boundary
+    require(refused(bad, 5U));
+    bad = header; bad[43] = 5U;                          // no boundary 5 in a six-stage map
+    require(refused(bad, 5U));
+    bad = header; bad[seam_row_bytes_slot] += 8U;        // other model geometry
+    require(refused(bad, 5U));
+    require(refused(header, 6U));                        // out of the link order
+    bad = header; bad[0] ^= 1U;
+    require(refused(bad, 5U));
+
+    // stage_ops (the Qwen StageOps::step of the shared executor): rank 1 of the map above runs stages 1, 3, 5 with
+    // slots 0, 1, 2; every step sees its own stage's frontier, view, stage range and seam port, loads before it saves,
+    // pipe_step / the port are cleared after each step, the session is left untouched.
+    struct Session { std::uint64_t next_position = 100, committed_tokens = 100; strix::ArithmeticLineage arithmetic_lineage; };
+    struct Cursor {
+        int view = -1;
+        std::vector<std::string> log;
+        Session* session = nullptr;
+        void swap_stage(int& other) { std::swap(view, other); }
+        bool advance() {
+            require(pipe_context.seams != nullptr && pipe_context.stage_map != nullptr);
+            std::string seams;
+            const auto mark = [&seams](strix::pair::PipeFrame&) { seams += "+"; };
+            if (pipe_step.stage != 0U) pipe_context.seams->load(mark);
+            if (pipe_step.stage + 1U < pipe_step.stages) pipe_context.seams->save(mark);
+            log.push_back(std::to_string(pipe_step.stage) + "/" + std::to_string(pipe_step.chunk) + ":" +
+                std::to_string(pipe_step.range.begin) + "-" + std::to_string(pipe_step.range.end) + "@" +
+                std::to_string(view) + "p" + std::to_string(session->next_position) + seams);
+            session->next_position += 10U; session->committed_tokens += 10U;
+            return true;
+        }
+    };
+    Session session;
+    Cursor cursor; cursor.session = &session;
+    std::vector<int> views{0, 1, 2};
+    std::vector<StageFrontier> frontiers(3U, StageFrontier{100U, 100U, {}});
+    const std::vector<strix::pair::StageStep> order{{1U, 0U}, {1U, 1U}, {3U, 0U}, {3U, 1U}, {5U, 0U}, {5U, 1U}};
+    std::vector<std::uint32_t> done;
+    const auto ops = stage_ops(cursor, session, views, frontiers, map, [](std::uint32_t stage) { return stage / 2U; },
+        [&](const strix::pair::StageStep& step) {
+            require(!pipe_step.active && !pipe_context.seams && !pipe_context.stage_map);
+            done.push_back(step.stage * 10U + static_cast<std::uint32_t>(step.chunk));
+        });
+    std::string port_log;
+    const strix::pair::layers::StageSeamPort port{
+        [&port_log](const strix::pair::layers::StageSeamPort::Copy& copy) { strix::pair::PipeFrame f; copy(f); port_log += "L"; },
+        [&port_log](const strix::pair::layers::StageSeamPort::Copy& copy) { strix::pair::PipeFrame f; copy(f); port_log += "S"; }};
+    for (const auto& step : order) ops.step(step, strix::pair::layers::Window{}, false, port);
+    require(cursor.log == std::vector<std::string>{"1/0:6-12@0p100++", "1/1:6-12@0p110++", "3/0:19-26@1p100++",
+        "3/1:19-26@1p110++", "5/0:33-40@2p100+", "5/1:33-40@2p110+"});
+    require(port_log == "LSLSLSLSLL");
+    require(done == std::vector<std::uint32_t>{10U, 11U, 30U, 31U, 50U, 51U});
+    require(session.next_position == 100U && session.committed_tokens == 100U && cursor.view == -1);
+    require(frontiers[0].next_position == 120U && frontiers[2].next_position == 120U && views == std::vector<int>{0, 1, 2});
+    // A cursor that throws inside advance() (a seam copy that fails): the stage's view and frontier are swapped back,
+    // so the session keeps its own state and the stage keeps what the failed step wrote; nothing stays published.
+    {
+        struct Throwing : Cursor {
+            bool advance() { session->next_position += 10U; throw std::runtime_error("seam copy failed"); }
+        };
+        Throwing throwing; throwing.session = &session;
+        const auto bad_ops = stage_ops(throwing, session, views, frontiers, map, [](std::uint32_t stage) { return stage / 2U; });
+        bool threw = false;
+        try { bad_ops.step({1U, 0U}, strix::pair::layers::Window{}, false, port); } catch (const std::runtime_error&) { threw = true; }
+        require(threw && throwing.view == -1 && views == std::vector<int>{0, 1, 2} && session.next_position == 100U &&
+                frontiers[0].next_position == 130U && !pipe_step.active && !pipe_context.seams && !pipe_context.stage_map);
+    }
+    // The shared one-node executor over the same map: every stage, merged order, seams through host frames.
+    {
+        Session local_session;
+        Cursor local; local.session = &local_session;
+        std::vector<int> local_views{0, 1, 2, 3, 4, 5};
+        std::vector<StageFrontier> local_frontiers(6U, StageFrontier{100U, 100U, {}});
+        const std::vector<std::uint32_t> prompt(32U, 7U);
+        const std::vector<strix::pair::layers::Window> ws{{0U, 16U}, {16U, 16U}};
+        const auto stats = strix::pair::layers::prefill_local(map, ws, prompt, 0U,
+            stage_ops(local, local_session, local_views, local_frontiers, map, [](std::uint32_t stage) { return stage; }));
+        require(stats.window_ms.size() == 2U && local.log.size() == 12U);
+        require(local.log.front() == "0/0:0-6@0p100+" && local.log[2] == "1/0:6-12@1p100++" && local.log.back() == "5/1:33-40@5p110+");
+        require(local_session.next_position == 100U && local_frontiers[5].next_position == 120U);
+    }
+    // A single stage over the model runs the whole model (no seam).
+    strix::pair::StageMap whole;
+    whole.cuts = {strix::pair::StageCut(0U), strix::pair::StageCut(40U)};
+    std::vector<int> one_view{7};
+    std::vector<StageFrontier> one_frontier(1U, StageFrontier{100U, 100U, {}});
+    cursor.log.clear();
+    const std::vector<std::uint32_t> one_prompt(16U, 7U);
+    const std::vector<strix::pair::layers::Window> one_window{{0U, 16U}};
+    (void)strix::pair::layers::prefill_local(whole, one_window, one_prompt, 0U,
+        stage_ops(cursor, session, one_view, one_frontier, whole, [](std::uint32_t) { return 0U; }));
+    require(cursor.log == std::vector<std::string>{"0/0:0-40@7p100"});
+}
+
 void stage_checks() {
-    const auto map = strix::qwen_pp::even_map(3U, 48U);
+    const auto map = strix::pair::uniform_stage_map(48U, 3U);
     require(map.text() == "0,8,16,24,32,40,48");
     const auto first = strix::qwen_pp::stage_range(map, 0U), mid = strix::qwen_pp::stage_range(map, 3U),
         last = strix::qwen_pp::stage_range(map, 5U);
@@ -733,10 +870,15 @@ void stage_checks() {
     // virtual stage counts: 0, more than layers / 2 and the values whose 2v wraps (to 0: a division by zero) are refused
     for (const std::uint32_t bad : {0U, 25U, 0x80000000U, 0x80000001U, 0xFFFFFFFFU}) {
         bool refused = false;
-        try { (void)strix::qwen_pp::even_map(bad, 48U); } catch (const std::invalid_argument&) { refused = true; }
+        try { (void)strix::pair::uniform_stage_map(48U, bad); } catch (const std::invalid_argument&) { refused = true; }
         require(refused);
     }
-    require(strix::qwen_pp::even_map(24U, 48U).text().size() > 0U && strix::qwen_pp::even_map(24U, 48U).stages() == 48U);
+    require(strix::pair::uniform_stage_map(48U, 24U).text().size() > 0U && strix::pair::uniform_stage_map(48U, 24U).stages() == 48U);
+    // Qwen4-35B-A3B (40 layers): whole-layer cuts, slowest stage 7 layers (each prefix balanced too); default_stage_map
+    // binds the same shared map (one window: v = 1).
+    require(strix::pair::uniform_stage_map(40U, 3U).text() == "0,6,12,19,26,33,40");
+    require(strix::pair::default_stage_map(40U, 4U, 3U, 1U).text() == "0,6,12,19,26,33,40");
+    require(strix::pair::default_stage_map(40U, 1U, 3U, 1U).text() == strix::pair::uniform_stage_map(40U, 1U).text());
     // serial tail rows: refused when split into stages, accepted unsplit or when the tail owners cover the prompt
     bool serial_refused = false;
     try { strix::qwen_pp::require_stage_seams(2U, 5U); } catch (const std::invalid_argument&) { serial_refused = true; }
@@ -745,7 +887,8 @@ void stage_checks() {
     strix::qwen_pp::require_stage_seams(6U, 0U);
     // Every (s, c) once; (s-1, c) and (s, c-1) before (s, c).
     for (const std::uint64_t chunks : {1ULL, 3ULL, 4ULL, 9ULL}) {
-        const auto order = strix::qwen_pp::local_order(6U, chunks);
+        const strix::pair::layers::LocalStageFrames frames(strix::pair::uniform_stage_map(48U, 3U), chunks);
+        const auto order = frames.order();
         require(order.size() == 6U * chunks);
         std::vector<std::vector<int>> at(6U, std::vector<int>(chunks, -1));
         for (std::size_t i = 0; i < order.size(); ++i) {
@@ -772,6 +915,204 @@ void stage_checks() {
     stages[2] = a; stages[3].next_position = 2048U;
     require(strix::qwen_pp::fold_stage_lineages(stages).tainted);
 }
+void fixed_tile_route_checks() {
+    using namespace strix::qwen_pp;
+    constexpr auto tile = 2048U;
+    const CutPrediction cut{20U};
+    for (const auto prompt : {8192U, 32768U}) {
+        const auto route = resolve_pair_route(prompt, tile, "2048", nullptr, cut, false, true,
+            PairExecution::handoff, true);
+        require(route.route.prefix == prompt && route.chunks == prompt / tile && route.tile_rows == tile);
+        require(std::string_view(route.route.reason) == "pipeline-explicit-native-tiles");
+        strix::pair::PrefillFramePlan frames;
+        for (std::uint64_t row = 0U; row < prompt; row += tile) {
+            frames.append(row, row + tile, tile, false);
+            frames.check_frame(row / tile, tile);
+        }
+        frames.check_fixed_tiles(prompt, tile);
+        auto irregular = frames;
+        irregular.unit_rows.front() -= 16U;
+        bool rejected = false;
+        try { irregular.check_fixed_tiles(prompt, tile); } catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected);
+    }
+    strix::pair::PrefillFramePlan changed_owner;
+    changed_owner.append(0U, tile, tile * 2U, false);
+    changed_owner.append(tile, tile * 2U, tile, false);
+    bool rejected_owner = false;
+    try { changed_owner.check_fixed_tiles(tile * 2U, tile); } catch (const std::invalid_argument&) { rejected_owner = true; }
+    require(rejected_owner);
+    const auto incumbent = resolve_pair_route(8192U, tile, "2048", nullptr, cut, false, true);
+    require(!incumbent.route.prefix && incumbent.tile_rows == tile);
+    const auto rejects = [&](std::uint64_t prompt, const char* chunk, PairExecution execution) {
+        try {
+            (void)resolve_pair_route(prompt, tile, chunk, nullptr, cut, true, true, execution, true);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    require(rejects(8192U, "auto", PairExecution::handoff));
+    require(rejects(8192U, "1024", PairExecution::handoff));
+    require(rejects(8192U, "2048", PairExecution::prefill_only));
+    require(rejects(8191U, "2048", PairExecution::handoff));
+    require(rejects(2048U, "legacy", PairExecution::handoff));
+    const auto tail = resolve_pair_route(4103U, tile, "2048", nullptr, cut, false, true, PairExecution::handoff, true, true);
+    const auto full = resolve_pair_route(4096U, tile, "2048", nullptr, cut, false, true, PairExecution::handoff, true);
+    require(tail.route.prefix == full.route.prefix && tail.chunks == full.chunks && tail.tile_rows == full.tile_rows);
+    require(std::string_view(tail.route.reason) == "pipeline-native-tiles-serial-suffix");
+    const auto short_tail = resolve_pair_route(2049U, tile, "2048", nullptr, cut, false, true, PairExecution::handoff, true, true);
+    require(short_tail.route.prefix == 0U && short_tail.chunks == 0U && short_tail.tile_rows == tile);
+}
+
+// Qwen4-35B-A3B (40 layers, hidden 2048, 4 HC streams) on the shared pair core; Flash Next numbers unchanged.
+void geometry_checks() {
+    using namespace strix::qwen_pp;
+    const auto expect_throw = [](auto&& call) {
+        bool rejected = false;
+        try { call(); } catch (const std::exception&) { rejected = true; }
+        require(rejected);
+    };
+    // Seam rows: 4 x 2048 x 2 + 2048 x 2 + 4 x 4 = 20,496 B; Flash Next 25,616 B.
+    const auto flash = PairGeometry::flash_next();
+    namespace q4_spec = strix::model_data::qwen4_35b_a3b;
+    const auto q4 = PairGeometry::of(q4_spec::dims::layers, q4_spec::dims::hidden, q4_spec::hc::count);
+    require(flash.seam.row_bytes() == 25616U && flash.seam.hc_bytes() == 20480U && flash.seam.attention_bytes() == 5120U);
+    require(q4.layers == 40U && q4.seam.row_bytes() == 20496U && q4.seam.hc_bytes() == 16384U &&
+            q4.seam.attention_bytes() == 4096U && q4.seam.coefficient_bytes() == 16U);
+    require(PairGeometry::of(48U, 2560U, 4U) == flash && !(q4 == flash));
+    require(Seam(3U, q4.seam).bytes.size() == 3U * 20496U && Seam(1U).bytes.size() == 25616U);
+    expect_throw([] { (void)PairGeometry::of(65U, 2048U, 4U); });
+    expect_throw([] { (void)PairGeometry::of(1U, 2048U, 4U); });
+    expect_throw([] { (void)SeamGeometry::of(2050U, 4U); });
+    expect_throw([] { (void)SeamGeometry::of(2048U, 0U); });
+    expect_throw([] { (void)SeamGeometry::of(2048U, 2U); });
+    expect_throw([] { (void)SeamGeometry::of(2048U, 8U); });
+    // The measured stage-cost map is the default only inside its calibration scope (cx-pairrev3 HIGH 7): Qwen4 seam,
+    // attention every fourth layer, USB4, 2048-row windows, the exact and turbo tiers; anything else keeps v = 1.
+    {
+        using strix::qwen_pp::stage_cost_model_scope_refusal;
+        require(stage_cost_model_scope_refusal(q4, 4U, "usb4auto", 2048U, "turbo").empty());
+        require(stage_cost_model_scope_refusal(q4, 4U, "usb4gpu", 2048U, "exact").empty());
+        require(stage_cost_model_scope_refusal(q4, 4U, "usb4auto", 2048U, "fast").find("tier fast") != std::string::npos);
+        require(stage_cost_model_scope_refusal(q4, 4U, "usb4auto", 1024U, "turbo").find("1024 rows") != std::string::npos);
+        require(!stage_cost_model_scope_refusal(q4, 4U, "tcp", 2048U, "turbo").empty());
+        require(!stage_cost_model_scope_refusal(flash, 4U, "usb4auto", 2048U, "turbo").empty());
+        require(!stage_cost_model_scope_refusal(q4, 3U, "usb4auto", 2048U, "turbo").empty());
+    }
+    // A measured cost bucket prices the interleaved map (AT-237): per-layer rows from the bucket, the head over one
+    // window, the measured hop; half-layer cuts only with the attention sub-block and only where legal.
+    {
+        std::string json = "{\"buckets\":[{\"context\":8192,\"lm_head\":0.01,\"transfer_ms_per_row\":0.004,\"fixed_ms\":1.5,\"layers\":{";
+        std::string attention = "\"attention\":{";
+        for (std::uint32_t layer = 0; layer < 40U; ++layer) {
+            const char* cost = layer >= 36U ? "0.0064" : "0.0087";
+            json += (layer ? ",\"" : "\"") + std::to_string(layer) + "\":" + cost;
+            attention += (layer ? ",\"" : "\"") + std::to_string(layer) + "\":" + ((layer + 1U) % 4U == 0U ? "0.004" : "0.0026");
+        }
+        const auto plain = parse_costs(json + "}}]}", 8192U, q4.layers);
+        const auto split = parse_costs(json + "}," + attention + "}}]}", 8192U, q4.layers);
+        const auto model = strix::qwen_pp::stage_cost_model(plain, q4, 4U, 2048U);
+        require(model.layers.size() == 40U && model.layers[0].ms_per_row == 0.0087 && model.layers[39].ms_per_row == 0.0064);
+        require(model.tail_ms == 0.01 * 2048.0 && model.hop_latency_ms == 1.5 && model.hop_ms_per_row == 0.004 &&
+                model.step_fixed_ms == 0.0 && model.layers[3].first_half_row_share == 0.5);
+        LegalCuts half{};
+        for (std::uint32_t layer = 1; layer < 40U; ++layer) half[layer] = layer % 2U == 1U;
+        require(!strix::qwen_pp::stage_map_half_cuts(&plain, half));        // no measured split: whole cuts only
+        require(!strix::qwen_pp::stage_map_half_cuts(nullptr, half));
+        // The shared stage executor runs whole-layer stages (an explicit 0,6,12,19.5,.. map is refused at its first
+        // stage step), so the adapter offers no half cut and the default map stays whole-layer until it does.
+        const auto halves = strix::qwen_pp::stage_map_half_cuts(&split, half);
+        require(static_cast<bool>(halves) == strix::pair::stage_maps_run_half_cuts);
+        if (halves) require(halves(3U) && !halves(4U) && !halves(40U) && !halves(1000U));
+        const auto offered = [&half](std::uint32_t layer) { return layer < half.size() && half[layer]; };
+        const auto split_model = strix::qwen_pp::stage_cost_model(split, q4, 4U, 2048U);
+        require(std::fabs(split_model.layers[3].first_half_row_share - 0.004 / 0.0087) < 1e-12);
+        const auto whole_map = strix::pair::default_stage_map(model, 8192U, 2048U, 3U, 4U, 2U, 4U);
+        const auto split_whole = strix::pair::default_stage_map(split_model, 8192U, 2048U, 3U, 4U, 2U, 4U);
+        const auto half_map = strix::pair::default_stage_map(split_model, 8192U, 2048U, 3U, 4U, 2U, 4U, offered);
+        require(whole_map.virtual_stages() == 3U && half_map.virtual_stages() == 3U);
+        for (const auto& cut : half_map.cuts) require(!cut.half || (strix::pair::stage_maps_run_half_cuts && half[cut.layer]));
+        if (!strix::pair::stage_maps_run_half_cuts) require(half_map.cuts == split_whole.cuts && half_map.world == split_whole.world);
+        // The half-cut search itself (for the executor that runs half cuts): legal cuts only, never slower.
+        const auto searched = strix::pair::balance_map_wall_halves(split_model, 8192U, 2048U, 3U,
+            [](std::uint32_t) { return true; }, offered, 4U, 2U);
+        for (const auto& cut : searched.cuts) require(!cut.half || half[cut.layer]);
+        require(strix::pair::stage_map_wall_ms(searched, split_model, 8192U, 2048U) <=
+                strix::pair::stage_map_wall_ms(split_whole, split_model, 8192U, 2048U));
+        expect_throw([&] { (void)strix::qwen_pp::stage_cost_model(plain, PairGeometry::flash_next(), 4U, 2048U); });
+        std::cout << "calibrated stage map: whole " << whole_map.text() << " default " << half_map.text() << " half search "
+                  << searched.text() << std::endl;
+    }
+    // Legal cuts stop at the model depth.
+    struct Step { std::uint32_t layer; int op; };
+    std::vector<Step> steps;
+    for (std::uint32_t layer = 0; layer < 40U; ++layer) { steps.push_back({layer, 0}); steps.push_back({layer, 1}); }
+    const auto legal = legal_cuts(steps, 0, 1, true, q4.layers);
+    for (std::uint32_t layer = 1; layer < 40U; ++layer) require(legal[layer]);
+    for (std::uint32_t layer = 40U; layer <= max_pair_layers; ++layer) require(!legal[layer]);
+    require(!legal[0]);
+    expect_throw([&] { (void)legal_cuts(steps, 0, 1, true, 65U); });
+    // Default cut: Flash Next keeps the measured 23; 40 layers scale it to round(23 x 40 / 48) = 19.
+    LegalCuts all{}; all.fill(true);
+    require(default_cut(all) == 23U && default_cut(all, flash) == 23U && parse_cut(nullptr, all) == 23U);
+    require(default_cut(legal, q4) == 19U && parse_cut(nullptr, legal, q4) == 19U);
+    require(default_cut_is_measured(flash) && !default_cut_is_measured(q4));
+    {
+        auto gap = legal; gap[19] = false;
+        require(default_cut(gap, q4) == 18U); // nearest, ties to the lower layer
+        gap[18] = false; require(default_cut(gap, q4) == 20U);
+        LegalCuts none{};
+        expect_throw([&] { (void)default_cut(none, q4); });
+    }
+    require(parse_cut("39", legal, q4) == 39U);
+    for (const char* bad : {"40", "47", "0"}) expect_throw([&] { (void)parse_cut(bad, legal, q4); });
+    expect_throw([&] { (void)parse_cut("40", all, q4); }); // depth bound even when the table says legal
+    require(parse_stage_cut("39.5", legal, legal, q4) == strix::pair::StageCut(39U, true));
+    expect_throw([&] { (void)parse_stage_cut("40.5", all, all, q4); });
+    require(resolve_stage_cut(nullptr, legal, legal, true, q4) == strix::pair::StageCut(19U, false)); // half cut: Flash Next only
+    require(resolve_stage_cut(nullptr, legal, legal, false, q4) == strix::pair::StageCut(19U, false));
+    require(resolve_stage_cut(nullptr, all, all, true) == strix::pair::StageCut(23U, true));
+    // Cost files: one entry per model layer.
+    const auto costs_json = [](unsigned layers, bool attention) {
+        std::string body = "{";
+        for (unsigned layer = 0; layer < layers; ++layer) body += (layer ? "," : "") + ('"' + std::to_string(layer) + "\":1");
+        body += '}';
+        std::string front = "{";
+        for (unsigned layer = 0; layer < layers; ++layer) front += (layer ? "," : "") + ('"' + std::to_string(layer) + "\":0.5");
+        front += '}';
+        return "{\"buckets\":[{\"context\":8192,\"layers\":" + body + (attention ? ",\"attention\":" + front : std::string()) +
+               ",\"lm_head\":0}]}";
+    };
+    const auto q4_costs = parse_costs(costs_json(40U, true), 8192U, q4.layers);
+    require(q4_costs.layers.size() == 40U && q4_costs.attention.size() == 40U && q4_costs.has_attention);
+    const auto q4_cut = choose_cut(q4_costs, legal);
+    require(q4_cut.cut >= 1U && q4_cut.cut < 40U && q4_cut.a > 0.0 && q4_cut.b > 0.0 && !q4_cut.half);
+    expect_throw([&] { (void)parse_costs(costs_json(48U, false), 8192U, q4.layers); });
+    expect_throw([&] { (void)parse_costs(costs_json(40U, false), 8192U); }); // Flash Next default depth
+    require(parse_costs(costs_json(48U, false), 8192U).layers.size() == 48U);
+    // Seam frames: the producer's row size travels in the header; a peer of another geometry refuses the frame.
+    expect_throw([&] { (void)Pipe(0, 1, [](auto) {}, [](auto) {}, [] {}, 40U, {}, {}, {}, nullptr, q4); });
+    for (const bool same : {true, false}) {
+        Wire forward, backward;
+        const auto abort = [&] { forward.stop(); backward.stop(); };
+        Pipe producer(0, 1, [&](auto bytes) { forward.send(bytes); }, [&](auto bytes) { backward.receive(bytes); }, abort,
+            19U, {}, {}, {}, nullptr, q4);
+        Pipe consumer(1, 1, [&](auto bytes) { backward.send(bytes); }, [&](auto bytes) { forward.receive(bytes); }, abort,
+            19U, {}, {}, {}, nullptr, same ? q4 : PairGeometry{40U, SeamGeometry::flash_next()});
+        auto& sent = producer.acquire(0);
+        sent.header[0] = Seam::magic; sent.header[1] = 0; sent.header[3] = 64; sent.header[4] = 19; sent.header[41] = 1;
+        sent.header[seam_row_bytes_slot] = q4.seam.row_bytes();
+        sent.bytes.assign(64U * q4.seam.row_bytes(), std::byte{11}); producer.release(0);
+        bool rejected = false;
+        try {
+            auto& received = consumer.acquire(0);
+            require(received.payload.size() == 64U * 20496U);
+            consumer.release(0); consumer.finish(1); producer.finish(1);
+        } catch (const std::exception&) { rejected = true; }
+        require(rejected == !same);
+    }
+}
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--route-mode-only") {
@@ -784,7 +1125,7 @@ int main(int argc, char** argv) {
             device_checked_piece_checks(); return 0;
         }
         route_mode_checks(); policy_inspection_checks();
-        balance_checks(); half_cut_checks(); route_checks(); chunk_checks(); blocked_send_overlap_checks(); crc_checks(); fault_checks(); routed_piece_checks(); stage_checks(); crc_fold_checks(); device_checked_piece_checks(); timeline_checks(); copy_rows_checks();
+        stage_driver_checks(); balance_checks(); fixed_tile_route_checks(); geometry_checks(); half_cut_checks(); route_checks(); chunk_checks(); blocked_send_overlap_checks(); crc_checks(); fault_checks(); routed_piece_checks(); stage_checks(); crc_fold_checks(); device_checked_piece_checks(); timeline_checks(); copy_rows_checks();
         Wire forward, backward;
         std::mutex received_mutex; std::condition_variable received_cv; std::uint64_t received_chunks = 0;
         const auto abort = [&] { forward.stop(); backward.stop(); };
@@ -805,9 +1146,9 @@ int main(int argc, char** argv) {
                     else require(addresses[slot] == &frame);
                     const auto rows = static_cast<std::size_t>(sequence + 1U);
                     frame.header[0] = strix::qwen_pp::Seam::magic; frame.header[1] = sequence;
-                    frame.header[41] = 7U;
+                    frame.header[41] = 7U; frame.header[strix::qwen_pp::seam_row_bytes_slot] = 25616U;
                     frame.header[2] = sequence * 16U; frame.header[3] = rows; frame.header[4] = 24U;
-                    frame.bytes.assign(rows * strix::qwen_pp::Seam::row_bytes, static_cast<std::byte>(sequence));
+                    frame.bytes.assign(rows * strix::qwen_pp::SeamGeometry::flash_next().row_bytes(), static_cast<std::byte>(sequence));
                     producer.release(sequence);
                     { std::lock_guard lock(observed_mutex); submitted = sequence + 1U; observed_cv.notify_all(); }
                 }
@@ -830,7 +1171,7 @@ int main(int argc, char** argv) {
                     require(submitted == 2U);
                 }
                 require(frame.header[1] == sequence);
-                require(frame.payload.size() == static_cast<std::size_t>(sequence + 1U) * strix::qwen_pp::Seam::row_bytes);
+                require(frame.payload.size() == static_cast<std::size_t>(sequence + 1U) * strix::qwen_pp::SeamGeometry::flash_next().row_bytes());
                 require(std::all_of(frame.payload.begin(), frame.payload.end(), [&](auto value) { return value == static_cast<std::byte>(sequence); }));
                 total_bytes += frame.payload.size();
                 consumer.release(sequence);
@@ -839,7 +1180,7 @@ int main(int argc, char** argv) {
         } catch (...) { abort(); stage_a.join(); throw; }
         stage_a.join();
         if (producer_error) std::rethrow_exception(producer_error);
-        require(total_bytes == 28U * strix::qwen_pp::Seam::row_bytes);
+        require(total_bytes == 28U * strix::qwen_pp::SeamGeometry::flash_next().row_bytes());
         std::cout << "PASS: chunk policy/transfer schema, blocked-send overlap, cut/model/bucket validation, multi-piece CRC/corruption/cut drift, H2D lookahead before B release, 7 ordered chunks, 2 slots per rank, consumer acknowledgement before reuse, " << total_bytes << " seam bytes\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

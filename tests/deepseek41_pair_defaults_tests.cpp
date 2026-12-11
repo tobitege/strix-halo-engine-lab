@@ -1,3 +1,4 @@
+#include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/ds41_decode_xport.hpp"
 #include "strix/deepseek41_pair_profile_table.hpp"
@@ -110,10 +111,13 @@ struct World {
     std::set<std::string> dirs = {MD, PACKS, PACKS + "/ours-K4", PACKS + "/ours-K5", PACKS + "/vocab"};
     pd::Build build{true};
     std::uint64_t memory = 64ULL << 30U, free_disk = 512ULL << 30U;
+    std::uint64_t usable = UINT64_MAX;  // MemAvailable - host floor; UINT64_MAX leaves the probe unset
 
-    pd::Resolved run(pd::App app, const std::vector<std::string>& args) const {
+    pd::Resolved run(pd::App app, const std::vector<std::string>& args,
+                     const strix::session::kv_precision::Request& kv_request = {}) const {
         pd::Probe p;
         p.available_memory = [this] { return memory; };
+        if (usable != UINT64_MAX) p.usable_memory = [this] { return usable; };
         p.writable_space = [this](const std::string&) { return free_disk; };
         p.file = [this](const std::string& f) { return files.count(f) != 0; };
         p.dir = [this](const std::string& d) { return dirs.count(d) != 0; };
@@ -126,7 +130,7 @@ struct World {
         return pd::resolve(app, args, [this](const char* n) -> const char* {
             const auto it = env.find(n);
             return it == env.end() ? nullptr : it->second.c_str();
-        }, p, build);
+        }, p, build, kv_request);
     }
 };
 
@@ -151,8 +155,11 @@ void test_equivalence() {
         const auto r = w.run(rc.app, plain(rc));
         check_notices(rc.app, r, {}, "route not yet GPU-qualified: tp2-http-batch-dspark", name + ": plain invocation notices");
         check(r.unset_env.empty(), name + ": nothing unset");
-        check(env_of(r) == env_of(rc.env), name + ": environment == receipt EXTRA_ENV\n" + pd::describe(rc.app, r));
+        auto expected_env = env_of(rc.env);
+        if (rc.app == pd::App::serve) expected_env["STRIX_DS41_BATCH_ROWS16"] = "1";
+        check(env_of(r) == expected_env, name + ": environment == receipt EXTRA_ENV plus serving width\n" + pd::describe(rc.app, r));
         auto want = flags(words(MODEL + " --rank 0 --transport " + rc.transport + " --connect-timeout 60 " + rc.args));
+        if (rc.app == pd::App::serve) want["--serve-route"] = "auto";
         auto got = flags(r.args);
         for (const auto& [k, v] : code_defaults(rc.app)) {
             if (want.count(k) && want[k] == v && !got.count(k)) want.erase(k);
@@ -160,6 +167,30 @@ void test_equivalence() {
         check(got == want, name + ": arguments == receipt argv (modulo unchanged code defaults)\n" + pd::describe(rc.app, r));
         check(r.args.front() == MODEL, name + ": MODEL stays the first argument");
     }
+}
+
+void test_serve_route() {
+    World w;
+    const auto run = [&](std::initializer_list<std::string> extra) {
+        auto args = plain(receipts.back());
+        args.insert(args.end(), extra);
+        return w.run(pd::App::serve, args);
+    };
+    const auto automatic = run({"--session-cache", "off"});
+    check(flags(automatic.args).at("--serve-route") == "auto" &&
+          automatic.serve_prefill_group.find("rows 1024, short below 513") != std::string::npos,
+          "inspection resolves the default grouped prompt geometry");
+    const auto cohort = run({"--serve-route", "cohort"});
+    check(flags(cohort.args).at("--serve-route") == "cohort" &&
+          env_of(cohort).at("STRIX_DS41_BATCH_ROWS16") == "1", "explicit cohort disables live routing");
+    const auto native = run({"--serve-route", "native"});
+    check(!env_of(native).contains("STRIX_DS41_BATCH_ROWS16") &&
+          flags(native.args).at("--serve-route") == "native", "explicit native uses the original step admission");
+    const auto legacy = run({"--prefill-path", "rows"});
+    check(!has_arg(legacy, "--serve-route") && !env_of(legacy).contains("STRIX_DS41_BATCH_ROWS16"),
+          "the explicit rows prefill stays on the native route");
+    w.env["STRIX_DS41_BATCH_ROWS16"] = "0";
+    check(!env_of(run({})).contains("STRIX_DS41_BATCH_ROWS16"), "an explicit width override wins");
 }
 
 void test_off_switches() {
@@ -214,6 +245,39 @@ void test_off_switches() {
         check(!has_arg(r, "--tp-attention") && !has_arg(r, "--engram-direct"), name + ": --no-tp-attention / --engram-mapped");
         check(!has_arg(w.run(app, {MODEL, "--transport", "single"}), "--tp-attention"), name + ": one rank: no TP attention");
     }
+    {   // The batch tool's --mode spec resolves the same drafter and vocabulary the server resolves (one discovery).
+        World w;
+        const std::vector<std::string> spec = {MODEL, "--rank", "0", "--transport", "usb4auto", "--mode", "spec"};
+        const auto b = w.run(pd::App::batch, spec);
+        const auto s = w.run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto"});
+        check(flags(b.args).at("--draft") == DRAFT && flags(s.args).at("--dspark") == DRAFT, "batch spec: the server's drafter");
+        check(flags(b.args).at("--vocab") == "auto:" + PACKS + "/vocab" &&
+              flags(b.args).at("--vocab") == flags(s.args).at("--dspark-vocab"), "batch spec: the server's vocabulary");
+        check(!has_arg(w.run(pd::App::batch, {MODEL, "--rank", "0", "--transport", "usb4auto"}), "--draft"),
+              "batch: no drafter outside --mode spec");
+        auto own = spec;
+        own.insert(own.end(), {"--draft", "/x/mine.gguf", "--vocab", "full"});
+        const auto o = w.run(pd::App::batch, own);
+        check(std::count(o.args.begin(), o.args.end(), "--draft") == 1 && flags(o.args).at("--draft") == "/x/mine.gguf" &&
+              std::count(o.args.begin(), o.args.end(), "--vocab") == 1, "batch spec: explicit --draft / --vocab win, never doubled");
+        auto keep_vocab = spec;
+        keep_vocab.insert(keep_vocab.end(), {"--vocab", "full"});
+        const auto kv = w.run(pd::App::batch, keep_vocab);
+        check(flags(kv.args).at("--draft") == DRAFT && flags(kv.args).at("--vocab") == "full", "batch spec: explicit --vocab kept");
+        w.env["STRIX_DS41_SPEC_ARBITER"] = "1";
+        check(!has_arg(w.run(pd::App::batch, spec), "--draft"), "batch spec: the arbiter's copy windows add no drafter");
+        w.env.erase("STRIX_DS41_SPEC_ARBITER");
+        w.env["STRIX_MTP"] = "0";
+        check(!has_arg(w.run(pd::App::batch, spec), "--draft"), "batch spec: STRIX_MTP=0 adds no drafter");
+        w.env.erase("STRIX_MTP");
+        w.files.erase(DRAFT);
+        const auto none = w.run(pd::App::batch, spec);
+        check(!has_arg(none, "--draft") &&
+                  std::find_if(none.notices.begin(), none.notices.end(), [](const std::string& n) {
+                      return n.find("batch DSpark off (no *") != std::string::npos;
+                  }) != none.notices.end(),
+              "batch spec: no drafter asset: one notice, no --draft");
+    }
     {
         const World w;
         const auto r = w.run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto", "--no-dspark"});
@@ -267,11 +331,9 @@ void test_fallbacks() {
     }
     {
         World w;
-        w.env["STRIX_DS41_BATCH_ROWS16"] = "1";
+        w.env["STRIX_DS41_BATCH_ROWS16"] = "0";  // the step-row off switch keeps DSpark (windows fit either step size)
         const auto r = w.run(pd::App::serve, plain(receipts[3]));
-        check(!has_arg(r, "--dspark"), "serve: ROWS16: DSpark off");
-        check_notices(pd::App::serve, r, {"deepseek41 defaults: serve DSpark off (not qualified with STRIX_DS41_BATCH_ROWS16=1)"},
-                      "route not yet GPU-qualified: tp2-http-target", "serve: ROWS16 notices");
+        check(has_arg(r, "--dspark"), "serve: ROWS16=0: DSpark stays on");
         const auto p = World().run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto", "--prefix-session-snapshots"});
         check(!has_arg(p, "--dspark"), "serve: session snapshots: DSpark off");
         const auto implicit = World().run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto", "--cache-profile", "agent"});
@@ -303,6 +365,16 @@ void test_session_defaults() {
     auto r = w.run(pd::App::serve, args);
     check(!r.session.enabled && !r.session.disk, "unqualified target serving defaults OFF");
     check(r.session.ram_bytes == w.memory / 10 && r.session.max_parked == 8, "RAM defaults");
+    {
+        // Shared host floor (4 GiB on a 128 GiB node): no change while MemAvailable/10 <= MemAvailable - floor ...
+        World f = w; f.usable = f.memory - (4ULL << 30U);
+        check(f.run(pd::App::serve, args).session.ram_bytes == f.memory / 10, "floor leaves a roomy node unchanged");
+        // ... and the pool never takes the floor when memory is short (MemAvailable 4.2 GiB -> 0.2 GiB usable).
+        f.memory = (42ULL << 30U) / 10U; f.usable = f.memory - (4ULL << 30U);
+        check(f.run(pd::App::serve, args).session.ram_bytes == f.usable, "short node: pool clamped to MemAvailable - floor");
+        f.usable = 0;
+        check(f.run(pd::App::serve, args).session.ram_bytes == 0, "below the floor: no automatic pool");
+    }
     check(r.session.disk_bytes == 0 && r.session.directory == "cache-home/.cache/strix-engine/sessions", "disk defaults");
     const std::string session_lines = "session cache off\nsession ram_bytes 6871947673\nsession max_parked 8\n"
         "session disk off\nsession disk_bytes 0\nsession directory cache-home/.cache/strix-engine/sessions\n"
@@ -392,8 +464,14 @@ void test_session_off_settings() {
             auto print_args = args;
             print_args.push_back("--print-effective-config");
             const auto off = w.run(rc.app, print_args);
-            check(off.print_only && off.args == original.args && off.set_env == original.set_env && !off.session.enabled,
-                  "off-path settings preserve execution and inspection");
+            auto expected = original;
+            if (rc.app == pd::App::serve && pd::serve_sessions_requested({}, value)) {
+                const auto route = std::find(expected.args.begin(), expected.args.end(), "--serve-route");
+                expected.args.erase(route, route + 2);
+                std::erase_if(expected.set_env, [](const auto& entry) { return entry.first == "STRIX_DS41_BATCH_ROWS16"; });
+            }
+            check(off.print_only && off.args == expected.args && off.set_env == expected.set_env && !off.session.enabled,
+                  "explicit session requests keep the native producer; other session controls preserve execution");
             w.env["STRIX_DS41_BASELINE"] = "1";
             const auto baseline = w.run(rc.app, print_args);
             const std::string baseline_lines = "session cache off\nsession ram_bytes 6871947673\nsession max_parked 8\n"
@@ -415,6 +493,193 @@ void test_session_off_settings() {
 // Product profile: default changes nothing (same resolution as no --profile, lines only added after "app"),
 // fast/quality never refuse, a pending row is listed and never applied, explicit settings win,
 // --allow-pending runs a runnable pending row stamped unqualified. Generic resolver on a fake table too.
+void test_d1_request_profile() {
+    namespace ds = strix::deepseek41;
+    namespace pr = strix::profile;
+    const World w;
+    static constexpr std::string_view device = "gfx1151|AMD Radeon 8060S Graphics|fixture";
+    ds::PrefillOptions measured;
+    measured.world = 2;
+    measured.max_positions = 8192;
+    measured.moe_chunk_rows = 4096;
+    measured.row_split = false;
+    measured.cone = false;
+    measured.quality_head_rows = 64;
+    auto composition = measured;
+    ds::apply_d1_prefill(composition);
+    check(composition.fast_attention && composition.fast_attention_flash && composition.fast_dense &&
+          composition.fast_moe && composition.fast_moe_f16 && composition.fast_engram && composition.fast_shared &&
+          composition.fast_i4 == 0 && composition.decoder_replay_rows == 0U && composition.decoder_replay_override,
+          "D1 applies the complete gate arm atomically");
+    {
+        // The promotion key (CI-04): a known scope spells pack / route / ranks in the promotion execution only; the
+        // ordinary execution does not change; an unknown scope spells no promotion key.
+        constexpr std::string_view product = "gfx1151|AMD Radeon Graphics|cu40|mem137438953472|clk2900000|hip70253211|drv70253211";
+        const auto plain = pd::prefill_executions(measured, 8128, 1U, product);
+        auto scoped = measured;
+        scoped.promotion = pr::PromotionScope{std::string(product), std::string(64, 'b'), "serve", 2U};
+        const auto keyed = pd::prefill_executions(scoped, 8128, 1U, product);
+        check(!plain.execution.empty() && plain.promotion.empty(), "no scope: no promotion execution");
+        check(keyed.execution == plain.execution, "the scope does not change the ordinary execution");
+        check(keyed.promotion.find("pack=" + std::string(64, 'b') + "|route=serve|ranks=2|ds41-1017-q2,") != std::string::npos,
+              "known scope: the promotion execution spells pack, route and ranks before the settings");
+        check(plain.execution.find("pack=") == std::string::npos && plain.execution.find("route=") == std::string::npos,
+              "the ordinary execution carries no scope field");
+        scoped.max_positions = 1134;
+        const auto serve = pd::prefill_executions(scoped, 1134, 1U, product);
+        scoped.promotion.route = "cli";
+        const auto cli = pd::prefill_executions(scoped, 1134, 1U, product);
+        check(serve.execution == cli.execution && serve.promotion.find("context=1134 lanes=1 chunk=1024 prefill_rows=1134") != std::string::npos &&
+              cli.promotion.find("context=prompt lanes=1 chunk=1024 prefill_rows=prompt") != std::string::npos,
+              "the CLI declares its prompt-sized allocation and the served route retains its numeric capacity");
+        scoped.max_rows = 1134;
+        check(pd::prefill_executions(scoped, 1134, 1U, product).promotion.find("context=1134") != std::string::npos,
+              "an explicit CLI row limit is fixed even when it equals the prompt");
+        check(!pd::promotion_key_wanted(nullptr) && pd::promotion_key_wanted("1"), "STRIX_PROMOTION_KEY=1 asks for the key");
+    }
+    for (const auto app : {pd::App::prefill, pd::App::serve}) {
+        for (const char* tier : {"exact", "fast", "turbo"}) {
+            std::vector<std::string> args{MODEL, "--rank", "0", "--transport",
+                app == pd::App::prefill ? "usb4-auto" : "usb4auto", "--profile", tier};
+            if (app == pd::App::serve)
+                args.insert(args.end(), {"--slots", "1", "--context", "36864", "--no-prefix-cache"});
+            const auto startup = w.run(app, args);
+            const auto resolve = [&](std::uint64_t prompt, const ds::PrefillOptions& o, std::string_view product = {}, bool route = true) {
+                return pd::resolve_prefill_profile(*startup.profile, o, prompt, 1U, product.empty() ? device : product, route)
+                    .value_or(*startup.profile);
+            };
+            const auto hit = resolve(8128, measured);
+            const bool expect_d1 = std::string_view(tier) != "exact";
+            // The R512 timing floor is 8,128 and TURBO nests FAST. D1 runs without replay on either side.
+            const auto expect_replay = [&](std::uint64_t prompt) -> std::string_view {
+                return expect_d1 && prompt >= 8128U && prompt <= 8192U ? "512" : "0";
+            };
+            check(hit.find("d1_prefill")->value == (expect_d1 ? "1" : "0"), "D1 matches the measured execution under FAST and TURBO");
+            check(hit.find("decoder_replay")->value == expect_replay(8128), "R512 rides on the D1 band in FAST and TURBO");
+            // The pair CLI / serve request (row split, exact cone, head1, automatic MoE chunk) binds the same band rows.
+            ds::PrefillOptions native;
+            native.world = 2;
+            native.max_positions = 32768;
+            for (std::uint64_t prompt : {4096U, 7994U, 8127U, 8128U, 8192U, 8193U, 32768U}) {
+                const auto cli = resolve(prompt, native);
+                check(cli.find("d1_prefill")->value == (expect_d1 ? "1" : "0") &&
+                          cli.find("decoder_replay")->value == expect_replay(prompt),
+                      "CLI and serve requests in the 8K and 32K bands take D1 under FAST and TURBO, R512 only in 8,128..8,192");
+            }
+            for (std::uint64_t prompt : {4095U, 32769U})
+                check(resolve(prompt, native).find("d1_prefill")->value == "0" &&
+                          resolve(prompt, native).find("decoder_replay")->value == "0",
+                      "outside the measured bands the request keeps the previous route");
+            if (expect_d1) {
+                const auto identity = hit.fingerprint();
+                check(pd::paired_d1(identity, identity) && !pd::paired_d1(identity, 0) &&
+                      !pd::paired_d1(0, identity) && !pd::paired_d1(identity, identity ^ 1U),
+                      "both ranks must agree to the same complete D1 route");
+            }
+            if (expect_d1)
+                check(hit.find("d1_prefill")->ladder.find("D1 held-out 8K PASS") != std::string::npos,
+                      "D1 receipt comes from the shared ladder");
+            for (std::uint64_t prompt : {0U, 4095U, 8193U})
+                check(resolve(prompt, measured).find("d1_prefill")->value == "0",
+                      "D1 declines an unpriced prompt (8,193 exceeds the quality arms' 8,192 positions)");
+            for (const auto change : {+[](ds::PrefillOptions& o) { o.fast_moe = true; },
+                                     +[](ds::PrefillOptions& o) { o.decoder_replay_rows = 256; },
+                                     +[](ds::PrefillOptions& o) { o.chunk_rows = 2048; },
+                                     +[](ds::PrefillOptions& o) { o.attention_lanes = 2; },
+                                     +[](ds::PrefillOptions& o) { o.world = 1; },
+                                     +[](ds::PrefillOptions& o) { o.moe_chunk_rows = 2048; }}) {
+                auto other = measured;
+                change(other);
+                check(resolve(8128, other).find("d1_prefill")->value == "0", "D1 requires measured shape and full composition");
+            }
+            // ds_pfprof: the served geometry (slot_prefill_options: positions = --context, rows = the auto capacity,
+            // DSpark's 128-row seed) resolves the same 8K cells as the CLI; every decline names its term.
+            {
+                ds::PrefillOptions served;
+                served.world = 2;
+                served.max_positions = 65536;
+                served.max_rows = 32768;
+                served.draft_rows = 128;
+                auto short_prompt = served;
+                short_prompt.max_positions = 36864;
+                short_prompt.max_rows = 16384;
+                for (const auto tokens : {1970U, 1971U, 1972U, 1973U, 1974U, 2048U}) {
+                    const auto plan = resolve(tokens, short_prompt);
+                    check(plan.find("d1_prefill")->value == "0" && pd::resolved_replay_rows(plan) == 0U,
+                          "short served prompts keep the incumbent prefill route pending a versioned D1 promotion");
+                }
+                const auto band = pd::whole_prompt_band(*startup.profile);
+                const auto piece = pd::served_piece_rows(2048U, 2048U, 1971U, band, 0U, false, false, false);
+                check(piece == 2048U && pd::served_full_prompt(0U, 1971U, 1971U, false, false),
+                      "the 2048-row capacity fallback still serves the short prompt as a whole");
+                check(!band.covers(3000U), "short prompts remain outside the wide-piece policy");
+                const auto s8 = resolve(8192, served);
+                check(s8.find("d1_prefill")->value == (expect_d1 ? "1" : "0") &&
+                          s8.find("decoder_replay")->value == expect_replay(8192),
+                      "ds_pfprof: the served 8K geometry takes the CLI's D1 + R512 cells under FAST and TURBO");
+                check(pd::prefill_profile_decline(*startup.profile, served, 8192, device, true).empty(),
+                      "ds_pfprof: the served geometry is inside the measured composition");
+                const auto named = [&](void (*change)(ds::PrefillOptions&), std::uint64_t prompt, std::string_view want) {
+                    auto other = served;
+                    change(other);
+                    return pd::prefill_profile_decline(*startup.profile, other, prompt, device, true) == want &&
+                           !pd::resolve_prefill_profile(*startup.profile, other, prompt, 1U, device, true);
+                };
+                check(named(+[](ds::PrefillOptions& o) { o.chunk_rows = 2048; }, 8192, "chunk_rows != 1024") &&
+                          named(+[](ds::PrefillOptions& o) { o.max_positions = 4096; }, 8192, "prompt above max_positions") &&
+                          named(+[](ds::PrefillOptions& o) { o.decoder_replay_rows = 256; }, 8192, "explicit decoder replay"),
+                      "ds_pfprof: a declined served geometry names its first failing term");
+                check(pd::prefill_profile_decline(*startup.profile, served, 8192, device, false) == "outside the measured execution route",
+                      "ds_pfprof: an unmeasured route is named");
+                check(pd::served_route_decline(0, 8192, 8192, band, false, false, false) == nullptr,
+                      "ds_pfprof: a fresh whole served prompt reaches the admission");
+                if (expect_d1) {
+                    const auto is = [](const char* got, std::string_view want) { return got != nullptr && want == got; };
+                    check(is(pd::served_route_decline(0, 4096, 8192, band, false, false, false), "served route: prompt cut into pieces (capacity or cache capture)") &&
+                              is(pd::served_route_decline(256, 8192, 8192, band, false, false, false), "served route: resumed from the prefix cache") &&
+                              is(pd::served_route_decline(0, 8192, 8192, band, false, false, true), "served route: phase-B unit task") &&
+                              is(pd::served_route_decline(0, 8192, 8192, band, false, true, false), "served route: disk tier"),
+                          "ds_pfprof: a served request in the band that skips the admission names why");
+                }
+                check(pd::served_route_decline(0, 4096, 40000, band, false, false, false) == nullptr,
+                      "ds_pfprof: outside the band nothing is declined");
+            }
+            check(resolve(8128, measured, "gfx1151|other product|fixture").find("d1_prefill")->value == "0" &&
+                  resolve(8128, measured, device, false).find("d1_prefill")->value == "0",
+                  "D1 declines an unmatched device or transport");
+            auto off = w;
+            off.env["STRIX_DS41_FAST_PREFILL"] = "0";
+            const auto explicit_off = off.run(app, args);
+            const auto off_d1 = pd::resolve_prefill_profile(*explicit_off.profile, measured, 8128, 1U, device, true).value_or(*explicit_off.profile);
+            check(off_d1.find("d1_prefill")->value == "0" && off_d1.find("moe_relaxed")->value == "0",
+                  "bundle OFF cannot leak standalone relaxed MoE");
+            // Bands not sealed yet (promotion captures, --allow-pending): D1 FAST below its first row and TURBO R256 over FAST R512.
+            if (expect_d1) {
+                static constexpr std::string_view product = "gfx1151|AMD Radeon 8060S Graphics|cu40|mem131072|clk2900000|hip60342|drv1";
+                auto scoped = measured;
+                scoped.promotion = pr::PromotionScope{std::string(device), std::string(64, 'a'), "cli", 2U};
+                auto pending_args = args;
+                pending_args.push_back("--allow-pending");
+                const auto pending = w.run(app, pending_args);
+                const auto ends = [](const std::string& key, const std::string& tail) {
+                    return key.size() >= tail.size() && key.compare(key.size() - tail.size(), tail.size(), tail) == 0;
+                };
+                const auto pending_key = [&](std::uint64_t prompt, const char* lever) {
+                    const auto r = pd::resolve_prefill_profile(*pending.profile, scoped, prompt, 1U, product, true);
+                    const auto* entry = r ? r->find(lever) : nullptr;
+                    return entry == nullptr ? std::string{} : entry->promotion_reference;
+                };
+                if (std::string_view(tier) == "fast")
+                    check(ends(pending_key(2000, "d1_prefill"), ";candidate=d1_prefill=1{ds41-prefill-d1-v1};tier=fast"),
+                          "FAST D1 below 4,096 reports its promotion key");
+                else
+                    check(ends(pending_key(5000, "decoder_replay"), ";candidate=decoder_replay=256{ds41-replay-r256-v1};tier=turbo"),
+                          "TURBO R256 reports its promotion key");
+            }
+        }
+    }
+}
+
 void test_profile() {
     namespace pr = strix::profile;
     for (const auto app : {pd::App::rank, pd::App::batch, pd::App::prefill, pd::App::serve}) {
@@ -449,33 +714,98 @@ void test_profile() {
         auto fast_args = plain_args;
         fast_args.insert(fast_args.end(), {"--profile", "fast"});
         const auto f = w.run(app, fast_args);
-        auto fast_env = base.set_env;
-        fast_env.emplace_back("STRIX_DS41_FAST_MOE", "1");
-        check(f.args == base.args && std::is_permutation(f.set_env.begin(), f.set_env.end(), fast_env.begin(), fast_env.end()),
-              "fast: applies moe_relaxed only; the pending attention row is never applied");
-        check(f.profile->find("moe_relaxed")->status == pr::Status::provisional && f.profile->find("moe_relaxed")->value == "1",
-              "fast: moe_relaxed provisional");
-        check(std::count(f.set_env.begin(), f.set_env.end(), std::pair<std::string, std::string>{"STRIX_DS41_FAST_MOE", "1"}) == 1,
-              "fast: provisional moe_relaxed still runs");
-        std::size_t pending = 0;
-        for (const auto& e : f.profile->entries) pending += e.status == pr::Status::pending;
-        check(pending == 1U && f.profile->find("attention_f16wmma")->status == pr::Status::pending && f.notices.size() == base.notices.size() + pending + 1U,
-              "fast: one notice per pending row and one for the provisional row");
-        check(std::count(f.notices.begin(), f.notices.end(),
-                         "deepseek41-pair profile fast: moe_relaxed=1 is bit-changing; qualification in progress") == 1,
-              "fast: provisional notice");
-        check(f.profile->qualification() == "qualification in progress: moe_relaxed", "fast: qualification in progress, never qualified");
-        check(f.profile->json().find("\"qualification\":\"qualification in progress: moe_relaxed\"") != std::string::npos &&
-                  f.profile->json().find("\"provisional\":[\"moe_relaxed\"]") != std::string::npos &&
-                  base.profile->json().find("\"provisional\":[]") != std::string::npos,
-              "receipt: provisional stamp and list");
-        check(pd::describe(app, f).find("profile qualification qualification in progress: moe_relaxed\n") != std::string::npos &&
-                  pd::describe(app, f).find("profile lever moe_relaxed 1 (provisional, ") != std::string::npos,
-              "effective config: provisional lines");
+        auto prompt_tile = w;
+        prompt_tile.env["STRIX_DS41_PROMPT_Q8_F16"] = "1";
+        const auto q8_tile = prompt_tile.run(app, fast_args);
+        check(q8_tile.profile->find("prompt_q8_f16")->value == "1" &&
+              q8_tile.profile->fingerprint() != f.profile->fingerprint(), "explicit Q8 tile changes the pair identity");
+        try {
+            (void)prompt_tile.run(app, plain_args);
+            check(false, "EXACT refuses the Q8 FP16 projection");
+        } catch (const std::invalid_argument&) {}
+        prompt_tile.env["STRIX_DS41_PROMPT_Q8_F16"] = "0";
+        check(prompt_tile.run(app, fast_args).profile->fingerprint() == f.profile->fingerprint(),
+              "explicit Q8 tile off keeps the incumbent pair identity");
+        check(f.kv.tier == f.profile->profile && f.kv.tier_word() == std::string_view("fast") &&
+                  f.kv.word() == "fp8" && !f.kv.changes_output(),
+              "native FP8 KV receipt follows the resolved FAST tier");
+        namespace kvp = strix::session::kv_precision;
+        kvp::Request other_kv;
+        kvp::set(other_kv, "bf16");
+        try {
+            (void)w.run(app, {MODEL, "--profile", "exact"}, other_kv);
+            check(false, "EXACT refuses changing DeepSeek's native FP8 KV");
+        } catch (const kvp::RequestError& error) {
+            const std::string_view message(error.what());
+            check(message.find("--kv bf16 refused") != std::string_view::npos &&
+                      message.ends_with(kvp::receipt_line(base.kv)),
+                  "non-native KV error carries DeepSeek's effective EXACT receipt");
+        }
+        auto turbo_args = plain_args;
+        turbo_args.insert(turbo_args.end(), {"--profile", "turbo", "--allow-pending"});
+        const auto turbo = w.run(app, turbo_args);
+        const auto* i4 = turbo.profile->find("moe_iu4");
+        check(i4 && i4->status == pr::Status::builtin && i4->value == "0",
+              "IU4 is not a TURBO row (measured slower than FAST), even with --allow-pending");
+        const auto* replay = turbo.profile->find("decoder_replay");
+        check(replay && replay->value == "0" && replay->status == pr::Status::pending,
+              "TURBO startup leaves R512 to the request's band receipt (test_d1_request_profile)");
+        const auto* fast_replay = f.profile->find("decoder_replay");
+        check(fast_replay && fast_replay->value == "0" && fast_replay->status == pr::Status::pending,
+              "FAST startup leaves R512 to the request's band receipt (held-out gate v2 PASS)");
+        auto i4_world = w;
+        i4_world.env["STRIX_DS41_FAST_I4"] = "1";
+        for (const auto* profile : {"fast", "turbo"}) {
+            auto args = plain_args;
+            args.insert(args.end(), {"--profile", profile});
+            const auto explicit_i4 = i4_world.run(app, args);
+            check(explicit_i4.profile->find("moe_iu4")->value == "1", "explicit IU4 runs as set");
+            check(explicit_i4.profile->find("moe_relaxed")->value == "0", "explicit IU4 replaces the profile's relaxed MoE");
+        }
+        check(f.args == base.args && f.set_env == base.set_env,
+              "unmeasured FAST startup exports the previous prefill route");
+        const auto value_of = [](const std::vector<std::pair<std::string, std::string>>& set, const char* key) {
+            for (const auto& [k, v] : set) if (k == key) return v;
+            return std::string();
+        };
+        const char* marker = pr::environment({}, pr::kPresetEnv);
+        const auto previous = marker ? std::optional<std::string>(marker) : std::nullopt;
+        for (const char* name : {"exact", "fast", "turbo"}) {
+            auto args = plain_args;
+            args.insert(args.end(), {"--profile", name});
+            const auto native = w.run(app, args);
+            check(pr::export_environment(pr::kPresetEnv, "1"), "enable model preset marker");
+            const auto preset = w.run(app, args);
+            check(pr::export_environment(pr::kPresetEnv, previous ? previous->c_str() : ""), "restore model preset marker");
+            check(preset.set_env == native.set_env && preset.profile->fingerprint() == native.profile->fingerprint(),
+                  std::string(name) + " preset has native exports and identity");
+            for (const char* row : {"fast_prefill", "engram_f16wmma", "shared_f16", "moe_f16wmma", "moe_relaxed",
+                                    "decoder_replay", "moe_iu4"})
+                check(preset.profile->find(row)->value == "0",
+                      std::string(name) + " preset: startup cannot select " + row);
+            const auto* d1 = preset.profile->find("d1_prefill");
+            check(d1 && d1->value == "0" && (std::string_view(name) == "exact" || d1->status == pr::Status::pending),
+                  std::string(name) + " preset: D1 waits for the actual request");
+        }
+        World sw = w;
+        sw.env["STRIX_DS41_FAST_PREFILL"] = "1";
+        const auto switch_run = sw.run(app, plain_args);
+        check(value_of(switch_run.set_env, "STRIX_DS41_FAST_ATTN") == "2" &&
+              value_of(switch_run.set_env, "STRIX_DS41_FAST_MOE") == "1" &&
+              value_of(switch_run.set_env, "STRIX_DS41_FAST_DENSE") == "1" &&
+              value_of(switch_run.set_env, "STRIX_DS41_FAST_DENSE_MIN_ROWS") == "128" &&
+              value_of(switch_run.set_env, "STRIX_DS41_FAST_SHARED").empty(),
+              "explicit legacy bundle keeps its historical three members");
+        World sw0 = w;
+        sw0.env["STRIX_DS41_FAST_PREFILL"] = "0";
+        const auto f0 = sw0.run(app, fast_args);
+        check(value_of(f0.set_env, "STRIX_DS41_FAST_ATTN").empty() && value_of(f0.set_env, "STRIX_DS41_FAST_DENSE").empty() &&
+                  value_of(f0.set_env, "STRIX_DS41_FAST_PREFILL") == "0" &&
+                  f0.profile->find("moe_relaxed")->value == "0" && f0.profile->find("d1_prefill")->value == "0",
+              "fast: an explicit switch 0 wins over the profile");
         World ap = w;
         ap.env["STRIX_DS41_PROFILE_ALLOW_PENDING"] = "1";
-        check(ap.run(app, fast_args).profile->qualification() == "qualification in progress: moe_relaxed; unqualified: attention_f16wmma",
-              "--allow-pending: both stamps");
+        check(ap.run(app, fast_args).profile->find("d1_prefill")->value == "0", "--allow-pending does not force an unscoped D1 set");
 
         auto q_args = plain_args;
         q_args.insert(q_args.end(), {"--profile", "quality"});
@@ -500,11 +830,30 @@ void test_profile() {
     }
     {
         static constexpr std::array<pr::Lever, 3> table{{
-            {"env_ready", "X_READY", "", {"", "1", ""}, "0", pr::Kind::bit_changing, {true, true, true}, {true, true, true}, "", "0", "r1"},
-            {"env_pending", "X_PENDING", "", {"", "1", ""}, "0", pr::Kind::bit_changing, {true, false, true}, {true, true, true}, "big", "0", "p"},
-            {"cli_ready", "", "--rows", {"", "8192", ""}, "4096", pr::Kind::bit_changing, {true, true, true}, {true, true, true}, "", "", "r2"},
+            {"env_ready", "X_READY", "", {"", "1", ""}, "0", pr::Kind::bit_changing, {true, true, true}, {true, true, true}, "", "0", "r1", false, {}, false, {}, {{{"0", "v1"}, {"1", "v1"}}}},
+            {"env_pending", "X_PENDING", "", {"", "1", ""}, "0", pr::Kind::bit_changing, {true, false, true}, {true, true, true}, "big", "0", "p", false, {}, false, {}, {{{"0", "v1"}, {"1", "v1"}}}},
+            {"cli_ready", "", "--rows", {"", "8192", ""}, "4096", pr::Kind::bit_changing, {true, true, true}, {true, true, true}, "", "", "r2", false, {}, false, {}, {{{"4096", "v1"}, {"8192", "v1"}, {"2048", "v1"}}}},
         }};
-        const pr::Engine engine{"test-pair", "X_ALLOW", table, false};
+        constexpr pr::Regime measured{pr::Phase::prefill, 4096, 1, "fixture", "fixture-exec"};
+        // Each row names the reference it was measured over (every lever, explicit settings included): env_ready is
+        // timed with the explicit --rows 2048, with the explicit --rows 8192 (the profile's own cell, which an explicit
+        // setting also holds in the arm below) and without, cli_ready over the FAST env_ready, without and with the
+        // --allow-pending benchmark cell env_pending (which runs before it); env_ready also over the --allow-pending
+        // execution it extends (env_pending and the untimed cli_ready cell run there as benchmark cells).
+        constexpr std::array timing{
+            pr::LadderRow{"env_ready", "1", pr::Name::fast, pr::Phase::prefill, "fixture", 4096, 4096, 1, 1, 1.10, 0.02,
+                          "fixture/env-rows2048", false, {}, {}, "ladder-arm/v4;fixture-exec;env_ready=0{v1},env_pending=0{v1},cli_ready=2048{v1};candidate=env_ready=1{v1};tier=fast"},
+            pr::LadderRow{"env_ready", "1", pr::Name::fast, pr::Phase::prefill, "fixture", 4096, 4096, 1, 1, 1.10, 0.02,
+                          "fixture/env-rows8192", false, {}, {}, "ladder-arm/v4;fixture-exec;env_ready=0{v1},env_pending=0{v1},cli_ready=8192{v1};candidate=env_ready=1{v1};tier=fast"},
+            pr::LadderRow{"env_ready", "1", pr::Name::fast, pr::Phase::prefill, "fixture", 4096, 4096, 1, 1, 1.10, 0.02,
+                          "fixture/env", false, {}, {}, "ladder-arm/v4;fixture-exec;env_ready=0{v1},env_pending=0{v1},cli_ready=4096{v1};candidate=env_ready=1{v1};tier=fast"},
+            pr::LadderRow{"cli_ready", "8192", pr::Name::fast, pr::Phase::prefill, "fixture", 4096, 4096, 1, 1, 1.10, 0.02,
+                          "fixture/cli", false, {}, {}, "ladder-arm/v4;fixture-exec;env_ready=1{v1},env_pending=0{v1},cli_ready=4096{v1};candidate=cli_ready=8192{v1};tier=fast"},
+            pr::LadderRow{"cli_ready", "8192", pr::Name::fast, pr::Phase::prefill, "fixture", 4096, 4096, 1, 1, 1.10, 0.02,
+                          "fixture/cli-with-pending", false, {}, {}, "ladder-arm/v4;fixture-exec;env_ready=1{v1},env_pending=1{v1},cli_ready=4096{v1};candidate=cli_ready=8192{v1};tier=fast"},
+            pr::LadderRow{"env_ready", "1", pr::Name::fast, pr::Phase::prefill, "fixture", 4096, 4096, 1, 1, 1.10, 0.02,
+                          "fixture/env-with-pending", false, {}, {}, "ladder-arm/v4;fixture-exec;env_ready=0{v1},env_pending=1{v1},cli_ready=8192{v1};candidate=env_ready=1{v1};tier=fast"}};
+        const pr::Engine engine{"test-pair", "X_ALLOW", table, false, {}, {}, {}, timing};
         std::map<std::string, std::string> env;
         const auto lookup = [&](const char* n) -> const char* { const auto it = env.find(n); return it == env.end() ? nullptr : it->second.c_str(); };
         std::vector<std::string> args{"m.gguf", "--profile", "fast", "--rows", "2048", "--other"};
@@ -513,6 +862,9 @@ void test_profile() {
         pr::take_options(engine, args, in);
         check((args == std::vector<std::string>{"m.gguf", "--rows", "2048", "--other"}), "take_options keeps app options, drops --profile");
         auto r = pr::resolve(engine, in);
+        check(r.find("env_ready")->status == pr::Status::pending, "ready env row declines with no known timing regime");
+        in.regime = measured;
+        r = pr::resolve(engine, in);
         check(r.find("env_ready")->status == pr::Status::set && r.find("env_ready")->value == "1", "ready env row applied");
         check(r.find("env_pending")->status == pr::Status::pending && r.find("env_pending")->target == "big", "pending row listed");
         check(r.find("cli_ready")->status == pr::Status::explicit_cli && pr::profile_args(r).empty(), "CLI wins; no profile arg added");
@@ -547,12 +899,14 @@ void test_profile() {
         pr::Inputs fast_in, default_in, allow_in, explicit_in;
         fast_in.env = default_in.env = allow_in.env = explicit_in.env = lookup;
         fast_in.profile = allow_in.profile = explicit_in.profile = pr::Name::fast;
+        fast_in.regime = allow_in.regime = explicit_in.regime = measured;
         allow_in.allow_pending = true;
         explicit_in.cli = {{"cli_ready", "8192"}};
         const auto rf = pr::resolve(engine, fast_in), rd0 = pr::resolve(engine, default_in), ra = pr::resolve(engine, allow_in),
                    rx = pr::resolve(engine, explicit_in);
         check(pair_check(rf, rf) && pair_check(rd0, rd0), "same profile on both ranks: agree");
-        check(pair_check(rf, rx), "an explicit value equal to the profile's is the same run");
+        // The explicit value runs in every tier, so env_ready is decided by the row measured with --rows 8192.
+        check(pair_check(rf, rx), "an explicit value equal to the profile's is the same run (its own matching receipt)");
         check(!pair_check(rf, rd0) && !pair_check(rf, ra), "fast vs default, or --allow-pending on one rank only: refused");
         bool threw = false;
         std::vector<std::string> typo{"m", "--profile", "fastt"};
@@ -608,7 +962,7 @@ void test_common_adapter() {
     }
     // A pair lever with both override routes: CLI > environment > profile > builtin.
     static constexpr pr::Lever lever{"override", "TEST_OVERRIDE", "--override", {"", "1", ""}, "builtin",
-        pr::Kind::exact, {true, true, true}, {true, true, true}, "", "0", "host-test"};
+        pr::Kind::exact, {true, true, true}, {true, true, true}, "", "0", "host-test", false, {}, false, {}, {{{"builtin", "v1"}, {"1", "v1"}, {"0", "v1"}}}};
     const pr::Engine engine{"pair-test", "", std::span(&lever, 1)};
     std::map<std::string, std::string> values;
     pr::Inputs inputs;
@@ -721,6 +1075,44 @@ void test_pending_weights_inspection() {
     }
 }
 
+// prompt_q8_f16 layer admission (deepseek41::prompt_q8_f16_at): the approximate-layer window, the pinned exact
+// decoder layers and the FP16 backend bound it exactly as they bound the FP16 dense form; off admits no layer.
+void test_prompt_q8_layer_window() {
+    using strix::deepseek41::PrefillOptions;
+    using strix::deepseek41::prompt_q8_f16_at;
+    PrefillOptions o;
+    for (std::uint32_t layer : {0U, 20U, 39U})
+        check(!prompt_q8_f16_at(o, layer), "prompt Q8 FP16 off: every layer keeps the exact route");
+    o.prompt_q8_f16 = true;
+    for (std::uint32_t layer : {0U, 20U, 39U})
+        check(prompt_q8_f16_at(o, layer), "prompt Q8 FP16 on, default window: every layer admitted");
+    o.approx_layer_first = 4U;
+    o.approx_layer_end = 12U;
+    check(!prompt_q8_f16_at(o, 3U), "window [4, 12): layer 3 below the window keeps the exact route");
+    check(prompt_q8_f16_at(o, 4U), "window [4, 12): first layer admitted");
+    check(prompt_q8_f16_at(o, 11U), "window [4, 12): last layer admitted");
+    check(!prompt_q8_f16_at(o, 12U), "window [4, 12): end layer keeps the exact route");
+    check(!prompt_q8_f16_at(o, 39U), "window [4, 12): layer above keeps the exact route");
+    check(!prompt_q8_f16_at(o, 8U, 8U) && prompt_q8_f16_at(o, 7U, 8U),
+          "bounded replay pin from layer 8: pinned layers keep the exact route");
+    check(!prompt_q8_f16_at(o, 4U, 0U), "pin from layer 0: no layer admitted");
+    o.approx_layer_first = 5U;
+    o.approx_layer_end = 5U;
+    check(!prompt_q8_f16_at(o, 5U), "empty window: no layer admitted");
+    o.approx_layer_first = 0U;
+    o.approx_layer_end = PrefillOptions{}.approx_layer_end;
+    o.fp16_dense = true;
+    check(!prompt_q8_f16_at(o, 0U), "FP16 backend on: the prompt projection declines");
+    // Sweep: admission is exactly the window membership (fp16_at in src/hip_deepseek41_prefill.hip reads the same fields).
+    PrefillOptions w;
+    w.prompt_q8_f16 = true;
+    w.approx_layer_first = 2U;
+    w.approx_layer_end = 6U;
+    for (std::uint32_t layer = 0U; layer < 10U; ++layer)
+        check(prompt_q8_f16_at(w, layer) == (layer >= w.approx_layer_first && layer < w.approx_layer_end),
+              "prompt Q8 FP16 admission equals the approximate-layer window, layer " + std::to_string(layer));
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--print-effective-config") {
         pd::Effective effective(pd::App::serve, argc, argv, {});
@@ -729,12 +1121,15 @@ int main(int argc, char** argv) {
     test_pending_weights_inspection();
     test_decode_xport();
     test_equivalence();
+    test_serve_route();
     test_off_switches();
     test_fallbacks();
     test_session_defaults();
     test_session_off_settings();
     test_profile();
+    test_d1_request_profile();
     test_common_adapter();
+    test_prompt_q8_layer_window();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

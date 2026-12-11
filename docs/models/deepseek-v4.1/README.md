@@ -7,7 +7,8 @@ DeepSeek V4.1 Flash (1017 checkpoint) runs in three Production configurations: t
 the same pair with an RTX PRO 6000 running layers 0-21 over 1 GbE, and the whole model on one RTX PRO 6000 under
 Windows. This page keeps every published measurement with its build and conditions, the launch commands and the
 profiles. How the tables are read and what "exact" covers: [methodology](../../methodology.md). Build instructions:
-[getting started](../../getting-started/README.md); the pair itself: [two nodes over USB4](../../pair.md).
+[getting started](../../getting-started/README.md), [two nodes over USB4](../../pair.md)
+and [two-node memory admission](../../engine/serve/two-node.md#deepseek-v41-flash).
 
 <a id="deepseek-pair"></a>
 
@@ -39,12 +40,11 @@ See [production defaults](production-defaults.md),
 [long contexts](long-context.md) and
 [hot-expert placement](hot-placement.md).
 
-Every pair app (`rank`, `batch`, `prefill`, `serve`) accepts `--profile default|fast|quality`; run the
-same profile on both ranks. `default` is the exact production configuration above and sets nothing. `fast`
-adds the relaxed MoE epilogue (`STRIX_DS41_FAST_MOE=1`, bit-changing; its qualification is in progress) and lists
-the still-pending FP16 sparse attention in the receipt and in one stderr line. `quality` has no pack for this model and runs `default` with a notice. An explicit environment
-variable or option always wins; `--allow-pending` runs pending options whose code is in the build, for
-benchmarks only, stamped `unqualified`. `--print-effective-config` lists the profile and every option.
+Every pair app (`rank`, `batch`, `prefill`, `serve`) accepts `--profile exact|fast|turbo`.
+Use the same tier on both ranks. FAST and TURBO keep the previous prefill arithmetic
+outside the D1 receipt. Explicit environment switches remain available for experiments.
+`--print-effective-config` shows the startup resolution.
+See [the pair profile and receipt scope](production-defaults.md#product-profiles).
 
 **RTX + pair:** use the [pipeline stage launch contract](pipeline-stages.md).
 The RTX runs layers 0–21; the pair runs layers 22–39 and the head. Preserve the declared composed
@@ -108,7 +108,48 @@ limits and the data path: [image input](../../engine/vision.md).
 
 ## Measured results: the pair
 
+### Strix Halo decode
+
+These Strix Halo measurements use Radeon 8060S graphics, 128 GB per node and factory power limits.
+
+Measured on `697e0a9296`, 2026-11-30. FAST with default settings. One HTTP request (C1), up to 256 greedy
+output tokens, after warm-up. Decode rates exclude time to first token (TTFT). Each triplet follows the
+listed prompt lengths.
+
+| Model | Hardware | Content | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| DeepSeek V4.1 Flash | USB4 pair | Code | DSpark | 1,796 / 6,348 / 21,249 | 60.2 / 54.4 / 59.1 | 24.6 / 24.6 / 24.6 |
+| DeepSeek V4.1 Flash | USB4 pair | Prose | DSpark | 1,745 / 6,260 / 24,151 | 50.7 / 52.6 / 54.2 | 24.7 / 24.4 / 24.5 |
+| DeepSeek V4.1 Flash | USB4 pair | Chat | DSpark | 1,716 / 6,601 / 24,778 | 31.8 / 31.7† / 35.4 | 24.7 / 24.7† / 24.7 |
+
+† DeepSeek chat at 6,601 prompt tokens emitted 245 tokens.
+
+### Strix Halo prefill
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings except where marked TURBO. Measured
+pairs used host-only USB4 transport with the 2bq layout. CLI rows at 32,500 tokens come from one run.
+HTTP runs discarded warm-up.
+
+| Model | Hardware | Route | Profile | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| DeepSeek V4.1 Flash | USB4 pair | CLI (TP2) | FAST | 2,048 / 8,192 / 32,500 | 785.7 / 1,681.7 / 1,522.3 |
+| DeepSeek V4.1 Flash | USB4 pair | HTTP | FAST | 1,971 | 695.7 |
+
+### Strix Halo HTTP cohorts
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings. C denotes concurrent clients. Aggregate
+wall-clock tok/s include TTFT, with up to 128 output tokens per request after warm-up. Runs used short
+prompts and the listed slot settings.
+
+| Model | Hardware | Server | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| DeepSeek V4.1 Flash | USB4 pair | 8 slots, 8,192 context | 37.5 | 44.7 | 48.9 | 67.0 | 67.4 |
+
+### Earlier measurements
+
 Sources: [published performance](../../performance.md) and [current pair defaults](production-defaults.md).
+
+For the public fixed-prompt campaign and its results template, see [issue 116 reproduction](campaign-issue-116.md).
 
 Pair-only rows: DeepSeek V4.1 Flash (1017 checkpoint), routed experts in the published 2-bit (Q2) GGUF, dense weights in
 a 6.5-bit overlay with trellis-coded attention, shared-expert and head weights. 2 nodes, expert tensor parallel
@@ -205,7 +246,10 @@ The table above was not re-measured with this change either.
 
 `--prefill-rows auto` now stops at 16384-row pieces: since the deferred decoder cone, 32768-row pieces are slower on
 the pair (8.01 / 28.30 / 39.94 s vs 7.94 / 27.44 / 38.98 s at 8,399 / 32,499 / 44,699 tokens, same binary, one load per
-arm; 25.03 vs 24.44 s at 32,499 under `--profile fast`); an explicit `--prefill-rows 32768` still works. The residual
+arm; 25.03 vs 24.44 s at 32,499 under `--profile fast`); an explicit `--prefill-rows 32768` still works. Under `--profile fast` / `turbo` the
+D1 band (whole prompts of 4,096-32,768 tokens) now asks auto for a 32,768-row capacity when it fits (9.9 GiB of
+scratch at context 36,864 instead of 5.5): a fresh in-band prompt without cache capture runs as one piece, the CLI's
+execution; every other request keeps the 16384-row pieces, and EXACT is unchanged. The residual
 streams now hold only this rank's rows (80 KiB per row less, 1.25 GiB at 16384-row pieces; speed neutral). Same logits
 and generated ids. With both, server TTFT, one client, cache off: **7.94 / 27.73 / 38.61 s** (1,057 / 1,172 / 1,158
 tok/s) in `default` and 7.05 / 24.32 / 32.95 s (1,192 / 1,336 / 1,357 tok/s) under `--profile fast` in the same run

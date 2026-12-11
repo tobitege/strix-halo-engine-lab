@@ -1,6 +1,5 @@
 #pragma once
-#include "strix/execution_memory.hpp"
-#include "strix/token_sampling.hpp"
+#include "strix/token_sampling_device.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -9,36 +8,14 @@
 
 namespace strix {
 
-// Device form of sampling-v1 (src/token_sampling.cpp): the transform, the inverse-CDF sample and the speculative
-// decision of every row run on the GPU over the row's FP32 logits; only the decisions come back. The uniforms
-// are the host sampler's (same counter-based draws), so the random numbers are identical.
-// Rows whose cutoff and top-k keep at most `device_top_p_candidates` entries (and every row with a top-k of at most
-// device_top_p_candidates / 32, selected in one pass) are decided by one workgroup in the host's order and
-// arithmetic (sequential sums in token id or top-p order). Larger rows sum in a fixed parallel order; their top-p
-// prefix and inverse CDF are mass quantiles in (weight desc, id asc) order with exact fixed-point sums. In all
-// cases the device `exp` may differ from the host's by an ulp, so a decision can differ from the host path only
-// when its uniform falls within a few double ulps of a cumulative boundary.
-inline constexpr std::uint32_t device_top_p_candidates = 2048;
+void hip_prepare_resident_verify(const ResidentVerify&, void* stream);
+void hip_decide_resident_greedy(const exec::ResidentDraftVerifyInput*, const session::ResidentVerifyMetadata*,
+    const std::uint32_t* target_tokens, exec::ResidentDraftVerifyOutput*, void* stream);
 
-// Which path decides sampled rows. STRIX_SAMPLE_PATH=device|host|auto (default auto); STRIX_SAMPLE_HOST=1 is
-// host. auto takes the policy so the choice can depend on it; today it is the device path for every policy (see
-// the definition for the measured basis).
-enum class TokenSamplingPath : unsigned {device = 0, host = 1};
-[[nodiscard]] TokenSamplingPath token_sampling_path(const TokenSamplingPolicy&) noexcept;
-[[nodiscard]] inline bool device_token_sampling_enabled(const TokenSamplingPolicy& policy) noexcept {
-    return token_sampling_path(policy) == TokenSamplingPath::device;
-}
-// Draft chain on the device: the device path and STRIX_SAMPLE_DRAFT_HOST unset.
-[[nodiscard]] bool device_draft_sampling_enabled(const TokenSamplingPolicy&) noexcept;
-
-struct DeviceSampleRow {
-    ExecutionBufferAddress logits;  // FP32, vocabulary entries
-    std::uint64_t position = 0;     // absolute position of the decided token
-    const TokenDraft* draft = nullptr;
-};
 
 class HipTokenSamplerDevice {
 public:
+    [[nodiscard]] static std::uint64_t scratch_bytes(std::uint32_t vocabulary, std::uint32_t max_rows);
     HipTokenSamplerDevice(std::uint32_t vocabulary,std::uint32_t max_rows);
     ~HipTokenSamplerDevice();
     HipTokenSamplerDevice(const HipTokenSamplerDevice&) = delete;
@@ -46,6 +23,15 @@ public:
     // Decisions of every row (the caller applies the stopping rule). Waits for `stream`. A row without a device
     // decision (not expected) is decided with the host transform after reading its logits.
     [[nodiscard]] std::vector<TokenDecision> decide(TokenSampler& sampler,std::span<const DeviceSampleRow> rows,void* stream);
+    // The rows of several requests in one call: decisions in group order (group 0's rows first). Groups with the
+    // same transform share one kernel sequence (plan_device_sample_enqueues) and the call waits once; the tokens
+    // equal one decide call per group.
+    [[nodiscard]] std::vector<TokenDecision> decide(std::span<const DeviceSampleGroup> groups,void* stream);
+    // One completion for the whole call. A window with a device error asks its caller
+    // to retry on its existing path; errors in unreachable rows are ignored.
+    void decide_windows(std::span<const DeviceSampleWindow> windows,
+                        std::span<spec::SampledWindowResult> results, void* stream);
+    void enqueue_resident(const TokenSamplingPolicy&, SampledAcceptance, const ResidentSampleRows&, void* stream);
     [[nodiscard]] std::uint64_t host_fallbacks() const noexcept;
     struct Impl; // also used by the testing functions
 private:

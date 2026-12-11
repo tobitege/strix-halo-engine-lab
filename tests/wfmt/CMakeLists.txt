@@ -54,7 +54,7 @@ foreach(case oracle coverage lookup)
 endforeach()
 add_executable(strix-wfmt-host-tests main.cpp contracts.cpp census.cpp compare.cpp
     reference.cpp geometry.cpp fixtures/iq3_s_cases.cpp
-    resolve.cpp cache.cpp effective_config.cpp runtime.cpp readers.cpp admission.cpp reference_admission.cpp cpu.cpp intel.cpp
+    resolve.cpp cache.cpp effective_config.cpp qwen_qsa_output.cpp runtime.cpp readers.cpp admission.cpp reference_admission.cpp cpu.cpp intel.cpp
     ${WFMT_ROOT}/src/vision/gguf_weights.cpp
     ${WFMT_ROOT}/src/gemma4/model/safetensors.cpp
     ${WFMT_ROOT}/src/core/weight_archive.cpp)
@@ -63,6 +63,26 @@ add_executable(strix-wfmt-nvfp4-admission-tests nvfp4_admission.cpp)
 target_compile_definitions(strix-wfmt-nvfp4-admission-tests PRIVATE STRIX_WFMT_NVFP4_STANDALONE)
 target_link_libraries(strix-wfmt-nvfp4-admission-tests PRIVATE strix-weight)
 add_test(NAME wfmt.nvfp4-admission COMMAND strix-wfmt-nvfp4-admission-tests)
+# GGUF wire id 43 by file + shared tensor naming map (exactly-once claims, shapes from metadata).
+add_executable(strix-wfmt-gguf-tensor-map-tests gguf_tensor_map_tests.cpp)
+target_link_libraries(strix-wfmt-gguf-tensor-map-tests PRIVATE strix-weight)
+strix_target_warnings(strix-wfmt-gguf-tensor-map-tests)
+add_test(NAME wfmt.gguf-tensor-map COMMAND strix-wfmt-gguf-tensor-map-tests)
+# Hy4-flash naming table on the shared checker (small synthetic pack) and the DFly2 drafter naming map (official
+# safetensors shard).
+add_executable(strix-wfmt-hy4-tensor-map-tests hy4_tensor_map_tests.cpp)
+target_link_libraries(strix-wfmt-hy4-tensor-map-tests PRIVATE strix-weight)
+strix_target_warnings(strix-wfmt-hy4-tensor-map-tests)
+add_test(NAME wfmt.hy4-tensor-map COMMAND strix-wfmt-hy4-tensor-map-tests)
+add_executable(strix-wfmt-hy4-dfly-map-tests hy4_dfly_map_tests.cpp)
+target_link_libraries(strix-wfmt-hy4-dfly-map-tests PRIVATE strix-weight)
+strix_target_warnings(strix-wfmt-hy4-dfly-map-tests)
+add_test(NAME wfmt.hy4-dfly-map COMMAND strix-wfmt-hy4-dfly-map-tests)
+if(NOT TARGET strix-gguf-pack-check)
+    add_executable(strix-gguf-pack-check ${WFMT_ROOT}/apps/gguf_pack_check_main.cpp)
+    target_link_libraries(strix-gguf-pack-check PRIVATE strix-weight)
+    strix_target_warnings(strix-gguf-pack-check)
+endif()
 target_include_directories(strix-wfmt-host-tests PRIVATE ${WFMT_ROOT}/src ${WFMT_ROOT}/apps)
 target_compile_definitions(strix-wfmt-host-tests PRIVATE STRIX_WFMT_SOURCE_DIR="${WFMT_ROOT}")
 if(MSVC)
@@ -72,7 +92,7 @@ else()
     target_compile_options(strix-weight PRIVATE -ffp-contract=off)
     target_compile_options(strix-wfmt-host-tests PRIVATE -ffp-contract=off)
 endif()
-foreach(case contracts census compare reference geometry iq3s readers admission resolve cache effective-config runtime cpu intel strides arithmetic group-reads)
+foreach(case contracts census compare reference geometry iq3s readers admission resolve cache effective-config qwen-qsa-output runtime cpu intel strides arithmetic group-reads)
     add_test(NAME wfmt.${case} COMMAND strix-wfmt-host-tests ${case})
 endforeach()
 add_test(NAME wfmt.early-backend-registration COMMAND ${CMAKE_COMMAND}

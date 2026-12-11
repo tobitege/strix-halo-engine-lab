@@ -1,11 +1,16 @@
 // MiniMax DSpark drafter: host reference in the declared arithmetic "mm-dspark-v1" (see minimax_dspark.hpp).
 #include "minimax_dspark.hpp"
+#include "../../spec/dspark/markov_wave_dot.hpp"
+#include "strix/attn/hybrid_rope.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <thread>
+
+#include "strix/spec/verify/greedy_prefix.hpp"
+#include "strix/spec/window_rate.hpp"
 
 namespace strix::minimax::dspark {
 namespace {
@@ -113,15 +118,11 @@ void rms_norm(const float* x, const std::uint16_t* weight, std::size_t rows, flo
 }
 
 void rope_table(std::uint64_t position, float* cos_out, float* sin_out) {
-    for (std::uint32_t i = 0; i < rope_dim / 2U; ++i) {
-        const double inv = 1.0 / std::pow(rope_theta, static_cast<double>(2U * i) / static_cast<double>(rope_dim));
-        const double a = static_cast<double>(position) * inv;
-        cos_out[i] = static_cast<float>(std::cos(a));
-        sin_out[i] = static_cast<float>(std::sin(a));
-    }
+    strix::attn::hybrid_rope_row(position, rope_theta, nullptr,
+                                 std::span(cos_out, rope_dim / 2U), std::span(sin_out, rope_dim / 2U));
 }
 
-void head_norm_rope(float* x, std::uint32_t count, const std::uint16_t* weight, const float* cos_v, const float* sin_v) {
+void normalize_and_rotate_heads(float* x, std::uint32_t count, const std::uint16_t* weight, const float* cos_v, const float* sin_v) {
     for (std::uint32_t h = 0; h < count; ++h) {
         float* v = x + h * head_dim;
         const float rstd = rstd_of(dot128(v, v), head_dim);
@@ -150,7 +151,7 @@ void append_context(const Weights& w, Ring& ring, const float* taps_rows, std::s
             const std::uint64_t p = pos0 + r;
             std::array<float, 32> cs{}, sn{};
             rope_table(p, cs.data(), sn.data());
-            head_norm_rope(k.data() + r * kv_width, kv_heads, y.k_norm, cs.data(), sn.data());
+            normalize_and_rotate_heads(k.data() + r * kv_width, kv_heads, y.k_norm, cs.data(), sn.data());
             const std::size_t slot = p % window, base = (static_cast<std::size_t>(L) * window + slot) * kv_width;
             for (std::uint32_t i = 0; i < kv_width; ++i) {
                 ring.k[base + i] = bf16_bits(k[r * kv_width + i]);
@@ -179,8 +180,8 @@ void block_forward(const Weights& w, const Ring& ring, const float* embedded, st
         mxfp8_linear(lw.k, x.data(), block, kb.data());
         mxfp8_linear(lw.v, x.data(), block, vb.data());
         for (std::uint32_t row = 0; row < block; ++row) {
-            head_norm_rope(q.data() + row * q_width, heads, lw.q_norm, cs[row].data(), sn[row].data());
-            head_norm_rope(kb.data() + row * kv_width, kv_heads, lw.k_norm, cs[row].data(), sn[row].data());
+            normalize_and_rotate_heads(q.data() + row * q_width, heads, lw.q_norm, cs[row].data(), sn[row].data());
+            normalize_and_rotate_heads(kb.data() + row * kv_width, kv_heads, lw.k_norm, cs[row].data(), sn[row].data());
         }
         // Keys and values of the window as FP32 views of their BF16 storage: context ascending, then the block rows.
         std::vector<float> kk(keys * kv_width), vv(keys * kv_width);
@@ -238,7 +239,7 @@ void block_forward(const Weights& w, const Ring& ring, const float* embedded, st
     rms_norm(r.data(), w.final_norm, block, y);
 }
 
-Candidate markov_step(const Weights& w, std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1) {
+Candidate apply_transition_bias(const Weights& w, std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1) {
     std::array<float, markov_rank> m{};
     for (std::uint32_t i = 0; i < markov_rank; ++i) m[i] = bf16_value(w.markov_w1[static_cast<std::size_t>(prev) * markov_rank + i]);
     const std::size_t n = v1 - v0;
@@ -252,13 +253,11 @@ Candidate markov_step(const Weights& w, std::uint32_t prev, const float* base, s
             for (std::size_t i = t * step; i < std::min(n, (t + 1) * step); ++i) {
                 const auto v = static_cast<std::uint32_t>(v0 + i);
                 const std::uint16_t* row = w.markov_w2 + static_cast<std::size_t>(v) * markov_rank;
-                std::array<float, 32> lane{};
-                for (std::uint32_t l = 0; l < 32; ++l) {
-                    float acc = 0.0F;
-                    for (std::uint32_t e = 0; e < 8; ++e) acc = acc + m[8U * l + e] * bf16_value(row[8U * l + e]);
-                    lane[l] = acc;
-                }
-                const float value = base[i] + butterfly(lane);
+                static_assert(markov_rank == 256U);
+                const float correction = ::strix::spec::dspark::markov_wave_dot_256(
+                    [&](std::uint32_t j) { return m[j]; },
+                    [&](std::uint32_t j) { return bf16_value(row[j]); });
+                const float value = base[i] + correction;
                 if (better(value, v, best.value, best.id)) best = {value, v};
             }
             part[t] = best;
@@ -283,7 +282,7 @@ Draft sample(const Weights& w, std::uint32_t anchor, const float* base, const fl
     std::uint32_t prev = anchor;
     for (std::uint32_t k = 0; k < block; ++k) {
         d.confidence[k] = confidence(w, y + static_cast<std::size_t>(k) * hidden, prev);
-        prev = markov_step(w, prev, base + static_cast<std::size_t>(k) * vocab, 0, vocab).id;
+        prev = apply_transition_bias(w, prev, base + static_cast<std::size_t>(k) * vocab, 0, vocab).id;
         d.tokens[k] = prev;
     }
     return d;
@@ -292,7 +291,7 @@ Draft sample(const Weights& w, std::uint32_t anchor, const float* base, const fl
 Verdict verify_greedy(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t> greedy) {
     if (greedy.size() != drafts.size() + 1) throw std::invalid_argument("verify_greedy: greedy needs k + 1 values");
     Verdict v;
-    while (v.accepted < drafts.size() && drafts[v.accepted] == greedy[v.accepted]) ++v.accepted;
+    v.accepted = static_cast<std::uint32_t>(spec::greedy_matching_prefix(drafts, greedy));
     v.emitted.assign(greedy.begin(), greedy.begin() + v.accepted + 1);
     return v;
 }
@@ -300,20 +299,8 @@ Verdict verify_greedy(std::span<const std::uint32_t> drafts, std::span<const std
 std::uint32_t choose_window(std::span<const float> conf, std::span<const double> cost, std::uint32_t min_k) {
     if (cost.empty()) throw std::invalid_argument("choose_window: no costs");
     const auto max_k = static_cast<std::uint32_t>(std::min<std::size_t>(cost.size() - 1, conf.size()));
-    std::uint32_t best = std::min(min_k, max_k);
-    double expected = 1.0, survival = 1.0, best_rate = -1.0;
-    for (std::uint32_t k = 0; k <= max_k; ++k) {
-        if (k > 0) {
-            survival *= static_cast<double>(conf[k - 1]);
-            expected += survival;
-        }
-        const double rate = expected / cost[k];
-        if (k >= min_k && rate > best_rate) {
-            best_rate = rate;
-            best = k;
-        }
-    }
-    return best;
+    return spec::best_window_rate(cost, min_k, max_k, std::min(min_k, max_k), -1.0,
+                                  [&](std::uint32_t depth) { return static_cast<double>(conf[depth]); });
 }
 
 double SurvivalController::probability(std::uint32_t depth, float confidence) const {
@@ -333,17 +320,8 @@ std::uint32_t SurvivalController::choose(std::span<const float> conf, std::span<
     const auto max_k = static_cast<std::uint32_t>(std::min<std::size_t>({cost.size() - 1, conf.size(), std::size_t{block}}));
     if (calls_++ == 0) return max_k;
     const bool explore = explore_ != 0 && calls_ % explore_ == 0;
-    std::uint32_t best = 0;
-    double expected = 1.0, survival = 1.0, best_rate = expected / cost[0];
-    for (std::uint32_t k = 1; k <= max_k; ++k) {
-        survival *= probability(k - 1, conf[k - 1]);
-        expected += survival;
-        const double rate = expected / cost[k];
-        if (rate > best_rate) {
-            best_rate = rate;
-            best = k;
-        }
-    }
+    const auto best = spec::best_window_rate(cost, 1U, max_k, 0U, 1.0 / cost[0],
+        [&](std::uint32_t depth) { return probability(depth, conf[depth]); });
     return explore ? std::min(max_k, best + 2) : best;
 }
 

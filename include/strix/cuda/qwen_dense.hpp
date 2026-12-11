@@ -13,7 +13,10 @@
 // width a multiple of 64. Every call is enqueued on `stream` (stream order, no atomics).
 #pragma once
 
+#include <unordered_map>
+
 #include <cstdint>
+#include "strix/cuda/qwen_exp_shape.hpp"
 
 #include <cuda_runtime.h>
 
@@ -78,6 +81,7 @@ struct OnflyImage {
     float tensor_scale = 1;
     std::uint32_t outputs = 0, width = 0;
 };
+using OnflyImages = std::unordered_map<const void*, OnflyImage>;
 void onfly_register(const void* q8_weight, const OnflyImage& image);
 void onfly_clear();
 std::size_t onfly_count();
@@ -86,12 +90,12 @@ std::size_t onfly_count();
 void onfly_set_launch(std::uint32_t rows_per_warp, std::uint32_t outputs_per_warp);
 class OnflyScope {  // thread-local: the host thread that enqueues the decode window
 public:
-    explicit OnflyScope(bool on);
+    explicit OnflyScope(bool on, const OnflyImages* owner = nullptr);
     ~OnflyScope();
     OnflyScope(const OnflyScope&) = delete;
     OnflyScope& operator=(const OnflyScope&) = delete;
 private:
-    bool previous_;
+    const OnflyImages* previous_;
 };
 
 // Shared expert of the MLP half (HIP known_shared_prefill_enqueue, src/hip_shared_expert_launcher.hip:2071-2107).
@@ -100,7 +104,7 @@ struct SharedExpert {
     const void* up_q8 = nullptr;     // ffn_up_shexp    Q8_0 [intermediate][hidden]
     const void* down_q8 = nullptr;   // ffn_down_shexp  Q8_0 [hidden][intermediate]
     const float* scalar = nullptr;   // ffn_gate_inp_shexp F32 [hidden]
-    std::uint32_t hidden = 2560U, intermediate = 640U;
+    std::uint32_t hidden = ::strix::cuda::qwen_exp::kShape.hidden, intermediate = ::strix::cuda::qwen_exp::kShape.shared_ffn;
 };
 
 // rows_shared_activation_scalar_kernel (src/hip_shared_expert_launcher.hip:535-562): per row, workspace[i] =

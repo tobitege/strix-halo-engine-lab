@@ -10,7 +10,11 @@ ModelContentIdentity sha256_file_content(const std::filesystem::path&, FileHashP
     throw std::logic_error("unexpected asset hash");
 }
 ModelContentIdentity sha256_bytes(std::span<const std::byte>) { throw std::logic_error("unexpected content hash"); }
+SingleModelContentIdentity hash_single_model_content_file(const ModelContentFile&, FileHashPolicy) {
+    throw std::logic_error("unexpected target hash");
+}
 std::string model_content_identity_hex(const ModelContentIdentity&) { throw std::logic_error("unexpected asset identity"); }
+ModelContentIdentity pack_content_identity(const std::filesystem::path&) { throw std::logic_error("unexpected promotion scope"); }
 void validate_session_snapshot_policy(SessionSnapshotPolicy policy) {
     if (policy != SessionSnapshotPolicy::full_components) throw std::logic_error("unexpected snapshot policy");
 }

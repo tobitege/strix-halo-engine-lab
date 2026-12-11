@@ -1,6 +1,7 @@
 #include "strix/startup_markers.hpp"
 #include "strix/ple_reclaim.hpp"
 #include "strix/qpf2k_defaults.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -69,13 +70,13 @@ std::int64_t kfd_evicted_ms() {
 
 Mode requested() noexcept {
     if (qpf2k::suppressed(qpf2k::Item::ple_reclaim)) return Mode::off;
-    const char* v = std::getenv("STRIX_PLE_RECLAIMABLE");
+    const char* v = ::strix::qpf2k::raw("STRIX_PLE_RECLAIMABLE");
     if (v) {
         if (std::strcmp(v, "1") == 0) return Mode::required;
         return std::strcmp(v, "auto") == 0 ? Mode::automatic : Mode::off;
     }
     // Also honor the defaults policy when no startup injection has run (host callers/tests).
-    const char* defaults = std::getenv("STRIX_QPF2K_DEFAULTS");
+    const char* defaults = ::strix::levers::raw("STRIX_QPF2K_DEFAULTS");
     return qpf2k::gsq_model || (defaults && defaults[0] == '0') ? Mode::off : Mode::automatic;
 }
 
@@ -113,7 +114,7 @@ std::uint64_t decode_allowance(std::uint64_t generate_tokens, std::uint64_t look
     return std::max<std::uint64_t>({256ULL << 20U, checked_mul(lookups, checked_mul(2U, page)), requested_bytes});
 }
 
-PromptPlan plan_prompt(const Config& config, const PleHashContract& contract,
+PromptPlan plan_prompt(const Config& config, const PleHistoryHashContract& contract,
     std::span<const std::uint32_t> prompt) {
     const auto page = config.page;
     if (!page || (page & (page - 1U)) || !config.stored_row_bytes || !config.table_rows ||
@@ -131,8 +132,8 @@ PromptPlan plan_prompt(const Config& config, const PleHashContract& contract,
         throw std::invalid_argument("PLE reclaim table exceeds the model mapping");
     if (prompt.empty() || config.prompt_begin >= prompt.size())
         throw std::invalid_argument("PLE reclaim requires a nonempty known prompt suffix");
-    if (!contract.head_count || contract.head_count > PleHashContract::maximum_heads || contract.ngram_size < 2 ||
-        contract.ngram_size > PleHashContract::maximum_ngram)
+    if (!contract.head_count || contract.head_count > PleHistoryHashContract::maximum_heads || contract.ngram_size < 2 ||
+        contract.ngram_size > PleHistoryHashContract::maximum_ngram)
         throw std::invalid_argument("PLE reclaim hash contract is invalid");
     std::uint64_t reclaimable = 0;
     for (std::size_t i = 0; i < config.reclaim.size(); ++i) {
@@ -154,7 +155,7 @@ PromptPlan plan_prompt(const Config& config, const PleHashContract& contract,
     const auto positions = prompt.size() - config.prompt_begin;
     result.rows.resize(static_cast<std::size_t>(checked_mul(positions, heads)));
     const auto context_count = static_cast<std::size_t>(contract.ngram_size - 1U);
-    std::array<std::uint32_t, PleHashContract::maximum_ngram - 1> previous{};
+    std::array<std::uint32_t, PleHistoryHashContract::maximum_ngram - 1> previous{};
     std::fill_n(previous.begin(), context_count, contract.eos_token_id);
     // Seed from the actual prefix in chronological order, just like restored PLE state.
     for (std::size_t i = 0; i < context_count && i < config.prompt_begin; ++i)
@@ -242,7 +243,7 @@ std::uint64_t planned_owner_bytes(const Config& config, std::uint64_t heads, std
     return owner_bytes(config, heads, checked_mul(positions, heads), checked_add(pages, 63U) / 64U);
 }
 
-Prefetcher::Prefetcher(Config config, const PleHashContract& contract, std::span<const std::uint32_t> prompt,
+Prefetcher::Prefetcher(Config config, const PleHistoryHashContract& contract, std::span<const std::uint32_t> prompt,
     bool automatic)
     : config_(std::move(config)) {
 #if !defined(__linux__)
@@ -255,7 +256,7 @@ Prefetcher::Prefetcher(Config config, const PleHashContract& contract, std::span
         throw std::invalid_argument("PLE reclaim configuration is incomplete");
     if (config_.bounded_turns && !config_.rolling_positions)
         throw std::invalid_argument("PLE bounded turn leases require rolling admission");
-    startup::Phase hash_marker(config_.credit_only ? "preflight_ple_hash" : "runtime_ple_hash");
+    startup::Phase hash_marker(config_.credit_only ? "preflight_ple_history_hash" : "runtime_ple_history_hash");
     auto plan = plan_prompt(config_, contract, prompt);
     hash_marker.end();
     // Validate the *actual* syscall sets before opening readers, starting
@@ -318,7 +319,7 @@ Prefetcher::Prefetcher(Config config, const PleHashContract& contract, std::span
             const auto resident = resident_bytes(&error);
             if (error || resident > config_.drop_residual_bytes)
                 throw std::runtime_error("PLE O_DIRECT: end-of-turn mapping residency verification failed");
-            if (const auto* v = std::getenv("STRIX_PLE_ROLLING_STATS"); v && std::strcmp(v, "1") == 0)
+            if (const auto* v = ::strix::levers::raw("STRIX_PLE_ROLLING_STATS"); v && std::strcmp(v, "1") == 0)
                 std::fprintf(stderr, "ple-direct turn: mapping-resident-pages-end=%llu\n",
                     static_cast<unsigned long long>(resident / config_.page));
         };
@@ -405,7 +406,7 @@ std::shared_ptr<ResidencyManager::Turn> Prefetcher::begin_turn(ResidencyManager:
         observer = [this](std::uint64_t first, std::span<const std::uint64_t> ids,
             std::uint64_t ns, std::uint64_t minflt, std::uint64_t majflt) {
             if (ids.size() % heads_) throw std::runtime_error("PLE residency: incomplete prompt source receipt");
-            std::vector<PleHashResult> hashes(ids.size() / heads_);
+            std::vector<PleHistoryHashResult> hashes(ids.size() / heads_);
             for (std::size_t i = 0; i < hashes.size(); ++i) {
                 hashes[i].row_count = heads_;
                 std::copy_n(ids.begin() + static_cast<std::ptrdiff_t>(i * heads_), heads_, hashes[i].row_ids.begin());
@@ -418,7 +419,7 @@ std::shared_ptr<ResidencyManager::Turn> Prefetcher::begin_turn(ResidencyManager:
 }
 
 bool Prefetcher::block_stats() const noexcept {
-    const auto* v = std::getenv("STRIX_PLE_ROLLING_STATS");
+    const auto* v = ::strix::levers::raw("STRIX_PLE_ROLLING_STATS");
     return rolling_ && v && std::strcmp(v, "1") == 0;
 }
 Prefetcher::PromptSource Prefetcher::prompt_source(std::uint64_t first, std::uint64_t count) const {
@@ -642,7 +643,7 @@ std::uint64_t Prefetcher::stage_rows(std::uint64_t first, std::uint64_t max_coun
     return count;
 }
 
-void Prefetcher::on_gather(std::uint64_t first_position, std::span<const PleHashResult> hashes, const GatherReceipt& receipt) {
+void Prefetcher::on_gather(std::uint64_t first_position, std::span<const PleHistoryHashResult> hashes, const GatherReceipt& receipt) {
     if (first_position < config_.prompt_begin) throw std::out_of_range("PLE receipt precedes suffix");
     const auto absolute_first = first_position;
     first_position -= config_.prompt_begin;
@@ -724,7 +725,7 @@ void Prefetcher::finish() {
     const auto stage_error = drain_stages();
     if (manager_) {
         if (!manager_->healthy()) throw std::runtime_error("PLE residency: verified credit invalidated");
-        if (const auto* v = std::getenv("STRIX_PLE_ROLLING_STATS"); v && std::strcmp(v,"1") == 0) {
+        if (const auto* v = ::strix::levers::raw("STRIX_PLE_ROLLING_STATS"); v && std::strcmp(v,"1") == 0) {
             const auto r = manager_->stats();
             std::fprintf(stderr, "ple-rolling summary: epochs=%llu pages-faulted=%llu pages-prefetched=%llu pages-evicted=%llu "
                 "peak-resident-ple-bytes=%llu gather-wait-ms=%.3f\n",
@@ -737,7 +738,7 @@ void Prefetcher::finish() {
     if (rolling_) {
         rolling_->finish();
         if (stage_error) std::rethrow_exception(stage_error);
-        if (const auto* v = std::getenv("STRIX_PLE_ROLLING_STATS"); v && std::strcmp(v, "1") == 0) {
+        if (const auto* v = ::strix::levers::raw("STRIX_PLE_ROLLING_STATS"); v && std::strcmp(v, "1") == 0) {
             const auto r = rolling_->stats();
             const auto s = stats();
             std::fprintf(stderr, "ple-rolling summary: epochs=%llu pages-faulted=%llu pages-prefetched=%llu pages-evicted=%llu "
@@ -779,7 +780,7 @@ void Prefetcher::finish() {
         throw std::runtime_error("PLE residency: final sample failed or bound exceeded");
     }
     if (direct_) {
-        if (const auto* v = std::getenv("STRIX_PLE_ROLLING_STATS"); v && std::strcmp(v, "1") == 0) {
+        if (const auto* v = ::strix::levers::raw("STRIX_PLE_ROLLING_STATS"); v && std::strcmp(v, "1") == 0) {
             const auto d = direct_->stats();
             std::fprintf(stderr, "ple-direct summary: reads-issued=%llu bytes-read=%llu cache-hits=%llu "
                 "read-wait-hidden-ms=%.3f read-wait-exposed-ms=%.3f peak-owned-bytes=%llu peak-used-bytes=%llu "

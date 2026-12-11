@@ -28,7 +28,7 @@ struct PreparedEagerExecutionResult {
 // additionally retain every borrowed resource/dispatcher and exclude mutation
 // of resources and their reachable metadata from run()/session entry until
 // device quiescence, including through aliases held by backends or dispatchers.
-// PLE backend internal state and PleLookupPrefetchState may evolve as prescribed
+// PLE backend internal state and PleEmbeddingLookupPrefetchState may evolve as prescribed
 // by their protocol; implementation_identity() must remain invariant. Other
 // mutation inside that window is outside this contract and need not be detected.
 // Changes between calls are checked against deep metadata and binding

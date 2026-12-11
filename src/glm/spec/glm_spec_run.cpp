@@ -1,10 +1,14 @@
 #include "glm/spec/glm_spec_run.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
+#include "strix/spec/verify/prefix_acceptance.hpp"
 #include <algorithm>
 #include <chrono>
 #include <stdexcept>
 
 namespace strix::glm::spec {
 namespace {
+namespace draft = model_data::glm_5_3_flash::drafter::policy::hip;
+enum DraftArm : std::size_t { kModelArm, kPlainArm, kLookupArm };
 using Clock = std::chrono::steady_clock;
 double ms(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
 struct IdentityScope {
@@ -83,6 +87,15 @@ GreedyDecoder::GreedyDecoder(engine::Engine& e, std::uint32_t slot, Seed seed, c
     if (!disabled_) { drafts_.push_back(seed.draft); confidences_.push_back(seed.confidence); }
     hp_ = seed.hp;
     p_ = seed.p;
+    if (policy.spec_arbiter) {
+        proposer_ = std::make_unique<strix::spec::ContextProposer>();
+        selector_ = std::make_unique<strix::spec::ArmSelector>();
+        selector_->add("mtp");
+        selector_->add("plain");
+        selector_->add("lookup", 0.0, [this](std::uint64_t, std::uint32_t) { return lookup_available_; });
+        if (policy.context) proposer_->commit(*policy.context);
+        proposer_->commit(std::span<const std::uint32_t>(&seed.y0, 1));
+    }
     start_ = Clock::now();
     done_ = out_.tokens.size() >= budget_;
 }
@@ -116,7 +129,34 @@ bool GreedyDecoder::cycle() {
     const unsigned limit = draft_limit(adaptive ? policy.kmax : std::min(policy.kmax, policy.fixed_k),
                                        remaining, p, policy.capacity);
     if (drafts.size() > limit) { drafts.resize(limit); confidences.resize(limit); }
-    if (adaptive && !drafts.empty() && !window_gate_open(table, control.calibration.probability(1, confidences[0]))) {
+    // Both ranks price each arm from the same published table. Local timings
+    // feed receipts and the rank-0 publisher, never a rank-local decision.
+    namespace ss = strix::spec;
+    ss::Source source = ss::Source::model;
+    std::size_t arm = ss::ArmSelector::kNone;
+    ss::Proposal proposal;
+    if (selector_ && adaptive) {
+        constexpr auto kLookupMax = static_cast<unsigned>(draft::max_lookup_drafts);
+        static_assert(kLookupMax + 1 <= 8);  // Engine::mtp catch-up window
+        const unsigned lk_limit = draft_limit(kLookupMax, remaining, p, policy.capacity);
+        const auto t0 = Clock::now();
+        proposal = proposer_->propose({}, lk_limit);
+        stats_.lookup_time(std::chrono::duration<double, std::micro>(Clock::now() - t0).count());
+        lookup_available_ = !proposal.tokens.empty() && lk_limit > 0;
+        arm = selector_->begin_pass(p, lk_limit + 1);
+        if (arm == kLookupArm) {
+            source = ss::Source::lookup;
+            drafts.assign(proposal.tokens.begin(), proposal.tokens.end());
+            confidences.assign(drafts.size(), 1.0F);
+        } else if (arm == kPlainArm) {
+            source = ss::Source::serial;
+            drafts.clear();
+            confidences.clear();
+        }
+    }
+    const bool lookup_cycle = source == ss::Source::lookup;
+    if (!lookup_cycle && adaptive && !drafts.empty() &&
+        !window_gate_open(table, control.calibration.probability(1, confidences[0]))) {
         drafts.clear(); confidences.clear();
     }
     WindowEstimate estimate;
@@ -127,8 +167,8 @@ bool GreedyDecoder::cycle() {
         estimate.cycle_ms = table.verify_ms[estimate.k + 1] +
                             static_cast<float>(estimate.k - 1) * table.step_ms + table.catchup_ms;
     };
-    if (!drafts.empty()) add_estimate(confidences[0]);
-    while (!drafts.empty() && drafts.size() < limit) {
+    if (!drafts.empty() && !lookup_cycle) add_estimate(confidences[0]);
+    while (!lookup_cycle && !drafts.empty() && drafts.size() < limit) {
         if (adaptive && !window_extend(table, estimate,
             control.calibration.probability(estimate.k + 1, confidences.back()), limit)) break;
         const auto token = drafts.back();
@@ -141,7 +181,8 @@ bool GreedyDecoder::cycle() {
         rec.extend += elapsed;
         if (control.on_sample) control.on_sample({2, 1, 0, elapsed});
         if (m.flagged) { disabled = true; break; }
-        drafts.push_back(m.id.at(0));
+        const auto index = static_cast<unsigned>(drafts.size());
+        drafts.push_back(policy.pick_draft ? policy.pick_draft(0, p + 1 + index, index) : m.id.at(0));
         confidences.push_back(m.confidence);
         hp = e.mtp_hidden();
         add_estimate(m.confidence);
@@ -151,7 +192,7 @@ bool GreedyDecoder::cycle() {
     rows.insert(rows.end(), drafts.begin(), drafts.end());
     auto cv = control.next(1);
     const auto tv = Clock::now();
-    const auto v = e.verify(slot, rows, p, cv);
+    auto v = e.verify(slot, rows, p, cv);
     rec.verify = ms(tv, Clock::now());
     control.consume(cv);
     control.observe(rec.k + 1, rec.verify);
@@ -160,17 +201,29 @@ bool GreedyDecoder::cycle() {
     for (unsigned j = 0; j <= rec.k; ++j)
         if (v.flag.at(j) != 0 && first_flag == kNoFlag) first_flag = j;
     if (v.replay_flag) throw std::runtime_error("non-finite committed KDA row (replay)");
-    const auto acc = accept_greedy(drafts, v.id, first_flag, Terminal{kNoFlag, remaining});
+    Accepted acc;
+    const unsigned rows_needed = std::min({rec.k + 1U, first_flag, remaining});
+    if (policy.pick_targets && rows_needed > 0) {  // sampled: the lead's sampler decides the rows plain decoding processes
+        // a decided stop id is terminal: no row after it is committed or caught up, and a flagged row after it is
+        // never required (plain sampling stops there too)
+        const auto picked = policy.pick_targets(drafts, rows_needed, p + 1, std::span<std::uint32_t>(v.id));
+        acc = accept_decided(drafts, v.id, picked.accepted, first_flag, Terminal{picked.stop, remaining});
+    } else {
+        acc = accept_greedy(drafts, v.id, first_flag, Terminal{kNoFlag, remaining});
+    }
     if (acc.abort) throw std::runtime_error("non-finite required row: request aborted (as plain greedy)");
+    const auto prefix = ss::prefix_acceptance(rec.k, acc.m, !acc.has_bonus);
     for (unsigned d = 1; d <= rec.k; ++d) {
         auto& depth = out.depths[d];
         ++depth.offered;
-        if (d <= acc.m + 1 && d <= remaining) {
+        if (d <= prefix.tested) {
             ++depth.reached;
-            control.calibration.observe(d, confidences[d - 1], d <= acc.m);
+            // MTP confidence calibration learns from MTP drafts only
+            if (!lookup_cycle) control.calibration.observe(d, confidences[d - 1], d <= acc.m);
         }
         if (d <= acc.m) ++depth.accepted;
     }
+    const auto emitted_from = out.tokens.size();
     out.tokens.insert(out.tokens.end(), drafts.begin(), drafts.begin() + acc.m);
     if (acc.has_bonus) out.tokens.push_back(acc.bonus);
     const auto tm = Clock::now();
@@ -187,6 +240,8 @@ bool GreedyDecoder::cycle() {
     rec.checksum = 2166136261U;
     for (const auto x : {control.cycle, rec.k, rec.table_version, acc.m, acc.rows})
         rec.checksum = (rec.checksum ^ x) * 16777619U;
+    // Include the lookup route in the replicated trace.
+    if (selector_) rec.checksum = (rec.checksum ^ (lookup_cycle ? 1U : 0U)) * 16777619U;
     if (!acc.stop) {
         if (!acc.has_bonus) throw std::logic_error("nonterminal acceptance without bonus");
         std::vector<std::uint32_t> cu(drafts.begin(), drafts.begin() + acc.m);
@@ -199,8 +254,21 @@ bool GreedyDecoder::cycle() {
         control.observe(10, rec.catchup);
         if (control.on_sample) control.on_sample({3, acc.m + 1, 0, rec.catchup});
         disabled = disabled || m.flagged;
-        set_seed(m.id.at(acc.m), m.confidence);
+        // the next cycle's first draft proposes the token after the new frontier p + acc.rows
+        set_seed(policy.pick_draft && !disabled ? policy.pick_draft(acc.m, p + acc.rows + 1, 0) : m.id.at(acc.m), m.confidence);
         hp = e.mtp_hidden() + static_cast<std::size_t>(acc.m) * 4096;
+    }
+    if (selector_) {
+        const auto emitted = std::span<const std::uint32_t>(out.tokens).subspan(emitted_from);
+        if (arm != ss::ArmSelector::kNone) {
+            const double extend_price = source == ss::Source::model && rec.k > 1
+                ? static_cast<double>(rec.k - 1) * table.step_ms : 0.0;
+            const double price = table.verify_ms[rec.k + 1] + extend_price + table.catchup_ms;
+            selector_->end_pass(arm, emitted, price);
+            const auto actual = rec.k == 0 ? ss::Source::serial : source;
+            stats_.record({actual, proposal.bucket(), rec.k, acc.m, rec.k + 1, rec.verify, rec.extend, p, !acc.has_bonus}, rec.emitted);
+        }
+        proposer_->commit(emitted);
     }
     p += acc.rows;
     ++control.cycle;
@@ -216,6 +284,10 @@ void GreedyDecoder::finish() {
     finished_ = true;
     const auto tail = Clock::now();
     out_.loop_ms = ms(start_, tail);
+    if (selector_) {
+        stats_.index_bytes = proposer_->bytes();
+        out_.spec_stats = stats_.json();
+    }
     e_.flush(slot_);
     out_.tail_ms = ms(tail, Clock::now());
 }

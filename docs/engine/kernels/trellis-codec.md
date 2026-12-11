@@ -2,8 +2,8 @@
 
 `src/core/trellis_format.hpp` and `src/core/trellis_codec.hpp` are the one implementation of the EXL3 trellis
 weight format in the engine. GLM, MiniMax, Gemma and the shared tiled core read packed trellis weights through
-it. One private reader remains: the Gemma exact many-row route keeps its `Column` reader (own ring addressing) in
-`src/gemma4/exl3/device.hip`.
+it. The Gemma exact many-row route keeps its `Column` ring addressing in
+`src/core/lowprec_hip/exl3_device.hip`.
 
 ## Format
 
@@ -48,8 +48,19 @@ Layout policy stays with the engine: where the tile row of an input tile starts 
 - `src/moe_core/exl3_trellis.hpp`: `Exl3Trellis<Bits>` derives from `Codec<Bits>` and adds the input transform. The
   grouped cores keep using `WeightDecode<Bits>::Window`, `::Norm`, `::codebook_value` and the `decode8` policies.
 - `src/core/tiled_core.hpp`: `RawLane`, `Stream` and `decode_pair` are the lane reader behind their former names.
-- `src/gemma4/exl3`: the host reference (`format.hpp`) and the device readers and codebooks (`device.hip`) forward to
+- The Gemma host reference (`src/gemma4/exl3/format.hpp`) and the shared HIP device readers and codebooks forward to
   the codec. The 64x64 matrix kernel reads its B fragments with `Fragment` when no resident panels exist.
+
+## Operation capabilities
+
+`strix::lowprec::operation_capabilities` takes the graph operation, canonical
+`weight::DecoderFormat`, activation arithmetic, tier and device. It reports
+matching forms, row regimes and numerical identities from the executable
+catalogue and the existing trellis launchers. The transport format and the
+sidecar ring have separate keys. A form that requires qualification still
+needs its profile's quality and timing admission. Build options and the
+launcher's shape and workspace checks determine whether a listed form can
+bind in a particular process.
 
 ## Tests
 

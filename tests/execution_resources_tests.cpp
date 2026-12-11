@@ -157,9 +157,9 @@ int main() {
            "model content change invalidates compatibility identity");
 
 
-    strix::FileMappedPleLookupBackend ple_backend;
+    strix::FileMappedPleEmbeddingLookupBackend ple_backend;
     auto ple_resources = resources;
-    ple_resources.ple_lookup =
+    ple_resources.ple_embedding_lookup =
         &ple_backend;
     const auto ple_ids =
         strix::build_runtime_execution_identities(
@@ -172,27 +172,27 @@ int main() {
         "PLE backend implementation changes compatibility identity");
 
     class ZeroPleBackend final
-        : public strix::PleLookupBackend {
+        : public strix::PleEmbeddingLookupBackend {
     public:
         std::uint64_t implementation_identity()
             const noexcept override {
             return 0;
         }
-        strix::PleLookupHandle start(
-            const strix::PleLookupRequest&) override {
+        strix::PleEmbeddingLookupHandle start(
+            const strix::PleEmbeddingLookupRequest&) override {
             return 1;
         }
         void finish(
-            strix::PleLookupHandle,
+            strix::PleEmbeddingLookupHandle,
             std::span<std::byte>) override {}
         void cancel(
-            strix::PleLookupHandle) noexcept override {}
+            strix::PleEmbeddingLookupHandle) noexcept override {}
     };
 
     ZeroPleBackend zero_backend;
     auto invalid_ple_resources =
         resources;
-    invalid_ple_resources.ple_lookup =
+    invalid_ple_resources.ple_embedding_lookup =
         &zero_backend;
     bool zero_backend_rejected = false;
     try {

@@ -1,0 +1,1159 @@
+// DeepSeek V4.1 through the shared multi-request decoder (src/deepseek41/serve/ds41_cohort.hpp) on a fake batch engine
+// with BatchForward's step / commit contract: a step's rows are segments of consecutive rows per slot, commit(slot, kept)
+// keeps 1..R rows of the slot's segment of the LAST step, a state is captured whole at the slot's position.
+// Checks: every request's ids == its solo greedy run (concurrent lanes, context-draft windows verified in one step and
+// rolled back by commit); the shared KV home restores a follow-up's prompt + reply and prefills only the new rows; a
+// refused install runs cold with the same ids; a capture away from the slot's position is refused; a burst of short
+// prompts runs as grouped device passes (fresh slots, one pass per group) with every request's ids == solo.
+#include "deepseek41/serve/ds41_cohort.hpp"
+#include "strix/serve/session_reservation.hpp"
+#include "strix/serve/async_decode.hpp"
+#include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/cohort_lane_store.hpp"
+#include "strix/serve/cohort_session.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
+#include "strix/dist/transport.hpp"
+#ifdef STRIX_DS41_TEST_PAIR
+#include "strix/dist/communicator.hpp"
+#include "strix/serve/replicated_cohort.hpp"
+#include <hip/hip_runtime.h>
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <cstdint>
+#include <future>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#ifdef STRIX_DS41_TEST_PAIR
+namespace strix::dist {
+void enqueue_host_d2h_copy(void* mapped_host, const void* device, std::size_t bytes, hipStream_t) {
+    std::memcpy(mapped_host, device, bytes);
+}
+// The route calibration's load kernel (STRIX_DIST_ROUTE=auto_loaded) has no host form: nothing to read here.
+void enqueue_read_test(const void*, void*, std::size_t, int, unsigned, void*, hipStream_t) {}
+}
+#endif
+
+namespace {
+
+namespace ds = strix::deepseek41::serve;
+namespace sv = strix::serve;
+using strix::serve::CohortDecoder;
+using strix::serve::CohortLaneStore;
+using strix::serve::CohortRequest;
+using strix::serve::CohortResult;
+using strix::serve::CohortRetention;
+using Rows = std::vector<std::uint32_t>;
+
+std::atomic<int> failures{0};
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        ++failures;
+        std::cerr << "FAIL: " << what << "\n";
+    }
+}
+
+constexpr std::uint32_t kVocab = 11;
+
+// The greedy pick after a context: depends on the last two ids, so continuations repeat (context drafts land).
+std::uint32_t next_id(const Rows& c) {
+    const std::uint64_t a = c.empty() ? 0U : c.back();
+    const std::uint64_t b = c.size() >= 2U ? c[c.size() - 2U] : 0U;
+    return static_cast<std::uint32_t>((a * 3U + b * 5U + 1U) % kVocab);
+}
+
+Rows solo(const Rows& prompt, std::uint32_t max_tokens) {
+    Rows c = prompt, out;
+    out.push_back(next_id(c));
+    while (out.size() < max_tokens) {
+        c.push_back(out.back());
+        out.push_back(next_id(c));
+    }
+    return out;
+}
+
+struct FakeOps {
+    explicit FakeOps(std::uint32_t slots) : ctx(slots), reserved(slots, false) {}
+    std::vector<Rows> ctx;
+    std::vector<bool> reserved;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> last;  // the last step's segments: slot, rows
+    Rows ids;
+    std::uint64_t steps = 0, window_steps = 0, commits = 0, prefill_rows = 0, captures = 0, restores = 0;
+    std::uint64_t group_passes = 0, group_members = 0;
+    std::size_t row_limit = 16U;
+    bool refuse = false;
+
+    void reserve(std::uint32_t slot) {
+        ctx.at(slot).clear();
+        reserved.at(slot) = true;
+    }
+    void release(std::uint32_t slot) {
+        ctx.at(slot).clear();
+        reserved.at(slot) = false;
+    }
+    std::span<const std::uint32_t> step(std::span<const ds::CohortRow> rows) {
+        last.clear();
+        ids.clear();
+        bool window = false;
+        for (const auto& r : rows) {
+            check(reserved.at(r.slot), "step row of a reserved slot");
+            if (!last.empty() && last.back().first == r.slot) {
+                ++last.back().second;
+                window = true;
+            } else {
+                for (const auto& s : last) check(s.first != r.slot, "a slot's rows are one segment");
+                last.emplace_back(r.slot, 1U);
+            }
+            check(last.back().second <= 8U, "a segment holds at most the window rows");
+            ctx[r.slot].push_back(r.token);
+            ids.push_back(next_id(ctx[r.slot]));
+        }
+        check(rows.size() <= row_limit, "a step holds at most the row limit");
+        ++steps;
+        window_steps += window ? 1U : 0U;
+        return ids;
+    }
+    void commit(std::uint32_t slot, std::uint32_t kept) {
+        bool found = false;
+        for (const auto& s : last)
+            if (s.first == slot) {
+                found = true;
+                check(kept >= 1U && kept < s.second, "commit keeps 1..R-1 rows (R kept needs no call)");
+                ctx[slot].resize(ctx[slot].size() - (s.second - kept));
+            }
+        check(found, "commit of a slot of the last step");
+        ++commits;
+    }
+    std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t at) {
+        check(reserved.at(slot) && ctx[slot].size() == at, "prefill continues the slot's state");
+        ctx[slot].insert(ctx[slot].end(), tokens.begin(), tokens.end());
+        prefill_rows += tokens.size();
+        return next_id(ctx[slot]);
+    }
+    std::uint32_t route_class(std::uint64_t) const { return 0U; }
+    void prefill_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+                       std::span<std::uint32_t> firsts) {
+        check(slots.size() >= 2U && prompts.size() == slots.size() && firsts.size() == slots.size(), "a group of 2+ members");
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            check(reserved.at(slots[i]) && ctx[slots[i]].empty(), "a group member starts in a fresh reserved slot");
+            ctx[slots[i]].assign(prompts[i].begin(), prompts[i].end());
+            prefill_rows += prompts[i].size();
+            firsts[i] = next_id(ctx[slots[i]]);
+        }
+        ++group_passes;
+        group_members += slots.size();
+    }
+    strix::session::RankState capture(std::uint32_t slot) {
+        ++captures;
+        auto copy = std::make_shared<const Rows>(ctx.at(slot));
+        return {copy, copy->size() * 4U};
+    }
+    bool restore(std::uint32_t slot, const strix::session::RankState& state, std::uint64_t rows) {
+        check(reserved.at(slot) && ctx[slot].empty(), "restore into a fresh reserved slot");
+        if (refuse) return false;
+        const auto& kept = *static_cast<const Rows*>(state.owner.get());
+        check(kept.size() == rows, "the state holds the restored rows");
+        ctx[slot] = kept;
+        ++restores;
+        return true;
+    }
+};
+
+struct FakeHeadGraphs {
+    using Stream = const void*;
+    struct Programs {};
+
+    template <class Work>
+    void run(Programs*, std::size_t, Stream, Work&& submit) {
+        submit();
+    }
+};
+
+struct OverlapOps : FakeOps {
+    using FakeOps::FakeOps;
+    strix::serve::DecodeOverlapAfterSubmit<FakeHeadGraphs> head;
+    std::uint64_t prepared_rounds = 0;
+
+    void with_decode_overlap(strix::serve::DecodeOverlap& overlap, const strix::serve::DecodeOverlap::Forward& forward) {
+        overlap.bind_stream(this, forward);
+        prepared_rounds += overlap.prepared() ? 1U : 0U;
+    }
+
+    std::span<const std::uint32_t> step(std::span<const ds::CohortRow> rows) {
+        std::span<const std::uint32_t> reply;
+        head.run(nullptr, 0U, this, [&] { reply = FakeOps::step(rows); });
+        return reply;
+    }
+};
+
+ds::CohortDecoderConfig config(std::uint32_t slots, std::uint32_t max_draft) {
+    ds::CohortDecoderConfig c;
+    c.slots = slots;
+    c.capacity = 4096;
+    c.row_limit = 16;
+    c.window_rows = 8;
+    c.max_draft = max_draft;
+    return c;
+}
+
+CohortRequest request(std::uint64_t id, Rows prompt, std::uint32_t max_tokens) {
+    CohortRequest r;
+    r.id = id;
+    r.prompt = std::move(prompt);
+    r.max_tokens = max_tokens;
+    return r;
+}
+
+Rows prompt_of(std::uint32_t n, std::uint32_t seed) {
+    Rows p;
+    for (std::uint32_t k = 0; k < n; ++k) p.push_back((k * 7U + seed * 3U + 1U) % kVocab);
+    return p;
+}
+
+void test_stream_overlap_scope() {
+    const int stream = 0, unrelated = 0;
+    unsigned calls = 0;
+    bool submitted = false;
+    auto prepare = [&]() noexcept { if (submitted) ++calls; };
+    strix::serve::DecodeOverlap overlap(prepare);
+    strix::serve::DecodeOverlapAfterSubmit<FakeHeadGraphs> head;
+    bool failed = false;
+    try {
+        overlap.bind_stream(&stream, [&] {
+            head.run(nullptr, 0U, &stream, [] { throw std::runtime_error("submission failed"); });
+        });
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    check(failed && !overlap.prepared(), "failed head submission leaves the continuation unconsumed");
+    head.run(nullptr, 0U, &stream, [&] { submitted = true; });
+    check(!overlap.prepared(), "failed verify releases its stream binding");
+    overlap.bind_stream(&stream, [&] {
+        head.run(nullptr, 0U, &unrelated, [] {});
+        check(!overlap.prepared(), "a different stream cannot consume the continuation");
+        submitted = false;
+        head.run(nullptr, 0U, &stream, [&] { submitted = true; });
+        head.run(nullptr, 0U, &stream, [] {});
+    });
+    check(overlap.prepared() && calls == 1U, "the shared continuation runs once after submission");
+}
+
+void test_decode_overlap(std::uint32_t live, std::uint32_t max_draft) {
+    const auto cfg = config(live, max_draft);
+    const auto run = [&](auto& ops, bool supported) {
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        check(backend->supports_decode_overlap() == supported, "cohort advertises overlap only with a bound forward");
+        auto scheduling = ds::ds41_cohort_scheduling(cfg);
+        // Compare both overlap paths with the same row prices and draft policy.
+        // Host timings of the fake forward can change either live policy.
+        scheduling.learn_cost = false;
+        scheduling.round_arms.enabled = false;
+        scheduling.trace_steps = supported && strix::env_flag_default_off("STRIX_SERVE_STEP_TRACE");
+        CohortDecoder dec(*backend, scheduling);
+        // Timed decisions (the draft premium gate) read the decoder clock; a fixed step per read makes both runs
+        // take the same decisions, so the step, verify and rollback counts compare the overlap path alone.
+        dec.set_fake_clock(1e-3);
+        for (std::uint32_t i = 0; i < live; ++i)
+            dec.submit(request(i + 1U, prompt_of(16U, i), 24U + i % 3U));
+        dec.run();
+        return dec.take_finished();
+    };
+    FakeOps incumbent(live);
+    OverlapOps bound(live);
+    const auto reference = run(incumbent, false);
+    const auto candidate = run(bound, true);
+    const bool enabled = strix::env_flag_default_on("STRIX_SERVE_ASYNC_DECODE");
+    check(bound.prepared_rounds == (enabled ? bound.steps : 0U) && bound.steps > 0U,
+          "the shared resolver controls continuation submission for each cohort forward");
+    check(bound.steps == incumbent.steps && bound.window_steps == incumbent.window_steps && bound.commits == incumbent.commits,
+          "overlap keeps the DS41 step, verify and rollback counts");
+    check(reference.size() == live && candidate.size() == live, "every overlap fixture request finished");
+    for (const auto& result : candidate) {
+        const auto i = static_cast<std::uint32_t>(result.id - 1U);
+        const auto match = std::ranges::find(reference, result.id, &CohortResult::id);
+        check(match != reference.end() && result.error.empty() && result.ids == match->ids &&
+                  result.ids == solo(prompt_of(16U, i), 24U + i % 3U),
+              "bound and incumbent DS41 cohort IDs equal the solo reference");
+    }
+}
+
+CohortRetention retention() {
+    CohortRetention ret;
+    ret.identity = {"deepseek-v4.1-fake", "exact", "ds41-attention-state-v1", 1};
+    ret.policy.max_entries = 8;
+    ret.policy.max_bytes = 1U << 20;
+    return ret;
+}
+
+// Stepped prompts: an Ops whose prefill is one whole-prompt task of fixed units (the device prefill's default pieces).
+// A unit is the indivisible exact work item; the decoder's pieces step it while the batch forward decodes other slots.
+struct SteppingOps : FakeOps {
+    explicit SteppingOps(std::uint32_t slots, std::uint32_t unit_rows) : FakeOps(slots), unit(unit_rows) {}
+    std::uint32_t unit;
+    std::optional<std::uint32_t> open;
+    Rows task;
+    std::uint64_t read = 0, units = 0, begins = 0, cancels = 0, steps_inside = 0, steps_at_begin = 0;
+    std::vector<std::uint64_t> unit_ends;  // every unit's end row, all tasks in order
+    void prefill_begin(std::uint32_t slot, std::span<const std::uint32_t> prompt) {
+        check(!open.has_value(), "one stepped task at a time");
+        check(reserved.at(slot) && ctx[slot].empty(), "a stepped prompt starts in a fresh reserved slot");
+        open = slot;
+        task.assign(prompt.begin(), prompt.end());
+        read = 0U;
+        ++begins;
+        steps_at_begin = steps;
+    }
+    bool prefill_advance(std::uint32_t slot, std::uint64_t rows, std::uint32_t& next) {
+        check(open == slot, "advance of the open task");
+        while (read < task.size() && read < rows) {
+            read = std::min<std::uint64_t>(read + unit, task.size());  // whole units of the task's own plan
+            unit_ends.push_back(read);
+            ++units;
+        }
+        if (read < task.size()) return false;
+        ctx[slot] = task;
+        prefill_rows += task.size();
+        next = next_id(ctx[slot]);
+        steps_inside += steps - steps_at_begin;
+        open.reset();
+        return true;
+    }
+    void prefill_cancel(std::uint32_t slot) {
+        if (open == slot) open.reset();
+        ++cancels;
+    }
+};
+
+// A long joiner into a running C3 cohort: its prompt is read in pieces with decode rounds between them, the joiner's
+// units are those of its solo task (cut where the task cuts, whatever the pieces), every request's ids == solo; with
+// pieces off (STRIX_SERVE_PROMPT_PIECES=0 resolves to rows 0) the joiner holds the lanes for its whole prompt.
+void test_stepped_joiner(bool pieces) {
+    const std::string name = std::string("stepped joiner ") + (pieces ? "on" : "off");
+    SteppingOps ops(4, 48U);
+    auto cfg = config(4, 7);
+    cfg.prompt_piece_rows = pieces ? 64U : 0U;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    const auto sched = ds::ds41_cohort_scheduling(cfg);
+    check(pieces == (sched.prompt_slice_decoding == 64U), name + ": the shared binder resolved the pieces");
+    check(backend->prompt_steps() && backend->prompt_piece_rule().align == 1U, name + ": the backend steps its task");
+    CohortDecoder dec(*backend, sched);
+    std::vector<CohortRequest> reqs;
+    for (std::uint32_t i = 0; i < 3; ++i) reqs.push_back(request(40U + i, prompt_of(12U + i, i), 60U));
+    for (const auto& r : reqs) dec.submit(r);
+    for (int s = 0; s < 4; ++s) dec.step();
+    const auto joiner = request(49U, prompt_of(700U, 9U), 6U);
+    dec.submit(joiner);
+    dec.run();
+    const auto res = dec.take_finished();
+    check(res.size() == 4U, name + ": every request finished");
+    for (const auto& r : res) {
+        const CohortRequest& q = r.id == joiner.id ? joiner : reqs.at(r.id - 40U);
+        check(r.error.empty() && r.ids == solo(q.prompt, static_cast<std::uint32_t>(q.max_tokens)),
+              name + ": ids == solo for " + std::to_string(r.id) + (r.error.empty() ? "" : " (" + r.error + ")"));
+    }
+    // the joiner's unit ends are its solo task's (48, 96, ..., 700) whatever the pieces were
+    std::vector<std::uint64_t> want;
+    for (std::uint64_t e = 48U; e < 700U; e += 48U) want.push_back(e);
+    want.push_back(700U);
+    const bool tail_equal = ops.unit_ends.size() >= want.size() &&
+        std::equal(want.begin(), want.end(), ops.unit_ends.end() - static_cast<std::ptrdiff_t>(want.size()));
+    if (pieces) {
+        check(ops.begins >= 1U && tail_equal, name + ": the joiner ran its solo units in order");
+        check(ops.steps_inside > 0U, name + ": the lanes decoded while the joiner's task was open (" +
+                                         std::to_string(ops.steps_inside) + " steps)");
+    } else {
+        check(ops.begins == 0U && ops.steps_inside == 0U, name + ": whole prompts, no stepped task");
+    }
+}
+
+// Burst prefix sharing beside bounded pieces: the producer runs the unbounded schedule's call up to its checkpoint (a
+// whole call, the slot holds the state there), the followers restore it; ids == solo.
+void test_burst_prefix_pieces() {
+    const std::string name = "burst prefix with pieces";
+    SteppingOps ops(4, 48U);
+    auto cfg = config(4, 7);
+    cfg.prefix_block = 64U;
+    cfg.prompt_piece_rows = 64U;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    CohortLaneStore home(*backend, retention());
+    auto sched = ds::ds41_cohort_scheduling(cfg);
+    sched.lane_home = &home;
+    CohortDecoder dec(*backend, sched);
+    const auto doc = prompt_of(300, 5);
+    std::vector<CohortRequest> reqs;
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        Rows p = doc;
+        if (i == 3U) p.push_back(9U);
+        reqs.push_back(request(70U + i, p, 12U + i));
+    }
+    for (const auto& r : reqs) dec.submit(r);
+    dec.run();
+    const auto res = dec.take_finished();
+    check(res.size() == reqs.size(), name + ": every request finished");
+    std::uint64_t restored = 0;
+    for (const auto& r : res)
+        for (const auto& q : reqs)
+            if (q.id == r.id) {
+                check(r.error.empty() && r.ids == solo(q.prompt, static_cast<std::uint32_t>(q.max_tokens)),
+                      name + ": ids == solo for " + std::to_string(r.id) + (r.error.empty() ? "" : " (" + r.error + ")"));
+                restored += r.restored;
+            }
+    check(restored == 3U * 256U && dec.burst_prefix_checkpoints() == 1U,
+          name + ": three lanes restored the 256-row boundary (" + std::to_string(restored) + ")");
+}
+
+// The same burst while another lane decodes (the bounded pieces are live): the producer's boundary (256 rows) lies
+// beyond its first 64-row piece. The scheduler announces the checkpoint ahead, the stepped layer holds those pieces
+// and makes the unbounded schedule's call to the checkpoint; no contract error, ids == solo, the followers restore.
+void test_burst_prefix_beyond_first_piece() {
+    const std::string name = "burst prefix beyond the first piece";
+    SteppingOps ops(4, 48U);
+    auto cfg = config(4, 7);
+    cfg.prefix_block = 64U;
+    cfg.prompt_piece_rows = 64U;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    CohortLaneStore home(*backend, retention());
+    auto sched = ds::ds41_cohort_scheduling(cfg);
+    sched.lane_home = &home;
+    check(sched.prompt_slice_decoding == 64U, name + ": bounded pieces resolved");
+    CohortDecoder dec(*backend, sched);
+    std::vector<CohortRequest> reqs;
+    reqs.push_back(request(80U, prompt_of(12U, 3U), 80U));
+    dec.submit(reqs.front());
+    for (int s = 0; s < 4; ++s) dec.step();
+    const auto doc = prompt_of(300, 6);
+    for (std::uint32_t i = 0; i < 2; ++i) {
+        Rows p = doc;
+        p.push_back(20U + i);
+        reqs.push_back(request(81U + i, p, 10U));
+        dec.submit(reqs.back());
+    }
+    bool threw = false;
+    try {
+        dec.run();
+    } catch (const std::exception& ex) {
+        threw = true;
+        check(false, name + ": run threw (" + ex.what() + ")");
+    }
+    if (threw) return;
+    const auto res = dec.take_finished();
+    check(res.size() == reqs.size(), name + ": every request finished");
+    for (const auto& r : res)
+        for (const auto& q : reqs)
+            if (q.id == r.id)
+                check(r.error.empty() && r.ids == solo(q.prompt, static_cast<std::uint32_t>(q.max_tokens)),
+                      name + ": ids == solo for " + std::to_string(r.id) + (r.error.empty() ? "" : " (" + r.error + ")"));
+    check(dec.burst_prefix_checkpoints() == 1U, name + ": one boundary checkpoint (" +
+                                                std::to_string(dec.burst_prefix_checkpoints()) + ")");
+}
+
+void test_concurrent(std::uint32_t max_draft) {
+    const std::string name = "concurrent lanes (max_draft " + std::to_string(max_draft) + ")";
+    FakeOps ops(4);
+    const auto cfg = config(4, max_draft);
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    CohortDecoder dec(*backend, ds::ds41_cohort_scheduling(cfg));
+    std::vector<CohortRequest> reqs;
+    for (std::uint32_t i = 0; i < 7; ++i) reqs.push_back(request(10U + i, prompt_of(5U + i * 9U, i), 20U + i * 7U));
+    for (const auto& r : reqs) dec.submit(r);
+    dec.run();
+    const auto res = dec.take_finished();
+    check(res.size() == reqs.size(), name + ": every request finished");
+    for (const auto& r : res)
+        for (const auto& q : reqs)
+            if (q.id == r.id)
+                check(r.error.empty() && r.ids == solo(q.prompt, static_cast<std::uint32_t>(q.max_tokens)),
+                      name + ": ids == solo for " + std::to_string(r.id) + (r.error.empty() ? "" : " (" + r.error + ")"));
+    if (max_draft != 0U) {
+        check(ops.window_steps > 0U, name + ": draft windows verified inside the step");
+        check(ops.commits > 0U, name + ": rejected draft rows rolled back by commit");
+    } else {
+        check(ops.window_steps == 0U && ops.commits == 0U, name + ": plain rows only");
+    }
+}
+
+void test_wide_cohort() {
+    constexpr std::uint32_t slots = 64U;
+    constexpr std::uint32_t pass_rows = 8U;
+    FakeOps ops(slots);
+    ops.row_limit = pass_rows;
+    auto cfg = config(slots, 0U);
+    cfg.row_limit = pass_rows;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    auto schedule = ds::ds41_cohort_scheduling(cfg);
+    bool pool_ready = false;
+    schedule.request_fits = [&](const CohortRequest&) { return pool_ready; };
+    CohortDecoder dec(*backend, std::move(schedule));
+    const auto prompt = prompt_of(3U, 2U);
+    const auto expected = solo(prompt, 8U);
+    for (std::uint32_t i = 0; i < slots; ++i) dec.submit(request(i + 1U, prompt, 8U));
+    dec.step();
+    check(dec.live() == 0U, "cohort waits while the allocator has no contiguous reservation");
+    pool_ready = true;
+    dec.run();
+    check(dec.peak_live() == slots, "logical slots can exceed physical rows");
+    const auto results = dec.take_finished();
+    check(results.size() == slots, "all wide cohort lanes finish");
+    for (const auto& result : results)
+        check(result.error.empty() && result.ids == expected, "wide cohort lane equals solo");
+    check(sv::cohort_pool_positions(std::nullopt, slots, pass_rows, cfg.capacity) == pass_rows * cfg.capacity,
+          "wide cohort defaults to pooling the physical pass's context budget");
+    check(sv::cohort_pool_positions(0U, slots, pass_rows, cfg.capacity) == 0U &&
+              sv::cohort_pool_positions(std::nullopt, pass_rows, pass_rows, cfg.capacity) == 0U,
+          "explicit zero and narrow cohort keep dedicated positions");
+}
+
+void test_group() {
+    const std::string name = "grouped short prompts";
+    FakeOps ops(4);
+    auto cfg = config(4, 7);
+    cfg.group.members = 4;
+    cfg.group.rows = 256;
+    cfg.group.member_rows = 64;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    CohortDecoder dec(*backend, ds::ds41_cohort_scheduling(cfg));
+    std::vector<CohortRequest> reqs;
+    for (std::uint32_t i = 0; i < 6; ++i) reqs.push_back(request(40U + i, prompt_of(12U + i * 5U, i + 3U), 18U + i * 3U));
+    for (const auto& r : reqs) dec.submit(r);
+    dec.run();
+    const auto res = dec.take_finished();
+    check(res.size() == reqs.size(), name + ": every request finished");
+    for (const auto& r : res)
+        for (const auto& q : reqs)
+            if (q.id == r.id)
+                check(r.error.empty() && r.ids == solo(q.prompt, static_cast<std::uint32_t>(q.max_tokens)),
+                      name + ": ids == solo for " + std::to_string(r.id) + (r.error.empty() ? "" : " (" + r.error + ")"));
+    check(ops.group_passes > 0U && ops.group_members >= 2U * ops.group_passes, name + ": the burst ran grouped passes");
+    // without a group capacity the same burst runs solo prompts only
+    FakeOps solo_ops(4);
+    auto solo_cfg = config(4, 7);
+    auto solo_backend = ds::make_ds41_cohort(solo_ops, solo_cfg);
+    CohortDecoder solo_dec(*solo_backend, ds::ds41_cohort_scheduling(solo_cfg));
+    for (const auto& r : reqs) solo_dec.submit(r);
+    solo_dec.run();
+    check(solo_dec.take_finished().size() == reqs.size() && solo_ops.group_passes == 0U, name + ": no capacity, no groups");
+}
+
+void test_opt_in_prefill_burst() {
+    const auto run = [](std::string_view mode) {
+        auto cfg = config(4U, 0U);
+        cfg.decode_route = strix::serve::DecodeRoute::automatic;
+        // The pair agreed this capacity before the scheduler received it.
+        cfg.group = {.members = 8U, .rows = 1024U, .member_rows = 512U};
+        cfg.group_policy = strix::serve::PrefillGroupPolicy::from_env(
+            [mode](const char* name) { return std::string_view(name) == "STRIX_SERVE_PREFILL_GROUP" ? std::string(mode) : std::string{}; })
+            .sized_to_pass(1024U);
+        FakeOps ops(4U);
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        auto schedule = ds::ds41_cohort_scheduling(cfg);
+        check(schedule.burst_admission && cfg.decode_route == strix::serve::DecodeRoute::automatic &&
+              cfg.group_policy.max_members == 8U && cfg.group_policy.max_rows == 1024U &&
+              cfg.group_policy.short_rows == 513U, "DS41 prefill knobs preserve the cohort defaults");
+        const auto cap = backend->prompt_group_capacity();
+        check(cap.for_schedule(false, true, schedule.prompt_group.requested_grouping()).burst_rows ==
+              (mode == "auto" ? 1024U : 0U), "DS41 burst window requires explicit grouping");
+        // Two groups each fit exactly. On the second pass the burst does not
+        // charge decode anchors to the lanes still waiting for their first step.
+        schedule.max_num_batched_tokens = 694U;
+        CohortDecoder dec(*backend, std::move(schedule));
+        std::vector<CohortRequest> reqs;
+        for (std::uint32_t i = 0; i < 4U; ++i) {
+            reqs.push_back(request(i, prompt_of(347U, i + 3U), 4U));
+            dec.submit(reqs.back());
+        }
+        dec.run();
+        const auto results = dec.take_finished();
+        check(results.size() == reqs.size(), "DS41 opt-in burst completes every request");
+        for (const auto& result : results)
+            check(result.error.empty() && result.ids == solo(reqs.at(result.id).prompt, 4U),
+                  "DS41 group and burst modes preserve solo IDs");
+        return ops.group_members;
+    };
+    check(run("auto") == 4U, "DS41 explicitly requested cold burst groups both pairs under the token cap");
+    check(run("") < 4U, "DS41 implicit auto keeps the incumbent prompt/anchor budget");
+    check(run("0") == 0U, "DS41 policy off admits no group");
+}
+
+
+CohortResult run_one(CohortDecoder& dec, CohortRequest r) {
+    const auto id = r.id;
+    dec.submit(std::move(r));
+    dec.run();
+    for (auto& res : dec.take_finished())
+        if (res.id == id) return res;
+    throw std::runtime_error("request did not finish");
+}
+
+void test_home() {
+    const std::string name = "shared KV home";
+    FakeOps ops(2);
+    const auto cfg = config(2, 7);
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    CohortLaneStore home(*backend, retention());
+    auto sched = ds::ds41_cohort_scheduling(cfg);
+    sched.lane_home = &home;
+    CohortDecoder dec(*backend, sched);
+    const auto p = prompt_of(40, 3);
+    const auto a = run_one(dec, request(1, p, 9));
+    check(a.error.empty() && a.ids == solo(p, 9) && a.restored == 0, name + ": first request == solo, cold");
+    Rows next = p;
+    next.insert(next.end(), a.ids.begin(), a.ids.end());
+    for (std::uint32_t k = 0; k < 6; ++k) next.push_back((k * 4U + 2U) % kVocab);
+    const auto before = ops.prefill_rows;
+    const auto b = run_one(dec, request(2, next, 11));
+    check(b.error.empty() && b.ids == solo(next, 11), name + ": restored follow-up == solo");
+    check(b.restored == p.size() + a.ids.size() - 1U, name + ": prompt + reply restored (" + std::to_string(b.restored) + ")");
+    check(ops.prefill_rows - before == next.size() - b.restored,
+          name + ": only the new rows were prefilled (" + std::to_string(ops.prefill_rows - before) + ")");
+    check(ops.restores == 1U && ops.captures >= 2U, name + ": one install, checkpoints captured");
+    ops.refuse = true;
+    const auto c = run_one(dec, request(3, next, 11));
+    check(c.error.empty() && c.restored == 0 && c.ids == b.ids, name + ": refused install runs cold, same ids");
+    ops.refuse = false;
+}
+
+// A burst of requests with the same long prompt (edit C8): the first lane reads it and hands the home a checkpoint at
+// the last shared block boundary; the others wait at admission, then restore that checkpoint and read only the rest.
+void test_burst_prefix(bool on) {
+    const std::string name = std::string("burst prefix sharing ") + (on ? "on" : "off");
+    FakeOps ops(4);
+    auto cfg = config(4, 7);
+    cfg.prefix_block = on ? 64U : 0U;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    CohortLaneStore home(*backend, retention());
+    auto sched = ds::ds41_cohort_scheduling(cfg);
+    sched.lane_home = &home;
+    CohortDecoder dec(*backend, sched);
+    const auto doc = prompt_of(300, 5);
+    std::vector<CohortRequest> reqs;
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        Rows p = doc;
+        if (i == 3U) p.push_back(9U);  // one prompt longer by a row: it shares the same boundary
+        reqs.push_back(request(70U + i, p, 12U + i));
+    }
+    for (const auto& r : reqs) dec.submit(r);
+    dec.run();
+    const auto res = dec.take_finished();
+    check(res.size() == reqs.size(), name + ": every request finished");
+    std::uint64_t restored = 0;
+    for (const auto& r : res)
+        for (const auto& q : reqs)
+            if (q.id == r.id) {
+                check(r.error.empty() && r.ids == solo(q.prompt, static_cast<std::uint32_t>(q.max_tokens)),
+                      name + ": ids == solo for " + std::to_string(r.id) + (r.error.empty() ? "" : " (" + r.error + ")"));
+                restored += r.restored;
+            }
+    if (on) {
+        check(restored == 3U * 256U, name + ": three lanes restored the 256-row boundary (" + std::to_string(restored) + ")");
+        check(dec.burst_prefix_waits() >= 1U && dec.burst_prefix_checkpoints() == 1U,
+              name + ": waits, one boundary checkpoint (" + std::to_string(dec.burst_prefix_waits()) + ", " +
+                  std::to_string(dec.burst_prefix_checkpoints()) + ")");
+        check(ops.prefill_rows == 300U + 3U * 44U + 1U, name + ": the shared rows were read once (" +
+              std::to_string(ops.prefill_rows) + ")");
+    } else {
+        check(restored == 0U && dec.burst_prefix_waits() == 0U, name + ": every lane reads its whole prompt");
+    }
+}
+
+void test_group_preserves_prefix_checkpoint() {
+    FakeOps ops(4);
+    auto cfg = config(4, 0);
+    cfg.prefix_block = 8U;
+    cfg.group.members = 4U;
+    cfg.group.rows = 256U;
+    cfg.group.member_rows = 64U;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    CohortLaneStore home(*backend, retention());
+    auto sched = ds::ds41_cohort_scheduling(cfg);
+    sched.lane_home = &home;
+    const auto shared = prompt_of(17, 5);
+    const std::vector<CohortRequest> requests = {
+        request(0, shared, 8), request(1, shared, 9), request(2, prompt_of(15, 2), 10)};
+    CohortDecoder dec(*backend, sched);
+    for (const auto& r : requests) dec.submit(r);
+    dec.run();
+    const auto results = dec.take_finished();
+    check(results.size() == requests.size(), "checkpoint and group: every request finished");
+    check(dec.burst_prefix_checkpoints() == 1U, "checkpoint and group: the whole-prompt group does not skip the checkpoint");
+    for (const auto& r : results) {
+        const auto& expected = requests.at(r.id);
+        check(r.error.empty() && r.ids == solo(expected.prompt, static_cast<std::uint32_t>(expected.max_tokens)),
+              "checkpoint and group: ids == solo");
+        if (r.id == 1U) check(r.restored == 16U, "checkpoint and group: the waiter restores the shared rows");
+    }
+}
+
+void test_live_decode_route() {
+    using strix::serve::DecodeRoute;
+    check(strix::serve::resolve_decode_route(DecodeRoute::automatic, 0U) == DecodeRoute::cohort &&
+          strix::serve::resolve_decode_route(DecodeRoute::automatic, 1U) == DecodeRoute::native &&
+          strix::serve::resolve_decode_route(DecodeRoute::automatic, 2U) == DecodeRoute::cohort &&
+          strix::serve::resolve_decode_route(DecodeRoute::cohort, 1U) == DecodeRoute::cohort,
+          "only a singleton dispatches to native in automatic mode");
+    FakeOps ops(8U);
+    const auto cfg = config(8U, 0U);
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    auto scheduling = ds::ds41_cohort_scheduling(cfg);
+    scheduling.decode_route = DecodeRoute::automatic;
+    CohortDecoder decoder(*backend, scheduling);
+    const auto long_prompt = prompt_of(23U, 1U);
+    const auto short_prompt = prompt_of(7U, 2U);
+    decoder.submit(CohortRequest{31U, long_prompt, 14U, {}});
+    decoder.step();
+    decoder.step();
+    decoder.submit(CohortRequest{32U, short_prompt, 4U, {}});
+    std::vector<CohortResult> finished;
+    for (unsigned step = 0; step < 32U && !decoder.idle(); ++step) {
+        decoder.step();
+        for (auto& result : decoder.take_finished()) finished.push_back(std::move(result));
+    }
+    check(decoder.idle() && finished.size() == 2U, "native/cohort transitions completed both requests");
+    for (const auto& result : finished) {
+        if (result.id == 31U) {
+            check(result.error.empty() && result.ids == solo(long_prompt, 14U) &&
+                  result.native_steps > 1U && result.native_steps < result.steps,
+                  "long request preserved IDs across native -> cohort -> native");
+        } else {
+            check(result.id == 32U && result.error.empty() && result.ids == solo(short_prompt, 4U) &&
+                  result.native_steps == 0U, "short request used the cohort while the long request was live");
+        }
+    }
+}
+
+void test_capture_position() {
+    FakeOps ops(1);
+    const auto cfg = config(1, 0);
+    ds::Ds41CohortDecoder<FakeOps> d(ops, cfg);
+    const auto p = prompt_of(6, 1);
+    (void)d.prefill_slot_first(0, p, true);
+    bool refused = false;
+    try {
+        (void)d.capture_slot_state(0, 4, strix::serve::CohortBackend::LaneStatePurpose::prompt);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    check(refused, "a capture away from the slot's position is refused");
+    const auto st = d.capture_slot_state(0, 6, strix::serve::CohortBackend::LaneStatePurpose::prompt);
+    check(st.owner != nullptr && ops.captures == 1U, "a capture at the slot's position");
+    bool late = false;
+    try {
+        ds::Ds41CohortDecoder<FakeOps> bad(ops, ds::CohortDecoderConfig{1, 64, 16, 8, 8});
+    } catch (const std::invalid_argument&) {
+        late = true;
+    }
+    check(late, "max_draft + 1 above the window rows is refused");
+}
+
+namespace dsp = strix::ds41::dspark;
+
+dsp::Draft synthetic_draft(Rows history, std::uint32_t anchor) {
+    const auto position = history.size();
+    dsp::Draft draft;
+    draft.tokens[0] = anchor;
+    for (std::size_t i = 0; i < dsp::block_size; ++i) {
+        history.push_back(draft.tokens[i]);
+        auto next = next_id(history);
+        // Produce both accepted prefixes and first-row rejections, independently of window width.
+        if (i == position % 3U) next = (next + 1U) % kVocab;
+        draft.tokens[i + 1U] = next;
+        draft.confidence[i] = 4.0F;
+    }
+    return draft;
+}
+
+struct SoloDraftTarget final : dsp::SpeculativeTarget {
+    Rows history;
+    std::uint32_t step(std::uint32_t token) override {
+        history.push_back(token);
+        return next_id(history);
+    }
+    void main_hidden(std::span<float> out) const override { out.front() = static_cast<float>(history.back()); }
+};
+
+struct SoloDrafter final : dsp::Drafter {
+    Rows taps;
+    void append(std::span<const float> hidden, std::uint32_t rows) override {
+        for (std::uint32_t r = 0; r < rows; ++r)
+            taps.push_back(static_cast<std::uint32_t>(hidden[std::size_t{r} * dsp::main_width]));
+    }
+    dsp::Draft draft(std::uint32_t anchor) override { return synthetic_draft(taps, anchor); }
+};
+
+struct DraftOps : OverlapOps {
+    DraftOps(std::uint32_t slots, std::uint32_t rank_id, std::uint32_t draft_ranks)
+        : OverlapOps(slots), taps(slots), rank(rank_id), ranks(draft_ranks) {}
+    std::vector<Rows> taps;
+    std::vector<ds::CohortRow> staged;
+    std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> verifies;
+    strix::dist::Transport* link = nullptr;
+    std::uint32_t rank, ranks;
+    std::size_t draft_calls = 0, kept_rows = 0, mixed_windows = 0;
+
+    std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t at) {
+        const auto first = FakeOps::prefill(slot, tokens, at);
+        taps[slot] = ctx[slot];
+        return first;
+    }
+    void prefill_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+                       std::span<std::uint32_t> firsts) {
+        FakeOps::prefill_group(slots, prompts, firsts);
+        for (const auto slot : slots) taps[slot] = ctx[slot];
+    }
+    std::span<const std::uint32_t> step(std::span<const ds::CohortRow> rows) {
+        staged.assign(rows.begin(), rows.end());
+        auto& verify = verifies.emplace_back();
+        for (const auto& row : rows) verify.emplace_back(row.slot, row.token);
+        const auto top = OverlapOps::step(rows);
+        if (std::ranges::count_if(last, [](const auto& segment) { return segment.second > 1U; }) > 1) ++mixed_windows;
+        return top;
+    }
+    void keep_rows(std::uint32_t slot, std::uint32_t first, std::uint32_t count, std::uint32_t next) {
+        if (strix::spec::pair_round::slot_drafter_rank(slot, ranks) != rank) return;
+        for (const auto& row : std::span(staged).subspan(first, count)) {
+            check(row.slot == slot, "committed taps select the correct verify segment");
+            taps[slot].push_back(row.token);
+        }
+        kept_rows += count;
+        check(taps[slot] == ctx[slot] && next == next_id(ctx[slot]), "only kept rows and their last pick reach the drafter");
+    }
+    dsp::Draft draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t position, std::uint32_t room) {
+        check(strix::spec::pair_round::slot_drafter_rank(slot, ranks) == rank, "only the slot owner drafts");
+        check(taps[slot] == ctx[slot] && taps[slot].size() == position && anchor == next_id(taps[slot]),
+              "DSpark receives the committed taps and the pending anchor");
+        check(room > 0U && room <= dsp::block_size, "DSpark receives the usable proposal depth");
+        ++draft_calls;
+        return synthetic_draft(taps[slot], anchor);
+    }
+    std::uint64_t proposal_exchanges = 0;
+    void exchange_drafts(std::span<const std::byte> out, std::span<std::byte> in) {
+        ++proposal_exchanges;
+        if (!link) throw std::logic_error("unexpected two-rank draft");
+        link->exchange(out, in);
+    }
+};
+
+Rows solo_dspark(const sv::GenerationJob& job) {
+    SoloDraftTarget target;
+    SoloDrafter drafter;
+    dsp::SpeculativeStats stats;
+    auto ids = dsp::generate_speculative(target, drafter, job.prompt, static_cast<std::uint32_t>(job.max_tokens),
+                                          dsp::WindowPolicy{}, &stats);
+    check(stats.verified > 0U, "CLI oracle exercised DSpark");
+    for (const auto stop : job.stop_tokens) {
+        const auto at = std::ranges::find(ids, stop);
+        if (at != ids.end()) ids.erase(at + 1, ids.end());
+    }
+    return ids;
+}
+
+void check_served_dspark(sv::CohortBackend& target, DraftOps& ops, const ds::CohortDecoderConfig& cfg, unsigned requests) {
+    sv::GenerationQueue queue;
+    auto scheduling = ds::ds41_cohort_scheduling(cfg);
+    scheduling.learn_cost = false;
+    sv::CohortSession server(queue, target, scheduling);
+    server.set_fake_clock(1.0);
+    std::vector<std::shared_ptr<sv::GenerationTicket>> tickets;
+    std::vector<Rows> expected;
+    for (unsigned i = 0; i < requests; ++i) {
+        sv::GenerationJob job;
+        job.prompt = prompt_of(17U + i % 4U, i);
+        job.max_tokens = 20U + i % 4U;
+        // Keep the C8 fixture full through the first decode round. The other
+        // widths exercise early stop and slot replacement.
+        if (requests != 8U && i % 5U == 4U) job.stop_tokens.push_back(solo(job.prompt, 8U).back());
+        expected.push_back(solo_dspark(job));
+        tickets.push_back(queue.submit(std::move(job)));
+        if (!tickets.back()) throw std::runtime_error("DSpark fixture queue capacity");
+    }
+    for (unsigned step = 0; step < 100; ++step) {
+        const auto snapshot = queue.snapshot();
+        if (snapshot.running == 0U && snapshot.queued == 0U) break;
+        server.runtime().step(false);
+    }
+    std::uint64_t proposed = 0;
+    for (std::size_t i = 0; i < tickets.size(); ++i) {
+        bool done = false;
+        const auto actual = tickets[i]->wait(std::chrono::milliseconds(0), done, false);
+        check(done && tickets[i]->error().empty() && actual == expected[i], "served request ids == solo DSpark CLI ids");
+        proposed += tickets[i]->stats().proposed;
+    }
+    if (cfg.draft_ranks != 0U) {
+        check(proposed > 0U && ops.kept_rows > 0U && ops.draft_calls > 0U, "DSpark exercised in the served requests");
+        if (requests >= 2U) check(ops.mixed_windows > 0U, "two drafted lanes verify together");
+        if (requests == 8U)
+            check(std::ranges::any_of(ops.verifies, [](const auto& rows) { return rows.size() == 16U; }),
+                  "C8 measures a joint pass of eight anchors and eight drafts");
+    } else {
+        check(proposed == 0U && ops.draft_calls == 0U, "speculation opt-out keeps plain rows");
+    }
+}
+
+ds::CohortDecoderConfig draft_config(std::uint32_t ranks) {
+    auto cfg = config(8U, ranks != 0U ? dsp::block_size : 0U);
+    cfg.context_draft = false;
+    cfg.draft_ranks = ranks;
+    cfg.draft_live = 8U;
+    cfg.price_mixed_rows = ranks != 0U;
+    cfg.group.members = 8U;
+    cfg.group.rows = 1024U;
+    cfg.group.member_rows = 512U;
+    return cfg;
+}
+
+void test_dspark_binding() {
+    for (const auto requests : {1U, 2U, 4U, 8U, 16U}) {
+        for (const auto ranks : {0U, 1U}) {
+            DraftOps ops(8U, 0U, ranks);
+            const auto cfg = draft_config(ranks);
+            auto backend = ds::make_ds41_cohort(ops, cfg);
+            const auto scheduling = ds::ds41_cohort_scheduling(cfg);
+            if (scheduling.lane_speculation.enabled)
+                backend->bind_lanes(std::make_unique<ds::Ds41LaneDraft>(*backend, scheduling));
+            check_served_dspark(*backend, ops, cfg, requests);
+        }
+    }
+}
+
+void test_served_width_policy() {
+    auto cfg = draft_config(2U);
+    auto scheduling = ds::ds41_cohort_scheduling(cfg);
+    check(scheduling.verify_first_device_draft, "priced DSpark rounds verify their depth-one probe");
+    check(scheduling.max_draft_by_live[7] == 1U, "eight anchors can each verify one proposal in sixteen rows");
+    check(scheduling.max_draft_by_live.back() == 0U, "the live ceiling also applies to priced rounds");
+    cfg.row_limit = 8U;
+    scheduling = ds::ds41_cohort_scheduling(cfg);
+    check(scheduling.max_draft_by_live[7] == 0U, "eight anchors leave no proposal room in an eight-row pass");
+}
+
+void test_mixed_sampling() {
+    struct SamplingOps : FakeOps {
+        using FakeOps::FakeOps;
+        std::uint32_t sample(std::uint32_t row, strix::TokenSampler&, std::uint64_t position) {
+            check(row == 1U && position == 3U, "sample uses the second segment and its target position");
+            return 7U;
+        }
+    } ops(2U);
+    auto backend = ds::make_ds41_cohort(ops, config(2U, 1U));
+    const Rows prompt{1U, 2U};
+    backend->prefill(0U, prompt, true);
+    backend->prefill(1U, prompt, true);
+    std::array groups{sv::CohortGroup{0U, 2U, false}, sv::CohortGroup{1U, 1U, true}};
+    const std::array inputs{backend->prefill_top(1U), 0U, backend->prefill_top(1U)};
+    std::array<std::uint32_t, 3> top{};
+    backend->verify(groups, inputs, top);
+    check(ops.steps == 1U && ops.last.size() == 2U, "sampled and drafted lanes share one target forward");
+    strix::TokenSamplingPolicy policy;
+    policy.temperature = 0.6F;
+    strix::TokenSampler sampler(policy);
+    check(backend->sample_final(1U, sampler, 3U) == 7U, "cohort sampling uses the decoder hook");
+    const std::array keep{1U, 1U};
+    backend->commit(keep);
+    check(ops.ctx[0].size() == 3U && ops.ctx[1].size() == 3U, "mixed sampling and draft rollback commit independently");
+}
+
+void test_sampled_window_offsets() {
+    struct SamplingOps : FakeOps {
+        using FakeOps::FakeOps;
+        std::uint32_t sample(std::uint32_t row, strix::TokenSampler&, std::uint64_t) { return row; }
+        std::uint32_t sample_window_row(std::uint32_t row, strix::TokenSampler&, std::uint64_t position) {
+            check(position == row + 1U, "read the physical score row at the lane's output position");
+            return row + 7U;
+        }
+    } ops(2U);
+    auto backend = ds::make_ds41_cohort(ops, config(2U, 1U));
+    const Rows prompt{1U, 2U};
+    backend->prefill(0U, prompt, true);
+    const auto anchor0 = backend->prefill_top(0U);
+    backend->prefill(1U, prompt, true);
+    const auto anchor1 = backend->prefill_top(1U);
+    const std::array groups{sv::CohortGroup{0U, 2U, false}, sv::CohortGroup{1U, 2U, true}};
+    const std::array inputs{anchor0, 0U, anchor1, 0U};
+    std::array<std::uint32_t, 4> top{};
+    check(backend->reads_mixed_window_rows(), "the packed target exposes sampled draft windows");
+    backend->verify(groups, inputs, top);
+    strix::TokenSamplingPolicy policy;
+    policy.temperature = 0.6F;
+    strix::TokenSampler sampler(policy);
+    check(backend->sample_row(1U, 0U, sampler, 3U) == 9U, "sample an anchor after a different lane's draft window");
+    check(backend->sample_row(1U, 1U, sampler, 4U) == 10U, "sample the staged draft row at its packed offset");
+    const std::array keep{1U, 2U};
+    backend->commit(keep);
+    check(ops.ctx[0].size() == 3U && ops.ctx[1].size() == 4U, "independent commits for greedy and sampled windows");
+}
+
+#ifdef STRIX_DS41_TEST_PAIR
+void test_seeded_pair_routes() {
+    struct SamplingOps : OverlapOps {
+        using OverlapOps::OverlapOps;
+
+        std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t at) {
+            first = FakeOps::prefill(slot, tokens, at);
+            return *first;
+        }
+        std::span<const std::uint32_t> step(std::span<const ds::CohortRow> rows) {
+            first.reset();
+            return OverlapOps::step(rows);
+        }
+        std::uint32_t sample(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
+            return first ? select(*first, sampler, position) : sample_window_row(row, sampler, position);
+        }
+        std::uint32_t sample_window_row(std::uint32_t row, strix::TokenSampler& sampler, std::uint64_t position) {
+            return select(ids.at(row), sampler, position);
+        }
+        static std::uint32_t select(std::uint32_t top, strix::TokenSampler& sampler, std::uint64_t position) {
+            std::array<float, kVocab> scores{};
+            scores.fill(-10.0F);
+            scores[top] = 0.1F;
+            scores[(top + 1U) % kVocab] = 0.0F;
+            return sampler.decide(scores, position, nullptr).token;
+        }
+        std::optional<std::uint32_t> first;
+    };
+    const auto run = [](sv::DecodeRoute route, unsigned requests) {
+        auto [lead, follow] = strix::dist::memory_pair();
+        SamplingOps a(4U), b(4U);
+        auto cfg = config(4U, 0U);
+        cfg.decode_route = route;
+        auto local = ds::make_ds41_cohort(a, cfg);
+        cfg.rank = 1U;
+        auto remote = ds::make_ds41_cohort(b, cfg);
+        sv::ReplicaOptions options;
+        options.collective_reads = true;
+        sv::ReplicatedCohort pair(*local, *lead, options);
+        auto replica = std::async(std::launch::async, [&] { return sv::follow_cohort(*remote, *follow, options); });
+        std::vector<CohortResult> result;
+        try {
+            CohortDecoder decoder(pair, ds::ds41_cohort_scheduling(cfg));
+            CohortRequest request{1U, prompt_of(11U, 3U), 16U, {}};
+            request.sampling.temperature = 0.6F;
+            request.sampling.top_k = 2U;
+            request.sampling.seed = 123U;
+            request.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+            for (unsigned i = 0; i < requests; ++i) {
+                request.id = i + 1U;
+                decoder.submit(request);
+            }
+            for (unsigned step = 0; step < 32U && !decoder.idle(); ++step) decoder.step();
+            result = decoder.take_finished();
+            pair.close();
+        } catch (...) {
+            lead->abort("seeded pair fixture");
+            throw;
+        }
+        (void)replica.get();
+        check(result.size() == requests, "sampled pair completed every request");
+        return result;
+    };
+    const auto native = run(sv::DecodeRoute::automatic, 1U);
+    const auto cohort = run(sv::DecodeRoute::cohort, 2U);
+    if (native.size() == 1U && cohort.size() == 2U) {
+        check(native.front().native_steps == 15U, "single sampled request used the native decode path");
+        for (const auto& result : cohort)
+            check(result.error.empty() && result.sampling == "sampling-v1" &&
+                  result.ids.size() == 16U && result.ids == native.front().ids && result.native_steps == 0U,
+                  "seeded pair IDs agree across native and concurrently sampled cohort lanes");
+    }
+}
+
+void test_dspark_pair(unsigned requests, std::uint32_t ranks, bool local_slot_proposals = true,
+                      bool automatic = false) {
+    auto [lead, follow] = strix::dist::memory_pair();
+    DraftOps a(8U, 0U, ranks), b(8U, 1U, ranks);
+    a.link = lead.get();
+    b.link = follow.get();
+    auto cfg = draft_config(ranks);
+    cfg.local_slot_proposal_rounds = local_slot_proposals;
+    if (automatic) {
+        cfg.decode_route = sv::DecodeRoute::automatic;
+        cfg.native_fixed_rows = 4U;
+    }
+    cfg.context_draft = ranks != 0U && requests == 1U;  // also exercise the lone lane's DSpark/lookup arms
+    auto local = ds::make_ds41_cohort(a, cfg);
+    auto follower = cfg;
+    follower.rank = 1U;
+    auto remote = ds::make_ds41_cohort(b, follower);
+    sv::ReplicaOptions options;
+    options.collective_reads = true;
+    options.local_proposals = ranks != 2U;
+    options.local_slot_proposal_rounds = local_slot_proposals;
+    sv::ReplicatedCohort pair(*local, *lead, options);
+    const auto scheduling = ds::ds41_cohort_scheduling(cfg);
+    if (scheduling.lane_speculation.enabled)
+        local->bind_lanes(std::make_unique<ds::Ds41LaneDraft>(pair, scheduling));
+    auto replica = std::async(std::launch::async, [&] { return sv::follow_cohort(*remote, *follow, options); });
+    try {
+        check_served_dspark(pair, a, cfg, requests);
+        pair.close();
+    } catch (...) {
+        lead->abort("DSpark host fixture");
+        throw;
+    }
+    check(replica.get() > 0U, "rank 1 followed the same verify calls");
+    check(a.verifies == b.verifies && a.commits == b.commits,
+          "rank 1 verified and rolled back the same target rows");
+    check(b.prepared_rounds == 0U, "overlap uses the lead's scheduler state only");
+    if (ranks == 2U && requests > 1U)
+        check(b.draft_calls > 0U && b.kept_rows > 0U, "rank 1 proposed for its own slots");
+    if (ranks < 2U) check(b.draft_calls == 0U, "the rank-local drafter leaves rank 1 target-only");
+    if (ranks == 2U && requests == 1U) {
+        check(a.draft_calls > 0U && b.draft_calls == 0U, "the single lead-owned slot drafts only on the leader");
+        check(a.proposal_exchanges == b.proposal_exchanges &&
+                  (a.proposal_exchanges == 0U) == local_slot_proposals,
+              "only the rollback arm exchanges lead-owned proposals");
+    }
+}
+#endif
+
+}  // namespace
+
+int main() {
+    test_stream_overlap_scope();
+    test_decode_overlap(1U, 0U);
+    test_decode_overlap(8U, 0U);
+    test_decode_overlap(8U, 7U);
+    test_concurrent(0);
+    test_wide_cohort();
+    test_group();
+    test_opt_in_prefill_burst();
+    test_stepped_joiner(true);
+    test_stepped_joiner(false);
+    test_burst_prefix_pieces();
+    test_burst_prefix_beyond_first_piece();
+    test_concurrent(7);
+    test_home();
+    test_burst_prefix(true);
+    test_burst_prefix(false);
+    test_group_preserves_prefix_checkpoint();
+    test_capture_position();
+    test_live_decode_route();
+    test_dspark_binding();
+    test_served_width_policy();
+    test_mixed_sampling();
+    test_sampled_window_offsets();
+#ifdef STRIX_DS41_TEST_PAIR
+    test_seeded_pair_routes();
+    test_dspark_pair(1U, 2U, false);
+    test_dspark_pair(1U, 2U, true, true);
+    test_dspark_pair(2U, 2U, true, true);
+    for (const auto requests : {1U, 2U, 4U, 8U, 16U}) {
+        test_dspark_pair(requests, 2U);
+        test_dspark_pair(requests, 1U);
+        test_dspark_pair(requests, 0U);
+    }
+#endif
+    if (failures != 0) {
+        std::cerr << failures << " failure(s)\n";
+        return 1;
+    }
+    std::cout << "deepseek41 cohort tests: PASS\n";
+    return 0;
+}

@@ -4,28 +4,58 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
 namespace strix::qwen_pp {
-// Wire v2 rows: BF16 HC streams, BF16 attention input (HC output), four FP32 coefficients.
+// Wire v2 rows: BF16 HC streams, BF16 attention input (HC output), one FP32 coefficient per stream.
 // A folded next-layer HC is already executed: its output must travel with its skip marker.
+// The row is sized by the model contract (hidden width, HC streams); Flash Next is 2560 x 4 = 25,616 B.
+struct SeamGeometry {
+    std::uint32_t hidden = 2560U;
+    std::uint32_t hc_count = 4U;
+    static constexpr SeamGeometry flash_next() noexcept { return {}; }
+    // Refuses a width the wire cannot carry (BF16 rows of whole 16-byte pieces) and any stream count but the
+    // four-stream HC wire the seam pack/unpack kernels are written for.
+    static SeamGeometry of(std::uint64_t hidden, std::uint64_t hc_count) {
+        if (hidden == 0U || hidden > 65536U || hidden % 8U != 0U || hc_count != 4U)
+            throw std::invalid_argument("pair seam requires hidden %8 in 8..65536 and four HC streams");
+        return {static_cast<std::uint32_t>(hidden), static_cast<std::uint32_t>(hc_count)};
+    }
+    constexpr std::size_t hc_bytes() const noexcept { return std::size_t{hc_count} * hidden * sizeof(std::uint16_t); }
+    constexpr std::size_t attention_bytes() const noexcept { return std::size_t{hidden} * sizeof(std::uint16_t); }
+    constexpr std::size_t coefficient_bytes() const noexcept { return std::size_t{hc_count} * sizeof(float); }
+    constexpr std::size_t row_bytes() const noexcept { return hc_bytes() + attention_bytes() + coefficient_bytes(); }
+    constexpr bool operator==(const SeamGeometry&) const noexcept = default;
+};
 struct Seam {
     static constexpr std::uint64_t magic = 0x5050325345414d02ULL;
-    static constexpr std::size_t hc_bytes = 4U * 2560U * sizeof(std::uint16_t);
-    static constexpr std::size_t attention_bytes = 2560U * sizeof(std::uint16_t);
-    static constexpr std::size_t residual_bytes = attention_bytes; // legacy size alias, not hidden(1)
-    static constexpr std::size_t coefficient_bytes = 4U * sizeof(float);
-    static constexpr std::size_t row_bytes = hc_bytes + residual_bytes + coefficient_bytes;
+    SeamGeometry geometry;
     std::vector<std::byte> bytes;
-    explicit Seam(std::uint32_t rows) : bytes(static_cast<std::size_t>(rows) * row_bytes) {}
-    std::byte* row(std::uint32_t index) { return bytes.data() + static_cast<std::size_t>(index) * row_bytes; }
+    explicit Seam(std::uint32_t rows, SeamGeometry seam_geometry = SeamGeometry::flash_next())
+        : geometry(seam_geometry), bytes(static_cast<std::size_t>(rows) * seam_geometry.row_bytes()) {}
+    std::byte* row(std::uint32_t index) { return bytes.data() + static_cast<std::size_t>(index) * geometry.row_bytes(); }
 };
-static_assert(Seam::row_bytes == 25616U);
+static_assert(SeamGeometry::flash_next().row_bytes() == 25616U);
+static_assert(SeamGeometry{2048U, 4U}.row_bytes() == 20496U); // Qwen4-35B-A3B
+// Pair geometry: the decoder layer count (stage cuts, state hand-off terminal slot) and the seam row.
+inline constexpr std::uint32_t max_pair_layers = 64U;
+struct PairGeometry {
+    std::uint32_t layers = 48U;
+    SeamGeometry seam;
+    static constexpr PairGeometry flash_next() noexcept { return {}; }
+    static PairGeometry of(std::uint64_t layers, std::uint64_t hidden, std::uint64_t hc_count) {
+        if (layers < 2U || layers > max_pair_layers)
+            throw std::invalid_argument("pair prefill requires 2.." + std::to_string(max_pair_layers) + " decoder layers");
+        return {static_cast<std::uint32_t>(layers), SeamGeometry::of(hidden, hc_count)};
+    }
+    constexpr bool operator==(const PairGeometry&) const noexcept = default;
+};
 static_assert(sizeof(float) == 4U);
 
 // Layers [begin, end) of one stage. A half end ("0:22.5") also runs the attention sub-block of layer `end`;
-// a half begin ("22.5:48") starts at the feed-forward half of layer `begin`.
+// a half begin ("22.5:48" on 48 layers) starts at the feed-forward half of layer `begin`.
 struct LayerRange {
     std::uint32_t begin = 0;
     std::uint32_t end = 48;

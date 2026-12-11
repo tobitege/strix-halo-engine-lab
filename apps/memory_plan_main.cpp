@@ -78,7 +78,7 @@ int main(int argc, char** argv) try {
     const auto plan = strix::build_memory_plan(model, request);
     const auto decision = strix::decide_admission(host, plan);
 
-    std::cout << "{\n  \"recurrent_state\": \"" << strix::recurrent_state_contract(model.recurrent_state)
+    std::cout << "{\n  \"recurrent_state\": \"" << strix::recurrent_state_contract(model.recurrent_state, model.recurrent_state_cadence)
               << "\",\n  \"breakdown\": {\n";
     print_field("base_kv", plan.base_kv);
     print_field("mtp_kv", plan.mtp_kv);

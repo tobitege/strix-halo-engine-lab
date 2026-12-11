@@ -1,9 +1,11 @@
-// deepseek41 prefill expert fixtures: device routes against build_prefill_routes, and the WMMA
+// deepseek41 prefill expert fixtures: device routes against build_prefill_expert_assignments, and the WMMA
 // gate/up and down kernels against the decode window kernels (every intermediate bitwise: gate, up,
 // A8 activations, raw slot vectors, combine) plus sampled host products. Synthetic experts always;
 // real blk.20 (IQ2_XXS / Q2_K, Q8_0 shared expert) and DSpark mtp.0 (MXFP4) when STRIX_DS41_Q2_GGUF /
 // STRIX_DS41_DSPARK_GGUF name the files. STRIX_DS41_BENCH=1 adds timings for T = 512 .. 8192 rows.
 
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "strix/ds41_moe.hpp"
 #include "strix/ds41_prefill.hpp"
 #include "strix/gguf_reader.hpp"
@@ -11,6 +13,7 @@
 #include "strix/hip_ds41_prefill.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -198,7 +201,7 @@ std::vector<std::uint32_t> routing(std::uint32_t rows, std::uint32_t top_k, std:
 
 struct RouteBuffers {
     Device<std::uint32_t> ids, counts, begins, entry_rows, entry_slots, batch_expert, batch_begin, batch_count, batch_total, order, low;
-    strix::ds41::PrefillRoutesBuffers b;
+    strix::ds41::PrefillExpertAssignmentsBuffers b;
     RouteBuffers(std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts, std::uint32_t batch_rows)
         : ids(static_cast<std::size_t>(rows) * top_k), counts(experts), begins(experts + 1U),
           entry_rows(static_cast<std::size_t>(rows) * top_k), entry_slots(static_cast<std::size_t>(rows) * top_k),
@@ -211,7 +214,7 @@ struct RouteBuffers {
 };
 
 // Device routes against the host builder.
-bool check_routes(const RouteBuffers& d, const strix::ds41::PrefillRoutes& h, const std::string& label) {
+bool check_routes(const RouteBuffers& d, const strix::ds41::PrefillExpertAssignments& h, const std::string& label) {
     const auto total = d.batch_total.download()[0];
     const auto n = static_cast<std::ptrdiff_t>(total);
     auto be = d.batch_expert.download(), bb = d.batch_begin.download(), bc = d.batch_count.download();
@@ -219,7 +222,7 @@ bool check_routes(const RouteBuffers& d, const strix::ds41::PrefillRoutes& h, co
         total == h.batch_expert.size() && std::equal(be.begin(), be.begin() + n, h.batch_expert.begin()) &&
         std::equal(bb.begin(), bb.begin() + n, h.batch_begin.begin()) && std::equal(bc.begin(), bc.begin() + n, h.batch_count.begin()) &&
         d.order.download() == h.order && d.low.download() == h.low_counts;
-    expect(ok, label + ": device routes equal build_prefill_routes");
+    expect(ok, label + ": device routes equal build_prefill_expert_assignments");
     return ok;
 }
 
@@ -264,7 +267,7 @@ struct Inputs {
     }
 };
 
-void enqueue_prefill(const DeviceExperts& x, const Inputs& in, const strix::ds41::PrefillRoutesView& routes, PrefillRun& run,
+void enqueue_prefill(const DeviceExperts& x, const Inputs& in, const strix::ds41::PrefillExpertAssignmentsView& routes, PrefillRun& run,
                      bool keep, hipEvent_t* events = nullptr) {
     using namespace strix::ds41;
     const auto& e = x.e;
@@ -332,11 +335,11 @@ void check_case(const DeviceExperts& x, std::uint32_t rows, std::uint32_t top_k,
     using namespace strix::ds41;
     const auto& e = x.e;
     const auto ids = routing(rows, top_k, e.experts, skew, seed);
-    const auto host_routes = build_prefill_routes(ids, rows, top_k, e.experts, split, batch_rows);
+    const auto host_routes = build_prefill_expert_assignments(ids, rows, top_k, e.experts, split, batch_rows);
     RouteBuffers rb(rows, top_k, e.experts, batch_rows);
     rb.ids.upload(ids);
     rb.batch_expert.fill_pattern(); rb.batch_begin.fill_pattern(); rb.batch_count.fill_pattern();
-    enqueue_build_prefill_routes(rb.ids.data, rows, top_k, e.experts, split, batch_rows, rb.b, nullptr);
+    enqueue_build_prefill_expert_assignments(rb.ids.data, rows, top_k, e.experts, split, batch_rows, rb.b, nullptr);
     check(hipDeviceSynchronize(), "routes");
     const bool routes_ok = check_routes(rb, host_routes, label);
     std::uint32_t longest = 0;
@@ -346,7 +349,7 @@ void check_case(const DeviceExperts& x, std::uint32_t rows, std::uint32_t top_k,
     const std::size_t slots = static_cast<std::size_t>(rows) * top_k;
     PrefillRun run(slots, rows, e.hidden, e.inter, true);
     run.raw.fill_pattern(); run.act_codes.fill_pattern();
-    const auto view = prefill_routes_view(rb.b, rows, top_k, e.experts, batch_rows);
+    const auto view = prefill_expert_assignments_view(rb.b, rows, top_k, e.experts, batch_rows);
     enqueue_prefill(x, in, view, run, true);
     CombineView c;
     c.raw = run.raw.data; c.shared = in.shared.data; c.weights = in.weights.data; c.order = rb.order.data; c.low_counts = rb.low.data;
@@ -429,8 +432,8 @@ void check_narrow_gate_up() {
     const auto ids = routing(rows, top_k, e.experts, 0.0, 12);
     RouteBuffers rb(rows, top_k, e.experts, batch_rows);
     rb.ids.upload(ids);
-    enqueue_build_prefill_routes(rb.ids.data, rows, top_k, e.experts, 1, batch_rows, rb.b, nullptr);
-    const auto view = prefill_routes_view(rb.b, rows, top_k, e.experts, batch_rows);
+    enqueue_build_prefill_expert_assignments(rb.ids.data, rows, top_k, e.experts, 1, batch_rows, rb.b, nullptr);
+    const auto view = prefill_expert_assignments_view(rb.b, rows, top_k, e.experts, batch_rows);
     Inputs in(rows, top_k, e.hidden, 23);
     struct Got { std::vector<float> gate, up, deltas; std::vector<std::int8_t> codes; std::vector<std::int32_t> sums; };
     const auto run_arm = [&](const char* policy) {
@@ -555,14 +558,14 @@ void check_q8_nan_payloads() {
         const auto ids = routing(rows, 1, 1, 0.0, 70U + batch_rows);
         RouteBuffers rb(rows, 1, 1, batch_rows);
         rb.ids.upload(ids);
-        enqueue_build_prefill_routes(rb.ids.data, rows, 1, 1, 1, batch_rows, rb.b, nullptr);
+        enqueue_build_prefill_expert_assignments(rb.ids.data, rows, 1, 1, 1, batch_rows, rb.b, nullptr);
         Inputs in(rows, 1, e.hidden, 71U + batch_rows);
         auto deltas = in.deltas.download();
         for (std::size_t i = 0; i < deltas.size(); ++i)
             if ((i * 40503U) % 53U == 0U)
                 deltas[i] = std::bit_cast<float>(static_cast<std::uint32_t>(((i & 1U) << 31U) | 0x7f800000U | (1U + i % 0x3fffffU)));
         in.deltas.upload(deltas);
-        const auto view = prefill_routes_view(rb.b, rows, 1, 1, batch_rows);
+        const auto view = prefill_expert_assignments_view(rb.b, rows, 1, 1, batch_rows);
         const auto run_arm = [&](const char* q8) {
             if (q8) setenv("STRIX_DS41_PREFILL_MOE_V2_Q8", q8, 1);
             else unsetenv("STRIX_DS41_PREFILL_MOE_V2_Q8");
@@ -603,12 +606,12 @@ void check_q8_nan_payloads() {
 // Lane mapping of v_permlanex16 with identity selects (diagnostic).
 __global__ void permlane_probe(int* out) {
     const auto lane = static_cast<unsigned>(threadIdx.x);
-    out[lane] = static_cast<int>(__builtin_amdgcn_permlanex16(lane, lane, 0x76543210U, 0xfedcba98U, false, false));
+    out[lane] = static_cast<int>(STRIX_HIP_EXCHANGE16(lane, lane, false, false));
     out[32U + lane] = __shfl_xor(static_cast<int>(lane), 16, 32);
 }
 void probe_permlane() {
     Device<int> out(64);
-    hipLaunchKernelGGL(permlane_probe, dim3(1), dim3(32), 0, nullptr, out.data);
+    STRIX_HIP_LAUNCH_GGL(Wave32, permlane_probe, dim3(1), dim3(32), 0, nullptr, out.data);
     check(hipDeviceSynchronize(), "probe");
     const auto v = out.download();
     bool same = true;
@@ -634,24 +637,24 @@ void bench(const DeviceExperts& x, std::uint32_t top_k, std::uint32_t split, con
     for (auto& v : ev) check(hipEventCreate(&v), "event");
     const double peak = 57.0e12;
     std::vector<std::uint32_t> sizes{512U, 1024U, 2048U, 4096U, 8192U};
-    if (const char* only = std::getenv("STRIX_DS41_BENCH_T"); only && *only) sizes = {static_cast<std::uint32_t>(std::strtoul(only, nullptr, 10))};
+    if (const char* only = ::strix::levers::raw("STRIX_DS41_BENCH_T"); only && *only) sizes = {static_cast<std::uint32_t>(std::strtoul(only, nullptr, 10))};
     for (const std::uint32_t rows : sizes) {
         for (const std::uint32_t batch_rows : {16U, 32U}) {
             const auto ids = routing(rows, top_k, e.experts, 0.0, 500U + rows);
             RouteBuffers rb(rows, top_k, e.experts, batch_rows);
             rb.ids.upload(ids);
-            enqueue_build_prefill_routes(rb.ids.data, rows, top_k, e.experts, split, batch_rows, rb.b, nullptr);
+            enqueue_build_prefill_expert_assignments(rb.ids.data, rows, top_k, e.experts, split, batch_rows, rb.b, nullptr);
             Inputs in(rows, top_k, e.hidden, 600U + rows);
             const std::size_t slots = static_cast<std::size_t>(rows) * top_k;
             PrefillRun run(slots, rows, e.hidden, e.inter, false);
-            const auto view = prefill_routes_view(rb.b, rows, top_k, e.experts, batch_rows);
+            const auto view = prefill_expert_assignments_view(rb.b, rows, top_k, e.experts, batch_rows);
             hipEvent_t r0, r1;
             check(hipEventCreate(&r0), "event"); check(hipEventCreate(&r1), "event");
             std::vector<float> gu, dn, rt;
             for (unsigned rep = 0; rep < 8U; ++rep) {
-                hipLaunchKernelGGL(flush_kernel, dim3(1024), dim3(256), 0, nullptr, flush.data, flush.count, sink.data);
+                STRIX_HIP_LAUNCH_GGL(Wave32, flush_kernel, dim3(1024), dim3(256), 0, nullptr, flush.data, flush.count, sink.data);
                 check(hipEventRecord(r0, nullptr), "event");
-                enqueue_build_prefill_routes(rb.ids.data, rows, top_k, e.experts, split, batch_rows, rb.b, nullptr);
+                enqueue_build_prefill_expert_assignments(rb.ids.data, rows, top_k, e.experts, split, batch_rows, rb.b, nullptr);
                 check(hipEventRecord(r1, nullptr), "event");
                 enqueue_prefill(x, in, view, run, false, ev);
                 check(hipEventSynchronize(ev[2]), "sync");
@@ -883,7 +886,7 @@ void bench_moe(const DeviceExperts& x, std::uint32_t top_k, std::uint32_t split,
     Device<int> flush(64U * 1024U * 1024U), sink(1);
     check(hipMemset(flush.data, 0, flush.count * sizeof(int)), "flush");
     std::vector<std::uint32_t> sizes{128U, 256U, 512U, 1024U, 2414U, 4096U, 8192U};
-    if (const char* only = std::getenv("STRIX_DS41_BENCH_T"); only && *only) sizes = {static_cast<std::uint32_t>(std::strtoul(only, nullptr, 10))};
+    if (const char* only = ::strix::levers::raw("STRIX_DS41_BENCH_T"); only && *only) sizes = {static_cast<std::uint32_t>(std::strtoul(only, nullptr, 10))};
     const double expert_bytes = static_cast<double>(e.gate_row()) * e.inter * 2.0 + static_cast<double>(e.down_row()) * e.hidden;
     for (const std::uint32_t rows : sizes) {
         const auto ids = routing(rows, top_k, e.experts, 0.0, 700U + rows);
@@ -902,7 +905,7 @@ void bench_moe(const DeviceExperts& x, std::uint32_t top_k, std::uint32_t split,
         check(hipEventCreate(&a), "event"); check(hipEventCreate(&b), "event");
         std::vector<float> ms;
         for (unsigned rep = 0; rep < 7U; ++rep) {
-            hipLaunchKernelGGL(flush_kernel, dim3(1024), dim3(256), 0, nullptr, flush.data, flush.count, sink.data);
+            STRIX_HIP_LAUNCH_GGL(Wave32, flush_kernel, dim3(1024), dim3(256), 0, nullptr, flush.data, flush.count, sink.data);
             check(hipEventRecord(a, nullptr), "event");
             for (std::uint32_t c = 0; c < moe.chunks(rows); ++c) moe.enqueue_combine(pin, c, y.data, nullptr);
             check(hipEventRecord(b, nullptr), "event");
@@ -979,7 +982,7 @@ void bench_rank(const DeviceExperts& x, std::uint32_t top_k, std::uint32_t owned
     using namespace strix::ds41;
     const auto& e = x.e;
     std::vector<Arm> arms;
-    const char* arms_env = std::getenv("STRIX_DS41_BENCH_ARMS");
+    const char* arms_env = ::strix::levers::raw("STRIX_DS41_BENCH_ARMS");
     const bool default_arms = !(arms_env && *arms_env);
     for (const auto& spec : split_on(arms_env && *arms_env ? arms_env : "family:STRIX_DS41_PF_CORE=0;core:STRIX_DS41_PF_CORE=-", ';')) {
         Arm a;
@@ -993,13 +996,13 @@ void bench_rank(const DeviceExperts& x, std::uint32_t top_k, std::uint32_t owned
         arms.push_back(a);
     }
     std::vector<std::uint32_t> sizes{2048U, 4096U};
-    if (const char* t = std::getenv("STRIX_DS41_BENCH_T"); t && *t) {
+    if (const char* t = ::strix::levers::raw("STRIX_DS41_BENCH_T"); t && *t) {
         sizes.clear();
         for (const auto& v : split_on(t, ',')) sizes.push_back(static_cast<std::uint32_t>(std::stoul(v)));
     }
-    const char* reps_env = std::getenv("STRIX_DS41_BENCH_REPS");
+    const char* reps_env = ::strix::levers::raw("STRIX_DS41_BENCH_REPS");
     const unsigned reps = reps_env && *reps_env ? static_cast<unsigned>(std::stoul(reps_env)) : 7U;
-    const char* skew_env = std::getenv("STRIX_DS41_BENCH_SKEW");
+    const char* skew_env = ::strix::levers::raw("STRIX_DS41_BENCH_SKEW");
     const double skew = skew_env && *skew_env ? std::stod(skew_env) : 0.15;
     Device<int> flush(64U * 1024U * 1024U), sink(1);
     check(hipMemset(flush.data, 0, flush.count * sizeof(int)), "flush");
@@ -1012,10 +1015,10 @@ void bench_rank(const DeviceExperts& x, std::uint32_t top_k, std::uint32_t owned
         RouteBuffers rb(rows, top_k, owned, batch_rows), rb32(rows, top_k, owned, 32U);
         rb.ids.upload(ids);
         rb32.ids.upload(ids);
-        enqueue_build_prefill_routes(rb.ids.data, rows, top_k, e.experts, owned, batch_rows, rb.b, nullptr, 0U, owned);
-        enqueue_build_prefill_routes(rb32.ids.data, rows, top_k, e.experts, owned, 32U, rb32.b, nullptr, 0U, owned);
+        enqueue_build_prefill_expert_assignments(rb.ids.data, rows, top_k, e.experts, owned, batch_rows, rb.b, nullptr, 0U, owned);
+        enqueue_build_prefill_expert_assignments(rb32.ids.data, rows, top_k, e.experts, owned, 32U, rb32.b, nullptr, 0U, owned);
         check(hipDeviceSynchronize(), "routes");
-        const auto view32 = prefill_routes_view(rb32.b, rows, top_k, owned, 32U);
+        const auto view32 = prefill_expert_assignments_view(rb32.b, rows, top_k, owned, 32U);
         const auto counts = rb.counts.download();
         const auto batches = rb.batch_total.download()[0];
         std::uint64_t entries = 0;
@@ -1024,7 +1027,7 @@ void bench_rank(const DeviceExperts& x, std::uint32_t top_k, std::uint32_t owned
         Inputs in(rows, top_k, e.hidden, 950U + rows);
         const std::size_t slots = static_cast<std::size_t>(rows) * top_k;
         PrefillRun run(slots, rows, e.hidden, e.inter, false);
-        const auto view = prefill_routes_view(rb.b, rows, top_k, owned, batch_rows);
+        const auto view = prefill_expert_assignments_view(rb.b, rows, top_k, owned, batch_rows);
         std::cout << "RANK " << label << " T=" << rows << " owned " << owned << " entries " << entries << " (" << static_cast<double>(entries) / static_cast<double>(owned)
                   << "/expert, longest " << longest << ", empty " << empty << ", 1-15 rows " << small << ") batches " << batches
                   << " (32-row: " << rb32.batch_total.download()[0] << ")\n";
@@ -1037,7 +1040,7 @@ void bench_rank(const DeviceExperts& x, std::uint32_t top_k, std::uint32_t owned
             for (std::size_t a = 0; a < arms.size(); ++a) {
                 apply_arm(arms[(a + rep) % arms.size()]);
                 const std::size_t arm = (a + rep) % arms.size();
-                const char* r2 = std::getenv("STRIX_DS41_PREFILL_MOE_R2"); // 32-row routes for the R2 arms
+                const char* r2 = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_R2"); // 32-row routes for the R2 arms
                 if (rep == 0U) { run.raw.fill_pattern(); run.act_codes.fill_pattern(); }
                 if (rep == 0U) {
                     // the route each arm really takes: the default arms are the engine kernels against the shared core
@@ -1048,10 +1051,9 @@ void bench_rank(const DeviceExperts& x, std::uint32_t top_k, std::uint32_t owned
                         label + " T=" + std::to_string(rows) + " arm " + arms[arm].name + ": the default arms do not compare two routes");
                     std::cout << "RANK-ROUTE " << label << " T=" << rows << " arm " << arms[arm].name << ": gate/up "
                               << (gu_core ? "shared core" : "engine kernels") << ", down " << (dn_core ? "shared core" : "engine kernels")
-                              << (a != 0U && gu_core == ref_gu_core && dn_core == ref_dn_core ? " (SAME ROUTE as arm " + arms[0].name + ")" : "") << '
-';
+                              << (a != 0U && gu_core == ref_gu_core && dn_core == ref_dn_core ? " (SAME ROUTE as arm " + arms[0].name + ")" : "") << '\n';
                 }
-                hipLaunchKernelGGL(flush_kernel, dim3(1024), dim3(256), 0, nullptr, flush.data, flush.count, sink.data);
+                STRIX_HIP_LAUNCH_GGL(Wave32, flush_kernel, dim3(1024), dim3(256), 0, nullptr, flush.data, flush.count, sink.data);
                 enqueue_prefill(x, in, r2 && std::strcmp(r2, "1") == 0 ? view32 : view, run, false, ev);
                 check(hipEventSynchronize(ev[2]), "sync");
                 float g = 0, d = 0;
@@ -1100,7 +1102,7 @@ void bench_rank(const DeviceExperts& x, std::uint32_t top_k, std::uint32_t owned
 
 int main() {
     try {
-        const char* only_env = std::getenv("STRIX_DS41_BENCH_ONLY");
+        const char* only_env = ::strix::levers::raw("STRIX_DS41_BENCH_ONLY");
         const bool bench_only = only_env && *only_env == '1';
         probe_permlane();
         if (!bench_only) {
@@ -1110,9 +1112,9 @@ int main() {
             check_router(synthetic_router(40, 1056, 6, 8), 33, 9, "synthetic tails");
             check_router(synthetic_router(40, 1056, 6, 8), 1, 10, "synthetic tails");
         }
-        const char* q2 = std::getenv("STRIX_DS41_Q2_GGUF");
-        const char* dspark = std::getenv("STRIX_DS41_DSPARK_GGUF");
-        const char* bench_env = std::getenv("STRIX_DS41_BENCH");
+        const char* q2 = ::strix::levers::raw("STRIX_DS41_Q2_GGUF");
+        const char* dspark = ::strix::levers::raw("STRIX_DS41_DSPARK_GGUF");
+        const char* bench_env = ::strix::levers::raw("STRIX_DS41_BENCH");
         const bool timing = bench_env && *bench_env == '1';
         if (q2 && *q2) {
             {
@@ -1134,15 +1136,15 @@ int main() {
                     check_router(rw, 8192, 48, "real blk.20");
                     if (timing) bench_router(rw, "blk.20");
                 }
-                const char* moe_env = std::getenv("STRIX_DS41_BENCH_MOE");
-                const char* rank_env = std::getenv("STRIX_DS41_BENCH_RANK");
+                const char* moe_env = ::strix::levers::raw("STRIX_DS41_BENCH_MOE");
+                const char* rank_env = ::strix::levers::raw("STRIX_DS41_BENCH_RANK");
                 if (rank_env && *rank_env == '1') bench_rank(x, 6, x.e.experts / 2U, "blk.20");
                 else if (timing && moe_env && *moe_env == '1') bench_moe(x, 6, 192, "blk.20");
                 else if (timing) { bench(x, 6, 192, "blk.20"); if (!bench_only) bench_decode(x, 6, 192, 2048, "blk.20"); }
             }
             // STRIX_DS41_BENCH_SHARED=1 (with STRIX_DS41_BENCH_RANK=1): the rank bench on the Q8_0 shared expert (one expert, all T rows)
-            if (const char* sh = std::getenv("STRIX_DS41_BENCH_SHARED"); sh && *sh == '1') {
-                const char* rank_env = std::getenv("STRIX_DS41_BENCH_RANK");
+            if (const char* sh = ::strix::levers::raw("STRIX_DS41_BENCH_SHARED"); sh && *sh == '1') {
+                const char* rank_env = ::strix::levers::raw("STRIX_DS41_BENCH_RANK");
                 if (rank_env && *rank_env == '1') {
                     const auto e = file_experts(q2, "blk.20.ffn_gate_shexp.weight", "blk.20.ffn_up_shexp.weight", "blk.20.ffn_down_shexp.weight");
                     const DeviceExperts x(e);

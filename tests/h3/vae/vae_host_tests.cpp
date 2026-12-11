@@ -5,6 +5,9 @@
 // --quick skips the full-layer test (one 36-layer block on ~1.8 K tokens on the CPU).
 
 #include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <cmath>
 #include <random>
 #include <cstdio>
@@ -40,6 +43,41 @@ H16 transpose_heads(const H16& bhld, int L) {  // [32][L][64] -> [L][2048]
         for (int r = 0; r < L; ++r)
             std::memcpy(out.data() + std::size_t(r) * kDim + h * kHeadDim, bhld.data() + (std::size_t(h) * L + r) * kHeadDim, kHeadDim * 2);
     return out;
+}
+
+void test_checkpoint_bytes() {
+    const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = std::filesystem::temp_directory_path() / ("strix-h3-vae-" + std::to_string(unique) + ".safetensors");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+    } cleanup{path};
+    // A long-form dtype crosses the shared header reader.
+    const std::string header = R"({"__metadata__":{"z":"2","a":"1"},"tensor.weight":{"dtype":"float16","shape":[2],"data_offsets":[0,4]}})";
+    const std::vector<std::uint8_t> payload{0x00, 0x80, 0x01, 0x7e};
+    {
+        std::ofstream out(path, std::ios::binary);
+        for (unsigned i = 0; i < 8; ++i)
+            out.put(static_cast<char>((std::uint64_t(header.size()) >> (8U * i)) & 0xffU));
+        out.write(header.data(), static_cast<std::streamsize>(header.size()));
+        out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+        if (!out) throw std::runtime_error("write test checkpoint");
+    }
+
+    const SafeTensors checkpoint(path.string());
+    const std::string name = "tensor.weight";
+    const auto& info = checkpoint.info(name);
+    check(info.dtype == "f16" && info.shape == std::vector<std::int64_t>{2} &&
+              info.offset == 8 + header.size() && info.bytes == payload.size() &&
+              checkpoint.metadata_json() == "a=1\nz=2\n" && checkpoint.read(name) == payload,
+          "shared safetensors binding preserves legacy dtype, metadata order, offsets and payload bytes");
+    auto copy = payload;
+    std::fill(copy.begin(), copy.end(), 0);
+    checkpoint.read_into(name, copy.data(), copy.size());
+    bool refused = false;
+    try { checkpoint.read_into(name, copy.data(), copy.size() - 1); }
+    catch (const std::runtime_error&) { refused = true; }
+    check(copy == payload && refused, "positioned checkpoint reads copy exact bytes and refuse a short buffer");
 }
 
 void test_workers() {
@@ -318,6 +356,7 @@ int main(int argc, char** argv) {
     test_blend(root, "oddtiles");
     test_gather();
     test_metrics();
+    test_checkpoint_bytes();
     test_workers();
     test_ops(root, weights, quick);
     if (require && skipped) {

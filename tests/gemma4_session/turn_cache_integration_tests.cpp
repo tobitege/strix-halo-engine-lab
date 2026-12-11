@@ -21,7 +21,7 @@ void environment(const char* key,const char* value) {
     setenv(key,value,1);
 #endif
 }
-std::shared_ptr<const g::serve::Tokenizer> tokenizer(const std::filesystem::path& directory,bool thought=false) {
+[[maybe_unused]] std::shared_ptr<const g::serve::Tokenizer> tokenizer(const std::filesystem::path& directory,bool thought=false) {
     std::filesystem::create_directories(directory);
     const auto asset=directory/(thought?"thinking.json":"tokenizer.json");
     const auto script=directory/(thought?"thinking.py":"tokenizer.py");
@@ -64,7 +64,7 @@ for x in a['added_tokens']:
     CHECK(std::system(("python \""+script.string()+"\"").c_str())==0 || std::system(("python3 \""+script.string()+"\"").c_str())==0);
     return g::serve::Tokenizer::load(asset);
 }
-g::ModelManifest http_model() {
+[[maybe_unused]] g::ModelManifest http_model() {
     auto m=tiny();m.config.vocab=128;
     // Reuse the existing fixture coefficients, extending only vocabulary rows
     // so the unchanged production adapter's fixed ID 106 is representable.
@@ -138,8 +138,9 @@ public:
     std::unique_ptr<e::StreamState> create_stream()override{return std::make_unique<TraceStream>(target().create_stream(),log);}
     std::unique_ptr<e::StreamState> create_stream(std::uint32_t n)override{return std::make_unique<TraceStream>(target().create_stream(n),log);}
     const g::ModelConfig& config()const override{return target().config();}
-    Json identity()const override{auto j=target().identity();if(unknown_identity)j.set("model_hash","");
-        if(memory_wrapper)j.set("backend","host-memory-wrapper-evidence");return j;}
+    Json identity()const override{auto j=target().identity();if(unknown_identity){j.set("model_hash","");}
+        if(memory_wrapper){j.set("backend","host-memory-wrapper-evidence");}
+        return j;}
     std::optional<std::uint64_t> native_turn_work_bound()const override {
         return memory_wrapper?reported_work:target().native_turn_work_bound();
     }
@@ -153,7 +154,7 @@ public:
         }
         auto out=target().forward_rows(physical);
         CHECK(out.logits.size()==out.rows*out.vocab);
-        for(const auto& r:rows)log.rows.push_back({r.position,r.token,{out.logits.begin()+r.output_row*out.vocab,out.logits.begin()+(r.output_row+1)*out.vocab}});
+        for(const auto& r:rows)log.rows.push_back({r.position,r.token,{out.logits.begin()+std::ptrdiff_t(r.output_row*out.vocab),out.logits.begin()+std::ptrdiff_t((r.output_row+1)*out.vocab)}});
         if(log.calls==log.fail_call){log.failed=true;throw std::runtime_error("injected final target failure");}
         return out;
     }
@@ -189,8 +190,9 @@ e::TurnCacheConfig configuration(Settings& settings) {
     };return c;
 }
 Json body(bool stream=false,bool thinking=false) {
+    // Seed 2 gives three ordinary tokens on the tiny first-turn fixture with sampling-v1.
     return Json(Json::Object{{"messages",Json(Json::Array{Json(Json::Object{{"role","user"},{"content","hi"}})})},
-        {"enable_thinking",thinking},{"max_tokens",3},{"temperature",1.0},{"seed",19},{"dflash","off"},{"stream",stream}});
+        {"enable_thinking",thinking},{"max_tokens",3},{"temperature",1.0},{"seed",2},{"dflash","off"},{"stream",stream}});
 }
 Writer http(e::Api& api,const Json& b) {
     srv::HttpRequest r;r.method="POST";r.path="/v1/chat/completions";r.body=b.dump();Writer w;api.handle(r,w);return w;
@@ -213,11 +215,13 @@ std::vector<std::uint32_t> generated(const Json& j) {
 }
 const Json& phase(const Json& j){return j.find("strix")->find("phases")->as_array().back();}
 std::vector<std::uint32_t> prompt(const Json& b,const g::serve::Adapter& a){return a.prepare(e::parse_chat_request(b).input).ids;}
-Json next_turn(const Json& first,const std::vector<std::uint32_t>& ids,const g::serve::Tokenizer& t,bool stream=false) {
+Json next_turn(const Json& first,const std::vector<std::uint32_t>& ids,const g::serve::Tokenizer& t,
+               bool stream=false,std::uint64_t seed=0) {
     auto b=body(stream);auto messages=Json(first.find("messages")->as_array());
     messages.push(Json(Json::Object{{"role","assistant"},{"content",t.decode(ids)}}));
     messages.push(Json(Json::Object{{"role","user"},{"content","why"}}));b.set("messages",messages);
-    b.set("max_tokens",4);b.set("seed",733);return b;
+    // Seed 0 gives four ordinary tokens on the tiny continuation fixture.
+    b.set("max_tokens",4);b.set("seed",seed);return b;
 }
 // Normalize only existing nondeterminism and documented physical cache-work
 // statistics. Every other receipt/HTTP/SSE byte is compared as serialized.
@@ -227,6 +231,10 @@ Json stable(Json j) {
         for(const auto& [k,v]:j.as_object()) {
             if(k=="id" || k=="created" || k=="timings" || k=="serve_prefix" || k=="cached_tokens" ||
                 k=="target_calls" || k=="target_rows" || k=="steps" || k=="admitted_at_step")continue;
+            // Wall-clock members of the shared receipt: compared by presence and type, not by value.
+            if(k.ends_with("_ms") || k=="decode_tokens_per_second") {
+                out.emplace_back(k,Json(v.is_number()?"number":"not-a-number"));continue;
+            }
             out.emplace_back(k,stable(v));
         }return Json(std::move(out));
     }
@@ -263,7 +271,7 @@ void causal(const g::ModelManifest& m,g::RopeTables t,const g::serve::Adapter& a
     CHECK(std::uint64_t(phase(j).find("target_rows")->as_int())==p.size()+ids.size()-1-cached);
     std::cout<<"causal prompt="<<p.size()<<" cached="<<cached<<" output="<<ids.size()<<" physical="<<all.size()-cached<<" sealed="<<sealed<<'\n';
 }
-void two_turns(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
+[[maybe_unused]] void two_turns(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
     g::serve::Adapter adapter(tok);
     for(const auto mode:{0,1,2,3}) {
         const bool stream=mode==1;
@@ -280,7 +288,7 @@ void two_turns(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g
         const auto p=prompt(second,adapter);auto actual=prompt(first,adapter);auto ids=generated(j1);actual.insert(actual.end(),ids.begin(),ids.end());
         if(!(p.size()>actual.size() && std::equal(actual.begin(),actual.end(),p.begin()))) {
             std::cerr<<"actual="<<tok->decode(actual)<<"\nrendered="<<tok->decode(p)<<"\n";
-            for(auto x:actual)std::cerr<<x<<',';std::cerr<<"\n";for(auto x:p)std::cerr<<x<<',';std::cerr<<"\n";
+            for(auto x:actual){std::cerr<<x<<',';}std::cerr<<"\n";for(auto x:p){std::cerr<<x<<',';}std::cerr<<"\n";
         }
         CHECK(p.size()>actual.size() && std::equal(actual.begin(),actual.end(),p.begin()));
         RealBackend enabled_backend(m,t);Settings cold_settings;
@@ -302,7 +310,7 @@ void two_turns(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g
     }
     environment("STRIX_G4_SERVE_BATCH","1");environment("STRIX_G4_SERVE_PREFIX","1");
 }
-void refusals(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
+[[maybe_unused]] void refusals(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
     g::serve::Adapter adapter(tok);
     for(int mode=0;mode<20;++mode) {
         Settings settings;RealBackend backend(m,t);auto config=configuration(settings);
@@ -328,8 +336,10 @@ void refusals(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g:
         if(mode==19)backend.log.unknown_bytes=true;
         e::DraftFactory drafts;if(mode==13)drafts=[] {return std::unique_ptr<e::DraftSession>{};};
         e::Api api(backend,tok,drafts,e::DraftMode::off,"model",{}, {},e::Api::Owner::standalone,config);
-        auto b=body();const auto j=response(http(api,b));CHECK(api.runtime().cache_entries()==0);
-        causal(m,t,adapter,b,j,backend.log,0,0,false);
+        // A configured drafter (mode 13) is not a refusal: the finished request lane commits and its turn is kept.
+        const bool kept=mode==13;
+        auto b=body();const auto j=response(http(api,b));CHECK(api.runtime().cache_entries()==(kept?1U:0U));
+        causal(m,t,adapter,b,j,backend.log,0,0,kept);
         if(mode>=14)CHECK(backend.log.forks==0); // no rollback/candidate/install copy before admission
     }
     environment("STRIX_G4_SERVE_PREFIX","1");
@@ -345,7 +355,7 @@ void ordinary_seed(Json& b,const g::ModelManifest& m,g::RopeTables t,const g::se
         if(ordinary){b.set("seed",seed);return;}
     }throw std::runtime_error("no ordinary tiny-model seed");
 }
-void mismatches(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
+[[maybe_unused]] void mismatches(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
     for(int mode=0;mode<5;++mode) {
         std::cout<<"mismatch "<<mode<<"\n";
         Settings settings;RealBackend backend(m,t);
@@ -368,7 +378,7 @@ void mismatches(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const 
         CHECK(backend.log.rows.at(n).position==0);
     }
 }
-void retention(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
+[[maybe_unused]] void retention(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
     for(bool keep:{false,true}) {
         Settings settings;settings.keep=keep?"protected":"";RealBackend backend(m,t);auto c=configuration(settings);c.policy.max_entries=1;
         e::Api api(backend,tok,{},e::DraftMode::off,"model",{}, {},e::Api::Owner::standalone,c);
@@ -379,7 +389,7 @@ void retention(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g
         CHECK(api.runtime().cache_stats().bytes<=c.policy.max_bytes);
     }
 }
-void failures(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
+[[maybe_unused]] void failures(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
     // Identify exact finalization fork/query positions with a successful run;
     // this observes real eager copies, not synthetic cache insertion.
     std::size_t forks=0,queries=0,calls=0;
@@ -406,11 +416,13 @@ void failures(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g:
         CHECK(response(http(api,body())).find("choices")); // fresh generation, no stale pending/cache leakage
     }
 }
-void stops_and_capacity(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
+[[maybe_unused]] void stops_and_capacity(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
     const g::serve::Adapter adapter(tok);
     for(const auto stop:{1U,106U}) {
-        auto b=body();Reference ref(m,t,{});ref.append(prompt(b,adapter));e::Sampling sampling;sampling.temperature=1;
-        std::uint64_t seed=0;for(;seed<10000;++seed){sampling.seed=seed;std::uint64_t draws=0;if(e::select_token(ref.logits,sampling,draws)==stop)break;}
+        auto b=body();const auto ids=prompt(b,adapter);Reference ref(m,t,{});ref.append(ids);
+        e::Sampling sampling;sampling.temperature=1;
+        std::uint64_t seed=0;for(;seed<10000;++seed){sampling.seed=seed;std::uint64_t draws=0;
+            if(gemma4_test::reference_token(ref.logits,sampling,ids.size(),draws)==stop)break;}
         CHECK(seed<10000);b.set("seed",seed);Settings settings;RealBackend backend(m,t);
         e::Api api(backend,tok,{},e::DraftMode::off,"model",{}, {},e::Api::Owner::standalone,configuration(settings));
         auto j=response(http(api,b));CHECK(generated(j)==std::vector<std::uint32_t>{stop});
@@ -425,7 +437,7 @@ void stops_and_capacity(const g::ModelManifest& m,g::RopeTables t,std::shared_pt
     const auto calls=backend.log.calls;b.set("max_tokens",std::uint64_t(b.find("max_tokens")->as_int()+1));
     CHECK(http(api,b).status==400 && backend.log.calls==calls); // HTTP context admission remains unchanged
 }
-void no_store_hit(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
+[[maybe_unused]] void no_store_hit(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
     Settings settings;RealBackend backend(m,t);e::Api api(backend,tok,{},e::DraftMode::off,"model",{}, {},e::Api::Owner::standalone,configuration(settings));
     auto first=body();auto j=response(http(api,first));const auto before=api.runtime().cache_stats();const auto count=backend.log.rows.size();
     settings.no_store=true;auto b=next_turn(first,generated(j),*tok);auto next=response(http(api,b));
@@ -433,7 +445,7 @@ void no_store_hit(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<cons
     CHECK(api.runtime().cache_stats().bytes==before.bytes);g::serve::Adapter adapter(tok);
     causal(m,t,adapter,b,next,backend.log,count,prompt(first,adapter).size()+generated(j).size(),false);
 }
-void disconnects(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
+[[maybe_unused]] void disconnects(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
     for(bool during:{false,true}) {
         Settings settings;RealBackend backend(m,t);e::Api api(backend,tok,{},e::DraftMode::off,"model",{}, {},e::Api::Owner::standalone,configuration(settings));
         Writer writer;if(during)backend.on_call=[&]{writer.gone->store(true);};else writer.gone->store(true);
@@ -442,7 +454,7 @@ void disconnects(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const
         backend.on_call={};CHECK(response(http(api,body())).find("choices"));
     }
 }
-void thinking(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
+[[maybe_unused]] void thinking(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
     g::serve::Adapter adapter(tok);auto b=body(false,true);b.set("max_tokens",5);b.set("thinking_budget",2);
     // Find an actual sampler seed whose first selected tiny-model ID is the
     // tokenizer's whole thought header. The logits/selection are never replaced.
@@ -450,7 +462,8 @@ void thinking(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g:
     e::Sampling policy;policy.temperature=1;std::uint64_t seed=0;
     const auto header=tok->find("<|channel>thought\n");
     for(;seed<10000;++seed) {
-        policy.seed=seed;std::uint64_t draws=0;if(e::select_token(ref.logits,policy,draws)!=header)continue;
+        policy.seed=seed;std::uint64_t draws=0;
+        if(gemma4_test::reference_token(ref.logits,policy,p.size(),draws)!=header)continue;
         Reference within(m,t,policy);within.append(p);CHECK(within.decode()==header);
         const auto second=within.decode();const auto bytes=tok->token_bytes(second);
         if(bytes.find('<')!=std::string::npos || bytes=="\n")continue;
@@ -560,7 +573,7 @@ int gemma4_native_api_turns(e::Backend& native,const g::ModelManifest& model,g::
     CHECK(api.runtime().cache_stats().turn_admitted==std::uint64_t(retains));
     causal(model,rope,adapter,first,j1,backend.log,0,0,retains);
     const auto cache_tokens=prompt(first,adapter).size()+generated(j1).size();
-    auto second=next_turn(first,generated(j1),*tok,ticket=="api-sse");
+    auto second=next_turn(first,generated(j1),*tok,ticket=="api-sse",733);
     const auto second_prompt=prompt(second,adapter);auto sealed=prompt(first,adapter);
     const auto answer=generated(j1);sealed.insert(sealed.end(),answer.begin(),answer.end());
     CHECK(second_prompt.size()>sealed.size() && std::equal(sealed.begin(),sealed.end(),second_prompt.begin()));

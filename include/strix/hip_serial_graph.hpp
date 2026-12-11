@@ -16,6 +16,12 @@ public:
 // Explicit experimental C1 complete-DAG capture/replay. No model qualification
 // or admission is inferred from constructing this object. Resource budgets are
 // supplied by the owner; internal HIP graph memory still needs native profiling.
+//
+// Device PLE mode (owner resources that also carry the host lookup): a host PLE prefetch in flight is a
+// refusal at capture and at every replay, not a fallback; the owner does not start one while it replays.
+// A capture that fails after the device PLE fork ends the capture, destroys its handles and leaves the
+// catalog's device PLE owner either clean or quarantined (HipPleDeviceGather::usable), never half-forked.
+// A graph keeps its catalog alive and destroys its executable before it lets go of it.
 class HipSerialGraph {
 public:
     HipSerialGraph(CompiledSerialExecution, std::shared_ptr<HipLauncherCatalog>,
@@ -31,4 +37,10 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+namespace testing {
+// Fixture only: the next device-PLE-overlap capture throws right after its fork, before any step (and so
+// before the PLE step's join). Cleared when it fires; clear_serial_graph_capture_fault disarms it unfired.
+void fail_next_serial_graph_capture_after_fork();
+void clear_serial_graph_capture_fault();
+}
 } // namespace strix

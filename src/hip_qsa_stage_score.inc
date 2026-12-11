@@ -1,3 +1,9 @@
+#if !defined(STRIX_QSA_SPLIT_SCORE_TUS)
+namespace qsa_flash {
+#include "hip_qsa_score_batch_dispatch.inc"
+}
+#endif
+
 // Shared by the real stage batch/split and the standalone device byte fixture.
 // All grid geometry and template choices come from the original call maximum.
 void qpf2k_stage_score_launch(const qsa_flash::ScoreGroup<64U>* descriptors,
@@ -8,26 +14,13 @@ void qpf2k_stage_score_launch(const qsa_flash::ScoreGroup<64U>* descriptors,
             index_dim, nullptr, 0U, descriptors + first, count, stream);
         return;
     }
-    constexpr unsigned W = qsa_flash::kScoreWaves;
-    const auto score = [&]<unsigned R, bool S>() {
-        if (packed)
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::score_kernel<64U, R, W, false, false, true, 1U, true, true, S>),
-                dim3(((max_blocks + 31U) / 32U + W - 1U) / W, 64U / R, count), dim3(W * 32U), 0, stream,
-                QsaRowsScoreViews<64U>{}, keys, 0U, index_dim, nullptr, 0U,
-                ranges, nullptr, descriptors + first);
-        else
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_flash::score_kernel<64U, R, W, false, false, true, 1U, true, false, S>),
-                dim3(((max_blocks + 31U) / 32U + W - 1U) / W, 64U / R, count), dim3(W * 32U), 0, stream,
-                QsaRowsScoreViews<64U>{}, keys, 0U, index_dim, nullptr, 0U,
-                ranges, nullptr, descriptors + first);
-    };
-    const auto rows = [&]<bool S>() {
-        switch (qsa_flash::score_rows(max_blocks)) {
-        case 32U: score.template operator()<32U, S>(); break;
-        case 64U: score.template operator()<64U, S>(); break;
-        default: score.template operator()<qsa_flash::kScoreRows, S>(); break;
-        }
-    };
-    if (qsa_flash::score_split_loads()) rows.template operator()<true>();
-    else rows.template operator()<false>();
+    const unsigned cta_rows = qsa_flash::score_rows(max_blocks);
+    const bool split_loads = qsa_flash::score_split_loads();
+#if defined(STRIX_QSA_SPLIT_SCORE_TUS)
+    qsa_score_launch::batch(descriptors + first, keys, packed, ranges, index_dim, max_blocks,
+        cta_rows, split_loads, count, stream);
+#else
+    qsa_flash::launch_score_batch(descriptors + first, keys, packed, ranges, index_dim, max_blocks,
+        cta_rows, split_loads, count, stream);
+#endif
 }

@@ -1,5 +1,6 @@
 #include "strix/qwen_prefill_pair.hpp"
 #include "strix/qwen_prefill_pipe_dump.hpp"
+#include "strix/levers.hpp"
 
 #include <array>
 #include <atomic>
@@ -37,7 +38,7 @@ int main() {
             dump_hash(std::span<const std::byte>(bytes).first(2))) == dump_hash(bytes));
         const auto name = dump_stem("split", 16384U, 16U) + "-save.seam.bin";
         dump_write(name, bytes);
-        std::ifstream input(std::filesystem::path(std::getenv("STRIX_QWEN_PF_PIPE_DUMP")) / name, std::ios::binary);
+        std::ifstream input(std::filesystem::path(::strix::levers::raw("STRIX_QWEN_PF_PIPE_DUMP")) / name, std::ios::binary);
         std::array<std::byte, 4> loaded{};
         input.read(reinterpret_cast<char*>(loaded.data()), static_cast<std::streamsize>(loaded.size()));
         require(input.gcount() == static_cast<std::streamsize>(loaded.size()) && loaded == bytes);

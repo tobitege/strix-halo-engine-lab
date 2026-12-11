@@ -9,9 +9,13 @@ from pathlib import Path
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import serve_bench as bench
 
 
 def require(value, message):
@@ -24,17 +28,22 @@ def tokens(path):
     return json.loads(text) if text.startswith("[") else [int(x) for x in text.split()]
 
 
-def completion(port, prompt, count, first=None):
+def completion(port, prompt, count, first=None, *, require_done=False):
     body = json.dumps(dict(prompt=prompt, max_tokens=count, temperature=0,
-                           stream=True, return_token_ids=True))
+                           stream=True, return_token_ids=True, return_token_emissions=True))
     request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/completions",
                                      data=body.encode(), headers={"Content-Type": "application/json"})
     result = None
     arrivals = []
+    done = False
+    arrival = time.monotonic()
     with urllib.request.urlopen(request, timeout=1800) as response:
         headers = dict(response.headers)
         for line in response:
-            if not line.startswith(b"data: ") or line.strip() == b"data: [DONE]":
+            if not line.startswith(b"data: "):
+                continue
+            if line.strip() == b"data: [DONE]":
+                done = True
                 continue
             chunk = json.loads(line[6:])
             if "error" in chunk:
@@ -47,11 +56,24 @@ def completion(port, prompt, count, first=None):
                 if first:
                     first.set()
     require(result is not None, "missing final streaming receipt")
+    require(done or not require_done, "missing streaming [DONE]")
     result["completed_at"] = time.monotonic()
     # A one-token answer can arrive with the final receipt chunk only.
     result["first_at"] = arrivals[0] if arrivals else final_at
     result["http_headers"] = headers
     result["emission_gaps_ms"] = [1000 * (b - a) for a, b in zip(arrivals, arrivals[1:])]
+    usage = result.get("usage") or {}
+    trace = bench.find_key(result["strix"], "token_emissions")
+    output_count = usage.get("completion_tokens")
+    if output_count is None:
+        output_count = len(result["strix"]["token_ids"])
+    measured, reason = bench.validate_emission_trace(trace, output_count)
+    require(measured is not None, f"invalid committed token emissions: {reason}")
+    stamps, counts = measured
+    result["measurement_event"] = dict(arrival=arrival, token_times=arrivals or [final_at],
+                                       tokens=output_count, prompt_tokens=len(prompt),
+                                       emission_trace_present=True, emission_trace_valid=True,
+                                       emission_times_ns=stamps, emission_counts=counts)
     return result
 
 
@@ -82,7 +104,9 @@ def run_arm(args, name, budget, cancel, sequential, reuse_reference=None):
     log_path = args.out / (name + ".log")
     command = args.command + ["--http-serve", "--http-batch", "2", "--http-bind", "127.0.0.1",
                               "--http-port", str(args.port)]
+    env["STRIX_SERVE_RECEIPT"] = "1"
     with log_path.open("w") as log:
+        launched = time.monotonic()
         process = subprocess.Popen(command, env=env, stdout=log, stderr=log)
         try:
             deadline = time.monotonic() + args.startup_timeout
@@ -90,6 +114,7 @@ def run_arm(args, name, budget, cancel, sequential, reuse_reference=None):
                 require(process.poll() is None, f"{name}: server exited; inspect {log_path.name}")
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{args.port}/health", timeout=1):
+                        observed_ready = time.monotonic()
                         break
                 except OSError:
                     require(time.monotonic() < deadline, "server startup timed out")
@@ -174,7 +199,18 @@ def run_arm(args, name, budget, cancel, sequential, reuse_reference=None):
     if name == "service-on":
         require(receipts[-1]["cancel_points_cancelled"] > 0,
                 "NO-WITNESS: cancellation missed native boundary; adjust --cancel-delay or prompt length")
-    (args.out / (name + ".json")).write_text(json.dumps(dict(requests=results, batch=receipts[-1]), indent=2))
+    log_text = log_path.read_text()
+    events = [result["measurement_event"] for result in results]
+    first_arrival = min(event["arrival"] for event in events)
+    mix = [dict(prompt_tokens=event["prompt_tokens"], arrival_offset_ms=1000 * (event["arrival"] - first_arrival))
+           for event in events]
+    cycles = bench.parse_cycles(log_text)
+    measurement = bench.burst_report(len(events), args.generate, events, cycles, None,
+                                     startup=bench.parse_startup(log_text))
+    measurement["arrival_mix"] = mix
+    measurement["launch_to_observed_ready_ms"] = 1000 * (observed_ready - launched)
+    (args.out / (name + ".json")).write_text(json.dumps(
+        dict(requests=results, batch=receipts[-1], measurement=measurement), indent=2))
     return results
 
 

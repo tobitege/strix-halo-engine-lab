@@ -15,7 +15,7 @@ void expect(bool condition, const char* message) {
 
 constexpr std::size_t rows = 4;
 constexpr std::uint32_t heads = 2;
-using Hashes = std::array<strix::PleHashResult, rows>;
+using Hashes = std::array<strix::PleHistoryHashResult, rows>;
 using Ids = std::array<std::uint32_t, rows * heads>;
 
 // CPU copy oracle for the caller's deferred gather: one distinct byte per head.
@@ -91,7 +91,7 @@ int main() {
         deferred == tail, "short staged extent rejects without changing fallback");
     expect(accept_staged_gather(hashes, 0, ids, true, deferred) == 0 && deferred == tail,
         "invalid head geometry rejects without changing fallback");
-    expect(accept_staged_gather(hashes, strix::PleHashContract::maximum_heads + 1U, ids, true, deferred) == 0 &&
+    expect(accept_staged_gather(hashes, strix::PleHistoryHashContract::maximum_heads + 1U, ids, true, deferred) == 0 &&
         deferred == tail, "oversized head geometry rejects without changing fallback");
     deferred = {1};
     expect(accept_staged_gather(std::span(hashes).first(2), heads, ids, true, deferred) == 2 && deferred.empty(),
@@ -104,6 +104,7 @@ int main() {
     using strix::ple_detail::accept_serve_staged_gather;
     using strix::ple_detail::ServeStageAction;
     using strix::ple_detail::serve_stage_action;
+    using strix::ple_detail::serve_stage_slot;
     using strix::ple_detail::serve_stage_workers;
     const int runtime=0,manifest=0,other=0;
     const StageSource source{17,rows,128,9,&runtime,&manifest,4096};
@@ -124,6 +125,9 @@ int main() {
         const auto staged_slot=slot;
         const auto inline_slot=slot^1U;
         auto predecessor=source;predecessor.first+=rows;
+        expect(serve_stage_slot(slot, false) == staged_slot &&
+            serve_stage_action(source, source, serve_stage_slot(slot, true), inline_slot)
+                == ServeStageAction::consume, "eager staging is consumed by the first launch, successor staging by the second");
         expect(serve_stage_action(source,predecessor,staged_slot,inline_slot)==ServeStageAction::keep,
             "predecessor leaves the successor's other-slot gather running");
         expect(serve_stage_action(source,source,staged_slot,inline_slot)==ServeStageAction::keep,

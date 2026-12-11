@@ -11,7 +11,7 @@
 //
 // Host side (this header, ds41_trellis.cpp): the pack index, the GGUF-name -> pack-name map and the host blob of a tensor
 // or of a 128-aligned slice of it (output rows: H_O is block diagonal, so rows [a, a + n) are the tiles' columns
-// [a/16, (a + n)/16) and svh[a, a + n); input columns: tiles' rows and suh). Device side (hip_ds41_trellis.hip): a
+// [a/16, (a + n)/16) and svh[a, a + n); input columns: tiles' rows and suh). Device side (src/core/lowprec_hip/ds41_trellis.hip): a
 // context, prepared sites and enqueue_trellis_linear. Without the library (CMake STRIX_DS41_TRELLIS=OFF) the device
 // side throws at context creation; the host side always builds.
 
@@ -143,7 +143,7 @@ struct TrellisPlanStats {
 [[nodiscard]] TrellisPlanStats trellis_plan_stats() noexcept;
 void note_trellis_plan_created(double seconds) noexcept;
 
-// ---- device side (hip_ds41_trellis.hip) -------------------------------------------------------------------------
+// ---- device side (src/core/lowprec_hip/ds41_trellis.hip) -------------------------------------------------------------------------
 
 class TrellisContext;
 
@@ -258,8 +258,8 @@ void enqueue_swiglu_f32(const float* gate, const float* up, std::uint32_t rows, 
 // Startup admission. Unset: enables the implicit default when admissible, otherwise keeps the old path for the whole
 // process (one log line). =1: throws when the build cannot run it (no dense-r1
 // or no declared SwiGLU pair in the linked library), with the shexp-tp route, without the K4 shared row-halves route
-// (the flag would be ignored), or with more than 8 rows per step (STRIX_DS41_BATCH_ROWS16: not qualified yet).
-void trellis_shared_grouped_admit(bool shexp_tp, bool halves_route, std::uint32_t row_limit);
+// (the flag would be ignored). Any step row count: the launches take at most 8 rows each.
+void trellis_shared_grouped_admit(bool shexp_tp, bool halves_route);
 // halves = {gate rows [0,1152), gate rows [1152,2304), up rows [0,1152), up rows [1152,2304)} (5120 -> 1152 each);
 // x [rows][5120] contiguous, act [rows][2304] contiguous; rows chunked by 8.
 void enqueue_trellis_shared_swiglu(const TrellisSite* const halves[4], const float* x, float* act, std::uint32_t rows,

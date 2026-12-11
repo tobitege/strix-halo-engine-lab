@@ -1,7 +1,6 @@
 #include "strix/serial_prefix_cache.hpp"
 #include "strix/known_prefix_prefill.hpp"
 
-#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -186,61 +185,60 @@ bool SerialPrefixCacheEntry::try_restore(
     return true;
 }
 
-SerialPrefixCache::SerialPrefixCache(std::size_t max_entries, std::uint64_t snapshot_byte_budget)
-    : max_entries_(max_entries), byte_budget_(snapshot_byte_budget) {
-    if (!max_entries_ || !byte_budget_)
+namespace {
+session::Policy serial_retention(std::size_t max_entries, std::uint64_t max_bytes) {
+    if (!max_entries || !max_bytes)
         throw std::invalid_argument("serial prefix cache requires nonzero entry and snapshot budgets");
-    slots_.reserve(max_entries_);
+    session::Policy policy;
+    policy.max_entries = max_entries;
+    policy.max_bytes = max_bytes;
+    policy.pin_leases = true;
+    return policy;
 }
+} // namespace
+
+SerialPrefixCache::SerialPrefixCache(std::size_t max_entries, std::uint64_t snapshot_byte_budget)
+    : byte_budget_(snapshot_byte_budget), cache_(serial_retention(max_entries, snapshot_byte_budget)) {}
 
 std::shared_ptr<const SerialPrefixCacheEntry> SerialPrefixCache::find(
     std::span<const std::uint32_t> tokens, std::uint64_t execution,
     std::uint64_t compatibility, std::uint64_t layout, const ArithmeticLineage* history) {
-    for (std::size_t i = 0; i < slots_.size(); ++i) {
-        if (!slots_[i].entry->matches(tokens, execution, compatibility, layout, history)) continue;
-        auto handle = slots_[i].entry;
-        std::rotate(slots_.begin() + static_cast<std::ptrdiff_t>(i), slots_.begin() + static_cast<std::ptrdiff_t>(i) + 1, slots_.end());
-        return handle;
-    }
-    return {};
+    return std::static_pointer_cast<const SerialPrefixCacheEntry>(cache_.lookup_owned([&](const void* value) {
+        const auto& entry = *static_cast<const SerialPrefixCacheEntry*>(value);
+        return entry.matches(tokens, execution, compatibility, layout, history) ? 1U : 0U;
+    }));
 }
 
 std::shared_ptr<const SerialPrefixCacheEntry> SerialPrefixCache::find_longest_greedy(
     std::span<const std::uint32_t> requested,const ModelContentIdentity& content,std::uint64_t vocabulary,
     std::uint64_t execution,std::uint64_t compatibility,std::uint64_t layout) {
     if(!content.valid() || !vocabulary || requested.empty()) return {};
-    std::size_t best=slots_.size(),length=0;
-    for(std::size_t i=0;i<slots_.size();++i) {
-        const auto& entry=*slots_[i].entry;const auto n=entry.prefix().prefix_tokens.size();
-        const auto& frontier=entry.greedy_frontier();
-        if(n<=length || n>requested.size() || !frontier || frontier->model_content!=content ||
+    return std::static_pointer_cast<const SerialPrefixCacheEntry>(cache_.lookup_owned([&](const void* value) -> std::uint64_t {
+        const auto& entry = *static_cast<const SerialPrefixCacheEntry*>(value);
+        const auto n = entry.prefix().prefix_tokens.size();
+        const auto& frontier = entry.greedy_frontier();
+        if(n>requested.size() || !frontier || frontier->model_content!=content ||
             frontier->vocabulary_size!=vocabulary || frontier->pending_token>=vocabulary ||
             !arithmetic_lineage_serial_only(entry.prefix().arithmetic_lineage,execution,static_cast<std::uint64_t>(n)) ||
-            !entry.matches(requested.first(n),execution,compatibility,layout)) continue;
-        best=i;length=n;
-    }
-    if(best==slots_.size()) return {};
-    auto handle=slots_[best].entry;
-    std::rotate(slots_.begin()+static_cast<std::ptrdiff_t>(best),slots_.begin()+static_cast<std::ptrdiff_t>(best)+1,slots_.end());
-    return handle;
+            !entry.matches(requested.first(n),execution,compatibility,layout)) return 0;
+        return n;
+    }));
 }
 
 std::shared_ptr<const SerialPrefixCacheEntry> SerialPrefixCache::find_exact_greedy(
     std::span<const std::uint32_t> tokens,const ModelContentIdentity& content,std::uint64_t vocabulary,
     std::uint64_t execution,std::uint64_t compatibility,std::uint64_t layout,const SerialPrefixProducerRecipe& recipe) {
     if(!content.valid() || !vocabulary || tokens.empty() || recipe.execution_identity()!=execution) return {};
-    for(std::size_t i=0;i<slots_.size();++i) {
-        const auto& entry=*slots_[i].entry;const auto& frontier=entry.greedy_frontier();
+    return std::static_pointer_cast<const SerialPrefixCacheEntry>(cache_.lookup_owned([&](const void* value) {
+        const auto& entry = *static_cast<const SerialPrefixCacheEntry*>(value);
+        const auto& frontier = entry.greedy_frontier();
         if(entry.prefix().prefix_tokens.size()!=tokens.size() || !frontier || frontier->model_content!=content ||
             frontier->vocabulary_size!=vocabulary || frontier->pending_token>=vocabulary ||
-            !recipe.matches_history(entry.prefix().arithmetic_lineage,static_cast<std::uint64_t>(tokens.size()))) continue;
+            !recipe.matches_history(entry.prefix().arithmetic_lineage,static_cast<std::uint64_t>(tokens.size()))) return 0U;
         // Recorded history is admissible here ONLY after the independent,
         // compiled-plan-derived recipe above proves every interval and cut.
-        if(!entry.matches(tokens,execution,compatibility,layout,&entry.prefix().arithmetic_lineage)) continue;
-        auto handle=slots_[i].entry;
-        std::rotate(slots_.begin()+static_cast<std::ptrdiff_t>(i),slots_.begin()+static_cast<std::ptrdiff_t>(i)+1,slots_.end());return handle;
-    }
-    return {};
+        return entry.matches(tokens,execution,compatibility,layout,&entry.prefix().arithmetic_lineage) ? 1U : 0U;
+    }));
 }
 
 SerialPrefixCacheAdmission SerialPrefixCache::insert(
@@ -263,18 +261,6 @@ SerialPrefixCacheAdmission SerialPrefixCache::insert(
         return SerialPrefixCacheAdmission::snapshot_budget_exceeded;
     const auto bytes = memory.device_section_bytes + memory.host_section_bytes;
     if (bytes > byte_budget_) return SerialPrefixCacheAdmission::snapshot_budget_exceeded;
-    auto remaining_bytes = snapshot_bytes_;
-    auto remaining_entries = slots_.size();
-    // Prove admission before evicting anything. A failed admission preserves all
-    // existing snapshots, including unpinned ones needed by another request.
-    for (const auto& slot : slots_) {
-        if (remaining_entries < max_entries_ && remaining_bytes <= byte_budget_ - bytes) break;
-        if (slot.entry.use_count() != 1) continue;
-        remaining_bytes -= slot.bytes;
-        --remaining_entries;
-    }
-    if (remaining_entries >= max_entries_ || remaining_bytes > byte_budget_ - bytes)
-        return SerialPrefixCacheAdmission::pinned_capacity;
     struct RetainedEntry {
         // Destruction releases the snapshot before its allocator/resource owner.
         std::shared_ptr<const void> owner;
@@ -284,26 +270,12 @@ SerialPrefixCacheAdmission SerialPrefixCache::insert(
     };
     auto retained = std::make_shared<RetainedEntry>(std::move(actual_owner), std::move(entry));
     auto handle = std::shared_ptr<const SerialPrefixCacheEntry>(retained, &retained->entry);
-    for (std::size_t i = 0; i < slots_.size() &&
-        (slots_.size() >= max_entries_ || snapshot_bytes_ > byte_budget_ - bytes);) {
-        if (slots_[i].entry.use_count() != 1) { ++i; continue; }
-        snapshot_bytes_ -= slots_[i].bytes;
-        slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(i));
-    }
-    slots_.push_back({std::move(handle), bytes});
-    snapshot_bytes_ += bytes;
+    if (!cache_.admit_owned(std::move(handle), bytes)) return SerialPrefixCacheAdmission::pinned_capacity;
     return SerialPrefixCacheAdmission::inserted;
 }
 
 std::size_t SerialPrefixCache::evict_unpinned() noexcept {
-    std::size_t evicted = 0;
-    for (std::size_t i = 0; i < slots_.size();) {
-        if (slots_[i].entry.use_count() != 1) { ++i; continue; }
-        snapshot_bytes_ -= slots_[i].bytes;
-        slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(i));
-        ++evicted;
-    }
-    return evicted;
+    return cache_.evict_unpinned_owned();
 }
 
 }  // namespace strix

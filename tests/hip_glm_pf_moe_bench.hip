@@ -5,7 +5,7 @@
 // (two passes bitwise equal). Reports ms per chunk and effective TOPS (25.17 MFLOP per routed row-expert).
 // usage: hip_glm_pf_moe_bench [streams]
 #include "glm/kernels/glm_tier_a.hpp"
-#include "strix_trellis.h"
+#include "strix/core/trellis_sdk.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -59,7 +59,7 @@ strix_weights make_w(strix_context c, strix_stream* st, unsigned N, unsigned K, 
     p.suh = {suh.data(), suh.size() * 2};
     p.svh = {svh.data(), svh.size() * 2};
     strix_weights w{};
-    sok(strix_weights_prepare_parts(c, &p, st, &w), "prepare");
+    sok(strix_stage_resident_weights_parts(c, &p, st, &w), "prepare");
     return w;
 }
 

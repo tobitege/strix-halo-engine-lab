@@ -1,6 +1,10 @@
+#include "strix/serve/pair_sampling.hpp"
+#include "strix/serve/sampling_cli.hpp"
 #include "strix/route_receipt.hpp"
+#include "core/trellis_tile_policy.hpp"
 #include "strix/prefill_headless.hpp"
 #include "strix/device/hip_gate.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/dist/open_transport.hpp"
 // strix-minimax-rank: one rank of the MiniMax M3.1 Flash TP2 engine (both ranks run the same command line).
 // The DS bench roles in one binary: teacher-forced gates, single-user sessions (TTFT, prefill tok/s, decode tok/s) and
@@ -28,12 +32,13 @@
 //                                                     ABA) + per-phase GPU trace and distinct routed experts per layer
 //   --ab FLAG:PROMPT.u32:BLOCK                       ABA x3 of a runtime flag (staging | shared | attn | linears | xfer | attnpf | index | idxdec | idxattn | idxconc | xbwait | xbinplace | xbboth | xbprep | xbfold | xbpub | xbwarm | xbwarmo | moegrid | moepipe | xbilp | xbset | pfx | pfil | pfxip | pfattn4 | pfmsa | pfheadless | pfdensemlp | pfmsarework | mtfit | core8 | pfpipe | pfpair | pftails | pftab | pfgufuse | pfrouter | pfrouterrows | core8v2 | pfidxconc | pfkvtile | pftiled | pfidx | pftxuc | pfall | pfi4): TTFT and decode blocks
 //                                                    (pfidxconc: 0 vs STRIX_MM_AB_IDXCONC=1|2, default 2; 7 hashed prefills)
-//                                                    (pfkvtile: off vs STRIX_MM_AB_KVTILE=auto|<index>, default auto; 7 hashed prefills)
+//                                                    (pfkvtile: STRIX_MM_AB_KVTILE=A,B, or B for off vs B; default off,auto; 7 hashed prefills)
 //                                                    (pftxuc: PFX copy-to-host-coherent vs producer-to-uncached TX; 7 hashed prefills)
 //   --sel-check PROMPT.u32:K:N[:v]               selection-once check: decode logits with STRIX_MM_SELECT_ONCE off / on bitwise equal at >= 16K (STRIX_MM_SEL_CHECK_LEN)
 //   --xb-check PROMPT.u32:K:N[:v]                exchange boundary check: decode logits of the 4 (wait, inplace) configurations bitwise == 00 (N slots, or :v one N-row verify window)
 //                                                    (pfgufuse: single-split gate/up fusion off/on; 7 prefills with state and final-row hashes)
 //                                                    (pftails: MoE tail classes on the caller's stream vs beside MT8 on a side stream; 7 hashed prefills)
+//                                                    (pfgpre: token-major MoE gather serial vs prefetched pairs; 7 hashed prefills)
 //                                                    (pfpair: paired MT8 PIPE bands off vs auto (calls >= 2048 rows); 7 hashed prefills)
 //                                                    (pftab: pinned prefill MoE tables off/on; 7 prefills with state and final-row hashes)
 //                                                    (mtfit: v4 row tiles, off/on; 7 prefills with state and final-row hashes)
@@ -49,6 +54,8 @@
 //                                                    STRIX_MM_DRAFT_HEAD_AB: per prompt the spec runs rotate target,
 //                                                    head 0, head 1, ...; otherwise the last one attached)
 //   --decode-check PROMPT.u32:K                      decode steps (true tokens) vs teacher-forced logits, last K rows
+//   --decode-dump PROMPT.u32:K                       K true-token decode steps, raw FP32 logits per rank
+//                                                     STRIX_MM_QUALITY_OUT selects the output prefix
 //   --deadline SECONDS                               skip later parts once rank 0 has run this long
 //   --slots S --capacity C --max-rows R              engine sizes (defaults 8 / 8256 / 4096)
 //   --unit-chunks N                                  prefill unit cap in chunks (0 = STRIX_MM_PF_GROUP, 1 = chunk-serial)
@@ -66,29 +73,39 @@
 //   --cut-relay HOST:PORT (rank 0) / --cut-relay-listen PORT (rank 1): activation-only relay
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/minimax/engine.hpp"
+#include "strix/minimax/model_assets.hpp"
 #include "../src/minimax/model_graph.hpp"
+#include "minimax/engine/mm_common.hpp"
 #include "minimax/engine/mm_defaults.hpp"
-#include "strix/dist/communicator.hpp"
+#include "strix/dist/communicator_hip.hpp"
 #include "xport/borrowed_transport.hpp"
 #include "strix/bp_codec.hpp"
 #include "strix/pair/state_relay.hpp"
+#include "strix/pair/state_commit.hpp"
+#include "strix/handoff_transaction.hpp"
 #include "strix/minimax_layercut.hpp"
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <limits>
 #include <climits>
 #include "minimax/moe/mmx_prefill.hpp"
 #include "minimax/xfer/minimax_xfer.hpp"
-#include "minimax/pfx/pf_exchange.hpp"
+#include "minimax/pfx/pf_startup.hpp"
 #include "minimax/attn/msa_select_dump.hpp"
 #include "hip_minimax_dspark.hpp"
 #include "minimax/dspark/minimax_auto.hpp"
 #include "minimax/serve/minimax_tokenizer.hpp"
+#include "strix/spec/verify/pair_round.hpp"
+#include "minimax/serve/minimax_device_draft.hpp"
+#include "minimax/serve/minimax_speculation.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include "markov_cand.hpp"
 #include "minimax/session/runtime.hpp"
 #include "strix/minimax/session_startup.hpp"
 #include "minimax_ngram.hpp"
+#include "strix/levers.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -116,7 +133,9 @@
 namespace {
 
 namespace mm = strix::minimax::engine;
+namespace kv_tile = strix::core::trellis_tile;
 namespace ds = strix::minimax::dspark;
+namespace ms = strix::minimax::serve;
 using Clock = std::chrono::steady_clock;
 double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
@@ -129,6 +148,10 @@ std::uint64_t fnv(const void* p, std::size_t bytes, std::uint64_t h = 1469598103
 }
 
 std::vector<std::uint32_t> read_u32(const std::string& path);
+class RankSampler;
+std::vector<double> decode_session_tail(mm::Engine& eng, std::span<const std::uint32_t> prompt, int steps,
+                                        bool speculate, ds::DeviceDrafter* drafter, std::vector<std::uint32_t>& gen,
+                                        RankSampler* sampler = nullptr);
 #include "minimax_layercut.inc"
 
 // The transport shared in turn by the communicator and the exchange module (shared exchange form).
@@ -207,25 +230,194 @@ bool g_exact_fail = false;
 // The prefill exchange module of this process (stats prints), or null.
 strix::minimax::pfx::Exchanger* g_pfx = nullptr;
 bool state_fnv_on() {
-    const char* v = std::getenv("STRIX_MM_STATE_FNV");
+    const char* v = ::strix::levers::raw("STRIX_MM_STATE_FNV");
     return v == nullptr || v[0] != '0';
 }
 
-// Prefill then `steps` greedy steps in slot 0. Returns the generated ids (first = the prefill's token).
+class RankSampler {
+public:
+    RankSampler(mm::Engine& engine, const strix::TokenSamplingPolicy& policy, std::size_t vocabulary)
+        : engine_(engine), vocabulary_(vocabulary) {
+        if (engine_.rank() == 0U)
+            sampler_.emplace(policy, strix::TokenSamplerOptions{.acceptance = strix::SampledAcceptance::coupled});
+    }
+
+    void select(std::vector<std::uint32_t>& picks, std::span<const std::uint32_t> drafts, std::uint64_t position) {
+        const auto local = engine_.last_logits(picks.size());
+        const std::size_t width = engine_.vocab_range().second;
+        constexpr std::size_t follower_width = mm::detail::kVocab - mm::detail::kVocabPad;
+        std::vector<strix::TokenDraft> proposals(drafts.size());
+        for (std::size_t i = 0; i < drafts.size(); ++i) {
+            proposals[i].position = position + i;
+            proposals[i].token = drafts[i];
+        }
+        const auto exchange = [&](auto send, auto receive) {
+            engine_.exchange_bytes(send.data(), receive.data(), send.size_bytes());
+        };
+        const auto sampled = strix::serve::decide_pair_window(engine_.rank() == 0U, follower_width,
+            vocabulary_, sampler_ ? &*sampler_ : nullptr, position, proposals,
+            static_cast<std::uint32_t>(picks.size()), {},
+            [&](std::size_t row) { return std::span(local).subspan(row * width, width); }, exchange, exchange);
+        std::ranges::copy(sampled.tokens, picks.begin());
+    }
+
+private:
+    mm::Engine& engine_;
+    std::size_t vocabulary_;
+    std::optional<strix::TokenSampler> sampler_;
+};
+
+// Prefill then `steps` decode steps in slot 0. The first generated ID comes from prefill.
+class RankSessionTarget final : public strix::spec::VerifyTarget {
+public:
+    RankSessionTarget(mm::Engine& engine, ds::DeviceDrafter* drafter, std::uint64_t position,
+                      std::vector<std::uint32_t>& output, RankSampler* sampler)
+        : engine_(engine), drafter_(drafter), position_(position), output_(output), sampler_(sampler) {}
+
+    [[nodiscard]] std::uint32_t anchor() const { return output_.back(); }
+    [[nodiscard]] std::uint64_t position() const { return position_; }
+
+    void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override {
+        std::array<mm::Row, ds::block + 1> buffer{};
+        if (tokens.empty() || tokens.size() > buffer.size() || !pending_.empty())
+            throw std::logic_error("rank session: invalid verify window");
+        auto rows = std::span(buffer).first(tokens.size());
+        for (std::size_t i = 0; i < rows.size(); ++i) rows[i] = {0, tokens[i], position_ + i};
+        greedy = engine_.step(rows);
+        if (sampler_) sampler_->select(greedy, tokens.subspan(1), position_ + 1U);
+        pending_ = greedy;
+        input_ = rows.front();
+    }
+    void commit(std::uint32_t k) override {
+        if (k == 0 || k > pending_.size())
+            throw std::logic_error("rank session: invalid commit");
+        if (drafter_) ms::append_draft_taps(*drafter_, input_, engine_.last_taps(), k, true);
+        position_ += k;
+        output_.insert(output_.end(), pending_.begin(), pending_.begin() + k);
+        pending_.clear();
+    }
+
+private:
+    mm::Engine& engine_;
+    ds::DeviceDrafter* drafter_;
+    std::uint64_t position_;
+    std::vector<std::uint32_t>& output_;
+    RankSampler* sampler_;
+    mm::Row input_{};
+    std::vector<std::uint32_t> pending_;
+};
+
+void shared_session_decode(mm::Engine& eng, ds::DeviceDrafter* drafter, std::span<const std::uint32_t> prompt,
+                           std::uint32_t steps, std::vector<std::uint32_t>& gen, std::vector<double>& dt,
+                           RankSampler* sampler, bool speculate) try {
+    namespace pair = strix::spec::pair_round;
+    RankSessionTarget target(eng, drafter, prompt.size(), gen, sampler);
+    const pair::Exchange wire = [&](const std::uint8_t* out, std::uint8_t* in) {
+        eng.exchange_bytes(out, in, pair::kMessageBytes);
+    };
+    const auto position = [&] { return target.position(); };
+    ms::BlockChain chain([&](std::uint32_t, std::uint64_t, std::uint32_t k, std::vector<std::uint32_t>& out) {
+        const auto ids = ms::draft_block(eng, *drafter, 0, target.anchor(), target.position(), k);
+        out.assign(ids.begin(), ids.begin() + k);
+    });
+    if (eng.rank() != 0) {
+        const auto begin = Clock::now();
+        const auto result = pair::pair_follow(target, wire, position, drafter ? &chain : nullptr);
+        if (result.committed != steps) throw std::logic_error("rank session: unexpected continuation length");
+        dt.assign(steps, secs(begin, Clock::now()) / steps);
+        return;
+    }
+    pair::PairVerifyLeader lead(target, wire, position);
+    constexpr std::uint32_t rows_max = static_cast<std::uint32_t>(ms::draft_data::block) + 1;
+    ms::SpecLane speculator(ms::spec_lane_config(rows_max, speculate && ms::draft_data::lookup,
+                                                static_cast<std::uint32_t>(ms::draft_data::lookup_tokens)),
+                            drafter ? &lead.chain(chain) : nullptr);
+    speculator.start(prompt, target.anchor());
+    std::uint32_t drafted = 0, accepted = 0, copied = 0, copy_accepted = 0;
+    for (auto remaining = steps; remaining != 0;) {
+        const auto begin = Clock::now();
+        const auto pos = target.position();
+        const auto tokens = speculator.prepare({remaining, rows_max, pos},
+                                                drafter && pos + ds::block + 1 < eng.capacity());
+        std::vector<std::uint32_t> greedy, emitted;
+        const auto verify_begin = Clock::now();
+        lead.verify(tokens, greedy);
+        const auto record = speculator.finish(greedy, {}, secs(verify_begin, Clock::now()) * 1000.0, emitted);
+        lead.commit(record.accepted + 1);
+        dt.insert(dt.end(), record.emitted, secs(begin, Clock::now()) / record.emitted);
+        remaining -= record.emitted;
+        if (record.source == strix::spec::Source::model) {
+            drafted += record.proposed;
+            accepted += record.accepted;
+        } else if (record.source == strix::spec::Source::lookup) {
+            copied += record.proposed;
+            copy_accepted += record.accepted;
+        }
+    }
+    lead.finish();
+    std::printf("rank 0 speculation: block %u/%u accepted, lookup %u/%u accepted, switches %llu\n",
+                accepted, drafted, copy_accepted, copied,
+                static_cast<unsigned long long>(speculator.selector().switches()));
+} catch (...) {
+    eng.abort("rank session: speculation failure");
+    throw;
+}
+
+std::vector<double> decode_session_tail(mm::Engine& eng, std::span<const std::uint32_t> prompt, int steps,
+                                        bool speculate, ds::DeviceDrafter* drafter, std::vector<std::uint32_t>& gen,
+                                        RankSampler* sampler) {
+    std::vector<double> dt;
+    if (steps <= 0) return dt;
+    if (prompt.size() > eng.capacity() || static_cast<std::uint64_t>(steps) > eng.capacity() - prompt.size())
+        throw std::invalid_argument("rank session: continuation exceeds capacity");
+    const auto begin = Clock::now();
+    if (speculate || sampler) {
+        shared_session_decode(eng, drafter, prompt, static_cast<std::uint32_t>(steps), gen, dt, sampler, speculate);
+    } else {
+        for (int s = 0; s < steps; ++s) {
+            const auto t0 = Clock::now();
+            const mm::Row row{0, gen.back(), prompt.size() + gen.size() - 1};
+            gen.push_back(eng.step({&row, 1})[0]);
+            dt.push_back(secs(t0, Clock::now()));
+        }
+    }
+    const auto wall = secs(begin, Clock::now());
+    std::printf("rank %u decode: %d tokens %.3f s %.2f tok/s\n", eng.rank(), steps, wall, steps / wall);
+    return dt;
+}
+
 std::vector<std::uint32_t> session(mm::Engine& eng, const std::string& name, const std::vector<std::uint32_t>& prompt, int steps,
-                                   const std::string& out_dir) {
+                                   const std::string& out_dir, bool speculate = false,
+                                   ds::DeviceDrafter* drafter = nullptr,
+                                   const strix::TokenSamplingPolicy& sampling = {}, std::size_t sampling_vocab = 0U) {
+    if (steps < 0 || prompt.empty() || prompt.size() > eng.capacity() ||
+        static_cast<std::uint64_t>(steps) > eng.capacity() - prompt.size())
+        throw std::invalid_argument("rank session: prompt or steps exceed capacity");
+    eng.set_taps(drafter != nullptr);
+    if (drafter) {
+        drafter->reset_context(0);
+        eng.set_prefill_tap_sink([drafter](const float* taps, std::size_t n, std::uint32_t slot, std::uint64_t pos) {
+            drafter->append(slot, taps, n, pos, nullptr);
+        });
+    }
     const auto st0 = eng.comm_stats();
     const mm::Profile pf0 = eng.profile();
     const auto t0 = Clock::now();
     // STRIX_MM_QUALITY_SELECT=1 with STRIX_MM_QUALITY_OUT=PREFIX: the block ids every sparse prefill batch selected,
     // as PREFIX-<name>-sel-r<rank>.u32 (msa_select_dump.hpp; synchronizes each batch: quality runs only).
-    const char* const qsel = std::getenv("STRIX_MM_QUALITY_SELECT");
-    const char* const qsel_out = std::getenv("STRIX_MM_QUALITY_OUT");
+    const char* const qsel = ::strix::levers::raw("STRIX_MM_QUALITY_SELECT");
+    const char* const qsel_out = ::strix::levers::raw("STRIX_MM_QUALITY_OUT");
     const bool sel_dump = qsel != nullptr && std::strcmp(qsel, "1") == 0 && qsel_out != nullptr && *qsel_out != '\0';
     if (sel_dump)
         strix::minimax::msa::fused::set_select_dump(
             (std::string(qsel_out) + "-" + name + "-sel-r" + std::to_string(eng.rank()) + ".u32").c_str());
     std::vector<std::uint32_t> gen{eng.prefill(0, prompt, 0)};
+    std::optional<RankSampler> sampler;
+    if (strix::token_sampling_enabled(sampling)) {
+        sampler.emplace(eng, sampling, sampling_vocab);
+        sampler->select(gen, {}, prompt.size());
+    }
+    if (drafter) eng.set_prefill_tap_sink({});
     if (sel_dump) strix::minimax::msa::fused::set_select_dump(nullptr);
     const double ttft = secs(t0, Clock::now());
     const mm::Profile pf1 = eng.profile();
@@ -247,7 +439,7 @@ std::vector<std::uint32_t> session(mm::Engine& eng, const std::string& name, con
     }
     // STRIX_MM_QUALITY_OUT=PREFIX: the prefill's head logits (this rank's vocabulary slice) and its last final normed row
     // as raw FP32 files PREFIX-<name>-{logits,row}-r<rank>.f32 (quality comparisons between payload formats).
-    if (const char* qo = std::getenv("STRIX_MM_QUALITY_OUT"); qo != nullptr && *qo != '\0') {
+    if (const char* qo = ::strix::levers::raw("STRIX_MM_QUALITY_OUT"); qo != nullptr && *qo != '\0') {
         const auto lg = eng.last_logits(1);
         const auto rows = eng.prefill_out_rows();
         const std::string base = std::string(qo) + "-" + name + "-";
@@ -260,7 +452,7 @@ std::vector<std::uint32_t> session(mm::Engine& eng, const std::string& name, con
         if (rows.size() >= kHidden) put("row", rows.data() + rows.size() - kHidden, kHidden);
         // STRIX_MM_QUALITY_ROWS=N (default 0): also the head logits of the last N prompt positions (this rank's slice,
         // [N][slice]) as PREFIX-<name>-tf-r<rank>.f32, for teacher-forced per-token KL / NLL / top-1 (mq.py).
-        if (const char* qr = std::getenv("STRIX_MM_QUALITY_ROWS"); qr != nullptr && *qr != '\0') {
+        if (const char* qr = ::strix::levers::raw("STRIX_MM_QUALITY_ROWS"); qr != nullptr && *qr != '\0') {
             const auto tf = eng.prefill_out_logits(std::stoul(qr));
             put("tf", tf.data(), tf.size());
         }
@@ -271,13 +463,8 @@ std::vector<std::uint32_t> session(mm::Engine& eng, const std::string& name, con
                     eng.rank(), name.c_str(), static_cast<unsigned long long>(eng.state_fnv(0, prompt.size())), prompt.size(),
                     static_cast<unsigned long long>(eng.prefill_out_fnv()));
     std::fflush(stdout);
-    std::vector<double> dt;
-    for (int s = 1; s <= steps; ++s) {
-        const auto a = Clock::now();
-        const mm::Row row{0, gen.back(), prompt.size() + gen.size() - 1};
-        gen.push_back(eng.step({&row, 1})[0]);
-        dt.push_back(secs(a, Clock::now()));
-    }
+    const auto dt = decode_session_tail(eng, prompt, steps, speculate, drafter, gen, sampler ? &*sampler : nullptr);
+    if (drafter) eng.set_taps(false);
     const auto st2 = eng.comm_stats();
     if (steps > 0) {
         const std::size_t from = std::min<std::size_t>(15, dt.size() - 1);
@@ -306,7 +493,7 @@ std::vector<std::uint32_t> session(mm::Engine& eng, const std::string& name, con
 // steps. Returns the generated ids (first = the last row's token). The time to first token covers prefill or import +
 // the last row.
 std::vector<std::uint32_t> offload_session(mm::Engine& eng, const std::string& name, const std::vector<std::uint32_t>& prompt, int steps,
-                                           const std::string& out_dir, const std::string& import_prefix) {
+                                           const std::string& out_dir, const std::string& import_prefix, bool speculate) {
     if (prompt.size() < 2) throw std::invalid_argument("offload: prompt needs >= 2 tokens");
     const std::size_t rows = prompt.size() - 1;
     std::vector<std::uint8_t> blob(rows * mm::Engine::kStateRowBytes);
@@ -331,10 +518,7 @@ std::vector<std::uint32_t> offload_session(mm::Engine& eng, const std::string& n
     const mm::Row last{0, prompt.back(), rows};
     std::vector<std::uint32_t> gen{eng.step({&last, 1})[0]};
     const double t_last = secs(t1, Clock::now());
-    for (int s = 1; s <= steps; ++s) {
-        const mm::Row row{0, gen.back(), prompt.size() + gen.size() - 1};
-        gen.push_back(eng.step({&row, 1})[0]);
-    }
+    (void)decode_session_tail(eng, prompt, steps, speculate, nullptr, gen);
     std::printf("rank %u offload%s %s: prompt %zu tokens, %s %.3f s, last row %.3f s, state %.1f MB fnv %016llx; tokens fnv %016llx ids:",
                 eng.rank(), import_prefix.empty() ? "" : "-import", name.c_str(), prompt.size(), import_prefix.empty() ? "prefill" : "import",
                 t_load, t_last, static_cast<double>(blob.size()) / 1e6, static_cast<unsigned long long>(fnv(blob.data(), blob.size())),
@@ -384,25 +568,33 @@ using RelayX = std::function<void(std::span<const std::byte>, std::span<std::byt
 // (strix/pair/state_relay.hpp, hash checked), rank 1 gets the K/V head only. Both ranks agree on the mode at the first
 // frame. The imported bytes are the same in both modes; "state digest" folds every imported block to show it.
 std::vector<std::uint32_t> listen_session(mm::Engine& eng, int lfd, const std::string& name, const std::vector<std::uint32_t>& prompt, int steps,
-                                          const std::string& out_dir, unsigned req, const RelayX& relay, std::size_t relay_chunk) {
+                                          const std::string& out_dir, unsigned req, const RelayX& relay, std::size_t relay_chunk, bool speculate) {
+    if (prompt.size() < 2U || prompt.size() > eng.capacity())
+        throw std::invalid_argument("offload-listen: prompt must fit the state and leave a final row");
     const std::size_t rows = prompt.size() - 1;
     std::printf("rank %u offload-listen %s #%u: waiting\n", eng.rank(), name.c_str(), req);
     std::fflush(stdout);
     const int fd = ::accept(lfd, nullptr, nullptr);
     if (fd < 0) throw std::runtime_error("offload-listen: accept");
+    struct ClosePeer {
+        int fd;
+        void close() { if (fd >= 0) ::close(std::exchange(fd, -1)); }
+        ~ClosePeer() { close(); }
+    } close_peer{fd};
     const int one = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     int buf = 32 << 20;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
-    std::vector<std::uint8_t> block(rows * 1280), wire;
+    std::vector<std::uint8_t> block(rows * strix::minimax::kv::layer_row_bytes), wire;
     static strix::bp_codec::WorkerPool pool(4);
     const auto t0 = Clock::now();
     double t_first = -1, t_import = 0, t_decode = 0;
     std::uint64_t wire_bytes = 0, digest = 0, seq = 1;
     unsigned layers = 0;
+    strix::handoff::OrderedImportPieces pieces(static_cast<std::uint32_t>(strix::minimax::kv::pieces[strix::minimax::kv::key].layers));
     int mode = -1;  // -1 = not agreed yet, 0 = per-rank copies, 1 = index keys once
     double t_relay = 0;
-    const std::size_t kv = rows * 1024;
+    const std::size_t kv = rows * (strix::minimax::kv::pieces[strix::minimax::kv::key].bytes + strix::minimax::kv::pieces[strix::minimax::kv::value].bytes);
     const auto prompt_hash = strix::pair::state::state_hash(reinterpret_cast<const std::uint8_t*>(prompt.data()), prompt.size() * sizeof(prompt[0]));
     const auto name_hash = strix::pair::state::state_hash(reinterpret_cast<const std::uint8_t*>(name.data()), name.size());
     for (;;) {
@@ -427,10 +619,16 @@ std::vector<std::uint32_t> listen_session(mm::Engine& eng, int lfd, const std::s
         }
         if (mode == 1)
             strix::pair::state::relay_agree({req, prompt_hash, hdr32[1], 0, hdr64[0], name_hash}, relay, seq++);
-        if (end) break;
+        if (end) {
+            pieces.finish(hdr64[1]);
+            if (hdr64[0] != rows) throw std::runtime_error("offload-listen: end row count differs from the prompt");
+            break;
+        }
+        pieces.accept(hdr32[1]);
         // Plain bytes this rank receives: the whole block, or the K/V head on rank 1 with index keys once.
         const std::size_t plain = once && eng.rank() == 1 ? kv : block.size();
-        if (hdr64[0] != rows || (!bp && hdr64[1] != plain)) throw std::runtime_error("offload-listen: row count differs from the prompt");
+        if (hdr64[0] != rows || (bp ? hdr64[1] == 0U || hdr64[1] > strix::handoff::legacy_bp_piece_limit(plain) : hdr64[1] != plain))
+            throw std::runtime_error("offload-listen: frame length or row count differs from the prompt");
         wire_bytes += hdr64[1];
         const std::span<std::uint8_t> dst(block.data(), plain);
         if (bp) {
@@ -457,7 +655,11 @@ std::vector<std::uint32_t> listen_session(mm::Engine& eng, int lfd, const std::s
         ++layers;
     }
     const double t_recv = secs(t0, Clock::now());
-    (void)eng.agree(layers);
+    // Publish the slot to the step only after both ranks restored the complete request.
+    strix::pair::state::ImportBinding binding{};
+    const std::uint64_t identity[] = {prompt_hash, name_hash, req};
+    std::memcpy(binding.data(), identity, sizeof identity);
+    strix::pair::state::import_vote("restore", true, {}, binding, rows, relay, seq++);
     const auto t1 = Clock::now();
     const mm::Row last{0, prompt.back(), rows};
     std::vector<std::uint32_t> gen{eng.step({&last, 1})[0]};
@@ -466,11 +668,8 @@ std::vector<std::uint32_t> listen_session(mm::Engine& eng, int lfd, const std::s
         const std::uint32_t tok = gen[0];
         if (::send(fd, &tok, 4, 0) != 4) throw std::runtime_error("offload-listen: reply");
     }
-    ::close(fd);
-    for (int s = 1; s <= steps; ++s) {
-        const mm::Row row{0, gen.back(), prompt.size() + gen.size() - 1};
-        gen.push_back(eng.step({&row, 1})[0]);
-    }
+    close_peer.close();
+    (void)decode_session_tail(eng, prompt, steps, speculate, nullptr, gen);
     std::printf("rank %u offload-listen %s #%u: %u layers, mode %s, %.1f MB on the wire (%.3f of plain), first frame %.3f s, all received "
                 "%.3f s after accept, decode %.3f s, relay %.3f s, import %.3f s, last row %.3f s; state digest %016llx; tokens fnv %016llx ids:",
                 eng.rank(), name.c_str(), req, layers, mode == 1 ? "ik-once" : "per-rank", static_cast<double>(wire_bytes) / 1e6,
@@ -514,7 +713,7 @@ unsigned markov_cand_env(const char* name, unsigned dflt) {
 // chunks through host memory). Same payload bytes either way -> same picks.
 bool markov_xchg_device() {
     static const bool dev = [] {
-        const char* e = std::getenv("STRIX_MM_MARKOV_XCHG");
+        const char* e = ::strix::levers::raw("STRIX_MM_MARKOV_XCHG");
         const std::string m = e != nullptr && *e != '\0' ? e : "device";
         if (m != "device" && m != "host") throw std::invalid_argument("STRIX_MM_MARKOV_XCHG must be device or host");
         return m == "device";
@@ -524,7 +723,7 @@ bool markov_xchg_device() {
 // STRIX_MM_DSPARK_DESKEW=1 (diagnostic, only with STRIX_MM_DSPARK_PROFILE): an 8-byte peer rendezvous after the head lap so
 // arrival skew between the ranks is reported as 'rendezvous' instead of landing in the first Markov exchange (full and cand alike).
 bool dspark_deskew() {
-    static const bool on = std::getenv("STRIX_MM_DSPARK_DESKEW") != nullptr && std::getenv("STRIX_MM_DSPARK_DESKEW")[0] == '1';
+    static const bool on = ::strix::levers::raw("STRIX_MM_DSPARK_DESKEW") != nullptr && ::strix::levers::raw("STRIX_MM_DSPARK_DESKEW")[0] == '1';
     return on;
 }
 // Defaults ON: the cand form at C 4096 / |H| 8192 with top-C v2 (measured: acceptance unchanged, verify exact).
@@ -533,7 +732,7 @@ bool dspark_deskew() {
 // env > STRIX_MM_BASELINE > default) before any reader runs, so the fallbacks below only matter without apply().
 bool mm_baseline() { return strix::minimax::defaults::baseline([](const char* n) { return std::getenv(n); }); }
 std::string markov_mode() {
-    const char* e = std::getenv("STRIX_MM_MARKOV");
+    const char* e = ::strix::levers::raw("STRIX_MM_MARKOV");
     const std::string m = e != nullptr && *e != '\0' ? e : (mm_baseline() ? "full" : "cand");
     if (m != "full" && m != "cand" && m != "ab") throw std::invalid_argument("STRIX_MM_MARKOV must be full, cand or ab");
     return m;
@@ -572,7 +771,7 @@ struct SpecStats {
     double t_draft = 0, t_verify = 0, t_append = 0, wall = 0;
     double t_fwd = 0, t_head = 0, t_markov = 0, t_conf = 0;  // STRIX_MM_DSPARK_PROFILE=1 (synchronised)
     // markov detail (always; host clock reads at existing syncs only): cand chain-hash exchange; full path steps executed,
-    // their markov_step_host (step incl. its sync) and peer2 + combine (exchange) time
+    // their apply_transition_bias_host (step incl. its sync) and peer2 + combine (exchange) time
     double t_hash = 0, t_fstep = 0, t_fx = 0;
     double t_rdv = 0;  // STRIX_MM_DSPARK_DESKEW=1 (with PROFILE): rendezvous after the head lap, reported apart
     std::uint64_t draft_fnv = 14695981039346656037ULL;  // every cycle's verify inputs (window size + drafted tokens)
@@ -608,7 +807,7 @@ std::vector<std::uint32_t> spec_session(mm::Engine& eng, ds::DeviceDrafter& dd, 
         output.write(reinterpret_cast<const char*>(gen.data()), static_cast<std::streamsize>(gen.size() * 4));
         return gen;
     }
-    const bool dump_y = std::getenv("STRIX_MM_DSPARK_DUMP_Y") != nullptr && eng.rank() == 0;
+    const bool dump_y = ::strix::levers::raw("STRIX_MM_DSPARK_DUMP_Y") != nullptr && eng.rank() == 0;
     std::ofstream ydump;
     if (dump_y) ydump.open(out_dir + "/y-" + name + "-" + std::to_string(steps) + ".f32", std::ios::binary | std::ios::app);
     // auto:legacy = the original SurvivalController + DraftGate; auto:nogate = the window controller alone
@@ -644,19 +843,19 @@ std::vector<std::uint32_t> spec_session(mm::Engine& eng, ds::DeviceDrafter& dd, 
     const auto [v0, vn] = eng.vocab_range();
     SpecStats st;
     const bool use_cand = markov_cand_session();
-    const bool markov_check = std::getenv("STRIX_MM_MARKOV_CHECK") == nullptr || std::getenv("STRIX_MM_MARKOV_CHECK")[0] != '0';
+    const bool markov_check = ::strix::levers::raw("STRIX_MM_MARKOV_CHECK") == nullptr || ::strix::levers::raw("STRIX_MM_MARKOV_CHECK")[0] != '0';
     if (use_cand) ensure_cand(eng, dd);
     const ds::CandMarkov::Stats cs0 = g_cand ? g_cand->stats() : ds::CandMarkov::Stats{};
     std::vector<double> cost(ds::block + 1, 0.0);  // cost[k] = draft (k > 0) + verify of k + 1 rows, measured online
     // auto: window by ds::SurvivalController on measured costs (verify EMA per row count; unmeasured row counts scaled from
     // the measured ones by 1 + 0.12 (R - 1), the measurement slope; draft EMA)
     ds::SurvivalController survival(16);
-    const bool profile = std::getenv("STRIX_MM_DSPARK_PROFILE") != nullptr;
+    const bool profile = ::strix::levers::raw("STRIX_MM_DSPARK_PROFILE") != nullptr;
     const auto lin0 = dd.linear_seconds();  // per-session deltas (the drafter is shared by the sessions of a load)
     const auto app0 = dd.append_linear_seconds();
     // per-cycle trace on rank 0 (gate / controller design on real sequences)
     // (STRIX_MM_DSPARK_TRACE=1; repeated sessions of one prompt and policy append, each starting with its header)
-    std::FILE* trace = eng.rank() == 0 && std::getenv("STRIX_MM_DSPARK_TRACE") != nullptr
+    std::FILE* trace = eng.rank() == 0 && ::strix::levers::raw("STRIX_MM_DSPARK_TRACE") != nullptr
                            ? std::fopen((out_dir + "/trace-" + name + "-" + policy + ".tsv").c_str(), "a")
                            : nullptr;
     if (trace) std::fputs("cycle\tdrafted\tk\taccepted\temitted\tdraft_ms\tverify_ms\tappend_ms\tconf0\tconf1\tconf2\tconf3\tconf4\tconf5\tconf6\td1ok\n", trace);
@@ -780,7 +979,7 @@ std::vector<std::uint32_t> spec_session(mm::Engine& eng, ds::DeviceDrafter& dd, 
             for (std::uint32_t i = 0; i < n_steps && !cand_done; ++i) {
                 prev[i] = t;
                 const auto f0 = Clock::now();
-                const ds::Candidate mine = dd.markov_step_host(t, logits + static_cast<std::size_t>(i) * vn, v0, v0 + vn, nullptr);
+                const ds::Candidate mine = dd.apply_transition_bias_host(t, logits + static_cast<std::size_t>(i) * vn, v0, v0 + vn, nullptr);
                 const auto f1 = Clock::now();
                 const auto theirs = eng.peer2(__builtin_bit_cast(std::uint32_t, mine.value), mine.id);
                 t = ds::combine(mine, ds::Candidate{__builtin_bit_cast(float, theirs[0]), theirs[1]}).id;
@@ -1044,20 +1243,14 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
     } restore_pipe{flag == "pfpipe", pipe0};
     const int kv_tile0 = eng.prefill_kv_tile();
     const int idx_conc0 = eng.prefill_index_concurrent();
-    int kv_tile_b = -2;
+    kv_tile::Arms kv_tiles{kv_tile::kOff, kv_tile::kAuto};
     if (flag == "pfkvtile") {
-        if (const char* value = std::getenv("STRIX_MM_AB_KVTILE")) {
-            if (std::strcmp(value, "auto") != 0) {
-                const char* end = value + std::strlen(value);
-                const auto parsed = std::from_chars(value, end, kv_tile_b);
-                if (parsed.ec != std::errc{} || parsed.ptr != end || kv_tile_b < 0)
-                    throw std::invalid_argument("STRIX_MM_AB_KVTILE must be auto or a nonnegative config index");
-            }
-        }
+        if (const char* value = ::strix::levers::raw("STRIX_MM_AB_KVTILE"))
+            kv_tiles = kv_tile::parse_arms(value, "STRIX_MM_AB_KVTILE");
     }
     int idx_conc_b = 2;
     if (flag == "pfidxconc") {
-        if (const char* value = std::getenv("STRIX_MM_AB_IDXCONC")) {
+        if (const char* value = ::strix::levers::raw("STRIX_MM_AB_IDXCONC")) {
             const std::string mode(value);
             if (mode != "1" && mode != "2") throw std::invalid_argument("STRIX_MM_AB_IDXCONC must be 1 or 2");
             idx_conc_b = mode == "1" ? 1 : 2;
@@ -1067,12 +1260,12 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
     const bool fused_prefill0 = eng.fused_prefill_attention();
     unsigned rework_mode = 1U, rework_base = 0U;
     if (flag == "pfmsarework") {
-        if (const char* mode = std::getenv("STRIX_MM_AB_REWORK")) {
+        if (const char* mode = ::strix::levers::raw("STRIX_MM_AB_REWORK")) {
             if (std::string(mode) != "10" && (std::string(mode).size() != 1 || mode[0] < '1' || mode[0] > '9'))
                 throw std::invalid_argument("STRIX_MM_AB_REWORK must be 1..10");
             rework_mode = std::string(mode) == "10" ? 10U : std::string(mode) == "9" ? 9U : std::string(mode) == "8" ? 8U : std::string(mode) == "7" ? 7U : std::string(mode) == "6" ? 6U : std::string(mode) == "5" ? 5U : std::string(mode) == "4" ? 4U : std::string(mode) == "3" ? 3U : std::string(mode) == "2" ? 2U : 1U;
         }
-        if (const char* base = std::getenv("STRIX_MM_AB_REWORK_BASE")) {
+        if (const char* base = ::strix::levers::raw("STRIX_MM_AB_REWORK_BASE")) {
             const std::string mode = base;
             if (mode != "10" && (mode.size() != 1 || mode[0] < '0' || mode[0] > '9'))
                 throw std::invalid_argument("STRIX_MM_AB_REWORK_BASE must be 0..10");
@@ -1098,8 +1291,8 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
     const FlashArm fb = flag == "pfmsaflash" ? flash_arm("STRIX_MM_AB_FLASH_B", "3") : FlashArm{0U, 0U};
     const unsigned flash0 = eng.prefill_msa_flash(), rg_rows0 = eng.prefill_rg_rows();
     if (flag == "pfmsaflash") std::printf("pfmsaflash arms A=%u r%u B=%u r%u\n", fa.mode, fa.rows, fb.mode, fb.rows);
-    const std::string pipe_on = std::getenv("STRIX_MM_AB_PIPE") != nullptr ? std::getenv("STRIX_MM_AB_PIPE") : "2";  // moepipe B form
-    const char* pipe_env = std::getenv("STRIX_MMX_MOE_PIPE");  // restored after the A/B
+    const std::string pipe_on = ::strix::levers::raw("STRIX_MM_AB_PIPE") != nullptr ? ::strix::levers::raw("STRIX_MM_AB_PIPE") : "2";  // moepipe B form
+    const char* pipe_env = ::strix::levers::raw("STRIX_MMX_MOE_PIPE");  // restored after the A/B
     const std::string moe_pipe0 = pipe_env != nullptr ? pipe_env : "";
     const bool had_moe_pipe = pipe_env != nullptr;
     auto set = [&](bool on) {
@@ -1121,10 +1314,10 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
         else if (flag == "xbpub") eng.set_xb_publish(on);  // on top of the process XB_INPLACE (env)
         else if (flag == "xbilp") eng.set_xb_postilp(on);
         else if (flag == "xbset") {  // a whole flag set: STRIX_MM_AB_XBSET letters w i p u m l (B) vs all six off (A)
-            const char* e = std::getenv("STRIX_MM_AB_XBSET");
+            const char* e = ::strix::levers::raw("STRIX_MM_AB_XBSET");
             const std::string t = e != nullptr ? e : "wim";  // default: the ON-eligible set (X1, X2, X5)
             auto has = [&](char x) { return on && t.find(x) != std::string::npos; };
-            const char* m = std::getenv("STRIX_MM_AB_WARM");
+            const char* m = ::strix::levers::raw("STRIX_MM_AB_WARM");
             eng.set_xb_wait(has('w'));
             eng.set_xb_inplace(has('i'));
             eng.set_xb_prep(has('p'));
@@ -1133,13 +1326,13 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
             eng.set_xb_postilp(has('l'));
         }
         else if (flag == "xbwarm") {  // exchange-wait warm: 0 vs STRIX_MM_AB_WARM MB (default 8)
-            const char* m = std::getenv("STRIX_MM_AB_WARM");
+            const char* m = ::strix::levers::raw("STRIX_MM_AB_WARM");
             eng.set_xb_warm(on ? (m != nullptr ? static_cast<unsigned>(std::strtoul(m, nullptr, 10)) : 8U) : 0U);
         }  // the other xb flags keep the process setting (env)
         else if (flag == "moegrid") setenv("STRIX_MMX_MOE_TIGHT_GRID", on ? "1" : "0", 1);  // MoE v4 grids: 33 slot rows (A) vs 4 N + 1 (B)
         else if (flag == "moepipe") setenv("STRIX_MMX_MOE_PIPE", on ? pipe_on.c_str() : "0", 1);  // routed gate/up + down one launch
         else if (flag == "xbwarmo") {  // MSA-window o_proj warm: 0 vs STRIX_MM_AB_WARM_O MB (default 8)
-            const char* m = std::getenv("STRIX_MM_AB_WARM_O");
+            const char* m = ::strix::levers::raw("STRIX_MM_AB_WARM_O");
             eng.set_xb_warm_o(on ? (m != nullptr ? static_cast<unsigned>(std::strtoul(m, nullptr, 10)) : 8U) : 0U);
         }
         else if (flag == "pfx") eng.set_prefill_xchg(on);
@@ -1153,7 +1346,7 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
             eng.set_prefill_msa_rework(on ? rework_mode : rework_base);
         }
         else if (flag == "pftxuc") {
-            const char* mode = std::getenv("STRIX_MM_PF_INTERLEAVE");
+            const char* mode = ::strix::levers::raw("STRIX_MM_PF_INTERLEAVE");
             if (mode != nullptr && std::string(mode) == "comm")
                 throw std::invalid_argument("--ab pftxuc requires the PFX backend (STRIX_MM_PF_INTERLEAVE != comm)");
             eng.set_prefill_xchg(true);
@@ -1171,16 +1364,16 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
         else if (flag == "pfheadless") eng.set_prefill_headless(on);  // last layer of headless chunks: full (A) / cache-only (B)
         else if (flag == "pfattn4") eng.set_prefill_attend4(on);
         else if (flag == "pfidxconc") eng.set_prefill_index_concurrent(on ? idx_conc_b : 0);
-        else if (flag == "pfkvtile") eng.set_prefill_kv_tile(on ? kv_tile_b : -1);
+        else if (flag == "pfkvtile") eng.set_prefill_kv_tile(on ? kv_tiles.b : kv_tiles.a);
         else if (flag == "pfrouter") eng.set_prefill_router_batch(on);
         else if (flag == "pfrouterrows") {  // batch router: 8 rows (A) vs STRIX_MM_AB_ROUTER_ROWS (B, default 32 = tiled)
-            const char* e = std::getenv("STRIX_MM_AB_ROUTER_ROWS");
+            const char* e = ::strix::levers::raw("STRIX_MM_AB_ROUTER_ROWS");
             const unsigned rows = e != nullptr ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 32U;
             eng.set_prefill_router_batch(true);
             eng.set_prefill_router_rows(on ? rows : 8U);
         }
         else if (flag == "core8v2") {  // production MT8 (A: process PIPE/core8) vs PIPE 0 + core8 STRIX_MM_AB_CORE8 (B, default 2)
-            const char* e = std::getenv("STRIX_MM_AB_CORE8");
+            const char* e = ::strix::levers::raw("STRIX_MM_AB_CORE8");
             const std::string value = e != nullptr ? e : "2";
             if (value != "1" && value != "2") throw std::invalid_argument("STRIX_MM_AB_CORE8 must be 1 or 2");
             eng.set_prefill_mtfit(1);
@@ -1190,17 +1383,18 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
         else if (flag == "pftab") eng.set_prefill_table_ring(on ? 1 : 0);
         else if (flag == "pfgufuse") eng.set_prefill_gufuse(on ? 1 : 0);
         else if (flag == "pftails") strix::minimax::moe::opt::set_prefill_tail_stream(on ? 1 : 0);
+        else if (flag == "pfgpre") strix::minimax::moe::opt::set_prefill_gather_prefetch(on ? 1 : 0);
         else if (flag == "pfpair") strix::minimax::moe::opt::set_prefill_pipe_pair(on ? 2 : 0);
         else if (flag == "pfil") eng.set_prefill_interleave(on);
         else if (flag == "pfxip") eng.set_prefill_inplace(on);
         else if (flag == "pfpipe") {
-            const char* e = std::getenv("STRIX_MM_AB_PIPE");
+            const char* e = ::strix::levers::raw("STRIX_MM_AB_PIPE");
             const std::string value = e == nullptr ? "2" : e;
             if (value != "1" && value != "2") throw std::invalid_argument("STRIX_MM_AB_PIPE must be 1 or 2");
             eng.set_prefill_pipe(on ? (value == "1" ? 1 : 2) : 0);
         }
         else if (flag == "core8") {
-            const char* e = std::getenv("STRIX_MM_AB_CORE8");
+            const char* e = ::strix::levers::raw("STRIX_MM_AB_CORE8");
             const std::string value = e != nullptr ? e : "1";
             if (value != "1" && value != "2") throw std::invalid_argument("STRIX_MM_AB_CORE8 must be 1 or 2");
             eng.set_prefill_mtfit(1);
@@ -1249,7 +1443,7 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
     const bool xb_w0 = eng.xb_wait(), xb_i0 = eng.xb_inplace(), xb_p0 = eng.xb_prep(), xb_u0 = eng.xb_publish();
     const unsigned xb_m0 = eng.xb_warm(), xb_o0 = eng.xb_warm_o();
     const auto xb_oc0 = eng.xb_warm_o_count();
-    const char* grid_env = std::getenv("STRIX_MMX_MOE_TIGHT_GRID");
+    const char* grid_env = ::strix::levers::raw("STRIX_MMX_MOE_TIGHT_GRID");
     const std::string grid0 = grid_env != nullptr ? grid_env : "";
     const bool xb_l0 = eng.xb_postilp();
     const auto xb_lc0 = eng.xb_postilp_count();
@@ -1258,20 +1452,33 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
     std::vector<double> ttft[2], step_ms[2];
     std::vector<std::uint32_t> first(6);
     std::vector<std::uint64_t> states, outs;  // per arm: K/V/IK state FNV, final-rows FNV (this rank only; never in the cross-rank hash)
-    const bool hash_state = ((flag == "pfattn4" || flag == "pfmsa" || flag == "pfheadless" || flag == "x16fmt" || flag == "pfdensemlp" || flag == "pfflashkeys" || flag == "pfmsaflash" || flag == "pfmsarework" || flag == "mtfit" || flag == "core8" || flag == "pftab" || flag == "pfgufuse" || flag == "pftails" || flag == "pfpair" || flag == "pfidx" || flag == "pftxuc" || flag == "pfpipe" || flag == "pfrouter" || flag == "pfrouterrows" || flag == "core8v2" || flag == "pfidxconc" || flag == "pfkvtile" || flag == "pftiled" || flag == "pfall")) || (state_fnv_on() && (flag == "pfx" || flag == "pfil" || flag == "pfxip" || std::getenv("STRIX_MM_AB_STATE") != nullptr));
+    const bool hash_state = ((flag == "pfattn4" || flag == "pfmsa" || flag == "pfheadless" || flag == "x16fmt" || flag == "pfdensemlp" || flag == "pfflashkeys" || flag == "pfmsaflash" || flag == "pfmsarework" || flag == "mtfit" || flag == "core8" || flag == "pftab" || flag == "pfgufuse" || flag == "pftails" || flag == "pfgpre" || flag == "pfpair" || flag == "pfidx" || flag == "pftxuc" || flag == "pfpipe" || flag == "pfrouter" || flag == "pfrouterrows" || flag == "core8v2" || flag == "pfidxconc" || flag == "pfkvtile" || flag == "pftiled" || flag == "pfall")) || (state_fnv_on() && (flag == "pfx" || flag == "pfil" || flag == "pfxip" || ::strix::levers::raw("STRIX_MM_AB_STATE") != nullptr));
     // pfattn4 / pfmsa / pfmsarework / mtfit / core8 / pftab / pfgufuse / pfidx / pftxuc / pfrouter / pfidxconc / pfkvtile / pftiled: A B A B A B A (every B bracketed by two A prefills); the other prefill flags: A B A B A B
-    const int prefills = flag == "attn" || flag == "linears" || flag == "xfer" || flag == "idxdec" || flag == "idxconc" || flag == "xbfold" || flag == "xbwait" || flag == "xbinplace" || flag == "xbboth" || flag == "xbprep" || flag == "xbpub" || flag == "xbwarm" || flag == "xbwarmo" || flag == "moegrid" || flag == "moepipe" || flag == "xbilp" || flag == "xbset" ? 1 : (flag == "pfattn4" || flag == "pfmsa" || flag == "pfmsarework" || flag == "mtfit" || flag == "core8" || flag == "pftab" || flag == "pfgufuse" || flag == "pftails" || flag == "pfpair" || flag == "pfidx" || flag == "pftxuc" || flag == "pfpipe" || flag == "pfrouter" || flag == "pfrouterrows" || flag == "core8v2" || flag == "pfidxconc" || flag == "pfkvtile" || flag == "pftiled" || flag == "pfall" || flag == "pfi4") ? 7 : 6;  // idxattn: both  // decode-only flags: one prefill, no TTFT cells
+    const int prefills = flag == "attn" || flag == "linears" || flag == "xfer" || flag == "idxdec" || flag == "idxconc" || flag == "xbfold" || flag == "xbwait" || flag == "xbinplace" || flag == "xbboth" || flag == "xbprep" || flag == "xbpub" || flag == "xbwarm" || flag == "xbwarmo" || flag == "moegrid" || flag == "moepipe" || flag == "xbilp" || flag == "xbset" ? 1 : (flag == "pfattn4" || flag == "pfmsa" || flag == "pfmsarework" || flag == "mtfit" || flag == "core8" || flag == "pftab" || flag == "pfgufuse" || flag == "pftails" || flag == "pfgpre" || flag == "pfpair" || flag == "pfidx" || flag == "pftxuc" || flag == "pfpipe" || flag == "pfrouter" || flag == "pfrouterrows" || flag == "core8v2" || flag == "pfidxconc" || flag == "pfkvtile" || flag == "pftiled" || flag == "pfall" || flag == "pfi4") ? 7 : 6;  // idxattn: both  // decode-only flags: one prefill, no TTFT cells
     first.resize(static_cast<std::size_t>(prefills));
     std::vector<std::uint64_t> dense_mlp_calls;
     for (int r = 0; r < prefills; ++r) {
         set(r % 2 == 1);
         flash_keys.begin();
+        const auto [kv_requested_before, kv_applied_before] = flag == "pfkvtile"
+            ? eng.prefill_kv_tile_counts() : std::array<std::uint64_t, 2>{};
         const auto dense_before = eng.prefill_dense_mlp_count();
         const auto headless_before = eng.prefill_headless_chunks();
         const auto t0 = Clock::now();
         first[static_cast<std::size_t>(r)] = eng.prefill(0, prompt, 0);
         ttft[r % 2].push_back(secs(t0, Clock::now()));
         dense_mlp_calls.push_back(eng.prefill_dense_mlp_count() - dense_before);
+        if (flag == "pfkvtile") {
+            const auto [requested, applied] = eng.prefill_kv_tile_counts();
+            const auto before = kv_tile::Witness{kv_requested_before, kv_applied_before};
+            const bool qualified = before.verifies(eng.prefill_kv_tile(), {requested, applied});
+            std::printf("rank %u ab-pfkvtile: prefill %d arm %c applied %llu/%llu K/V pairs: %s\n",
+                        eng.rank(), r, r % 2 == 1 ? 'B' : 'A',
+                        static_cast<unsigned long long>(applied - kv_applied_before),
+                        static_cast<unsigned long long>(requested - kv_requested_before),
+                        qualified ? "activation verified" : "UNQUALIFIED (tile not verified)");
+            if (!qualified) g_exact_fail = true;
+        }
         if (flag == "pfheadless") {
             const auto headless_after = eng.prefill_headless_chunks();
             const auto expected = eng.prefill_headless_expected(prompt.size());
@@ -1336,6 +1543,7 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
     else if (flag == "pftab") eng.set_prefill_table_ring(-1);
     else if (flag == "pfgufuse") eng.set_prefill_gufuse(-1);
     else if (flag == "pftails") strix::minimax::moe::opt::set_prefill_tail_stream(-1);
+    else if (flag == "pfgpre") strix::minimax::moe::opt::set_prefill_gather_prefetch(-1);
     else if (flag == "pfpair") strix::minimax::moe::opt::set_prefill_pipe_pair(-1);
     else if (flag == "pfrouterrows") {
         eng.set_prefill_router_batch(rtr0);
@@ -1391,7 +1599,7 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
         std::printf("rank %u ab-%s: prep fold %llu layers, self-publish %llu exchanges, warm %llu, post-ilp %llu\n", eng.rank(), flag.c_str(),
                     static_cast<unsigned long long>(eng.xb_prep_count() - xb_pc0), static_cast<unsigned long long>(eng.xb_publish_count() - xb_uc0),
                     static_cast<unsigned long long>(eng.xb_warm_count() - xb_mc0), static_cast<unsigned long long>(eng.xb_postilp_count() - xb_lc0));
-        const char* wo = std::getenv("STRIX_MM_AB_WARM_O");
+        const char* wo = ::strix::levers::raw("STRIX_MM_AB_WARM_O");
         std::printf("rank %u ab-%s: o_proj warms %llu (B = %s MB)\n", eng.rank(), flag.c_str(),
                     static_cast<unsigned long long>(eng.xb_warm_o_count() - xb_oc0), wo != nullptr ? wo : "8");
         const auto c1 = eng.xb_counts();
@@ -1491,6 +1699,46 @@ void decode_check(mm::Engine& eng, const std::string& name, const std::vector<st
         std::printf("rank 0 decode-check %s: SUMMARY rel_l2 mean %.3e max %.3e; argmax decode == tf %zu/%zu; top-1 == text: tf %zu, decode %zu\n",
                     name.c_str(), sum / static_cast<double>(k), worst, agree, k, agree_tf_text, agree_dec_text);
     std::fflush(stdout);
+}
+
+// The quality gate reads the raw vocabulary slice of each true-token decode step.
+void decode_dump(mm::Engine& eng, const std::string& spec) {
+    const auto split = spec.rfind(':');
+    std::size_t count = 0;
+    if (split == std::string::npos || split == 0U) throw std::invalid_argument("--decode-dump expects PROMPT.u32:K");
+    const auto end = spec.data() + spec.size();
+    const auto parsed = std::from_chars(spec.data() + split + 1U, end, count);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || count == 0U)
+        throw std::invalid_argument("--decode-dump expects a positive K");
+
+    const auto path = spec.substr(0, split);
+    const auto name = path.substr(path.find_last_of("/\\") + 1U);
+    const auto prompt = read_u32(path);
+    if (count >= prompt.size()) throw std::invalid_argument("--decode-dump: K must be smaller than the prompt length");
+    const char* prefix = strix::envcfg::text("STRIX_MM_QUALITY_OUT");
+    const bool has_prefix = prefix != nullptr && *prefix != '\0';
+    const std::string output = has_prefix ? std::string(prefix) + "-" + name + "-tf-r" +
+        std::to_string(eng.rank()) + ".f32" : std::string{};
+    std::ofstream dump;
+    if (has_prefix) dump.open(output, std::ios::binary);
+    const bool ready = has_prefix && dump.is_open();
+    const auto peer_ready = eng.peer(ready ? 1U : 0U);
+    if (!ready || peer_ready == 0U)
+        throw std::runtime_error("--decode-dump: both ranks need a writable STRIX_MM_QUALITY_OUT prefix");
+
+    const auto prefill_rows = prompt.size() - count;
+    (void)eng.prefill(0, std::span(prompt).first(prefill_rows), 0);
+    for (std::size_t pos = prefill_rows; pos < prompt.size(); ++pos) {
+        const mm::Row row{0, prompt[pos], pos};
+        (void)eng.step({&row, 1});
+        const auto logits = eng.last_logits(1);
+        dump.write(reinterpret_cast<const char*>(logits.data()),
+                   static_cast<std::streamsize>(logits.size() * sizeof(float)));
+    }
+    dump.close();
+    const auto peer_written = eng.peer(dump ? 1U : 0U);
+    if (!dump || peer_written == 0U) throw std::runtime_error("--decode-dump: output write failed on at least one rank");
+    std::printf("rank %u decode-dump %s: %zu rows -> %s\n", eng.rank(), name.c_str(), count, output.c_str());
 }
 
 // Split-producer chunk frames A/B in one process (--split-ab PROMPT.u32:STEPS:R1,R2,...): per R, R slots (copies of the prompt's
@@ -1734,23 +1982,23 @@ void xb_check(mm::Engine& eng, const std::string& name, const std::vector<std::u
     const bool w0 = eng.xb_wait(), i0 = eng.xb_inplace(), p0x = eng.xb_prep(), u0 = eng.xb_publish();
     const unsigned m0 = eng.xb_warm();
     const bool l0 = eng.xb_postilp();
-    const char* cw = std::getenv("STRIX_MM_XB_CHECK_WARM");  // MB used by the warm configurations (default 8)
+    const char* cw = ::strix::levers::raw("STRIX_MM_XB_CHECK_WARM");  // MB used by the warm configurations (default 8)
     const unsigned warm_mb = cw != nullptr ? static_cast<unsigned>(std::strtoul(cw, nullptr, 10)) : 8U;
     const unsigned o0 = eng.xb_warm_o();
-    const char* co = std::getenv("STRIX_MM_XB_CHECK_WARM_O");  // MB used by the o_proj warm configurations (default 8)
+    const char* co = ::strix::levers::raw("STRIX_MM_XB_CHECK_WARM_O");  // MB used by the o_proj warm configurations (default 8)
     const unsigned warm_o_mb = co != nullptr ? static_cast<unsigned>(std::strtoul(co, nullptr, 10)) : 8U;
-    const char* grid_env = std::getenv("STRIX_MMX_MOE_TIGHT_GRID");
+    const char* grid_env = ::strix::levers::raw("STRIX_MMX_MOE_TIGHT_GRID");
     const std::string grid0 = grid_env != nullptr ? grid_env : "";
     // Configurations: STRIX_MM_XB_CHECK_SET = comma list of flag sets (w wait, i inplace, p prep, u self-publish, m warm;
     // o o_proj warm, g tight MoE grid, f routed gate/up + down pipeline (form STRIX_MM_XB_CHECK_PIPE, default 2); '-' none; the first one is the reference), e.g. "-,w,i,iu,p,m,ip,wiupm";
     // unset: the 4 (wait, inplace) sets.
-    const std::string pipe_form = std::getenv("STRIX_MM_XB_CHECK_PIPE") != nullptr ? std::getenv("STRIX_MM_XB_CHECK_PIPE") : "2";
-    const char* xpipe_env = std::getenv("STRIX_MMX_MOE_PIPE");
+    const std::string pipe_form = ::strix::levers::raw("STRIX_MM_XB_CHECK_PIPE") != nullptr ? ::strix::levers::raw("STRIX_MM_XB_CHECK_PIPE") : "2";
+    const char* xpipe_env = ::strix::levers::raw("STRIX_MMX_MOE_PIPE");
     const std::string xpipe0 = xpipe_env != nullptr ? xpipe_env : "";
     const bool had_xpipe = xpipe_env != nullptr;
     struct Cfg { std::string label; bool w, i, p, u, m, l, o, g, f; };
     std::vector<Cfg> cfgs;
-    std::string set_list = std::getenv("STRIX_MM_XB_CHECK_SET") != nullptr ? std::getenv("STRIX_MM_XB_CHECK_SET") : "";
+    std::string set_list = ::strix::levers::raw("STRIX_MM_XB_CHECK_SET") != nullptr ? ::strix::levers::raw("STRIX_MM_XB_CHECK_SET") : "";
     const bool legacy = set_list.empty();
     if (legacy) set_list = "-,w,i,wi";
     for (std::size_t pos = 0; pos <= set_list.size();) {
@@ -1840,7 +2088,7 @@ void xb_check(mm::Engine& eng, const std::string& name, const std::vector<std::u
 // route's 16K threshold), slots 1..N-1 = copies of its first P - i positions, then K teacher-forced decode steps of N rows
 // (or ':v' one slot, an N-row verify window per step); this rank's logits of every step must be bitwise equal across arms.
 void sel_check(mm::Engine& eng, const std::string& name, const std::vector<std::uint32_t>& prompt, std::size_t k, unsigned n, bool verify) {
-    const char* lenv = std::getenv("STRIX_MM_SEL_CHECK_LEN");
+    const char* lenv = ::strix::levers::raw("STRIX_MM_SEL_CHECK_LEN");
     const std::size_t want = lenv != nullptr ? std::strtoull(lenv, nullptr, 10) : 17000;
     const std::size_t need = verify ? k * n : k + n;
     const std::size_t P = std::min(want, prompt.size() > need ? prompt.size() - need : 0);
@@ -1884,8 +2132,13 @@ int main(int argc, char** argv) {
     strix::device::bind_hip_main(argc, argv);
     // Defaults-on resolver before anything reads a switch; --print-effective-config prints the resolved configuration.
     try {
+    namespace kvp = strix::session::kv_precision;
+    const auto kv_request = kvp::extract(argc, argv);
     const auto cut_args = cut_arguments(argc, argv);
-    if (strix::minimax::defaults::print_or_apply("rank", argc, argv)) {
+    const bool print_config = strix::minimax::defaults::print_or_apply("rank", argc, argv);
+    const auto kv = strix::minimax::defaults::rank_kv_resolution(kv_request, strix::envcfg::text);
+    kvp::emit_receipt(kv);
+    if (print_config) {
         std::printf("%s", cut_args.config.lines.c_str()); return 0;
     }
     if (argc < 5) {
@@ -1898,21 +2151,24 @@ int main(int argc, char** argv) {
         opt.model_dir = argv[1];
         g_auto_model = opt.model_dir;
         const auto auto_cli = strix::minimax::defaults::parse_cli("rank", std::vector<std::string>(argv + 1, argv + argc));
-        g_auto_prior = ds::parse_prior(auto_cli.dspark_prior.empty() ? std::getenv("STRIX_MM_DSPARK_PRIOR") : auto_cli.dspark_prior.c_str());
+        g_auto_prior = ds::parse_prior(auto_cli.dspark_prior.empty() ? ::strix::levers::raw("STRIX_MM_DSPARK_PRIOR") : auto_cli.dspark_prior.c_str());
         opt.rank = static_cast<std::uint32_t>(std::stoul(argv[2]));
         opt.slots = 8;
         const std::string out_dir = argv[4];
         std::string gate_dir, gold_dir, tf_dir;
         unsigned gate_layers = 6;
         bool tf_write = false, session_hash_only = false;
+        bool speculate = !strix::session::speculation_environment_requested_off();
+        strix::serve::SamplingCli sampling;
         double deadline = 1e9;
-        std::vector<std::string> sessions, batches, split_abs, ab_runs, specs, dchecks, vtraces, offloads, offload_imports, offload_listens, xbchecks, selchecks;
+        std::vector<std::string> sessions, batches, split_abs, ab_runs, specs, dchecks, ddumps, vtraces, offloads, offload_imports, offload_listens, xbchecks, selchecks;
         const auto& cut_cfg = cut_args.config;
         const auto& layercut_listens = cut_args.listens;
         const auto& cut_relay = cut_args.relay;
         const auto cut_relay_port = cut_args.relay_port;
         std::vector<std::string> session_hash_files;
-        std::string dspark_dir = std::string(argv[1]) + "/dspark", dspark_exl3;
+        auto packaged_draft = strix::minimax::assets::discover_draft_dir(argv[1]);
+        std::string dspark_dir = packaged_draft.string(), dspark_exl3;
         std::vector<std::string> dspark_heads;
         bool print_graph = strix::minimax::graph::requested("STRIX_PRINT_MODEL_GRAPH");
         bool print_plan = strix::minimax::graph::requested("STRIX_PRINT_EXEC_PLAN");
@@ -1922,6 +2178,7 @@ int main(int argc, char** argv) {
                 if (i + 1 >= argc) throw std::invalid_argument("missing value for " + a);
                 return argv[++i];
             };
+            if (sampling.read(a, next)) continue;
             if (a == "--print-model-graph") print_graph = true;
             else if (a == "--print-plan") print_plan = true;
             else if (a == "--gate") gate_dir = next();
@@ -1930,6 +2187,7 @@ int main(int argc, char** argv) {
             else if (a == "--tf") tf_dir = next();
             else if (a == "--tf-write") tf_write = true;
             else if (a == "--session") sessions.push_back(next());
+            else if (strix::session::speculation_opt_out_argument(a)) speculate = false;
             else if (a == "--offload") offloads.push_back(next());
             else if (a == "--offload-import") offload_imports.push_back(next());
             else if (a == "--offload-listen") offload_listens.push_back(next());
@@ -1944,6 +2202,7 @@ int main(int argc, char** argv) {
             else if (a == "--ab") ab_runs.push_back(next());
             else if (a == "--dspark-prior") (void)next();
             else if (a == "--decode-check") dchecks.push_back(next());
+            else if (a == "--decode-dump") ddumps.push_back(next());
             else if (a == "--xb-check") xbchecks.push_back(next());
             else if (a == "--sel-check") selchecks.push_back(next());
             else if (a == "--spec") specs.push_back(next());
@@ -1960,6 +2219,10 @@ int main(int argc, char** argv) {
             else if (strix::minimax::session::parse_option(session_options,a,next)) {}
             else throw std::invalid_argument("unknown option " + a);
         }
+        const auto sampling_policy = sampling.policy();
+        if (strix::token_sampling_enabled(sampling_policy) && (sessions.empty() || !specs.empty() ||
+            !offloads.empty() || !offload_imports.empty() || !offload_listens.empty() || !layercut_listens.empty()))
+            throw std::invalid_argument("sampling applies to the native --session generation path");
         if (!layercut_listens.empty()) {
             if (cut_cfg.split != lc::chain::Split::layer_cut || opt.rank >= 2 || cut_relay_port > 65535)
                 throw std::invalid_argument("--layercut-listen needs layer-cut policy, rank 0/1 and valid relay port");
@@ -1977,8 +2240,11 @@ int main(int argc, char** argv) {
             std::printf("%s", cut_cfg.lines.c_str());
         } else if (cut_cfg.split != lc::chain::Split::device_only)
             throw std::invalid_argument("--split: pair split execution needs --layercut-listen");
+        if (dspark_dir.empty() && (!specs.empty() || session_options.draft || !dspark_exl3.empty()))
+            dspark_dir = (std::filesystem::path(argv[1]) / ms::draft_data::asset_dir).string();
+        const bool default_draft = speculate && !sessions.empty() && !dspark_dir.empty();
         const strix::minimax::graph::Attachments graph_attachments{
-            !specs.empty() || session_options.draft || !dspark_heads.empty() || !dspark_exl3.empty(),
+            default_draft || !specs.empty() || session_options.draft || !dspark_heads.empty() || !dspark_exl3.empty(),
             !dspark_exl3.empty(), static_cast<std::uint32_t>(dspark_heads.size())};
         if (strix::minimax::graph::inspect_or_check(opt.model_dir, opt.rank, graph_attachments, print_graph, print_plan)) return 0;
         if(!session_options.save.empty() && !session_options.load.empty()) throw std::invalid_argument("choose session save or load");
@@ -1994,21 +2260,25 @@ int main(int argc, char** argv) {
         // Host-path defaults (transport timeouts, prefill table ring): the one table both entry points apply
         // (mm_defaults host_defaults(); --print-effective-config prints the rows). An explicit value wins.
         strix::minimax::defaults::apply_host_defaults("rank");
-        const auto capabilities = strix::dist::parse_transport_capabilities(strix::xport::staging_env("STRIX_MM_USB4_CAPS"));
-        if (capabilities && std::string(argv[3]).rfind("usb4", 0) != 0)
-            throw std::invalid_argument("STRIX_MM_USB4_CAPS requires USB4 startup capability agreement");
+        const auto capabilities = strix::minimax::defaults::transport_capabilities(
+            argv[3], [](const char* key) { return strix::envcfg::lookup_unrecorded(key); });
+        const auto pair_model_identity = mm::Engine::pair_model_identity(opt.model_dir);
+        const auto sampling_vocab = strix::token_sampling_enabled(sampling_policy)
+            ? strix::minimax::serve::MinimaxTokenizer::load(opt.model_dir + "/tokenizer.json")->vocab_size()
+            : 0U;
         auto opened = strix::dist::open_pair(argv[3], opt.rank, {std::chrono::seconds(180), capabilities});
         auto transport = std::move(opened.host);
         if (!opened.receipt.empty()) std::printf("transport: %s\n", opened.receipt.c_str());
         strix::dist::Group group;
         group.transport_capabilities = capabilities;
         group.rank = opt.rank;
-        group.world = 2;
+        group.world = opt.world;
         group.plan = 0x4d4d4531ULL;  // "MME1"
         const std::size_t max_bytes = std::max<std::size_t>(std::size_t{opt.max_rows} * kHidden, 256 * 782 * 128) * sizeof(float);
         // STRIX_MM_XFER=load|on: exchange module for decode steps (shares the host transport)
-        const char* xfer_env = std::getenv("STRIX_MM_XFER");
-        const bool xfer_load = (xfer_env == nullptr || std::string(xfer_env) != "off");  // default on (measurement: bitwise, never slower); =off; =load
+        namespace md = strix::minimax::defaults;
+        const auto xfer_mode = md::decode_exchange([](const char* key) { return std::getenv(key); });
+        const bool xfer_load = xfer_mode != md::DecodeExchange::off;
         std::unique_ptr<strix::minimax::xfer::Exchanger> exchanger;
         if (xfer_load) {
             strix::minimax::xfer::Options xo;
@@ -2019,29 +2289,18 @@ int main(int argc, char** argv) {
             exchanger = std::make_unique<strix::minimax::xfer::Exchanger>(std::make_unique<Borrowed>(*transport), xo);
             std::printf("rank %u: exchange module %s\n", opt.rank, exchanger->name().c_str());
         }
-        // STRIX_MM_PFX=off|load|on (default on: exact, GPU-gated prefill exchange, 1K -3.5 %, 8K -1.5 %): the prefill
-        // exchange module (shares the host transport)
-        const char* pfx_env = std::getenv("STRIX_MM_PFX");
-        const bool pfx_load = (pfx_env == nullptr || std::string(pfx_env) != "off");
-        // Unset = on for USB4 (also the host side of usb4gpu) without STRIX_MM_BASELINE=1; otherwise unset = load
-        // (constructed, off: the previous default).
-        const char* pfx_base = std::getenv("STRIX_MM_BASELINE");
-        const bool pfx_default_on = std::string(argv[3]).rfind("usb4", 0) == 0 && (pfx_base == nullptr || std::string(pfx_base) != "1");
-        const bool pfx_on = pfx_env == nullptr ? pfx_default_on : std::string(pfx_env) == "on";
-        std::unique_ptr<strix::minimax::pfx::Exchanger> pfx;
-        if (pfx_load) {
-            strix::minimax::pfx::Options po;
-            po.rank = opt.rank;
-            po.capacity = std::size_t{opt.max_rows} * kHidden * sizeof(float);
-            po.stream = nullptr;
-            po.from_env();
-            pfx = std::make_unique<strix::minimax::pfx::Exchanger>(*transport, po);
+        // Unset loads the module and enables it on USB4 outside baseline mode.
+        const char* pfx_base = ::strix::levers::raw("STRIX_MM_BASELINE");
+        const bool pfx_default_on = std::string_view(argv[3]).starts_with("usb4") &&
+                                    (pfx_base == nullptr || std::string_view(pfx_base) != "1");
+        auto [pfx, pfx_on] = strix::minimax::pfx::open(*transport, opt.rank, opt.max_rows, true, pfx_default_on);
+        if (pfx) {
             g_pfx = pfx.get();
             std::printf("rank %u: prefill exchange module %s, %s, interleave %s\n", opt.rank, pfx->name().c_str(),
                         pfx_on ? "on" : "loaded (off)",
-                        std::getenv("STRIX_MM_PF_INTERLEAVE") != nullptr && std::getenv("STRIX_MM_PF_INTERLEAVE")[0] == '1' ? "on" : "off");
+                        ::strix::levers::raw("STRIX_MM_PF_INTERLEAVE") != nullptr && ::strix::levers::raw("STRIX_MM_PF_INTERLEAVE")[0] == '1' ? "on" : "off");
         }
-        const bool borrow = xfer_load || pfx_load;
+        const bool borrow = xfer_load || pfx != nullptr;
         // Keep the host owner alive for both modules even when direct is present.
         // Engine module entry retires communicator work before handing it over.
         const bool lend = opened.direct != nullptr || borrow;
@@ -2053,17 +2312,18 @@ int main(int argc, char** argv) {
                     comm.route_text().c_str(), secs(t_start, Clock::now()));
         std::fflush(stdout);
         mm::Engine eng(opt, comm);
-        if (exchanger) eng.set_exchanger(exchanger.get(), xfer_env == nullptr || std::string(xfer_env) == "on");
+        if (exchanger) eng.set_exchanger(exchanger.get(), xfer_mode == md::DecodeExchange::active);
         if (pfx) eng.set_prefill_exchanger(pfx.get(), pfx_on);
         const auto lr = eng.load();
-        // Shared route receipt: both ranks must have resolved the same numerical route before any product runs.
-        try {
-            const auto route_fp = strix::route::compare_ranks([&](const void* o, void* i, std::size_t n) { eng.exchange_bytes(o, i, n); });
-            std::printf("rank %u: route fingerprint %016llx agreed with the peer\n", opt.rank, static_cast<unsigned long long>(route_fp));
-        } catch (...) { eng.abort("route receipt: numerical-route fingerprint mismatch"); throw; }
-        try {  // FAST prefill profile rows (STRIX_MM_FAST_PREFILL and members): both ranks must resolve the same
-            strix::minimax::defaults::check_peer([&](const void* o, void* i, std::size_t n) { eng.exchange_bytes(o, i, n); });
-        } catch (...) { eng.abort("product profile: MiniMax FAST prefill profile differs between the ranks"); throw; }
+        const bool shared_tail = speculate && (!sessions.empty() || !offloads.empty() || !offload_imports.empty() ||
+                                                !offload_listens.empty() || !layercut_listens.empty());
+        auto decode_protocol = shared_tail ? (0x4d4d0500U | (default_draft ? 1U : 0U)) : 0U;
+        if (sampling_vocab != 0U) {
+            const std::uint64_t fields[]{strix::token_sampling_policy_identity(sampling_policy), sampling_policy.seed,
+                                         sampling_vocab, decode_protocol};
+            decode_protocol = 0x80000000U | (static_cast<std::uint32_t>(fnv(fields, sizeof fields)) & 0x7fffffffU);
+        }
+        eng.agree_pair(pair_model_identity, false, decode_protocol);
         std::printf("rank %u: load %.1f s, %.1f GiB read (%s), device used %.1f GiB\n", opt.rank, lr.seconds, lr.gib_read,
                     lr.direct_io ? "O_DIRECT" : "buffered", lr.device_gib);
         std::fflush(stdout);
@@ -2164,6 +2424,8 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         };
         const auto xb_start = xb_now();
+        std::unique_ptr<ds::DraftFile> default_draft_file;
+        std::unique_ptr<ds::DeviceDrafter> default_drafter;
         for (const auto& s : sessions) {
             if (!in_time()) {
                 std::printf("rank %u: session %s skipped (deadline)\n", opt.rank, s.c_str());
@@ -2173,27 +2435,40 @@ int main(int argc, char** argv) {
             const auto c1 = s.find(':'), c2 = s.rfind(':');
             const bool prof = s[0] == '@';
             const std::string name = s.substr(prof ? 1 : 0, c1 - (prof ? 1 : 0)), path = s.substr(c1 + 1, c2 - c1 - 1);
-            eng.set_profiling(prof || std::getenv("STRIX_MM_PROFILE") != nullptr);
+            eng.set_profiling(prof || ::strix::levers::raw("STRIX_MM_PROFILE") != nullptr);
             const int steps = std::stoi(s.substr(c2 + 1));
-            const auto g = session(eng, name, read_u32(path), steps, out_dir);
+            if (default_draft && steps > 0 && !default_drafter) {
+                default_draft_file = ds::DraftFile::open(dspark_dir, dspark_exl3.empty());
+                ds::DeviceDrafter::Options options;
+                options.slots = 1;
+                options.capacity = opt.capacity;
+                default_drafter = std::make_unique<ds::DeviceDrafter>(default_draft_file->weights(), options);
+                if (!dspark_exl3.empty()) eng.attach_draft_exl3(dspark_exl3, *default_drafter);
+            }
+            const auto prompt = read_u32(path);
+            // The grouped prefill above one chunk keeps its original target route.
+            auto* drafter = steps > 2 && prompt.size() <= opt.max_rows ? default_drafter.get() : nullptr;
+            const auto g = session(eng, name, prompt, steps, out_dir, speculate, drafter, sampling_policy, sampling_vocab);
             if (!prof) g_session_tokens[path] = g;
             plain[name] = g;
             hs = fnv(g.data(), g.size() * 4, hs);
             xb_receipt("session " + name, xb_s0);
         }
+        default_drafter.reset();
+        default_draft_file.reset();
         // RTX-prefill hand-off: reference form (local prefill + export), then imports compared with it by NAME.
         std::map<std::string, std::vector<std::uint32_t>> offloaded;
         for (const auto& s : offloads) {
             const auto c1 = s.find(':'), c2 = s.rfind(':');
             const std::string name = s.substr(0, c1);
-            offloaded[name] = offload_session(eng, name, read_u32(s.substr(c1 + 1, c2 - c1 - 1)), std::stoi(s.substr(c2 + 1)), out_dir, "");
+            offloaded[name] = offload_session(eng, name, read_u32(s.substr(c1 + 1, c2 - c1 - 1)), std::stoi(s.substr(c2 + 1)), out_dir, "", speculate);
             hs = fnv(offloaded[name].data(), offloaded[name].size() * 4, hs);
         }
         for (const auto& s : offload_imports) {
             const auto c1 = s.find(':'), c2 = s.find(':', c1 + 1), c3 = s.rfind(':');
             const std::string name = s.substr(0, c1);
             const auto g = offload_session(eng, name, read_u32(s.substr(c1 + 1, c2 - c1 - 1)), std::stoi(s.substr(c3 + 1)), out_dir,
-                                           s.substr(c2 + 1, c3 - c2 - 1));
+                                           s.substr(c2 + 1, c3 - c2 - 1), speculate);
             const auto it = offloaded.find(name);
             if (it != offloaded.end()) {
                 std::size_t first = 0;
@@ -2227,7 +2502,14 @@ int main(int argc, char** argv) {
             const auto prompt = read_u32(f[1]);
             const int lfd = listen_on(static_cast<std::uint16_t>(std::stoi(f[2]) + static_cast<int>(opt.rank)));
             for (unsigned i = 0; i < static_cast<unsigned>(std::stoi(f[4])); ++i) {
-                const auto g = listen_session(eng, lfd, f[0], prompt, std::stoi(f[3]), out_dir, i, relay, relay_chunk);
+                std::vector<std::uint32_t> g;
+                try {
+                    g = listen_session(eng, lfd, f[0], prompt, std::stoi(f[3]), out_dir, i, relay, relay_chunk, speculate);
+                } catch (const std::exception& error) {
+                    ::close(lfd);
+                    eng.abort(error.what());
+                    throw;
+                }
                 const auto it = offloaded.find(f[0]);
                 if (it != offloaded.end()) {
                     std::size_t first = 0;
@@ -2257,7 +2539,7 @@ int main(int argc, char** argv) {
                 relay_listener = std::make_unique<strix::handoff::Listener>(static_cast<std::uint16_t>(cut_relay_port));
             for (unsigned i = 0; i < count; ++i) {
                 const auto g = layercut_session(eng, listener, relay_listener.get(), cut_relay, cut_cfg, prompt,
-                    static_cast<int>(steps), f[0], out_dir, i);
+                    static_cast<int>(steps), f[0], out_dir, i, speculate);
                 hs = fnv(g.data(), g.size() * 4, hs);
             }
         }
@@ -2278,11 +2560,11 @@ int main(int argc, char** argv) {
                 ds::DeviceDrafter::Options dopt;
                 dopt.capacity = opt.capacity;
                 // drafter attention kernels (1..3 gated bit-identical to 0, 4 / 5 not gated): STRIX_MM_DSPARK_ATTN=0..5 (DeviceDrafter::Options::attn_variant, default 2; 0 = the d4 kernels)
-                if (const char* e = std::getenv("STRIX_MM_DSPARK_ATTN")) dopt.attn_variant = static_cast<std::uint32_t>(std::atoi(e));
+                if (const char* e = ::strix::levers::raw("STRIX_MM_DSPARK_ATTN")) dopt.attn_variant = static_cast<std::uint32_t>(std::atoi(e));
                 drafter = std::make_unique<ds::DeviceDrafter>(draft_file->weights(), dopt);
                 if (!dspark_exl3.empty()) eng.attach_draft_exl3(dspark_exl3, *drafter);
                 for (const std::string& h : dspark_heads) eng.attach_draft_head(h);
-                drafter->set_profile(std::getenv("STRIX_MM_DSPARK_PROFILE") != nullptr);
+                drafter->set_profile(::strix::levers::raw("STRIX_MM_DSPARK_PROFILE") != nullptr);
                 if (markov_mode() != "full") ensure_cand(eng, *drafter);  // prewarm (cand or ab)
                 std::printf("rank %u: dspark %s loaded in %.1f s (%.2f GB device, ring %.0f MB)\n", opt.rank, dspark_dir.c_str(),
                             secs(t0, Clock::now()), static_cast<double>(drafter->weight_bytes()) / 1e9,
@@ -2291,18 +2573,18 @@ int main(int argc, char** argv) {
             }
             const std::string spec_name = sp.substr(0, sp.find(':'));
             const std::size_t spec_index = spec_count[spec_name]++;  // per prompt name: each prompt's sessions run A B A B ...
-            if (std::getenv("STRIX_MM_DRAFT_AB") != nullptr) {  // with STRIX_MM_DRAFT_LIN=load (A = strix_gemv)
+            if (::strix::levers::raw("STRIX_MM_DRAFT_AB") != nullptr) {  // with STRIX_MM_DRAFT_LIN=load (A = strix_gemv)
                 const bool on = spec_index % 2 == 1;
                 eng.set_draft_linears_opt(on);
                 // STRIX_MM_DSPARK_ATTN_B=N: attention follows the same A/B (A = STRIX_MM_DSPARK_ATTN or 2, B = N)
-                if (const char* att = std::getenv("STRIX_MM_DSPARK_ATTN_B")) {
-                    const char* a0 = std::getenv("STRIX_MM_DSPARK_ATTN");
+                if (const char* att = ::strix::levers::raw("STRIX_MM_DSPARK_ATTN_B")) {
+                    const char* a0 = ::strix::levers::raw("STRIX_MM_DSPARK_ATTN");
                     drafter->set_attn_variant(static_cast<std::uint32_t>(std::atoi(on ? att : (a0 ? a0 : "2"))));
                 }
                 std::printf("rank %u: spec %s #%zu drafter %s\n", opt.rank, spec_name.c_str(), spec_index,
                             on ? "B (enqueue_linears_scheduled, attention B)" : "A (strix_gemv, attention A)");
             }
-            if (std::getenv("STRIX_MM_DRAFT_HEAD_AB") != nullptr) {  // with H x --dspark-head: per prompt the spec runs rotate
+            if (::strix::levers::raw("STRIX_MM_DRAFT_HEAD_AB") != nullptr) {  // with H x --dspark-head: per prompt the spec runs rotate
                 const int h = static_cast<int>(spec_index % static_cast<std::size_t>(eng.draft_heads() + 1)) - 1;  // -1 = target
                 eng.set_draft_head(h);
                 std::printf("rank %u: spec %s #%zu head %d (%s)\n", opt.rank, spec_name.c_str(), spec_index, h,
@@ -2331,6 +2613,9 @@ int main(int argc, char** argv) {
             const auto c = d.rfind(':');
             const std::string path = d.substr(0, c);
             decode_check(eng, path.substr(path.rfind('/') + 1), read_u32(path), std::stoul(d.substr(c + 1)));
+        }
+        for (const auto& d : ddumps) {
+            if (in_time()) decode_dump(eng, d);
         }
         for (const auto& x : xbchecks) {  // PROMPT.u32:K:N[:v]
             if (!in_time()) {
@@ -2369,7 +2654,7 @@ int main(int argc, char** argv) {
             const std::string ppath = b.substr(c0 + 1, c - c0 - 1);
             const auto ref = g_session_tokens.find(ppath);
             std::string name = b.substr(0, c0);
-            const char* wo_env = std::getenv("STRIX_MM_AB_WARM_O");
+            const char* wo_env = ::strix::levers::raw("STRIX_MM_AB_WARM_O");
             const std::string wo0 = wo_env != nullptr ? wo_env : "";
             const bool wo_set = name.rfind("xbwarmo=", 0) == 0;
             if (wo_set) {  // xbwarmo=MB: this run's B value (several sizes in one process); the env is restored below

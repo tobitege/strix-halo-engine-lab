@@ -2,14 +2,36 @@
 #include "strix/hip_moe_q4k_a8_probe.hpp"
 #include "strix/q51_known_rows.hpp"
 #include "strix/moe_route_prune.hpp"
+#include "strix/moe_prompt_pass_plan.hpp"
 #include <array>
 #include <span>
 #include <stdexcept>
 
+namespace strix::moe_core::grouped_iu4_g64 { struct LayerImage; }
 namespace strix::moe_q4k_a8::known_rows {
 // Rows of one window union: verify windows of 2/4/8 rows, cohort unions of several sessions' windows
-// (16 or 32 rows; down batches of at most 8 assignments, or opt-in 16 at R16).
+// (16 or 32 rows; down batches of at most 8 assignments, or opt-in 16 at R16). The kernels take these
+// per-row tables by value.
 inline constexpr unsigned max_union_rows = 32U, max_assignments = max_union_rows * 10U;
+// Wide cohort unions (33..128 rows): the same kernels and batches (the expert weights still stream once
+// for every row of the union), the per-row tables as pointer columns in the union workspace
+// (q51_known_rows::ScratchLayout::tables, `rows` entries per column).
+inline constexpr unsigned max_cohort_union_rows = q51_known_rows::decode_max_rows,
+    max_cohort_assignments = max_cohort_union_rows * 10U;
+// Workspace table columns: the window prologue and gate/up/down rows [0, 16), the routed rows launcher [16, 32).
+enum RowTableColumn : unsigned {
+    column_input = 0U, column_routes, column_route_weights, column_codes, column_deltas, column_sums, column_status,
+    column_clear, column_output, column_down_codes, column_down_deltas, column_down_sums, column_rawdots,
+    column_launcher = 16U,
+};
+static_assert(column_rawdots < column_launcher && column_launcher < q51_known_rows::row_table_columns);
+// Copies a host row table into the union workspace's table region on the stream through retained pinned staging
+// (stream ordered; a staging slot is reused only after its copy completed). Eager streams only.
+void upload_row_table(std::uintptr_t device, const void* host, std::size_t bytes, hipStream_t);
+// Sorted sweeps over nonempty ranges (the row views of a 128-row union): whether any range of a overlaps any range
+// of b, and whether any two ranges of a overlap.
+[[nodiscard]] bool ranges_overlap(std::span<const DeviceBytes> a, std::span<const DeviceBytes> b);
+[[nodiscard]] bool ranges_alias(std::span<const DeviceBytes> a);
 inline constexpr std::string_view organization_identity =
     "a8-csr-gate-up-v1:shared-packed-weights:independent-row-pair4";
 // Source-declared staging arrays only; compiled LDS/register/private usage
@@ -38,6 +60,12 @@ struct PrologueRows {
     signed char* codes[max_union_rows]{}; float* deltas[max_union_rows]{}; int* sums[max_union_rows]{}; unsigned* status[max_union_rows]{}; float* clear[max_union_rows]{};
     CsrRows csr;
 };
+// The same views of a wide cohort union (33..max_cohort_union_rows rows): device columns of row pointers.
+struct PrologueRowsTable {
+    const void* const* input{}; const unsigned* const* routes{}; const float* const* route_weights{};
+    signed char* const* codes{}; float* const* deltas{}; int* const* sums{}; unsigned* const* status{}; float* const* clear{};
+    CsrRows csr;
+};
 // One CTA per row zeroes clear[r][0..clear_words) and status, validates routes
 // and weights and quantizes (the bytes of the per-row clear/validate/quantize
 // sequence). A concurrent CTA builds the stable CSR from the routes alone; on
@@ -45,15 +73,20 @@ struct PrologueRows {
 // failures are only in row status: consumers must check status as well.
 // active (0 = rows): only the first active rows enter the expert union (CSR); the rest are still cleared,
 // route-checked and quantized.
-void enqueue_prologue(const Request&, const PrologueRows&, unsigned rows, unsigned clear_words, hipStream_t, unsigned active = 0, unsigned batch_cap = 8);
+void enqueue_prologue(const Request&, const PrologueRows&, unsigned rows, unsigned clear_words, hipStream_t,
+    unsigned active = 0, unsigned batch_cap = 8, bool packed_batches = false);
+// The same prologue over a wide cohort union's device tables (rows up to max_cohort_union_rows).
+void enqueue_prologue(const Request&, const PrologueRowsTable&, unsigned rows, unsigned clear_words, hipStream_t, unsigned active = 0, unsigned batch_cap = 8);
 // Window-owned rows: route weights and the per-row FP32 region zeroed by the
 // prologue. down_type 7/8 selects the A8 profile (Q5_1/Q8_0 A8G32 down) and
 // then needs each row's serial down image (codes/deltas/sums) and raw slot dots.
 struct WindowRows {
-    std::array<DeviceBytes, max_union_rows> route_weights{}, clear{};
+    std::array<DeviceBytes, max_cohort_union_rows> route_weights{}, clear{};
     std::uint32_t down_type = 0;
     DeviceBytes down_weights{};
-    std::array<DeviceBytes, max_union_rows> down_codes{}, down_deltas{}, down_sums{}, rawdots{};
+    std::array<DeviceBytes, max_cohort_union_rows> down_codes{}, down_deltas{}, down_sums{}, rawdots{};
+    bool single_read = false; // Narrow Q4_K gate/up with the float Q5_1 down consumer.
+    bool singleton_direct = false; // single_read only: one-assignment batches read their row directly (same bits).
 };
 // Complete window producer: one prologue launch (rows plus the device CSR
 // build into the workspace: complete stable (row,slot) grouping, so no
@@ -80,12 +113,18 @@ struct PrefillRows {
     StridedRows<signed char> down_codes; StridedRows<float> down_deltas; StridedRows<int> down_sums;
     StridedRows<float> rawdots;
     CsrRows csr; // q51_known_rows::scratch_layout(T, experts, top_k, true) in an exclusive allocation
-    bool route_bf16 = false; // Candidate: DA16 certificate writer and matching ordered merge only.
+    bool route_bf16 = false; // Compact BF16 slot image: DA16 or K-quant writer and its matching ordered combine.
     unsigned* unsafe = nullptr; // Private admission sidecar, stream-owned; null selects base producers.
     bool route_i8 = false; // Env-only draft, requires route_bf16 and its reserved FP32 row.
+    // K-quant envelope only (other forms refuse it): each raw slot dot is stored once-rounded to BF16
+    // (ops::glu::epilogue<Round::bf16>, the stored output of a BF16 Linear) by the down kernel itself. Same bits as the
+    // FP32 store followed by a separate bf16 epilogue pass over rawdots (the rounding is idempotent); saves that pass.
+    bool rawdots_bf16 = false;
+    bool code_activation_bf16 = false;  // The K-quant BF16 code down reads [slot][intermediate] BF16 from output.
 };
 // T CTAs: each row's clear, route checks and quantizer exactly as the window prologue.
-void enqueue_prefill_prologue(const Request&, const PrefillRows&, unsigned rows, unsigned clear_words, hipStream_t);
+void enqueue_prefill_prologue(const Request&, const PrefillRows&, unsigned rows, unsigned clear_words, hipStream_t,
+                              bool kquant_gate_a8 = false);
 // Prologue, GPU CSR over the T*top_k assignments (stable: rows then slots ascending per
 // expert, batches of consecutive assignments of one expert; row statuses folded into the
 // summary word), gate/up with the serial down activation quantizer and the integer down.
@@ -101,20 +140,38 @@ void enqueue_prefill_prologue(const Request&, const PrefillRows&, unsigned rows,
 // 128-assignment batches, bit 2 compact 128-column tile, bit 3 unpadded XOR-permuted LDS rows,
 // bit 4 prologue FP16 image of the prompt rows, bit 6 short exact dequantization.
 // Form 3 selects the same schedules with STRIX_INTPREFILL_MOE_TUNE (default 0).
+// kquant_gate_a8_form selects Q4_K x A8 gate/up, Q4_K x A8 down or the FP16 Q6_K down trait.
+// A K-quant down (Q4_K / Q5_K / Q6_K) selects the K-quant envelope of form 3: FP16 WMMA gate/up (Q4_K or Q5_K) and down,
+// admitted by kquant_f16_weights_supported / kquant_f16_geometry_supported (moe_q4k_a8_contract.hpp).
 struct DirectBOperands { const unsigned char* gate=nullptr; const unsigned char* up=nullptr; };
+// w4a4 (non-null): the caller selected the integer W4A4 g64 expert body for this layer (shared expert GEMM table,
+// Body::grouped_iu4a4; FAST / TURBO class) and passes the layer's resident image (moe_core/grouped_iu4_g64.hpp): the
+// stored gate / up / down tensors and `form` are then not read. Requires prefill_w4a4_supported and a workspace reserved
+// by reserve_prefill_w4a4; route BF16 / I8 and route prune are refused. Raw slot dots as every other form.
 void enqueue_prefill(const Request&, const PrefillRows&, unsigned rows, unsigned clear_words,
     const unsigned char* gate, const unsigned char* up, unsigned down_type, const unsigned char* down_weights, hipStream_t,
-    int form = -1, DirectBOperands direct = {});
+    int form = -1, DirectBOperands direct = {}, const ::strix::moe_core::grouped_iu4_g64::LayerImage* w4a4 = nullptr);
+[[nodiscard]] bool prefill_w4a4_supported(const Request&, unsigned rows) noexcept;
+// Whether enqueue_prefill takes a W4A4 image for this call: a full image (down_a4) wherever the class is supported; a
+// gate / up only image only where the call runs the K-quant envelope (form 3 with a K-quant down, top_k > 10, wide
+// experts or a SwiGLU clamp, on weights and a geometry that envelope admits), whose down then reads the FP32 h.
+[[nodiscard]] bool prefill_w4a4_route(const Request&, unsigned rows, unsigned down_type, int form, bool down_a4) noexcept;
+// Setup (eager): the W4A4 body's workspace for calls of up to `rows` rows of this geometry.
+void reserve_prefill_w4a4(unsigned rows, unsigned hidden, unsigned intermediate, unsigned experts, unsigned top_k);
 // Diagnostic: MoE tune bit 6 (short exact FP16 dequantization) against the base conversion on random scales and every
 // code. Returns tested/admitted/mismatched counts for K-quant sub-blocks and Q5_1 blocks, then the same for the rejected
 // Q8_0 offset form (informational: it differs in the sign of zero) (synchronizes).
 // The kernels enqueue_prefill runs for this request, down type and form (receipts count GSQ rows per form).
-enum class PrefillKernelForm : unsigned { dot4, iu8_wmma, f16_wmma };
+enum class PrefillKernelForm : unsigned { dot4, iu8_wmma, f16_wmma, iu8_gate_f16_down };
 PrefillKernelForm prefill_kernel_form(const Request&, unsigned down_type, int form);
 // The MoE tune of a FP16 prefill call (STRIX_INTPREFILL_MOE_TUNE or the form, bit 1 cleared below 96 assignments per
 // expert); the GSQ FP16 kernels run it masked with gsq_f16_tune_mask (batch-major bit 1, A16 image bit 4, diagnostics).
 unsigned prefill_effective_tune(const Request&, unsigned count, unsigned down_type, int form);
 inline constexpr unsigned gsq_f16_tune_mask = 2U | 16U | 256U | 512U | 1024U;
+// H32 IQ4_NL (type 201) grouped FP16 kernels: the batch-major bit and the A16 image (bit 4, value 16) holding the rows in
+// the pack basis (f16_prefill_prologue<true>). Per-assignment results do not depend on the batch composition and the image
+// holds the halves the kernel would stage, so tunes 0, 2, 16 and 18 give the same bits.
+inline constexpr unsigned h32_f16_tune_mask = 2U | 16U;
 std::array<unsigned long long,9> fast_dequant_selftest(unsigned long long seed,unsigned blocks);
 // GSQ Q2_0 decoders of the prefill kernels (FP16 TPC 1/2, iu8 operands) against the reference values on rows of 64
 // blocks covering every FP16 scale pattern and every code byte per position: {FP16 words, differing, NaN references,
@@ -128,7 +185,7 @@ std::array<unsigned long long,5> gsq_iq_decode_selftest(std::uint32_t type,unsig
 void set_prefill_core2(int core);
 // qpf2k/moe-mi test hook: overrides STRIX_QPF2K_MOE_ROUTE (bit 1 CSR v2, bit 2 prologue v2; -1 = use the environment).
 void set_prefill_route(int bits);
-// qpf2k/moe-mi test hook: overrides STRIX_QPF2K_MOE_DA16 (1 = FP16 down operand image written by the last gate/up tile; -1 = environment).
+// qpf2k/moe-mi test hook: overrides STRIX_QPF2K_MOE_DA16 (1 = FP16 down operand image written by the last gate/up tile, K-quant and GSQ FP16 prefill; -1 = environment).
 void set_prefill_da16(int on);
 // Test hook: overrides STRIX_QPF2K_MOE_DA16_ISSUE (1 = uniform DA16 activation issue, 0 = masked issue; -1 = environment, automatic when unset).
 void set_prefill_da16_issue(int on);
@@ -175,7 +232,7 @@ DirectBFragmentResult direct_b_fragment_test(const unsigned char* raw_units,cons
 // The reference is the production header-reuse specialization at this tune.
 void prefill_project_test(const PrefillRows&, unsigned hidden, unsigned outputs,
     const unsigned char* gate,const unsigned char* up,unsigned batches,unsigned tune,
-    bool direct,hipStream_t,DirectBOperands,unsigned* arrive,uint4* image);
+    bool direct,hipStream_t,DirectBOperands,unsigned* arrive,uint4* image,bool reuse_decoded_scales=false);
 // MoE XOR rows test hook: overrides STRIX_QPF2K_MOE_XOR64 (1 = 64-assignment DA16 tune with XOR LDS rows from 3072 rows; -1 = environment).
 void set_prefill_xor64(int on);
 // Test hook: the FP16 tune of the last enqueue_prefill of this thread.
@@ -192,6 +249,41 @@ bool prefill_certificate_produced();
 void set_prefill_route_prune(moe_core::RoutePrune prune);
 // Reserve once before any prefill submission; largest compiled T first, on its device.
 void reserve_prefill_pools(unsigned rows);
+// Same, declaring the widest routed expert (intermediate width) the caller runs: the shared DA16 FP16 h image is sized
+// for it (K-quant envelope, e.g. I 1536), so its down stages A as a copy of the image instead of converting FP32 h per tile.
+void reserve_prefill_pools(unsigned rows, unsigned image_width);
+// Prompt rows of a routed-expert step on the K-quant envelope (FAST, lossy vs the serial row loop: FP16 operands): the
+// caller's row views (row r = base + r * stride bytes) in, BF16 routed sum per row out (sum over slots ascending of route
+// weight x slot dot, FP32, then BF16). Compact BF16 mode rounds each slot before the merge. Weights per layer:
+// kquant_f16_weights_supported, geometry:
+// kquant_f16_geometry_supported. The adapter owns its scratch (CSR, h, raw slot dots) and runs the rows in passes of
+// kquant_prompt_pass_rows() rows (each a multiple of 8, >= 16; plan in strix/moe_prompt_pass_plan.hpp). rows: >= 16,
+// multiple of 8.
+// Rows per pass, read once (STRIX_MOE_PROMPT_PASS_ROWS = 2048 | 4096 | 8192 | 16384 | 32768; unset: 16384). Reserve and enqueue use it.
+unsigned kquant_prompt_pass_rows();
+enum class KQuantPromptOperand { F16Product, Bf16CodeScale, Bf16Activation };
+
+struct KQuantPromptRows {
+    unsigned rows = 0, hidden = 0, intermediate = 0, experts = 0, top_k = 0;
+    unsigned gate_type = 0, up_type = 0, down_type = 0;
+    const unsigned char *gate = nullptr, *up = nullptr, *down = nullptr;
+    StridedRows<const void> input;  // BF16 [hidden]
+    StridedRows<const unsigned> routes;
+    StridedRows<const float> route_weights;
+    StridedRows<void> output;       // BF16 [hidden]
+    unsigned* status_or = nullptr;  // optional: OR of the rows' envelope status words (caller clears it; nonzero = failed)
+    KQuantPromptOperand operand = KQuantPromptOperand::F16Product;
+    bool compact_rawdots = false;  // BF16 rounding of each slot dot before the FP32 weighted sum.
+    // Non-null: the routed experts run the integer W4A4 g64 body on this resident image (see enqueue_prefill).
+    const ::strix::moe_core::grouped_iu4_g64::LayerImage* w4a4 = nullptr;
+};
+[[nodiscard]] bool kquant_prompt_supported(const KQuantPromptRows&) noexcept;
+// Supported and reserved for its geometry and row count (what enqueue_kquant_prompt requires).
+[[nodiscard]] bool kquant_prompt_ready(const KQuantPromptRows&) noexcept;
+// Before the first enqueue (setup, eager): pools and scratch for up to `rows` rows of this geometry.
+void reserve_kquant_prompt(unsigned rows, unsigned hidden, unsigned intermediate, unsigned experts, unsigned top_k,
+    bool compact_bf16 = false, bool compact_activation = false);
+void enqueue_kquant_prompt(const KQuantPromptRows&, hipStream_t);
 std::array<std::uint64_t, 2> prefill_test_image_generations();
 void prefill_test_poison_da16(hipStream_t stream, unsigned rows);
 // qpf2k/moe-mi test hooks: STRIX_QPF2K_MOE_SMALL override (batches with <= rows assignments take the depth-3 body; 0 = off,

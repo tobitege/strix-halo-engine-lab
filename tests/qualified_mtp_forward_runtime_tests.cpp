@@ -1,4 +1,4 @@
-#include "strix/qualified_mtp_forward_runtime.hpp"
+#include "strix/spec/mtp/qualified_mtp_forward_runtime.hpp"
 
 #include <iostream>
 #include <stdexcept>

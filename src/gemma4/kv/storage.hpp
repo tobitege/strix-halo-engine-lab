@@ -1,5 +1,6 @@
 #pragma once
 
+#include "attn_core/kv_publication_plan.hpp"
 #include "gemma4/kernels/ops.hpp"
 #include "layout.hpp"
 #include "gemma4/engine/native_memory.hpp"
@@ -30,7 +31,7 @@ void attention(const float* q, const KvRead* reads, std::uint32_t rows, std::uin
                std::uint32_t* failure, Queue queue = nullptr, bool allow_fusion = true);
 
 // Fused decode schedule (STRIX_G4_FUSED_ATTN, default on): the same values as
-// head_norm_rope + store_overlay and head_norm_rope + attention, one launch
+// normalize_and_rotate_heads + store_overlay and normalize_and_rotate_heads + attention, one launch
 // each. They return false, enqueueing nothing, when the geometry is not admitted.
 // Spans above STRIX_G4_FUSED_ATTN_CHUNKS use two chunk-parallel launches instead
 // (scores with the query norm; partials with ordered max and last-block merge);
@@ -62,6 +63,7 @@ bool fused_attention_enabled();
 // kv_shared -1 follows the switch, 0..3 force a mode (tests).
 bool attention_kv_shared_enabled();
 int attention_kv_shared_mode();
+[[nodiscard]] bool compact_checkpoint_enabled();
 
 class DeviceStream {
   public:
@@ -74,7 +76,8 @@ class DeviceStream {
     [[nodiscard]] std::uint64_t frontier() const;
     [[nodiscard]] std::string digest() const; // matches HostStream canonical logical digest
     // A new stream admitting `admitted` >= frontier() positions whose committed state is a byte copy of this one
-    // (global slots [0, frontier), the whole sliding rings and their position tags): same digest, same next passes.
+    // (global slots [0, frontier), live sliding rows and their tags): same digest, same next passes.
+    // The default also copies unused sliding slots. STRIX_G4_KV_COMPACT_CHECKPOINT=1 skips those slots.
     // Eager allocation, not page COW. Full rollback callers pass the ORIGINAL
     // admitted capacity, never just frontier(). A completed copy borrows no queue.
     [[nodiscard]] std::unique_ptr<DeviceStream> fork(std::uint32_t admitted) const;
@@ -87,6 +90,12 @@ class DeviceStream {
     // Read-only view of a producing layer: committed snapshot plus, when given, that transaction's current overlay
     // (position-tag checked by the reader). Additive; no layout change. Drafters never write KV.
     [[nodiscard]] KvView kv_view(std::uint32_t layer, const KvTxn* transaction = nullptr) const;
+    // Decode attention form of this stream's global layers (strix::attn::cache_shadow::Form value: 0 exact, 1 f16,
+    // 2 kv8), bound when the request is admitted: the pass reads the stream's form per row, so streams of different
+    // forms share a decode pass. -1 (default) = unbound: the process form (STRIX_G4_DECODE_ATTN) applies. Call it
+    // before the first pass (the mirror form is fixed at its first sync).
+    void bind_decode_attention(std::int32_t form);
+    [[nodiscard]] std::int32_t decode_attention() const;
     struct Impl;
 
   private:
@@ -102,15 +111,12 @@ struct Cache {
 struct Overlay {
     Buffer k, v;
 };
-struct Publication {
-    float* k = nullptr;
-    float* v = nullptr;
-    std::uint64_t* tags = nullptr;
-    const float* overlay_k = nullptr;
-    const float* overlay_v = nullptr;
-    std::uint32_t slots = 0, width = 0;
-    bool global = false;
-};
+using attn_core::kv_publication::Publication;
+using attn_core::kv_publication::PublishOrder;
+[[nodiscard]] PublishOrder publish_order(); // default ordered; STRIX_G4_KV_PUBLISH_GRID=1 selects grid
+// `descriptors` is device memory; launches on `queue` (nullptr = null stream) without synchronizing.
+void launch_publication(const Publication* descriptors, unsigned producers, std::uint64_t start, unsigned rows,
+                        PublishOrder order, void* queue);
 } // namespace detail
 struct DeviceStream::Impl {
     ModelConfig config;
@@ -131,6 +137,7 @@ struct DeviceStream::Impl {
     // FAST readers only (kv/fp16_mirror.hpp): FP16 halves of the committed global rows; empty on a new or forked
     // stream, never read by the exact routes.
     std::shared_ptr<Fp16Mirror> fp16_mirror;
+    std::int32_t decode_attention = -1; // DeviceStream::bind_decode_attention
     // FAST flash prefill only: FP16 K / V^T packs of the global producers, rows [0, packed) valid (same append-only
     // rule as the mirror); empty on a new or forked stream.
     std::shared_ptr<FlashPrefillPack> flash_pack;

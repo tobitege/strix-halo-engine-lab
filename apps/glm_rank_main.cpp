@@ -1,6 +1,15 @@
+#include "strix/token_sampling.hpp"
+#include "strix/build_info.hpp"
+#include "strix/serve/bpe_tokenizer.hpp"
+#include "strix/serve/pair_sampling.hpp"
+#include "strix/serve/sampling_cli.hpp"
+#include "device/hip_cost_identity.hpp"
+#include "strix/profile/promotion_scope.hpp"
+#include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/env_arms.hpp"
 #include "strix/device/hip_gate.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/moe/route_file.hpp"
 #include "glm/prefill/glm_pf_aux.hpp"
 #include "glm_deploy_owners.hpp"
 #include "glm/load/glm_rank_plan.hpp"
@@ -12,6 +21,10 @@
 //   --g3 TOKENS.u32 [--layers N]     teacher-forced first N layers (default 6), slot 0: writes the residual after every
 //                                    token to --out (raw f32 [T][4][4096]) and prints its FNV-1a + the state hash
 //   --decode N --prompt TOKENS.u32   prefill (default auto = exact chunked gemv identity when admissible; --prefill ref = decode row by row)
+//   --embed-rows A.rows[,B.rows,...] image input of that one prompt (strix-glm5-vision encode / expand): the n-th run of
+//                                    image tokens takes the rows of the n-th file instead of the embedding table.
+//                                    Chunked prefill only (with MTP speculation: --prefill gemv); give both ranks the
+//                                    same files.
 //                                    then N greedy steps; prints tokens, ms/token
 //   --batch R --steps N              R slots decoding together (one row each) for N steps; aggregate tok/s
 //   --spec-oracle K --pattern M,M,.. --decode N --prompt T.u32   gate SP1a (needs --spec 1): plain greedy run of N tokens,
@@ -52,15 +65,18 @@
 // named); STRIX_GLM_MEMTRACE=FILE writes one memory line per second; the watchdog (STRIX_GLM_WATCHDOG=0 off) aborts the
 // rank with exit code 86 near the OOM line.
 // --print-model-graph / STRIX_PRINT_MODEL_GRAPH=1: validated description dump; exits before device work.
-#include "glm_rank_defaults.hpp"
+#include "glm/load/glm_rank_defaults.hpp"
+#include "glm_prefill_turbo.hpp"
 #include "../src/glm/load/glm_model_description.hpp"
 #include "glm/prefill/glm_pf_load_admission.hpp"
 #include "strix/device_profile.hpp"
 #include "glm_rank_startup.hpp"
+#include "glm_pair_hello.hpp"
 #include "glm_auto_rows.hpp"
 #include "glm_rank_transport.hpp"
+#include "strix/levers.hpp"
 
-#include "strix/dist/communicator.hpp"
+#include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/gpu_direct.hpp"
 #include "glm_route_levers.hpp"
 #include "strix/glm/engine.hpp"
@@ -69,6 +85,8 @@
 #include "glm/attn/glm_attn_tierb.hpp"
 #include "glm/common/glm_math.hpp"
 #include "glm/engine/glm_mem.hpp"
+#include "glm/engine/glm_embed_splice.hpp"
+#include "strix/session/embed_rows_file.hpp"
 #include "glm/engine/glm_r1b.hpp"
 #include "bitcalc_measurement.hpp"
 #include "glm/engine/glm_fast_moe.hpp"
@@ -133,12 +151,15 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);  // line-buffered: a killed run still leaves every printed line in its log
     std::setvbuf(stderr, nullptr, _IONBF, 0);  // unbuffered (the C default, made explicit): progress and errors land at once
     try {
+        namespace kvp = strix::session::kv_precision;
+        const auto kv_request = kvp::extract(argc, argv);
+        strix::validate_sampling_startup_environment(); // refused before any rank starts protocol work
         if (strix::print_device_profile_if_requested(argc, argv)) return 0;
         if (argc < 2) {
             std::fprintf(stderr, "usage: %s MODEL_DIR --world 1|2 [--rank R --transport T] [modes] [--identity r1|r1b|r1b-all] [--idcheck N --prompt T.u32]\n"
                                  "--print-device-profile / STRIX_PRINT_DEVICE_PROFILE=1: HIP probe JSON, then exit (no model/peer)\n"
                                  "--deploy FILE|auto --deploy-check: host-only deployment JSON (no allocation/peer)\n"
-                                 "--profile default|fast|quality: product policy; bare --profile: kernel timing\n"
+                                 "--profile exact|fast|quality|turbo: product policy; bare --profile: kernel timing\n"
                                  "identity: r1 throughout; r1b (default) R1 prompts/R1b generation; "
                                  "r1b-all throughout (reference prefill)\n", argv[0]);
             return 2;
@@ -148,6 +169,7 @@ int main(int argc, char** argv) {
         GlmDeployment deployment;
         opt.model_dir = argv[1];
         std::string transport_spec, g3_tokens, prompt, out_path, tf_tokens, state_out, state_in;
+        std::string embed_rows_arg;  // --embed-rows A.rows[,B.rows,...]: provided embedding rows of the one --prompt
         std::string mtp_prefill = "ref", mtp_prefill_gate;
         std::string prefill_mode = "auto", pf_gate, pf_ttft, pf_ttft_mode = "gemv", pf_null_study, pf_nulls;
         std::string pf_ttft_arms;  // strix::env_arms spec: in-process ABAB arms for --pf-ttft (bundle tickets)
@@ -170,6 +192,7 @@ int main(int argc, char** argv) {
         namespace rd = strix::glm::rank_defaults;
         std::vector<std::string> args(argv + 2, argv + argc);
         strix::profile::Inputs product_inputs;
+        strix::serve::SamplingCli sampling;
         strix::profile::take_options(rd::product_profile_engine, args, product_inputs);
         for (std::size_t i = 0; i < args.size(); ++i) {
             const std::string a = args[i];
@@ -177,6 +200,7 @@ int main(int argc, char** argv) {
                 if (i + 1 >= args.size()) throw std::invalid_argument("missing value for " + a);
                 return args[++i];
             };
+            if (sampling.read(a, next)) continue;
             if (a == "--deploy") { deployment.file = next(); continue; }
             if (a == "--deploy-check") { deployment.check = true; continue; }
             if (a == "--ab" || a == "--aba" || a == "--g3-sweep" || a == "--aba-attn3" || a == "--aba-xch" ||
@@ -190,6 +214,7 @@ int main(int argc, char** argv) {
             else if (a == "--layers") g3_layers = static_cast<unsigned>(std::stoul(next()));
             else if (a == "--decode") decode_n = static_cast<unsigned>(std::stoul(next()));
             else if (a == "--prompt") prompt = next();
+            else if (a == "--embed-rows") embed_rows_arg = next();
             else if (a == "--prompt-max") prompt_max = static_cast<unsigned>(std::stoul(next()));
             else if (a == "--split-ab") {
                 const std::string v = next();
@@ -230,8 +255,8 @@ int main(int argc, char** argv) {
             else if (a == "--pf-ttft-arms") pf_ttft_arms = next();  // "B:-/C:K=V+K=V": per rep every arm runs every prompt, one load
             else if (a == "--pf-ttft-reps") pf_ttft_reps = std::stoi(next());  // arm cycles (strict ABAB order), default 1
             else if (a == "--pf-ttft-mode") pf_ttft_mode = next();  // gemv (default, exact identity) | wmma | wmma,gemv (each prompt in both, one load)
-            else if (a == "--pf-null-study") pf_null_study = next();  // prompt file: exact (gemv) vs wmma vs 1-ulp nulls
-            else if (a == "--pf-null") pf_nulls = next();  // comma-separated LAYER:POS:ELEM 1-ulp residual flips (test hook)
+            else if (a == "--pf-null-study") pf_null_study = next();  // prompt file: exact (gemv) vs wmma vs FP16-ulp nulls
+            else if (a == "--pf-null") pf_nulls = next();  // comma-separated LAYER:POS:ELEM FP16-ulp residual flips (test hook)
             else if (a == "--max-rows") opt.max_rows = static_cast<unsigned>(std::stoul(next()));  // chunk rows of --prefill gemv|wmma
             else if (a == "--mtp") opt.mtp = std::stoul(next()) != 0;
             else if (a == "--raw-linears") opt.raw_linears = std::stoul(next()) != 0;
@@ -274,7 +299,7 @@ int main(int argc, char** argv) {
             else if (a == "--print-model-graph") print_graph = true;
             else throw std::invalid_argument("unknown option " + a);
         }
-        const char* graph_env = std::getenv("STRIX_PRINT_MODEL_GRAPH");
+        const char* graph_env = ::strix::levers::raw("STRIX_PRINT_MODEL_GRAPH");
         if (print_graph || (graph_env != nullptr && std::string_view(graph_env) == "1")) {
             std::fputs(strix::glm::model::print_model_graph(opt.model_dir).c_str(), stdout);
             return 0;  // inspection only: no resolver effects, device, peer or execution
@@ -283,6 +308,8 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("--mtp-prefill must be ref or chunked");
         const auto request = rd::scan(std::vector<std::string>(argv + 2, argv + argc));
         auto eff = rd::resolve(request, rd::process_env(), rd::probe_model_mtp(argv[1]));
+        const auto tier = eff.product ? eff.product->profile : strix::profile::Name::standard;
+        kvp::emit_receipt(kvp::resolve(tier, kv_request, rd::kKvCaps));
         rd::fallback_without_handshake(eff, request, rd::process_env());
         if (!deployment.file.empty() || deployment.check) {
             opt.mtp = eff.mtp.value == "1"; opt.spec = eff.spec.value == "1";
@@ -297,9 +324,13 @@ int main(int argc, char** argv) {
                 [&](const std::function<void(const char*, const char*)>& set) { rd::apply_env(eff, set); })).c_str(), stdout);
             return 0;
         }
-        rd::apply_env(eff, [](const char* k, const char* v) { (void)::setenv(k, v, 0); });
+        rd::apply_env(eff, strix::levers::publish_if_unset);
+        // Drafter content identity (r94): read once here, named by the receipt and by the pair identity (print()).
+        if (eff.mtp_spec.value == "1") eff.head.mtp_digest = rd::mtp_payload_digest(eff.head);
+        std::fputs(rd::mtp_decode_line(eff).c_str(), stderr);
         if (eff.product) {
             std::fprintf(stderr, "profile %s\n", eff.product->json().c_str());
+            for (const auto& line : eff.product->receipt_lines()) std::fprintf(stderr, "%s\n", line.c_str());
             for (const auto& notice : eff.product->notices()) std::fprintf(stderr, "%s\n", notice.c_str());
         }
         opt.mtp = eff.mtp.value == "1";
@@ -313,6 +344,9 @@ int main(int argc, char** argv) {
         if (eff.decode_xch.source == "baseline") opt.decode_xfer = false;
         opt.split_frame_mode = static_cast<unsigned>(eff.split_policy.mode);
         opt.split_frame_crossover = static_cast<unsigned>(eff.split_policy.crossover);
+        opt.decode_wire_format = static_cast<std::uint32_t>(eff.decode_wire.format);
+        opt.decode_wire_identity = eff.decode_wire.identity;
+        opt.pair_run_ahead = eff.pair_run_ahead.on;
         if (eff.baseline) std::printf("baseline: default-on optimizations off (old path), explicit settings kept\n");
         prefill_mode = eff.prefill_requested.value;
         if (prefill_mode != "ref" && prefill_mode != "gemv" && prefill_mode != "wmma" && prefill_mode != "auto")
@@ -320,9 +354,9 @@ int main(int argc, char** argv) {
         const std::string prefill_requested = prefill_mode;
         // r1b-all runs prompts in R1b (reference prefill); r1 and the default r1b run Engine::prefill in R1, so the exact
         // chunked prefill (gemv identity) keeps its bits there. STRIX_GLM_IDENTITY overrides --identity (as in the engine).
-        const char* id_env = std::getenv("STRIX_GLM_IDENTITY");
+        const char* id_env = ::strix::levers::raw("STRIX_GLM_IDENTITY");
         const bool r1b_all = id_env != nullptr ? std::string(id_env) == "r1b-all" : opt.identity == ge::IdentityMode::kR1bAll;
-        const char* smoke = std::getenv("STRIX_GLM_SMOKE_HEAD");
+        const char* smoke = ::strix::levers::raw("STRIX_GLM_SMOKE_HEAD");
         const bool smoke_head = smoke != nullptr && std::string(smoke) == "1";
         const bool g3_only = !g3_tokens.empty() && decode_n == 0 && batch_r == 0 && idcheck_n == 0;
         if (g3_only) opt.layers = g3_layers;  // the G3 run loads only the layers it needs (no head)
@@ -333,6 +367,12 @@ int main(int argc, char** argv) {
         if (prefill_mode == "auto")
             prefill_mode = rd::resolve_prefill_auto(opt.mtp, opt.spec, g3_only, smoke_head, mem_plan, r1b_all, idcheck_n, reference_gate, mtp_spec_on);
         if (prefill_mode != eff.prefill) throw std::logic_error("prefill resolution differs from --print-effective-config");
+        if (!embed_rows_arg.empty() && prefill_mode == "ref")
+            throw std::invalid_argument("--embed-rows needs a chunked prefill (--prefill gemv|wmma), not the row-by-row reference");
+        // With MTP speculation the prompt runs through the chunked bootstrap (prefill_mtp), which is the gemv identity;
+        // any other prefill bootstraps row by row, where no row can be provided.
+        if (!embed_rows_arg.empty() && mtp_spec_on && prefill_mode != "gemv")
+            throw std::invalid_argument("--embed-rows with MTP speculation needs --prefill gemv (or --mtp 0 for plain decode)");
         if (batch_r > opt.slots) opt.slots = batch_r;
         for (unsigned r : split_ab_rs) opt.slots = std::max<std::uint32_t>(opt.slots, r);
         if (g4_rmax > opt.slots) opt.slots = g4_rmax;
@@ -342,11 +382,11 @@ int main(int argc, char** argv) {
         }
         // The kernel OOM killer cannot see GTT (load measurement killed sshd and the desktop, never the rank): make the rank its first
         // victim (STRIX_GLM_OOM_SCORE_ADJ, default 1000; 'keep' leaves it).
-        const char* oom = std::getenv("STRIX_GLM_OOM_SCORE_ADJ");
+        const char* oom = ::strix::levers::raw("STRIX_GLM_OOM_SCORE_ADJ");
         if (!(oom != nullptr && std::string(oom) == "keep") && !strix::glm::engine::mem::set_oom_score_adj(oom ? std::atoi(oom) : 1000))
             std::fprintf(stderr, "warning: could not set oom_score_adj\n");
         const char* frag = std::getenv("HSA_DISABLE_FRAGMENT_ALLOCATOR");
-        const char* trace = std::getenv("STRIX_GLM_MEMTRACE");
+        const char* trace = ::strix::levers::raw("STRIX_GLM_MEMTRACE");
         std::printf("rank %u: pid %d, HSA_DISABLE_FRAGMENT_ALLOCATOR=%s, memtrace %s\n", opt.rank, static_cast<int>(::getpid()),
                     frag ? frag : "(unset)", trace ? trace : "off");
         if (opt.max_rows == 0 || opt.max_rows > 65536) throw std::invalid_argument("--max-rows must be 1..65536");
@@ -373,33 +413,103 @@ int main(int argc, char** argv) {
             for (unsigned byte = 0; byte < 4; ++byte)
                 prompt_hash = (prompt_hash ^ ((static_cast<std::uint32_t>(decode_prompts.size()) >> (8 * byte)) & 255U)) * 16777619U;
         }
+        const auto sampling_policy = sampling.policy();
+        const bool sampling_requested = strix::token_sampling_enabled(sampling_policy);
+        const auto sampler_options = strix::validate_sampling_startup_environment(eff.sampled_mtp.acceptance());
+        const bool sampled_mtp = sampling_requested && mtp_spec_on && eff.sampled_mtp.on();
+        if (sampling_requested && (decode_prompts.empty() || reference_gate || xch_kind == "xfer"))
+            throw std::invalid_argument("sampling requires ordinary --decode with the communicator route");
+        const auto sampling_vocab = sampling_requested
+            ? strix::serve::BpeTokenizer::load_hf_json(opt.model_dir + "/tokenizer.json")->vocab_size()
+            : 0U;
+        if (sampling_requested) {
+            for (const auto word : {strix::token_sampling_policy_identity(sampling_policy), sampling_policy.seed,
+                                 std::uint64_t{sampling_vocab}})
+                for (unsigned byte = 0; byte < sizeof(word); ++byte)
+                    prompt_hash = (prompt_hash ^ static_cast<std::uint32_t>((word >> (8U * byte)) & 255U)) * 16777619U;
+        }
+        // --embed-rows: the rows files of the prompt's image spans, in prompt order. Their content is part of the
+        // prompt agreement, so two ranks given different rows refuse each other before any forward.
+        strix::session::EmbedSplice embed_splice;
+        if (!embed_rows_arg.empty()) {
+            if (decode_prompts.size() != 1) throw std::invalid_argument("--embed-rows takes --decode N with one --prompt");
+            // Headers first: the files' rows and bytes are budgeted against the prompt before any payload is read.
+            std::vector<std::string> row_files;
+            std::vector<strix::session::EmbedRowsFileInfo> row_infos;
+            for (std::size_t a = 0; a <= embed_rows_arg.size();) {
+                const auto b = std::min(embed_rows_arg.find(',', a), embed_rows_arg.size());
+                row_files.push_back(embed_rows_arg.substr(a, b - a));
+                row_infos.push_back(strix::session::read_embed_rows_file_info(row_files.back(), strix::glm::kHidden));
+                a = b + 1;
+            }
+            ge::check_embed_row_headers(decode_prompts[0], row_infos, strix::glm::kHidden);
+            std::vector<strix::session::EmbedRows> spans;
+            // The payload pass holds each file to its admitted header (a replacement in between is refused before
+            // any row is allocated).
+            for (std::size_t f = 0; f < row_files.size(); ++f)
+                spans.push_back(strix::session::read_embed_rows_file(row_files[f], row_infos[f]));
+            embed_splice = ge::prompt_embed_splice(decode_prompts[0], std::move(spans), strix::glm::kHidden);
+            for (const auto& seg : embed_splice.segments) {
+                const std::uint64_t h = strix::session::embed_rows_fnv(seg.data, static_cast<std::size_t>(seg.rows) * strix::glm::kHidden);
+                for (const std::uint32_t w : {seg.run_row, seg.rows, static_cast<std::uint32_t>(h), static_cast<std::uint32_t>(h >> 32U)})
+                    for (unsigned byte = 0; byte < 4; ++byte) prompt_hash = (prompt_hash ^ ((w >> (8 * byte)) & 255U)) * 16777619U;
+            }
+            std::printf("rank %u embed rows: %zu image span(s), %llu of %zu prompt rows provided\n", opt.rank, embed_splice.segments.size(),
+                        static_cast<unsigned long long>(embed_splice.rows()), decode_prompts[0].size());
+        }
         std::unique_ptr<strix::dist::Communicator> comm;
         std::shared_ptr<strix::glm::xfer::XferExchange> xfer_exchange;
-        const char* lt = std::getenv("STRIX_GLM_LOAD_TEST");
+        bool turbo_prefill_pair = false, measured_prefill_pair = false;
+        std::string_view pair_link = rd::kMeasuredPrefillLayouts[0];  // the negotiated layout (execution key)
+        // The promotion scope (device product, pack content identity, route, ranks): read once, only when this run
+        // spells the promotion key (a sealed pf_wmma row or STRIX_PROMOTION_KEY=1).
+        const bool promotion_wanted = rd::promotion_key_wanted(rd::process_env());
+        const char* promotion_request = strix::profile::promotion_key_request();
+        const bool promotion_capture = promotion_request != nullptr && std::string_view(promotion_request) == "1";
+        if (promotion_capture) {
+            constexpr auto build = strix::build_info_json();
+            std::fprintf(stderr, "strix-build-info %.*s\n", static_cast<int>(build.size()), build.data());
+        }
+        auto promotion = strix::profile::promotion_scope(promotion_wanted,
+            promotion_wanted ? strix::device::hip_cost_device_identity() : std::string{}, opt.model_dir, "cli", opt.world);
+        const char* lt = ::strix::levers::raw("STRIX_GLM_LOAD_TEST");
         if (opt.world == 2 && !(lt != nullptr && std::string(lt) == "1")) {
             if (transport_spec.empty()) throw std::invalid_argument("--world 2 needs --transport");
             (void)::setenv("STRIX_DIST_USB4_TIMEOUT_MS", "600000", 0);
             // the DS/MiniMax 'hp' host path (STRIX_DIST_CRC_PARALLEL / HOST_CRC_OVERLAP / HOST_CHUNK_BYTES) is set by rank_defaults
             (void)::setenv("STRIX_DIST_WAIT_TIMEOUT_MS", "600000", 0);
             auto opened = strix::dist::open_pair(transport_spec, opt.rank);
+            pair_link = rd::prefill_link(opened.usb4_topology.streams, opened.direct != nullptr);
+            measured_prefill_pair = rd::ordinary_lossy_prefill(request, eff) &&
+                rd::measured_prefill_pair(opened.usb4_topology.streams, opened.direct != nullptr) && !deployment.plan;
+            auto probe = rd::single_lane_prefill(measured_prefill_pair,
+                    rd::kPrefillProbePrompt, opt.capacity, opt.max_rows, decode_n, true, pair_link);
+            rd::apply_promotion_scope(probe, promotion);
+            turbo_prefill_pair = rd::select_prefill_wmma(request, eff, rd::process_env(), probe);
             auto transport = std::move(opened.host);
             const auto& receipt = opened.receipt;
             if (deployment.provider) deployment.resolve_live(opt, *transport);
+            const auto prompt_and_decode = (std::uint64_t{decode_n} << 32U) | prompt_hash;
+            turbo_prefill_pair = rd::agree_glm_pair(*transport, opt, eff, false, opened.direct != nullptr,
+                strix::dist::all_transport_capabilities, prompt_and_decode, 0U, turbo_prefill_pair,
+                &promotion, pair_link);
             if (!receipt.empty()) std::printf("transport: %s\n", receipt.c_str());
             if (xch_kind == "xfer") {  // the module owns the transport; no Communicator (Options::external_exchange)
                 if (opt.spec) throw std::invalid_argument("--xch xfer has no speculative merge yet: use --xch comm with --spec 1");
                 xfer_exchange = std::make_shared<strix::glm::xfer::XferExchange>(std::move(transport), opt.rank, 8U);
+                if (eff.decode_wire.packed()) xfer_exchange->bind_wire(eff.decode_wire);
+                if (eff.pair_run_ahead.on) xfer_exchange->bind_run_ahead(true);
                 opt.external_exchange = true;
                 std::printf("connected: rank %u exchange xfer %.1f s\n", opt.rank, secs(t_start, Clock::now()));
             } else {
             // one exchange carries up to max(8, max_rows) rows of 4096 floats (a chunked prefill exchanges whole chunks)
             opt.exchange_rows = rd::max_rows_auto(eff) ? rd::kFallbackMaxRows : opt.max_rows;
-            comm = strix::glm::rank_transport::make_communicator(opt.rank, std::move(transport), std::move(opened.direct), opt.exchange_rows);
+            comm = strix::glm::rank_transport::make_communicator(opt.rank, std::move(transport), std::move(opened.direct), opt.exchange_rows, opt.world);
             std::printf("connected: rank %u transport %s %.1f s\n", opt.rank, comm->transport_name().c_str(), secs(t_start, Clock::now()));
             }
         }
         if (pf_swap_moe && (opt.world != 2 || pf_gate.empty())) throw std::invalid_argument("--pf-swap-moe needs --world 2 and --pf-gate");
-        const bool startup_handshake = rd::has_config_agreement(opt.world, xch_kind, decode_n > 0, reference_gate,
+        const bool startup_handshake = comm && rd::has_config_agreement(opt.world, xch_kind, decode_n > 0, reference_gate,
                                                                 !tf_tokens.empty() || !pf_ttft.empty());
         // FAST glm-pf-wmma-x is a per-rank env switch, checked by the startup agreement (kPfWmmaConfig). Modes without
         // that handshake (or the --tf / --pf-ttft config-only agreement) cannot verify that both ranks run the same identity, so FAST is refused there (no new exchange).
@@ -439,6 +549,16 @@ int main(int argc, char** argv) {
         if (idx_wmma != 0)
             std::printf("rank %u prefill identity glm-idx-wmma FAST (STRIX_IDX_WMMA=%s, DSA indexer scores on WMMA)\n", opt.rank,
                         strix::attn_core::idx::wmma_mode_name(idx_wmma));
+        if (startup_handshake && mtp_spec_on && (!opt.mtp || !opt.spec || opt.layers != 45 ||
+            (prefill_mode != "ref" && prefill_mode != "gemv"))) {
+            mtp_spec_on = false;
+            std::printf("rank %u mtp-spec: unavailable (head or precondition); using plain decode\n", opt.rank);
+        }
+        opt.prefill_hc_wmma = eff.prefill_hc_wmma;
+        opt.prefill_hc_bank = eff.prefill_hc_bank;
+        opt.prefill_iu4 = rd::prefill_iu4(eff, rd::process_env());
+        if (opt.prefill_iu4 && prefill_mode != "gemv")
+            throw std::invalid_argument("STRIX_GLM_PF_IU4=1 requires --prefill gemv with STRIX_GLM_PF_WMMA=1");
         ge::Engine eng(opt, comm.get());
         // Shared route receipt: the same lever keys as the server (apps/glm_route_levers.hpp).
         (void)strix::glm::record_route_levers("cli", opt.rank, prefill_requested, prefill_mode, ge::identity_mode_name(eng.identity_mode()),
@@ -454,38 +574,8 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("STRIX_GLM_MODEL_FORMAT=fast_i4: exact identities are refused (needs the FAST chunked prefill "
                                         "STRIX_GLM_PF_WMMA=1; no --prefill ref, reference gates, --pf-gate or --idcheck; --tf scoring only)");
         if (xfer_exchange) eng.set_exchange(xfer_exchange);
-        bool startup_agreed = false;
-        auto startup_agree = [&]() {
-            startup_agreed = true;
-            // External Xfer must never bind its stream through a host control merge.
-            if (!startup_handshake) return;
-            const bool eligible = mtp_spec_on && opt.mtp && opt.spec && opt.layers == 45 &&
-                                  (prefill_mode == "ref" || prefill_mode == "gemv");
-            const std::uint32_t packed = eff.kmax | (eff.adaptive ? 1U << 4 : 0U) |
-                ((prefill_mode == "ref" ? 1U : prefill_mode == "gemv" ? 2U : 3U) << 5) |
-                (static_cast<std::uint32_t>(eng.identity_mode()) << 7) |
-                (eff.env.at("STRIX_GLM_SPEC_XCH").value == "xfer" ? 1U << 9 : 0U) |
-                (eng.decode_xfer_enabled() ? 1U << 10 : 0U) |
-                (strix::glm::pf::wmma_x::enabled() ? rd::kPfWmmaConfig : 0U) |  // FAST prefill identity must match on both ranks
-                (eng.model_fast_i4() ? rd::kFastI4Config : 0U) |                 // and the model format (also in the load vote)
-                (strix::glm::pf::attn_wmma::enabled() ? rd::kPfAttnWmmaConfig : 0U) |
-                (strix::glm::pf::kda_wmma::enabled() ? rd::kPfKdaWmmaConfig : 0U) |
-                (strix::glm::pf::mla_wmma::enabled() ? rd::kPfMlaWmmaConfig : 0U) |
-                (strix::glm::pf::idxproj_wmma::enabled() ? rd::kPfIdxProjWmmaConfig : 0U) |
-                (strix::glm::pf::router_wmma::enabled() ? rd::kPfRouterWmmaConfig : 0U) |
-                (idx_wmma << rd::kIdxWmmaShift);                                   // FAST indexer identity, ditto
-            const auto result = rd::startup_agreement(
-                {eligible ? 1U : 0U, packed, opt.max_rows, decode_n,
-                 static_cast<std::uint32_t>(opt.capacity), static_cast<std::uint32_t>(opt.capacity >> 32), opt.slots, prompt_hash},
-                rd::max_rows_auto(eff), startup_handshake, [&](auto* rows, unsigned n, auto& ctl) { eng.exchange()->merge(rows, n, ctl, nullptr); });
-            rd::agree_max_rows(eff, result.rows);
-            opt.max_rows = static_cast<unsigned>(std::stoul(eff.max_rows.value));
-            mtp_spec_on = result.eligible;
-            if (!mtp_spec_on)
-                std::printf("rank %u mtp-spec: unavailable on at least one rank (head or precondition); using plain decode\n", opt.rank);
-        };
         const auto pf_tier = prefill_mode == "gemv" ? strix::glm::pf::TierB::gemv : strix::glm::pf::TierB::wmma;
-        rd::PrefillLoad prefill_load{{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier},
+        rd::PrefillLoad prefill_load{{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier, opt.prefill_iu4},
                                     0, 0, pf_before_load, mem_plan};
         std::uint64_t admitted_device_free = 0, admitted_mem_available = 0;
         const auto lr = prefill_load.load(eng, opt, [&](const ge::mem::LoadAdmission& admission) {
@@ -497,7 +587,7 @@ int main(int argc, char** argv) {
             admitted_mem_available = admission.snapshot.mem_available;
             if (rd::max_rows_auto(eff)) prefill_load.margin = std::max(prefill_load.margin, rd::kMaxRowsSafetyBytes);
             if (rd::max_rows_auto(eff)) {
-                const rd::AutoRowsPlan plan{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier};
+                const rd::AutoRowsPlan plan{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier, opt.prefill_iu4};
                 opt.max_rows = rd::admit_auto_rows(eff, admission, plan, prefill_load.margin, [&](std::uint32_t fits) {
                     std::uint32_t peer_fits = fits;
                     if (comm)
@@ -505,11 +595,6 @@ int main(int argc, char** argv) {
                             {static_cast<std::uint32_t>(strix::dist::TagKind::raw_slots), 0xFFFFFFFBU, admission.recheck ? 1U : 0U});
                     return peer_fits;
                 }, [&](unsigned rows) {
-                    opt.max_rows = rows;
-                    if (!admission.recheck) {
-                        startup_agree();
-                        return opt.max_rows;
-                    }
                     return rd::recheck_rows(rows, comm != nullptr,
                         [&](auto* proposal, unsigned n, auto& ctl) { eng.exchange()->merge(proposal, n, ctl, nullptr); });
                 });
@@ -538,12 +623,12 @@ int main(int argc, char** argv) {
                     opt.rank, lr.seconds, lr.gib_read, lr.device_gib, opt.layers, opt.mtp ? 1 : 0,
                     eng.model_fast_i4() ? "fast_i4 (glm-fast-i4, lossy)" : "exl3", ge::identity_mode_name(load_identity),
                     xfer_exchange ? "xfer (external)" : opt.world == 1 ? "local" : eng.decode_xfer_enabled() ? "xfer" : "comm",
-                    std::getenv("STRIX_GLM_HC_NORM") ? " hc-norm=" : "",
-                    std::getenv("STRIX_GLM_HC_NORM") ? std::getenv("STRIX_GLM_HC_NORM") : "",
-                    std::getenv("STRIX_GLM_MOE_PIPE") ? " moe-pipe=" : "",
-                    std::getenv("STRIX_GLM_MOE_PIPE") ? std::getenv("STRIX_GLM_MOE_PIPE") : "");
+                    ::strix::levers::raw("STRIX_GLM_HC_NORM") ? " hc-norm=" : "",
+                    ::strix::levers::raw("STRIX_GLM_HC_NORM") ? ::strix::levers::raw("STRIX_GLM_HC_NORM") : "",
+                    ::strix::levers::raw("STRIX_GLM_MOE_PIPE") ? " moe-pipe=" : "",
+                    ::strix::levers::raw("STRIX_GLM_MOE_PIPE") ? ::strix::levers::raw("STRIX_GLM_MOE_PIPE") : "");
         if (load_identity != ge::IdentityMode::kR1) {
-            const char* hc = std::getenv("STRIX_GLM_R1B_HC");
+            const char* hc = ::strix::levers::raw("STRIX_GLM_R1B_HC");
             std::printf(" r1b-dense %d r1b-hc %d", strix::glm::r1b::dense_variant(), hc ? std::atoi(hc) : 4);
         }
         std::printf("\n");
@@ -553,7 +638,6 @@ int main(int argc, char** argv) {
             std::printf("rank %u: mem-plan ADMITTED (nothing loaded)\n", opt.rank);
             return 0;
         }
-        if (!startup_agreed) startup_agree();
         if (mtp_spec_on && profile)
             std::printf("rank %u mtp-spec: --profile covers plain steps only; skipping decode profile\n", opt.rank);
         if (prefill_mode != "ref" && !pf_before_load) {
@@ -1026,12 +1110,12 @@ int main(int argc, char** argv) {
         unsigned pi = 0;
         // Both ranks start the prefill timer together: without this pair barrier the earlier-loaded rank's wall includes
         // its wait for the peer's load inside the first exchange. STRIX_GLM_PF_TIMER_BARRIER=0 restores the old start.
-        const char* tb_env = std::getenv("STRIX_GLM_PF_TIMER_BARRIER");
+        const char* tb_env = ::strix::levers::raw("STRIX_GLM_PF_TIMER_BARRIER");
         const bool timer_barrier = comm && !(tb_env != nullptr && std::string(tb_env) == "0");
         // STRIX_GLM_BITCALC_CASES=FILE (quality-kit replay): line i = "<force tokens> <logits out>" for prompt i, so one
         // process captures every case of a --prompt list (each prompt starts from a reset slot 0, as without it).
         std::vector<std::pair<std::string, std::string>> bitcalc_cases;
-        if (const char* cf = std::getenv("STRIX_GLM_BITCALC_CASES"); cf && *cf) {
+        if (const char* cf = ::strix::levers::raw("STRIX_GLM_BITCALC_CASES"); cf && *cf) {
             std::ifstream in(cf);
             if (!in) throw std::invalid_argument(std::string("STRIX_GLM_BITCALC_CASES: cannot open ") + cf);
             std::string line;
@@ -1045,8 +1129,12 @@ int main(int argc, char** argv) {
             if (bitcalc_cases.size() != decode_prompts.size())
                 throw std::invalid_argument("STRIX_GLM_BITCALC_CASES: one line per --prompt entry required");
         }
+        std::uint64_t sampling_chunk = 0U;
         for (const auto& toks : decode_prompts) {
             eng.reset(0);
+            strix::moe::route_tap_sequence(pi);  // FAST gate v2: a "{seq}" route path gives each prompt its own segment
+            // The image rows of this prompt's prefill; set before the free-memory reading (the staging is allocated here).
+            if (!embed_splice.empty()) eng.set_embed_rows(embed_splice);
             if (!bitcalc_cases.empty() && (setenv("STRIX_BITCALC_FORCE_TOKENS", bitcalc_cases[pi].first.c_str(), 1) != 0 ||
                                            setenv("STRIX_BITCALC_LOGITS_OUT", bitcalc_cases[pi].second.c_str(), 1) != 0))
                 throw std::runtime_error("STRIX_GLM_BITCALC_CASES: setenv");
@@ -1061,15 +1149,100 @@ int main(int argc, char** argv) {
                 if (peer != mine) throw std::runtime_error("prefill timer barrier: peer at prompt " + std::to_string(peer));
                 std::printf("rank %u prefill timer barrier: waited %.3f s for the peer\n", opt.rank, secs(tb, Clock::now()));
             }
+            const bool measured_prefill = startup_handshake && mtp_spec_on &&
+                rd::measured_prefill_layout(eng.prefill_pipeline()) && embed_splice.empty() && bitcalc_cases.empty();
+            auto work = rd::single_lane_prefill(measured_prefill && turbo_prefill_pair,
+                toks.size(), opt.capacity, opt.max_rows, decode_n, rd::routed_prefill_scratch(), pair_link);
+            rd::apply_promotion_scope(work, promotion);
+            if (promotion_capture && measured_prefill && measured_prefill_pair) {
+                // Capture the physical execution even when the score tap or an explicit arm bypasses ladder selection.
+                const auto key = rd::prefill_promotion_execution(work, rd::prefill_settings(work.link, work.routed_scratch));
+                if (!key.empty())
+                    std::fprintf(stderr, "rank %u glm prefill promotion execution: %s\n", opt.rank, key.c_str());
+            }
+            const bool turbo = rd::select_prefill_wmma(request, eff, rd::process_env(), work);
+            if (rd::ordinary_lossy_prefill(request, eff) && !strix::glm::pf::wmma_x::enabled())
+                rd::report_prefill_wmma(opt.rank, request, eff, rd::process_env(), work, turbo);
             const auto t0 = Clock::now();
             auto& control = decode_control;
             sp::Seed seed;
+            const bool sampling_lead = opt.rank == 0U;
+            std::optional<strix::TokenSampler> token_sampler;
+            if (sampling_requested && sampling_lead) token_sampler.emplace(sampling_policy, sampler_options);
+            auto* const sample = token_sampler ? &*token_sampler : nullptr;
+            const std::size_t follower_width = comm ? eng.vocab_slice() : 0U;
+            std::vector<float> logits;
+            const auto read_row = [&](std::size_t row) -> std::span<const float> {
+                logits.resize(eng.vocab_slice());
+                if (hipMemcpy(logits.data(), eng.last_logits() + row * logits.size(),
+                              logits.size() * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
+                    throw std::runtime_error("sampling logits copy");
+                return logits;
+            };
+            const auto sample_exchange = [&](auto send, auto receive) {
+                if (!comm) throw std::logic_error("sampling exchange without a peer");
+                comm->exchange_host(std::as_bytes(send), std::as_writable_bytes(receive),
+                    strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x9E01U, sampling_chunk++});
+            };
+            std::vector<strix::TokenDraft> proposal_rows;
+            const bool keep_distributions = sampler_options.acceptance == strix::SampledAcceptance::rejection;
+            const bool draw_drafts = keep_distributions || sampling_policy.temperature >= sampler_options.argmax_draft_below;
+            const auto pick_draft = [&](unsigned row, std::uint64_t position, unsigned index) {
+                strix::TokenDraft draft;
+                const auto token = strix::serve::pick_pair_draft(sampling_lead, follower_width, sampling_vocab,
+                    sample, position, [&] { return read_row(row); }, sample_exchange, sample_exchange,
+                    sampling_lead && keep_distributions ? &draft : nullptr);
+                if (sampling_lead && keep_distributions) {
+                    proposal_rows.resize(index);
+                    proposal_rows.push_back(std::move(draft));
+                }
+                return token;
+            };
+            const auto pick_window = [&](std::span<const std::uint32_t> drafts, unsigned rows,
+                                          std::uint64_t first, std::span<std::uint32_t> ids) {
+                std::vector<strix::TokenDraft> proposals(drafts.size());
+                for (std::size_t i = 0; i < drafts.size(); ++i) {
+                    if (sampling_lead && keep_distributions) proposals[i] = proposal_rows.at(i);
+                    else {
+                        proposals[i].position = first + i;
+                        proposals[i].token = drafts[i];
+                    }
+                }
+                const auto picked = strix::serve::decide_pair_window(sampling_lead, follower_width, sampling_vocab,
+                    sample, first, proposals, rows, {}, read_row, sample_exchange, sample_exchange);
+                const auto count = picked.tokens.size();
+                if (count > ids.size()) throw std::logic_error("sampled GLM window exceeds output capacity");
+                std::copy_n(picked.tokens.begin(), count, ids.begin());
+                return sp::DecodePolicy::Picked{picked.accepted};
+            };
+            const auto pick_plain = [&](std::uint64_t position) {
+                std::uint32_t id{};
+                (void)pick_window({}, 1U, position, std::span(&id, 1));
+                return id;
+            };
             std::uint32_t next = 0;
-            if (mtp_spec_on) {
-                seed = sp::bootstrap(eng, 0, toks, prefill_mode == "gemv" ? sp::BootstrapPolicy::Chunked :
-                                                                         sp::BootstrapPolicy::Reference, control);
-                next = seed.y0;
-            } else next = eng.prefill(0, toks, 0);
+            {
+                const strix::glm::pf::wmma_x::ProfileScope scope(turbo);
+                if (mtp_spec_on && !sampling_requested) {
+                    seed = sp::bootstrap(eng, 0, toks, prefill_mode == "gemv" ? sp::BootstrapPolicy::Chunked :
+                                                                             sp::BootstrapPolicy::Reference, control);
+                    next = seed.y0;
+                } else {
+                    next = eng.prefill(0, toks, 0);
+                    if (sampling_requested) next = pick_plain(toks.size());
+                    if (sampled_mtp && decode_n > 1U) {
+                        control.calibration = {};
+                        control.cycle = control.step = 0;
+                        eng.save_trunk_logits();
+                        auto ctl = control.next(2U);
+                        const auto draft = eng.mtp(0, eng.last_hidden(), std::span(&next, 1), toks.size() - 1U, ctl);
+                        control.consume(ctl);
+                        const auto id = draw_drafts && !draft.flagged ? pick_draft(0U, toks.size() + 1U, 0U) : draft.id.at(0);
+                        seed = {next, id, draft.confidence, eng.mtp_hidden(), draft.flagged, toks.size()};
+                        eng.restore_trunk_logits();
+                    }
+                }
+            }
             const auto t1 = Clock::now();
             if (hipMemGetInfo(&free1, &total) != hipSuccess) throw std::runtime_error("mem info");
             std::printf("rank %u pf dev free delta %+.1f MiB (%zu rows)\n", opt.rank,
@@ -1083,16 +1256,21 @@ int main(int argc, char** argv) {
                             static_cast<unsigned long long>(fnv(lg.data(), lg.size() * 4)), static_cast<unsigned long long>(fnv(st.data(), st.size())),
                             st.size());
                 // Identity witness (quality kit): executed arithmetic of this prefill = linear calls that ran on the WMMA
-                // core (dense X3 calls, MoE V11 calls); FAST only when at least one did. Otherwise the route's own
+                // core (dense X3, MoE V11, or mHC prompt projections). Without a witness, report the route's
                 // identity: exact for ref/gemv, the --prefill wmma route's for wmma.
-                const char* wm = std::getenv("STRIX_GLM_PF_WMMA");
+                const char* wm = ::strix::levers::raw("STRIX_GLM_PF_WMMA");
                 namespace W = strix::glm::pf::wmma_x;
                 const auto wd = W::dense_calls.exchange(0), wmo = W::moe_calls.exchange(0), wq = W::iu4_moe_calls.exchange(0);
+                const auto whc = strix::glm::pf::hc_wmma::calls.exchange(0);
+                const auto whb = strix::glm::pf::hc_wmma::bank_calls.exchange(0);
                 std::printf("rank %u prefill identity %s (STRIX_GLM_PF_WMMA=%s, prefill %s, wmma calls dense %llu moe %llu)",
                             opt.rank, eng.model_fast_i4() ? "glm-fast-i4 FAST (routed W4A4 g64)" :
-                            wd + wmo ? (wq ? "glm-pf-wmma-x+iu4 FAST" : "glm-pf-wmma-x FAST") : prefill_mode == "wmma" ? "prefill-wmma route" : "exact",
+                            wd + wmo ? (turbo && request.product.profile == strix::profile::Name::turbo ? "glm-pf-wmma-x TURBO" : wq ? "glm-pf-wmma-x+iu4 FAST" : "glm-pf-wmma-x FAST") :
+                            whc ? rd::kHcWmmaIdentity.data() : prefill_mode == "wmma" ? "prefill-wmma route" : "exact",
                             wm ? wm : "unset", prefill_mode.c_str(), static_cast<unsigned long long>(wd), static_cast<unsigned long long>(wmo));
                 if (wq) std::printf(" iu4 moe %llu", static_cast<unsigned long long>(wq));  // STRIX_GLM_PF_IU4=1 only
+                if (whc) std::printf(" mHC WMMA calls %llu", static_cast<unsigned long long>(whc));
+                if (whb) std::printf(" resident fp16 %llu", static_cast<unsigned long long>(whb));  // STRIX_GLM_PF_HC_BANK=1
                 std::printf("\n");
                 if (const auto ac = strix::glm::pf::attn_wmma::calls.exchange(0); ac != 0)
                     std::printf("rank %u prefill identity glm-pf-attn-wmma FAST (fused bf16 WMMA MLA/DSA core, "
@@ -1136,6 +1314,7 @@ int main(int argc, char** argv) {
             // merged greedy token, emitted the forced one, which both ranks feed back. Step 0 = the prefill's last row.
             strix::decode_cli::BitcalcMeasurement bitcalc;
             if (bitcalc.enabled()) {
+                if (sampling_requested) throw std::invalid_argument("sampling cannot be combined with forced capture");
                 if (mtp_spec_on) throw std::invalid_argument("STRIX_BITCALC capture needs plain decode (--mtp 0)");
                 if (decode_prompts.size() != 1 && bitcalc_cases.empty())
                     throw std::invalid_argument("STRIX_BITCALC capture takes one prompt (STRIX_GLM_BITCALC_CASES for a list)");
@@ -1158,12 +1337,20 @@ int main(int argc, char** argv) {
                             opt.rank, pi - 1U, static_cast<unsigned long long>(bitcalc.forced_steps()), bitcalc.force_tokens_sha256().c_str(),
                             opt.rank * eng.vocab_slice(), eng.vocab_slice());
                 std::fflush(stdout);
-            } else if (mtp_spec_on) {
-                result = sp::decode_greedy(eng, 0, seed, {eff.kmax, eff.adaptive, eff.kmax, opt.capacity}, decode_n, control);
+            } else if ((mtp_spec_on && !sampling_requested) || (sampled_mtp && decode_n > 1U)) {
+                sp::DecodePolicy policy{eff.kmax, eff.adaptive, eff.kmax, opt.capacity};
+                policy.spec_arbiter = eff.spec_arbiter && (!sampling_requested || !keep_distributions);
+                policy.context = &toks;
+                if (sampling_requested) {
+                    policy.pick_targets = pick_window;
+                    if (draw_drafts) policy.pick_draft = pick_draft;
+                }
+                result = sp::decode_greedy(eng, 0, seed, policy, decode_n, control);
                 out = result.tokens;
             } else for (unsigned i = 1; i < decode_n; ++i) {
                 const ge::Row r{0, next, pos++};
                 next = eng.step({&r, 1})[0];
+                if (sampling_requested) next = pick_plain(pos);
                 out.push_back(next);
             }
             const auto t2 = Clock::now();
@@ -1192,6 +1379,7 @@ int main(int argc, char** argv) {
                             result.depths[3].accepted, result.depths[3].offered,
                             result.histogram[1], result.histogram[2], result.histogram[3],
                             result.cycles ? double(decode_n - 1) / result.cycles : 0.0);
+                if (!result.spec_stats.empty()) std::printf("rank %u strix-spec-stats %s\n", opt.rank, result.spec_stats.c_str());
             }
             std::printf("rank %u tokens:", opt.rank);
             for (auto t : out) std::printf(" %u", t);
@@ -1207,11 +1395,11 @@ int main(int argc, char** argv) {
             const std::size_t pe = std::min(prompt.find(','), prompt.size());
             const auto toks = read_u32(prompt.substr(0, pe));
             // STRIX_GLM_ABA_RUNS=n (odd, 3..7; default 7): shorter series for long prompts (each run prefills again).
-            const int aba_runs = std::getenv("STRIX_GLM_ABA_RUNS") != nullptr ? std::clamp(std::atoi(std::getenv("STRIX_GLM_ABA_RUNS")) | 1, 3, 7) : 7;
+            const int aba_runs = ::strix::levers::raw("STRIX_GLM_ABA_RUNS") != nullptr ? std::clamp(std::atoi(::strix::levers::raw("STRIX_GLM_ABA_RUNS")) | 1, 3, 7) : 7;
             for (int k = 0; k < aba_runs; ++k) {
                 const bool b = k % 2 == 1;
                 // STRIX_GLM_ABA_XBPUB=1: the same series over the decode producer publication instead (A off, B on).
-                static const bool xbpub = std::getenv("STRIX_GLM_ABA_XBPUB") != nullptr && std::string(std::getenv("STRIX_GLM_ABA_XBPUB")) == "1";
+                static const bool xbpub = ::strix::levers::raw("STRIX_GLM_ABA_XBPUB") != nullptr && std::string(::strix::levers::raw("STRIX_GLM_ABA_XBPUB")) == "1";
                 // STRIX_GLM_ABA_FOLD=1: the same series over the exchange row fold (A off, B on; needs STRIX_GLMX_FOLD=rows).
                 static const bool xfold = strix::envcfg::flag("STRIX_GLM_ABA_FOLD", false, strix::EnvFlagMatch::exact);
                 if (xbpub) {
@@ -1708,7 +1896,11 @@ int main(int argc, char** argv) {
             };
             auto install = [&](const std::string& m) {
                 eng.set_prefill(ge::reference_prefill());
-                if (m != "ref") eng.set_prefill(pf::make_prefill_path(heads, heads, opt.capacity, opt.max_rows, m == "gemv" ? pf::TierB::gemv : pf::TierB::wmma));
+                if (m != "ref") {
+                    const auto selected = m == "gemv" ? pf::TierB::gemv : pf::TierB::wmma;
+                    eng.set_prefill(pf::make_prefill_path(heads, heads, opt.capacity, opt.max_rows, selected,
+                                                         pf::admission_margin_bytes(), false, 0, opt.prefill_iu4 && m == "gemv"));
+                }
             };
             auto run = [&](const std::vector<std::uint32_t>& toks, bool keep_state) {
                 Run r;
@@ -1807,7 +1999,7 @@ int main(int argc, char** argv) {
                             opt.rank, same ? "OK" : "FAIL");
                 phase(same, "gemv == reference");
                 // STRIX_GLM_PF_GATE_WMMA=0: exact gate only (the D10 wmma arm needs prepared attention linears)
-                const char* gw = std::getenv("STRIX_GLM_PF_GATE_WMMA");
+                const char* gw = ::strix::levers::raw("STRIX_GLM_PF_GATE_WMMA");
                 if (gw == nullptr || std::string(gw) != "0") {
                 guarded_install("wmma");
                 const Run w1 = guarded_run(toks, true, "wmma prefill 1");
@@ -1852,7 +2044,7 @@ int main(int argc, char** argv) {
                         if (toks.size() + 1 > opt.capacity) throw std::invalid_argument("--pf-ttft prompt longer than --capacity");
                         // Snapshot after the TTFT timer stops. The ordinary timing route
                         // retains its old cost; qualification explicitly requests full anchors.
-                        const char* anchor = std::getenv("STRIX_GLM_PF_TTFT_ANCHOR");
+                        const char* anchor = ::strix::levers::raw("STRIX_GLM_PF_TTFT_ANCHOR");
                         const Run r = guarded_run(toks, anchor && *anchor, (tag + " ttft").c_str());
                         if (anchor && *anchor) {
                             const std::string prefix = std::string(anchor) + ".n" + std::to_string(toks.size()) +
@@ -1877,7 +2069,7 @@ int main(int argc, char** argv) {
             }
             if (!pf_null_study.empty()) {
                 // D10 noise reference (measurement test 1 shape, informational): the exact path (gemv-chunked, == the
-                // reference prefill bitwise) vs the wmma candidate and vs exact runs with one 1-ulp residual flip.
+                // reference prefill bitwise) vs the wmma candidate and vs exact runs with one FP16-ulp residual flip.
                 const auto toks = read_u32(pf_null_study);
                 if (toks.size() + 1 > opt.capacity) throw std::invalid_argument("--pf-null-study prompt longer than --capacity");
                 auto dev = [&](const char* what, const Run& x, const Run& ex) {
@@ -1897,9 +2089,15 @@ int main(int argc, char** argv) {
                 guarded_install("gemv");
                 const Run ex = guarded_run(toks, true, "null study exact");
                 digest("exact", ex, toks.size());
-                guarded_install("wmma");
-                const Run cand = guarded_run(toks, true, "null study wmma");
-                dev("wmma", cand, ex);
+                // The wmma candidate is informational: when its route cannot run here (library without the pinned GEMM,
+                // or its install fails on both ranks alike) the study reports it and still measures the nulls.
+                try {
+                    guarded_install("wmma");
+                    const Run cand = guarded_run(toks, true, "null study wmma");
+                    dev("wmma", cand, ex);
+                } catch (const std::exception& e) {
+                    std::printf("rank %u DEV wmma: not measured (%s)\n", opt.rank, e.what());
+                }
                 guarded_install("gemv");
                 std::size_t a = 0;
                 while (!pf_nulls.empty() && a <= pf_nulls.size()) {
@@ -1914,7 +2112,12 @@ int main(int argc, char** argv) {
                     eng.set_null_flip(layer, pos, elem);
                     const Run nr = guarded_run(toks, true, "null study null");
                     eng.set_null_flip(-1, 0, 0);
-                    dev(("null L" + std::to_string(layer) + " pos " + std::to_string(pos) + " elem " + std::to_string(elem)).c_str(), nr, ex);
+                    const std::string null_name = "null L" + std::to_string(layer) + " pos " + std::to_string(pos) + " elem " + std::to_string(elem);
+                    dev(null_name.c_str(), nr, ex);
+                    // A null equal to the reference bitwise measured nothing (its perturbation was absorbed): refuse it,
+                    // a gate would otherwise read null KL 0 and floor its null-relative limit.
+                    if (nr.logits == ex.logits && nr.state == ex.state)
+                        throw std::runtime_error("null study: " + null_name + " equals the exact run bitwise (perturbation absorbed): not a null");
                     a = b + 1;
                 }
             }
@@ -1924,6 +2127,9 @@ int main(int argc, char** argv) {
         std::printf("rank %u: done %.1f s\n", opt.rank, secs(t_start, Clock::now()));
         if (split_ab_fail) std::printf("rank %u: EXACTNESS FAILURE (split-ab replay)\n", opt.rank);
         return split_ab_fail ? 4 : 0;
+    } catch (const strix::session::kv_precision::RequestError& e) {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return 2;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;

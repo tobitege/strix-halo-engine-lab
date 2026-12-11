@@ -98,6 +98,8 @@ ExecutionArenaPlan build_serial_execution_arena_plan(
 
     if ((io_plan.router_workspace_slots != 0U) != buffer_request.parallel_moe_router)
         throw std::invalid_argument("router workspace admission differs from buffer request");
+    if ((io_plan.hidden_slots == 4U) != buffer_request.fp32_router_input)
+        throw std::invalid_argument("FP32 router input slot differs from buffer request");
     if (buffer_request.parallel_moe_router && alignment % 16U != 0)
         throw std::invalid_argument("parallel router arena requires at least 16-byte alignment");
 

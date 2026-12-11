@@ -1,25 +1,17 @@
 #pragma once
 
 #include "strix/model_manifest.hpp"
+#include "strix/weight/bf16_storage.hpp"
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <span>
 #include <stdexcept>
 
 namespace strix {
-// Bit tests, never floating conversion: signed zero, infinities and NaN payloads
-// are preserved only when widening the upper half reproduces all 32 bits.
 inline bool router_bf16_exact(std::span<const std::byte> f32) noexcept {
-    if (f32.size() % 4U) return false;
-    for (std::size_t i = 0; i < f32.size(); i += 4U) {
-        std::uint32_t bits;
-        std::memcpy(&bits, f32.data() + i, 4U);
-        if (bits & 0xffffU) return false;
-    }
-    return true;
+    return weight::bf16_storage_exact(f32);
 }
 inline bool qwen_router_bf16_candidate(const ManifestTensor& t) noexcept {
     if (t.role != TensorRole::moe_router || !t.name.ends_with("ffn_gate_inp.weight") ||

@@ -1,7 +1,8 @@
 #pragma once
-// Host IO for the H3 VAE package: a minimal JSON reader (fixture manifests, safetensors headers),
-// a safetensors reader (pread of single tensors), and the fixture directory reader
-// (manifest.json + one raw little-endian row-major .bin per tensor).
+// Host IO for the H3 VAE package: a binding to the shared safetensors reader
+// and a fixture directory reader (manifest.json + one raw little-endian row-major .bin per tensor).
+
+#include "strix/weight/source.hpp"
 
 #include <cstdint>
 #include <map>
@@ -43,7 +44,7 @@ public:
     const std::string& metadata_json() const { return meta_; }
 
 private:
-    std::string path_;
+    std::shared_ptr<const weight::Source> source_;
     std::map<std::string, TensorInfo> info_;
     std::string meta_;
 };

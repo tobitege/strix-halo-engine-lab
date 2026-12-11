@@ -48,6 +48,12 @@ struct Terminal {
 };
 Accepted accept_greedy(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t> target,
                        unsigned first_flagged = kNoFlag, Terminal term = {});
+// Sampled verify: the sampler decided target[0 .. n) and accepted the first `accepted` drafts. Commits exactly those
+// drafts and then row `accepted`'s token, as accept_greedy over drafts[0 .. accepted) would; a rejected row whose token
+// equals its draft (coupled acceptance keeps the plain sample) ends the window like any rejection. Throws when an
+// accepted row's token is not its draft or `accepted` exceeds the drafts.
+Accepted accept_decided(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t> target, unsigned accepted,
+                        unsigned first_flagged = kNoFlag, Terminal term = {});
 
 // ---- replicated window control for TP2 (design notes section 2.1). Rank 0 owns the timing EMAs and publishes them as a
 // CostTable inside its half of the verify argmax exchange of cycle c (version-stamped); from the draft phase of cycle c
@@ -153,7 +159,7 @@ struct MtpOut {
     std::vector<float> h;  // h' [4096]: recycled as the next step's hidden
     ArgMax top;            // rank-local argmax (merge across ranks with argmax_merge)
 };
-// Indexer sharing across draft steps (config index_share_for_mtp_iteration = true, vLLM/SGLang; design notes 6.1 default):
+// Indexer sharing across draft steps (design notes 6.1 default):
 // the catch-up pass (step 0) selects per row; each later single-row draft step reuses the pools selected by the last
 // catch-up row (P0 complete pools at its position) and attends to them plus every position from 4 * P0 to its own
 // (the tail grown by the draft rows: <= 3 + K - 1 positions). Up to 2,051 visible tokens this equals fresh selection.

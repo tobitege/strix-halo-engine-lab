@@ -6,6 +6,7 @@
 #include <dbghelp.h>
 #include <cstdio>
 #include <cstdlib>
+#include "strix/levers.hpp"
 #pragma comment(lib, "dbghelp.lib")
 
 namespace strix::glm::rtxpf::producer {
@@ -46,7 +47,7 @@ inline LONG WINAPI crash_filter(EXCEPTION_POINTERS* e) {
     for (unsigned i = 0; i < 40 && StackWalk64(IMAGE_FILE_MACHINE_AMD64, proc, thread, &f, &ctx, nullptr,
                                                 SymFunctionTableAccess64, SymGetModuleBase64, nullptr) && f.AddrPC.Offset; ++i)
         crash_frame(proc, f.AddrPC.Offset, i);
-    const char* path = std::getenv("STRIX_GLM_RTX_CRASH_DUMP");
+    const char* path = ::strix::levers::raw("STRIX_GLM_RTX_CRASH_DUMP");
     HANDLE file = CreateFileA(path && *path ? path : "glm_native_service.dmp", GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file != INVALID_HANDLE_VALUE) {

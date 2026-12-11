@@ -132,10 +132,14 @@ class DualRunnerTests(unittest.TestCase):
             self.assertFalse(fixture.processes)
         with tempfile.TemporaryDirectory() as root:
             path = pathlib.Path(root)
-            (path / ".git").mkdir()
-            (path / "tmp").mkdir()
+            marker = path / ".git"
+            marker.mkdir()
+            scratch = path / "tmp"
+            scratch.mkdir()
             fixture = ProcessFixture()
-            with mock.patch.object(dual.tempfile, "gettempdir", return_value=str(path / "tmp")):
+            with mock.patch.object(dual.tempfile, "gettempdir", return_value=str(scratch)):
+                self.assertEqual(dual._private_temp_directory(), scratch.resolve())
+                (marker / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
                 with self.assertRaises(ValueError):
                     fixture.run([["done"], ["done"]])
             self.assertFalse(fixture.processes)

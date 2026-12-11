@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstddef>
+#include "strix/cuda/qwen_exp_shape.hpp"
 #include <cstdint>
 #include <stdexcept>
 
@@ -21,9 +22,9 @@ namespace strix::cuda::amdmath { struct Tables; }
 
 namespace strix::cuda::qwen_hc {
 
-constexpr unsigned kHidden = 2560U, kStreams = 4U, kWide = 10240U, kRank = 320U;
+constexpr unsigned kHidden = ::strix::cuda::qwen_exp::kShape.hidden, kStreams = ::strix::cuda::qwen_exp::kShape.hc_streams, kWide = ::strix::cuda::qwen_exp::kShape.expanded(), kRank = ::strix::cuda::qwen_exp::kShape.hc_rank;
 constexpr unsigned kNormalizedPitch = kWide + kRank;  // floats per normalized-workspace row
-constexpr unsigned kExperts = 512U, kTopK = 10U, kVocab = 248320U;
+constexpr unsigned kExperts = ::strix::cuda::qwen_exp::kShape.experts, kTopK = ::strix::cuda::qwen_exp::kShape.top_k, kVocab = ::strix::cuda::qwen_exp::kShape.vocab;
 
 // Per-call (or per-load) repack of one mix's Q8_0 down [320][10240] and up [10240][320] weights into coalesced
 // layouts. Pure data movement: the values are the same FP16 scales (widened exactly) and int8 codes.
@@ -59,10 +60,24 @@ struct HcMixArgs {
                                            // full-occupancy kernel (same values; nullptr = fused output kernel)
     bool mma = false;                      // FAST form (Config::forms.hc_mma): projection + output on FP16 tensor cores, FP32 acc
                                            // (prefill-sized windows only; false = the exact kernels)
+    int inject_exp = 0;                    // mma only: FP16 inject operand = w * 2^inject_exp, accumulator * 2^-inject_exp
+                                           // (qwen_hc_fp16_range.hpp inject_exp; 0 = v1 rounding; the exact kernels ignore it)
     HcWorkspaceLayout workspace_layout = HcWorkspaceLayout::full;
+    int output_batched = -1;               // exact fused output epilogue: -1 = lever qwen_hc_output_batched_sigmoid (default on),
+                                           // 0 = per-element sigmoids, 1 = batched table gathers (same bits; test/timing seam)
 };
+// Epilogue form of the exact fused output kernel (hc_output_kernel<true, *, Batched>): the explicit per-call choice wins over
+// the lever. Both forms give the same bits (amd_expf_batch = amd_expf per element); only the gather schedule differs.
+inline bool hc_output_batched(const HcMixArgs& a, bool lever_on) { return a.output_batched < 0 ? lever_on : a.output_batched != 0; }
 // One host admission decision, shared by all producers and consumers (including MMA).
-inline bool hc_compact_workspace(const HcMixArgs& a, unsigned stages, bool enabled, bool decode_rows) {
+// rows_cap: the largest row count hc_mix runs on its rows forms (core::decode_rows_max() with the rows split on, else 8). Those
+// forms need the full layout, so an exact automatic call at or below it is never compact (compact sent 9..16-row windows to the
+// tiled prefill kernels: 6 + 20 CTAs on the whole GPU). exact_full (lever qwen_hc_exact_full_workspace): exact automatic calls keep
+// the full layout; the compact rebuild adds ALU work to latency-bound kernels (sm_120 fixture, 8076 rows: mix 4.045 ms full vs
+// 4.227 compact per site, same output / injection / low hashes). The FAST (mma) forms keep the compact admission.
+// Defaults (8, false) are the admission before these two rules.
+inline bool hc_compact_workspace(const HcMixArgs& a, unsigned stages, bool enabled, bool decode_rows, unsigned rows_cap = 8U,
+                                 bool exact_full = false) {
     if (a.workspace_layout == HcWorkspaceLayout::full) return false;
     const bool eligible = !a.gates && a.input && a.norm &&
         (reinterpret_cast<std::uintptr_t>(a.input) & 7U) == 0U &&
@@ -72,26 +87,36 @@ inline bool hc_compact_workspace(const HcMixArgs& a, unsigned stages, bool enabl
         return true;  // explicit staged format, independent of automatic policy
     }
     if (stages != 15U) throw std::invalid_argument("qwen_hc automatic workspace requires all stages");
-    return enabled && eligible && (a.mma || a.rows > 8U || !decode_rows);
+    if (!enabled || !eligible) return false;
+    if (a.mma) return true;
+    if (exact_full) return false;
+    return a.rows > rows_cap || !decode_rows;
 }
 // rows_prepare_hyper_norm + wide2_splitk_hyper_projection<8,Vopd> + wide2_hyper_output<u16,32,RowsFirst> (3 launches).
 // stages (test/timing seam): bit 0 norm, bit 1 projection, bit 2 output (gates), bit 3 split epilogue alone.
 void hc_mix(const HcMixArgs& args, const amdmath::Tables& tables, cudaStream_t stream, unsigned stages = 15U);
+// Decode trait: full normalized workspace, exact FMA schedules, optional unrounded router input.
+void hc_mix_f32(const HcMixArgs& args, const float* input, float* router_input, const amdmath::Tables& tables, cudaStream_t stream);
 
 // embedding_kernel<u16, q8_0>: out[r][f] = bf16(scale * code) of row ids[r] of token_embd (Q8_0 [vocab][2560]).
 void token_embedding(const void* token_embd_q8, const std::uint32_t* ids, std::uint32_t rows, std::uint16_t* out,
     cudaStream_t stream);
 // hyper_expand_kernel<u16>: out[r][s*2560+f] = in[r][f].
 void hyper_expand(const std::uint16_t* in, std::uint32_t rows, std::uint16_t* out, cudaStream_t stream);
+void hyper_expand(const std::uint16_t* in, std::uint32_t rows, float* out, cudaStream_t stream);
+void draft_tap(const float* in, std::uint32_t rows, std::uint16_t* out, cudaStream_t stream);
 // inject_rows_kernel / inject_kernel<u16>: out[r][s*2560+f] = bf16(fma(hidden[r][f], injection[r][s], hyper[r][s*2560+f])).
 void inject(const std::uint16_t* hyper, const std::uint16_t* hidden, const float* injection, std::uint32_t rows,
     std::uint16_t* out, cudaStream_t stream);
+void inject(const float* hyper, const std::uint16_t* hidden, const float* injection, std::uint32_t rows,
+    float* out, cudaStream_t stream);
 // combine_rows_kernel<u16>: out[r][f] = bf16(shared + routed).
 void combine(const std::uint16_t* shared, const std::uint16_t* routed, std::uint32_t rows, std::uint16_t* out,
     cudaStream_t stream);
 
 // lanes_tiles_moe_route_logits_kernel<u16,2,64>: logits[r][e] = fma chain over f = 0..2559 ascending from 0.
 void route_logits(const std::uint16_t* hidden, const float* gate_inp, std::uint32_t rows, float* logits, cudaStream_t stream);
+void route_logits(const float* hidden, const float* gate_inp, std::uint32_t rows, float* logits, cudaStream_t stream);
 // rows_moe_route_select_kernel<wave>: softmax, top-k (ties: lower index), optional renormalisation.
 void route_select(const float* logits, std::uint32_t rows, std::uint32_t top_k, bool normalize, const amdmath::Tables& tables,
     std::uint32_t* ids, float* weights, cudaStream_t stream);
@@ -102,10 +127,6 @@ void lm_head(const std::uint16_t* hidden, const void* output_q8, std::uint32_t v
 // r at logits + r * logits_stride).
 void lm_head_rows(const std::uint16_t* hidden, std::uint64_t hidden_stride, std::uint32_t rows, const void* output_q8,
     std::uint32_t vocab, float* logits, std::uint64_t logits_stride, cudaStream_t stream);
-// Device first_max_token per row: out[r] = token, or 0xffffffff when a logit is non-finite.
-void first_max_rows(const float* logits, std::uint64_t stride, std::uint32_t rows, std::uint32_t count, std::uint32_t* out,
-    cudaStream_t stream);
-// Host first maximum (strict >, lowest index wins); throws std::invalid_argument on a non-finite logit or empty input.
 [[nodiscard]] std::uint32_t first_max_token(const float* logits, std::size_t count);
 
 }  // namespace strix::cuda::qwen_hc

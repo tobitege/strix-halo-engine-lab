@@ -5,7 +5,7 @@
 // Exactness notes (HIP sources at engine commit bf60d9d2; ISA = the gfx1151 disassembly):
 // - The routed-MoE HIP TUs are built with -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee
 //   and #pragma clang fp contract(off) (hip_moe_q4k_a8_known_rows.hip:14, hip_moe_q4k_a8_probe.hip:12). ISA check of
-//   project_prefill_wmma<{0,1},16> (hip_moe_q4k_a8_known_rows.s:193768 / :188834): its 10 v_fma_f32 + 6 v_fmac_f32 +
+//   project_quantized_prefill_wmma<{0,1},16> (hip_moe_q4k_a8_known_rows.s:193768 / :188834): its 10 v_fma_f32 + 6 v_fmac_f32 +
 //   1 v_dual_fmac_f32 are exactly the expf sequence (1 fma + 1 fmac) and three correctly rounded divisions
 //   (v_div_scale/v_rcp/3x v_fma/2x v_fmac/v_div_fmas/v_div_fixup): g/(1+e), x/127, hv/delta. The chain epilogue is v_mul/
 //   v_sub/v_add only. down_prefill_wmma<{1,0},16> (:197936 / :200810) has no FMA at all; float(r) is v_add_f32 0xcb400000
@@ -24,10 +24,20 @@
 //   d*sc*r rounded once (same for zero signs, infinities and NaN). Every other operation is HIP's, in HIP's order.
 #include "strix/env_flags.hpp"
 #include "../../core/moe_a8.cuh"
+#include "../../core/moe_turbo_i8.cuh"
 #include "strix/cuda/core/decode_rows.hpp"
 #include "strix/cuda/qwen_moe.hpp"
-#include "strix/cuda/qwen_quant.cuh"
+#include "../../weight/ggml_sources.cuh"
 #include "strix/cuda/qwen_route_bf16.hpp"
+#include "moe_core/expert_gemm_select.hpp"
+// Shared expert GEMM table (moe_core/expert_gemm_select.hpp): the Qwen4 CUDA MoE expert storage has no table row on any backend
+// or regime (no block-scaled body for it), so every launch keeps the incumbent kernels of this file.
+static_assert(!::strix::moe_core::expert_gemm::has_body(::strix::moe_core::expert_gemm::ExpertWeights::gguf_kquant,
+                  ::strix::lowprec::capabilities(::strix::lowprec::Device::sm_120)),
+              "Qwen4 CUDA MoE: a shared expert GEMM body now exists for gguf_kquant; bind it here (expert_tile_plan + launch_small_m)");
+static_assert(!::strix::moe_core::expert_gemm::has_body(::strix::moe_core::expert_gemm::ExpertWeights::gguf_iq,
+                  ::strix::lowprec::capabilities(::strix::lowprec::Device::sm_120)),
+              "Qwen4 CUDA MoE: a shared expert GEMM body now exists for gguf_iq; bind it here (expert_tile_plan + launch_small_m)");
 
 #include <cuda_fp16.h>
 
@@ -98,11 +108,13 @@ __global__ __launch_bounds__(256) void prologue_kernel(Rows v, std::uint32_t cle
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// csr: build_prefill_csr_waves (known_rows.hip:460-532) with cap 16, transcribed (32 waves of 32 lanes; the AMD
+// csr: assemble_prefill_row_offsets_waves (known_rows.hip:460-532) with cap 16, transcribed (32 waves of 32 lanes; the AMD
 // ballot/shfl peer loop becomes __match_any_sync, and a __syncwarp separates the position reads from the leader updates,
-// which the AMD wave executes in lockstep). Also emits this port's tiles (runs of <= 64 assignments of one expert).
-__global__ __launch_bounds__(1024) void csr_kernel(Rows v, std::uint32_t rows) {
-    constexpr unsigned Waves = 32U, cap = hip_batch, tcap = tile_rows;
+// which the AMD wave executes in lockstep). Also emits this port's tiles (runs of <= tcap assignments of one expert, cut at
+// multiples of tcap of the expert's run). tcap is a compile-time trait: tile_rows (64) for every route, kWideRows (128) for
+// the wide tensor-core form, so the tile arithmetic stays folded constants.
+template <unsigned tcap> __global__ __launch_bounds__(1024) void csr_kernel(Rows v, std::uint32_t rows) {
+    constexpr unsigned Waves = 32U, cap = hip_batch;
     const Csr& csr = v.csr;
     const unsigned t = threadIdx.x, lane = t & 31U, wave = t / 32U, count = rows * top_k, span = (count + Waves - 1U) / Waves;
     const unsigned first = wave * span, last = min(count, first + span);
@@ -184,7 +196,7 @@ __global__ __launch_bounds__(1024) void csr_kernel(Rows v, std::uint32_t rows) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// project: project_prefill_wmma<Q5K,16> (known_rows.hip:860-909) for a tile of <= 64 assignments of one expert and 64
+// project: project_quantized_prefill_wmma<Q5K,16> (known_rows.hip:860-909) for a tile of <= 64 assignments of one expert and 64
 // outputs of both gate and up. 16 warps: warp w covers rows 16*(w%4).. and outputs 16*(w/4).. of both matrices
 // (2 n8 tiles each). Per (row, output) element and matrix, four chains acc[p] (p = pair of groups 2p, 2p+1 of a K block),
 // K blocks ascending, per pair (gate_up_chains :831-840):
@@ -245,7 +257,6 @@ using Q4Source=weight::OperandSource<weight::GgmlTag<12>,weight::SignedA8Tag,Ope
 using Q5Source=weight::OperandSource<weight::GgmlTag<13>,weight::SignedA8Tag,OperandArch,weight::CudaFourChainImma>;
 using Q51Source=weight::OperandSource<weight::GgmlTag<7>,weight::SignedA8Tag,OperandArch,weight::CudaFourChainImma>;
 using Q8Source=weight::OperandSource<weight::GgmlTag<8>,weight::SignedA8Tag,OperandArch,weight::CudaFourChainImma>;
-using NativeSource=weight::OperandSource<weight::RuntimeGgmlTag,weight::NativeScalarTag,OperandArch,weight::CudaNativeFp32>;
 bool decode_rows_enabled() { static const bool on=strix::envcfg::flag("STRIX_QRTX_DECODE_KERNELS",true); return on; }
 template<class K> void set_smem(K kernel,unsigned bytes);
 
@@ -274,10 +285,18 @@ template<unsigned T> void launch_gsq_down(const Rows& v,unsigned rows,const Weig
     check(cudaGetLastError(),"GSQ A8 down");
 }
 void validate_expert_arithmetic(const Weights& w,bool moe_mma) {
+    namespace h32 = ::strix::moe_core::h32;
+    const bool rotated = w.gate_type == h32::gguf_type || w.down_type == h32::gguf_type;
+    if (rotated || w.arithmetic == ExpertArithmetic::h32_iq4_nl) {
+        if (w.gate_type != h32::gguf_type || w.down_type != h32::gguf_type ||
+            w.arithmetic != ExpertArithmetic::h32_iq4_nl || moe_mma)
+            throw std::invalid_argument("CUDA H32 IQ4_NL requires paired native gate/up/down experts");
+        return;
+    }
     if(w.arithmetic==ExpertArithmetic::incumbent) return;
-    if(w.arithmetic!=ExpertArithmetic::gsq_a8_dot4 || !gsq_types(w))
-        throw std::invalid_argument("gsq-iq3s-a8-dot4-cuda-v1: unsupported expert storage");
-    if(moe_mma) throw std::invalid_argument("gsq-iq3s-a8-dot4-cuda-v1: single-chain moe_mma composition unqualified");
+    const std::string name(::strix::qwen_packs::expert_arithmetic_name(w.arithmetic));
+    if(!gsq_types(w)) throw std::invalid_argument(name+": unsupported expert storage");
+    if(moe_mma) throw std::invalid_argument(name+": single-chain moe_mma composition unqualified");
 }
 // Generic expert kernels live once in the backend core.
 // merge / commit (hip_moe_experts_launcher.hip:2660-2708).
@@ -349,13 +368,18 @@ void enqueue_prologue(const Rows& v, std::uint32_t rows, std::uint32_t clear_wor
     prologue_kernel<<<rows, 256, 0, s>>>(v, clear_words);
     check(cudaGetLastError(), "MoE prologue");
 }
-void enqueue_csr(const Rows& v, std::uint32_t rows, cudaStream_t s) {
+void enqueue_csr(const Rows& v, std::uint32_t rows, cudaStream_t s, std::uint32_t rows_per_tile) {
     if (rows * top_k > 65535U * 32U) throw std::invalid_argument("MoE CSR rows");
-    csr_kernel<<<1, 1024, 0, s>>>(v, rows);
+    if (rows_per_tile == tile_rows) csr_kernel<tile_rows><<<1, 1024, 0, s>>>(v, rows);
+    else if (rows_per_tile == ::strix::cuda::core::native_mma::kWideRows)
+        csr_kernel<::strix::cuda::core::native_mma::kWideRows><<<1, 1024, 0, s>>>(v, rows);
+    else throw std::invalid_argument("MoE CSR tile rows");
     check(cudaGetLastError(), "MoE CSR");
 }
 void enqueue_project(const Rows& v, std::uint32_t rows, const Weights& w, const amdmath::Tables& tables, cudaStream_t s, bool moe_mma) {
     validate_expert_arithmetic(w,moe_mma);
+    if (w.arithmetic == ExpertArithmetic::h32_iq4_nl)
+        throw std::invalid_argument("CUDA H32 IQ4_NL requires the native grouped expert entry");
     if(w.arithmetic==ExpertArithmetic::gsq_a8_dot4) {
         switch(w.gate_type) {
         case 18: launch_gsq_project<18>(v,rows,w,tables,s); break;
@@ -406,6 +430,8 @@ void enqueue_project(const Rows& v, std::uint32_t rows, const Weights& w, const 
 template <bool RouteBF16>
 void enqueue_down_storage(const Rows& v, std::uint32_t rows, const Weights& w, cudaStream_t s, bool moe_mma) {
     validate_expert_arithmetic(w,moe_mma);
+    if (w.arithmetic == ExpertArithmetic::h32_iq4_nl)
+        throw std::invalid_argument("CUDA H32 IQ4_NL requires the native grouped expert entry");
     if(w.arithmetic==ExpertArithmetic::gsq_a8_dot4) {
         if(w.down_type==20) launch_gsq_down<20>(v,rows,w,s);
         else if(w.down_type==42) launch_gsq_down<42>(v,rows,w,s);
@@ -486,21 +512,137 @@ bool native_types(const Weights& w) {
     return !(a8_gate && a8_down);
 }
 
+// gsq-iq-bf16mma-cuda-v1 (FAST, explicit selection only): the GSQ storage type binds the tensor-core kernels at compile
+// time. Same CSR tiles, input rows, intermediates and rawdots as the native route; merge / commit are unchanged.
+namespace native_mma = ::strix::cuda::core::native_mma;
+// Steps of native_mma::decode_form(rows) bind the decode-tile trait (one m16 block, deep weight ring); launches of
+// native_mma::wide_form bind the wide trait (128-row CSR tiles, 512 threads, dynamic stage memory). All bitwise the same.
+enum class MmaForm { tile, decode, wide };
+template <class K> void stage_attribute(K kernel, unsigned bytes) {
+    static_assert(native_mma::kWideThreads <= 1024U, "block size");
+    check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)), "MoE wide stage attribute");
+}
+template <unsigned G> void launch_mma_project(const Rows& v, const Weights& w, unsigned tiles, MmaForm form, cudaStream_t s) {
+    const dim3 grid(tiles, ffn / kMmaProjectOutputs);
+    if (form == MmaForm::decode)
+        native_mma_project_kernel<G, MoeBinding, native_mma::kDecodeMBlocks, native_mma::kDecodeAhead><<<grid, kMmaThreads, 0, s>>>(w.gate, w.up, v);
+    else if (form == MmaForm::wide) {
+        constexpr unsigned bytes = native_mma_stage_bytes(native_mma::kWideMBlocks, true);
+        const auto kernel = native_mma_project_kernel<G, MoeBinding, native_mma::kWideMBlocks>;
+        static const bool attribute = (stage_attribute(kernel, bytes), true);
+        (void)attribute;
+        kernel<<<grid, native_mma::kWideThreads, bytes, s>>>(w.gate, w.up, v);
+    } else native_mma_project_kernel<G, MoeBinding><<<grid, kMmaThreads, 0, s>>>(w.gate, w.up, v);
+}
+template <unsigned T> void launch_mma_down(const Rows& v, const Weights& w, unsigned tiles, MmaForm form, cudaStream_t s) {
+    const dim3 grid(tiles, hidden / kMmaDownOutputs);
+    if (form == MmaForm::decode)
+        native_mma_down_kernel<T, MoeBinding, native_mma::kDecodeMBlocks, native_mma::kDecodeAhead><<<grid, kMmaThreads, 0, s>>>(w.down, v);
+    else if (form == MmaForm::wide) {
+        constexpr unsigned bytes = native_mma_stage_bytes(native_mma::kWideMBlocks, false);
+        const auto kernel = native_mma_down_kernel<T, MoeBinding, native_mma::kWideMBlocks>;
+        static const bool attribute = (stage_attribute(kernel, bytes), true);
+        (void)attribute;
+        kernel<<<grid, native_mma::kWideThreads, bytes, s>>>(w.down, v);
+    } else native_mma_down_kernel<T, MoeBinding><<<grid, kMmaThreads, 0, s>>>(w.down, v);
+}
+// The tensor-core form of a launch: decided on the host from the row count alone, before the CSR (its tile rows follow).
+MmaForm mma_form(const Weights& w, std::uint32_t rows) {
+    if (w.decode_tile && native_mma::decode_form(rows)) return MmaForm::decode;
+    const unsigned min_avg = w.wide_min_avg ? w.wide_min_avg : native_mma::kWideMinAvgRows;
+    if (w.wide_tile && native_mma::wide_form(std::uint64_t{rows} * top_k, experts, min_avg)) return MmaForm::wide;
+    return MmaForm::tile;
+}
+void enqueue_mma_experts(const Rows& v, const Weights& w, unsigned tiles, MmaForm form, cudaStream_t s) {
+    switch (w.gate_type) {
+    case 18: launch_mma_project<18>(v, w, tiles, form, s); break;
+    case 21: launch_mma_project<21>(v, w, tiles, form, s); break;
+    case 22: launch_mma_project<22>(v, w, tiles, form, s); break;
+    case 23: launch_mma_project<23>(v, w, tiles, form, s); break;
+    case 42: launch_mma_project<42>(v, w, tiles, form, s); break;
+    default: throw std::invalid_argument("gsq-iq-bf16mma-cuda-v1: gate storage");
+    }
+    check(cudaGetLastError(), "MoE tensor-core gate/up");
+    if (w.down_type == 20) launch_mma_down<20>(v, w, tiles, form, s);
+    else if (w.down_type == 42) launch_mma_down<42>(v, w, tiles, form, s);
+    else throw std::invalid_argument("gsq-iq-bf16mma-cuda-v1: down storage");
+    check(cudaGetLastError(), "MoE tensor-core down");
+}
+
+// gsq-iq-i8mma-turbo-cuda-v1 (TURBO, profile row expert_turbo or explicit selection): int8 IMMA over the shared A8 input
+// codes (prologue) and the A8 down codes (project_activation_tile, run by the TURBO project kernel). Same CSR tiles;
+// rawdots in the native layout, merge / commit unchanged. Grids keep (tiles, slices); the kernels map blocks tile-major
+// (native_mma::tile_major). Steps of native_mma::decode_form(rows) bind the decode-tile trait (one m16 block, the shared
+// kDecodeAhead-deep weight ring), exactly as the BF16 experts above: bitwise the int8 tile form, same lever (decode_tile).
+template <unsigned G> void launch_turbo_project(const Rows& v, const Weights& w, const amdmath::Tables& tables, unsigned tiles,
+                                                bool decode, cudaStream_t s) {
+    namespace mt = core::moe_turbo;
+    const dim3 grid(tiles, ffn / mt::kTurboProjectOutputs);
+    if (decode)
+        mt::turbo_project_kernel<G, MoeBinding, native_mma::kDecodeMBlocks, native_mma::kDecodeAhead>
+            <<<grid, mt::kTurboThreads, 0, s>>>(w.gate, w.up, v, tables);
+    else mt::turbo_project_kernel<G, MoeBinding><<<grid, mt::kTurboThreads, 0, s>>>(w.gate, w.up, v, tables);
+}
+template <unsigned D> void launch_turbo_down(const Rows& v, const Weights& w, unsigned tiles, bool decode, cudaStream_t s) {
+    namespace mt = core::moe_turbo;
+    const dim3 grid(tiles, hidden / mt::kTurboDownOutputs);
+    if (decode)
+        mt::turbo_down_kernel<D, MoeBinding, native_mma::kDecodeMBlocks, native_mma::kDecodeAhead><<<grid, mt::kTurboThreads, 0, s>>>(w.down, v);
+    else mt::turbo_down_kernel<D, MoeBinding><<<grid, mt::kTurboThreads, 0, s>>>(w.down, v);
+}
+void enqueue_turbo_experts(const Rows& v, std::uint32_t rows, const Weights& w, const amdmath::Tables& tables, unsigned tiles,
+                           cudaStream_t s) {
+    if (!v.codes.base || !v.deltas.base || !v.down_codes.base || !v.down_deltas.base)
+        throw std::invalid_argument("gsq-iq-i8mma-turbo-cuda-v1 needs the A8 input and down code buffers");
+    const bool decode = w.decode_tile && native_mma::decode_form(rows);
+    switch (w.gate_type) {
+    case 18: launch_turbo_project<18>(v, w, tables, tiles, decode, s); break;
+    case 21: launch_turbo_project<21>(v, w, tables, tiles, decode, s); break;
+    case 22: launch_turbo_project<22>(v, w, tables, tiles, decode, s); break;
+    case 23: launch_turbo_project<23>(v, w, tables, tiles, decode, s); break;
+    case 42: launch_turbo_project<42>(v, w, tables, tiles, decode, s); break;
+    default: throw std::invalid_argument("gsq-iq-i8mma-turbo-cuda-v1: gate storage");
+    }
+    check(cudaGetLastError(), "MoE TURBO int8 gate/up");
+    if (w.down_type == 20) launch_turbo_down<20>(v, w, tiles, decode, s);
+    else if (w.down_type == 42) launch_turbo_down<42>(v, w, tiles, decode, s);
+    else throw std::invalid_argument("gsq-iq-i8mma-turbo-cuda-v1: down storage");
+    check(cudaGetLastError(), "MoE TURBO int8 down");
+}
+
 bool enqueue_routed(const Rows& v, std::uint32_t rows, const Weights& w, const amdmath::Tables& tables, cudaStream_t s,
                     bool moe_mma) {
     validate_expert_arithmetic(w,moe_mma);
     validate_route_storage(v, rows);
     if (v.route_bf16 && (native_types(w) || w.arithmetic==ExpertArithmetic::gsq_a8_dot4))
         qwen_route::require_composition(true, qwen_route::Composition::other_weight_pack);
-    enqueue_csr(v, rows, s);
+    // The wide tensor-core form cuts the CSR tiles at 128 rows (every other route reads 64-row tiles).
+    const bool wide_mma = native_types(w) && w.arithmetic == ExpertArithmetic::gsq_bf16_mma && mma_form(w, rows) == MmaForm::wide;
+    enqueue_csr(v, rows, s, wide_mma ? native_mma::kWideRows : tile_rows);
     if (native_types(w)) {
         if (!v.intermediates.base) throw std::invalid_argument("MoE native expert types need Rows::intermediates");
-        if (quant::geometry(w.gate_type).block_elements == 0 || quant::geometry(w.down_type).block_elements == 0)
+        if (w.arithmetic != ExpertArithmetic::h32_iq4_nl &&
+            (quant::geometry(w.gate_type).block_elements == 0 || quant::geometry(w.down_type).block_elements == 0))
             throw std::invalid_argument("MoE expert type without a decoder");
         const unsigned tiles = csr_sizes(rows).max_tiles;
-        native_project_kernel<NativeSource,MoeBinding><<<dim3(tiles, ffn / 32U), 1024, 0, s>>>(w.gate, w.up, w.gate_type, v);
+        if (w.arithmetic == ExpertArithmetic::gsq_bf16_mma) {
+            const MmaForm form = mma_form(w, rows);
+            enqueue_mma_experts(v, w, form == MmaForm::wide ? native_mma::tile_bound(rows * top_k, experts, native_mma::kWideRows) : tiles,
+                                form, s);
+            return false;   // tensor-core GSQ experts: the moe_mma candidate form did not run
+        }
+        if (w.arithmetic == ExpertArithmetic::gsq_i8_turbo) {
+            enqueue_turbo_experts(v, rows, w, tables, tiles, s);
+            return false;   // TURBO integer GSQ experts: the moe_mma candidate form did not run
+        }
+        // The storage type binds the compile-time typed decoder (bitwise the runtime-type values; see with_native_source).
+        weight::with_native_source<OperandArch>(w.gate_type, [&]<class Source>() {
+            native_project_kernel<Source,MoeBinding><<<dim3(tiles, ffn / kNativeProjectOutputs), kNativeThreads, 0, s>>>(w.gate, w.up, w.gate_type, v);
+        });
         check(cudaGetLastError(), "MoE native gate/up");
-        native_down_kernel<NativeSource,MoeBinding><<<dim3(tiles, hidden / 32U), 1024, 0, s>>>(w.down, w.down_type, v);
+        weight::with_native_source<OperandArch>(w.down_type, [&]<class Source>() {
+            native_down_kernel<Source,MoeBinding><<<dim3(tiles, hidden / kNativeDownOutputs), kNativeThreads, 0, s>>>(w.down, w.down_type, v);
+        });
         check(cudaGetLastError(), "MoE native down");
         return false;   // native experts: candidate MMA arithmetic did not run
     }

@@ -21,6 +21,7 @@ Layout unit_layout(Format format) {
     case Format::q4_k: return {layout_version, 144, 256, 0, 2304, 0, 0};
     case Format::q5_k: return {layout_version, 176, 256, 512, 2816, 0, 0};
     case Format::q5_1: return {layout_version, 192, 512, 512, 3072, 0, 0};
+        default: break;
     }
     throw std::invalid_argument("unsupported prepared MoE format");
 }
@@ -135,7 +136,14 @@ ModelContentIdentity asset_identity(Spec spec, const Source& source) {
     u32(layout.version);
     for (auto b : source.model_hash.bytes) key.push_back(std::byte(b));
     u32(source.tensor_index); u64(source.file_offset);
-    u32(static_cast<std::uint32_t>(spec.format)); u32(static_cast<std::uint32_t>(spec.role));
+    // Prepared-image identity v1 uses the original GGUF wire tags.
+    switch (spec.format) {
+    case Format::q4_k: u32(12); break;
+    case Format::q5_k: u32(13); break;
+    case Format::q5_1: u32(7); break;
+    default: throw std::invalid_argument("unsupported prepared weight format");
+    }
+    u32(static_cast<std::uint32_t>(spec.role));
     u32(spec.experts); u32(spec.outputs); u32(spec.input); u64(layout.tensor_bytes);
     return sha256_bytes(key);
 }

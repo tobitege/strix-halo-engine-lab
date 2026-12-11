@@ -18,14 +18,15 @@
 // Markov step, the rest replicated); rank0 = rank 0 drafts alone and sends the window (k and the drafts) to rank 1.
 #include "strix/deepseek41_device_forward.hpp"
 #include "strix/hip_check.hpp"
-#include "strix/dist/communicator.hpp"
+#include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/gpu_direct.hpp"
-#include "strix/ds41_dspark_driver.hpp"
-#include "strix/ds41_dspark_files.hpp"
-#include "strix/ds41_dspark_vocab.hpp"
-#include "strix/hip_ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_files.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
+#include "strix/deepseek41/dspark/hip_ds41_dspark.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -95,7 +96,7 @@ struct Stats {
 // STRIX_DS41_DSPARK_FORCE=cycle:R1,R2,.. (spec): window i verifies R_(i mod n) rows (1..6; R1 = the drafter still
 // runs on every step, its proposals are only recorded). Same on both ranks (window count). Unset = the policy decides.
 std::vector<std::uint32_t> forced_windows_from_env() {
-    const char* v = std::getenv("STRIX_DS41_DSPARK_FORCE");
+    const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_FORCE");
     if (v == nullptr || *v == 0) return {};
     const std::string s(v);
     if (s.rfind("cycle:", 0) != 0) throw std::invalid_argument("STRIX_DS41_DSPARK_FORCE=cycle:R,R,..");
@@ -274,7 +275,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     // prompt with the prompt and the generated tokens. Output tokens are unchanged.
     const auto forced = spec ? forced_windows_from_env() : std::vector<std::uint32_t>{};
     std::FILE* trace = nullptr;
-    if (const char* tv = std::getenv("STRIX_DS41_DSPARK_TRACE"); spec && rank == 0U && tv != nullptr && *tv != 0) {
+    if (const char* tv = ::strix::levers::raw("STRIX_DS41_DSPARK_TRACE"); spec && rank == 0U && tv != nullptr && *tv != 0) {
         trace = std::fopen(tv, "a");
         if (trace == nullptr) throw std::runtime_error(std::string("cannot write ") + tv);
     }

@@ -1,8 +1,8 @@
 #pragma once
 // Test helper: the drafter's weights from the two model files, synthetic inputs and raw dumps.
 
-#include "strix/ds41_dspark.hpp"
-#include "strix/ds41_dspark_files.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_files.hpp"
 
 #include <cstdint>
 #include <fstream>

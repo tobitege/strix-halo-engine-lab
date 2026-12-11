@@ -1,10 +1,12 @@
 #include "strix/moe_plan.hpp"
 
+#include "moe_core/expert_tile_plan.hpp"
 #include "strix/gguf_reader.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -13,24 +15,8 @@
 namespace strix {
 namespace {
 
-std::uint64_t checked_add(
-    std::uint64_t left,
-    std::uint64_t right) {
-    if (right >
-        std::numeric_limits<std::uint64_t>::max() - left) {
-        throw std::overflow_error(
-            "MoE route addition overflow");
-    }
-    return left + right;
-}
-
-std::uint64_t checked_mul(std::uint64_t left, std::uint64_t right) {
-    if (left != 0 &&
-        right > std::numeric_limits<std::uint64_t>::max() / left) {
-        throw std::overflow_error("MoE route byte calculation overflow");
-    }
-    return left * right;
-}
+using moe_core::expert_tiles::checked_add;
+using moe_core::expert_tiles::checked_mul;
 
 }  // namespace
 
@@ -511,52 +497,14 @@ MoeGroupingPlan build_moe_grouping_plan(
 namespace strix {
 namespace {
 
-std::uint32_t largest_supported_chunk(std::uint64_t remaining) {
-    if (remaining >= 8) return 8;
-    if (remaining >= 4) return 4;
-    if (remaining >= 2) return 2;
-    if (remaining >= 1) return 1;
-    return 0;
-}
+using moe_core::expert_tiles::plan_tiles_from_offsets;
+using moe_core::expert_tiles::validate_tile_capacities;
 
 MoeExpertExecutionPlan build_moe_expert_execution_plan_from_route(
-    const MoeRouteRequest& request,
-    const MoeRoutePlan& route) {
-    MoeExpertExecutionPlan plan;
-    plan.assignments = route.assignments;
-    plan.direct_weight_traversals = route.assignments;
-    plan.direct_weight_bytes = checked_mul(
-        route.assignments, request.packed_weight_bytes_per_expert);
-
-    for (std::uint32_t expert = 0; expert < request.expert_count; ++expert) {
-        auto offset = route.expert_offsets[expert];
-        auto remaining =
-            route.expert_offsets[static_cast<std::size_t>(expert) + 1U] -
-            offset;
-
-        while (remaining != 0) {
-            const auto rows = largest_supported_chunk(remaining);
-            if (rows == 0) {
-                throw std::logic_error("MoE expert batch decomposition failed");
-            }
-            plan.batches.push_back(MoeExpertBatch{expert, offset, rows});
-            offset += rows;
-            remaining -= rows;
-        }
-    }
-
-    plan.expert_batches =
-        static_cast<std::uint64_t>(plan.batches.size());
-    plan.grouped_weight_traversals = plan.expert_batches;
-    plan.grouped_weight_bytes = checked_mul(
-        plan.grouped_weight_traversals,
-        request.packed_weight_bytes_per_expert);
-    plan.grouped_weight_bytes_saved =
-        plan.direct_weight_bytes >= plan.grouped_weight_bytes
-            ? plan.direct_weight_bytes - plan.grouped_weight_bytes
-            : 0;
-
-    return plan;
+    const MoeRouteRequest& request, const MoeRoutePlan& route,
+    std::span<const std::uint32_t> capacities = {}) {
+    return plan_tiles_from_offsets(route.expert_offsets, capacities,
+        [&](std::size_t) { return request.packed_weight_bytes_per_expert; });
 }
 
 bool valid_cost_term(double value) {
@@ -781,6 +729,36 @@ MoeExpertExecutionPlan build_moe_expert_execution_plan(
     const MoeRouteRequest& request) {
     const auto route = build_moe_route_plan(request);
     return build_moe_expert_execution_plan_from_route(request, route);
+}
+
+MoeExpertExecutionPlan build_moe_expert_execution_plan(
+    const MoeRouteRequest& request,
+    std::span<const std::uint32_t> padded_tile_rows) {
+    validate_tile_capacities(padded_tile_rows);
+    const auto route = build_moe_route_plan(request);
+    return build_moe_expert_execution_plan_from_route(request, route, padded_tile_rows);
+}
+
+MoeExpertExecutionPlan plan_tiles(
+    const MoeGroupingPlan& csr, std::span<const std::uint32_t> capacities,
+    std::span<const std::uint64_t> bytes_per_expert, MoeTileSchedule schedule) {
+    if (schedule == MoeTileSchedule::byte_aware) {
+        validate_tile_capacities(capacities);
+    } else if (schedule != MoeTileSchedule::legacy || !capacities.empty()) {
+        throw std::invalid_argument("MoE legacy tile schedule takes no capacities");
+    }
+
+    if (csr.expert_offsets.empty() || csr.expert_offsets.size() - 1 != csr.expert_count ||
+        csr.expert_offsets.front() != 0 || csr.expert_offsets.back() != csr.assignments ||
+        !std::is_sorted(csr.expert_offsets.begin(), csr.expert_offsets.end()) ||
+        csr.assignment_rows.size() != csr.assignments ||
+        csr.assignment_slots.size() != csr.assignments ||
+        bytes_per_expert.size() != csr.expert_count) {
+        throw std::invalid_argument("MoE tile planner requires a valid CSR and one byte count per expert");
+    }
+
+    return plan_tiles_from_offsets(csr.expert_offsets, capacities,
+        [&](std::size_t expert) { return bytes_per_expert[expert]; });
 }
 
 MoeExpertExecutionDecision select_moe_expert_execution_strategy(

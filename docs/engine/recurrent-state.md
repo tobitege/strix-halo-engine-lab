@@ -186,3 +186,27 @@ fidelity and complete-workload performance qualification remain future gates.
 This host fixture grants no device exactness, speed claim or automatic numerical
 opt-in. A future rebase may publish a new immutable checkpoint only at a validated
 sync point; this implementation never mutates or republishes its base.
+
+## Packed recurrent matrices in Qwen HIP
+
+The FAST and TURBO profiles admit the explicit `STRIX_RECURRENT_STATE=f16`
+and `STRIX_RECURRENT_STATE=bf16` values. FP32 remains the default in all three tiers. The shared model
+contract prices the selected matrix element width and records its encoding in
+the state layout identity. Both packed formats use FP32 recurrence arithmetic.
+At each token boundary the tile prefill and verification paths round the
+retained state to the selected encoding, including between rows in the same
+call. The HIP FP16 WMMA prefill scan keeps FP32 accumulators within each 32-row
+chunk and rounds the carried state at chunk boundaries. Use
+`--print-effective-config` to see the selected encoding.
+
+`STRIX_RECURRENT_STATE_ACCUM=window` (TURBO only, opt-in, default `row`) changes the rounding
+cadence of a packed matrix in the verification window, the cohort window and the deferred
+commit: the stored elements are widened once when a kernel loads its tile, every pending and
+window row accumulates in FP32 registers, and the state is rounded to nearest even once when it
+is stored. A window continues from the stored values, so a commit done by the next window and a
+standalone commit give the same bytes. The stored bits depend on where the commits fall, so the
+cadence has its own contract tags (`recurrent-state-bf16-window-rne-v1`,
+`recurrent-state-f16-window-rne-v1`), kernel identity marker and state layout identity; a state
+saved under one cadence is not restored under the other. With an FP32 state the value resolves
+to `row` (same bits). Prefill keeps its own cadence. The quality gate for TURBO has not been run
+for this value. Host oracle: `tests/recur_gdn_state_cadence_tests.cpp`.

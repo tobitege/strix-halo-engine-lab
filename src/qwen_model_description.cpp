@@ -1,7 +1,12 @@
 #include "strix/qwen_model_description.hpp"
+#include "strix/model/a4_policy_value.hpp"
+#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/qwen/model_geometry.hpp"
 
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -102,6 +107,8 @@ struct Checks {
     }
     void unknown(const Value::Table& table, const std::string& prefix = "") {
         for (const auto& [key, value] : table) {
+            // The state handoff consumes [pair] through generated descriptors, outside the tensor contract.
+            if (prefix.empty() && (model_description::is_launch_metadata(key) || key == "pair")) continue;
             const auto path = prefix + key;
             if (known.contains(path)) continue;
             if (const auto* child = std::get_if<Value::Table>(&value.data)) {
@@ -116,9 +123,28 @@ Value words(std::initializer_list<const char*> list) {
     for (auto word : list) out.push_back(Value{std::string(word)});
     return Value{std::move(out)};
 }
+template<std::size_t N> Value word_list(const std::string_view (&list)[N]) {
+    Value::Array out;
+    for (auto word : list) out.push_back(Value{std::string(word)});
+    return Value{std::move(out)};
+}
+// The described contract a file names (Flash Next when the name is absent or not described: its own checks
+// then report the mismatch exactly as before).
+ModelContract profile_of(const ModelDescription& file) {
+    const auto* name = file.find("name");
+    const auto* text = name ? std::get_if<std::string>(&name->data) : nullptr;
+    if (text)
+        if (auto described = ModelContract::described_qwen_contract(*text)) return *described;
+    return ModelContract::qwen38_flash_next();
+}
 
 ModelContract read_contract(const ModelDescription& file, Checks& check, const ModelContract* baked) {
+    const ModelContract profile = baked ? *baked : profile_of(file);
+    const bool flash_next = profile.is_qwen38_flash_next();
     ModelContract out;
+    out.name = profile.name;
+    out.gguf_architecture = profile.gguf_architecture;
+    out.source_pack = profile.source_pack;
     for (const auto& field : uint_fields) {
         const auto* value = check.field(file, field.key);
         const auto* p = value ? std::get_if<std::int64_t>(&value->data) : nullptr;
@@ -153,10 +179,10 @@ ModelContract read_contract(const ModelDescription& file, Checks& check, const M
         }
     }
     check.fixed(file, "schema", Value{std::string("strix-model/v1")});
-    check.fixed(file, "name", Value{std::string("qwen3.8-flash-next")});
+    check.fixed(file, "name", Value{std::string(profile.name)});
     check.fixed(file, "source.format", Value{std::string("gguf")});
-    check.fixed(file, "source.architecture", Value{std::string("qwen4exp")});
-    check.fixed(file, "source.pack", Value{std::string("Q4_K_XL")});
+    check.fixed(file, "source.architecture", Value{std::string(profile.gguf_architecture)});
+    check.fixed(file, "source.pack", Value{std::string(profile.source_pack)});
     check.fixed(file, "attention.pattern", words({"gdn", "gdn", "gdn", "qsa"}));
     check.fixed(file, "rope.dimension", Value{std::int64_t{RotaryDescriptor::rotary_dim}});
     Value::Array section_values;
@@ -168,7 +194,9 @@ ModelContract read_contract(const ModelDescription& file, Checks& check, const M
     Value sections;
     sections.data = std::move(section_values);
     check.fixed(file, "rope.sections", sections);
-    check.fixed(file, "rope.original_max", Value{std::int64_t{RotaryDescriptor::original_max}});
+    // Flash Next: the YaRN base extent. Other described contracts carry a native table over their whole context.
+    check.fixed(file, "rope.original_max", flash_next ? Value{std::int64_t{RotaryDescriptor::original_max}}
+        : Value{static_cast<std::int64_t>(profile.max_position_embeddings)});
     Value interleaved;
     interleaved.data = RotaryDescriptor::interleaved;
     check.fixed(file, "rope.interleaved", interleaved);
@@ -182,11 +210,68 @@ ModelContract read_contract(const ModelDescription& file, Checks& check, const M
         if (baked && out.attention_kv_storage != expected_kv)
             check.mismatch("storage.attention_kv", expected_kv == AttentionKvStorage::bf16 ? "bf16" : "int8_token", *kv_text);
     }
-    check.fixed(file, "formats.expert_gate_up", words({"q4_k", "q5_k"}));
-    check.fixed(file, "formats.expert_down", words({"q5_1", "q8_0"}));
-    check.fixed(file, "formats.dense_projection", Value{std::string("q8_0")});
-    check.fixed(file, "formats.normalization", Value{std::string("f32")});
-    check.fixed(file, "formats.index_projection", Value{std::string("bf16")});
+    if (flash_next) {
+        check.fixed(file, "formats.expert_gate_up", words({"q4_k", "q5_k"}));
+        check.fixed(file, "formats.expert_down", words({"q5_1", "q8_0"}));
+        check.fixed(file, "formats.dense_projection", Value{std::string("q8_0")});
+        check.fixed(file, "formats.normalization", Value{std::string("f32")});
+        check.fixed(file, "formats.index_projection", Value{std::string("bf16")});
+    } else {
+        // Format census of the described pack (the generated header is the compiled copy of the file).
+        namespace f = model_data::qwen4_35b_a3b::formats;
+        check.fixed(file, "formats.expert_gate_up", word_list(f::expert_gate_up));
+        check.fixed(file, "formats.expert_down", word_list(f::expert_down));
+        check.fixed(file, "formats.dense_projection", Value{std::string(f::dense_projection)});
+        check.fixed(file, "formats.normalization", Value{std::string(f::normalization)});
+        check.fixed(file, "formats.index_projection", Value{std::string(f::index_projection)});
+        // Image tower geometry and vision token ids (src/qwen/vision/qwen_vision.hpp reads the compiled copy).
+        namespace v = model_data::qwen4_35b_a3b::vision;
+        const std::pair<const char*, std::int64_t> vision_ints[] = {
+            {"vision.depth", v::depth}, {"vision.hidden_size", v::hidden_size}, {"vision.num_heads", v::num_heads},
+            {"vision.intermediate_size", v::intermediate_size}, {"vision.patch_size", v::patch_size},
+            {"vision.temporal_patch_size", v::temporal_patch_size}, {"vision.spatial_merge_size", v::spatial_merge_size},
+            {"vision.num_position_embeddings", v::num_position_embeddings}, {"vision.out_hidden_size", v::out_hidden_size},
+            {"vision.image_token_id", v::image_token_id}, {"vision.video_token_id", v::video_token_id},
+            {"vision.vision_start_token_id", v::vision_start_token_id}, {"vision.vision_end_token_id", v::vision_end_token_id}};
+        for (const auto& [key, value] : vision_ints) check.fixed(file, key, Value{value});
+        check.fixed(file, "vision.hidden_act", Value{std::string(v::hidden_act)});
+        check.fixed(file, "vision.projector_type", Value{std::string(v::projector_type)});
+    }
+    // Residency thresholds and grouped-prefill bands are model data; the generated header is the
+    // compiled copy the CUDA hybrid and the qualification registry consume, so the file must equal it.
+    // Only Flash Next declares them: no qualified row binds another described contract.
+    if (flash_next) {
+        namespace data = model_data::qwen3_8_flash_next;
+        check.fixed(file, "residency.drop_draft_below_mib", Value{data::residency::drop_draft_below_mib});
+        check.fixed(file, "residency.veto_slot_loss_permille", Value{data::residency::veto_slot_loss_permille});
+        Value::Array bands;
+        namespace rows = data::moe::prefill_operands;
+        for (std::size_t i = 0; i < rows::count; ++i) {
+            Value::Table row;
+            row.emplace("id", Value{std::string(rows::id[i])});
+            row.emplace("device", Value{std::string(rows::device[i])});
+            row.emplace("operand", Value{std::string(rows::operand[i])});
+            row.emplace("first", Value{rows::first[i]});
+            row.emplace("last", Value{rows::last[i]});
+            bands.push_back(Value{std::move(row)});
+        }
+        check.fixed(file, "moe.prefill_operands", Value{std::move(bands)});
+    }
+    // W4A4 expert recipe (strix/lowprec/a4_policy.hpp): the file must equal the compiled copy.
+    const auto a4_leaves = [&](const Value& policy) {
+        for (const auto& [key, leaf] : std::get<Value::Table>(policy.data)) check.fixed(file, "moe.a4_policy." + key, leaf);
+    };
+    if (flash_next) a4_leaves(STRIX_A4_POLICY_VALUE(model_data::qwen3_8_flash_next::moe));
+    else if (out.name == "qwen4-35b-a3b") a4_leaves(STRIX_A4_POLICY_VALUE(model_data::qwen4_35b_a3b::moe));
+    // FAST gate v2 receipt of the lever column (ModelContract::fast_gate_v2): the file must equal the compiled copy.
+    if (out.name == "qwen4-35b-a3b") {
+        check.fixed(file, "gates.fast_v2", Value{std::string(model_data::qwen4_35b_a3b::gates::fast_v2)});
+        check.fixed(file, "gates.fast_v2_prompt", Value{std::string(model_data::qwen4_35b_a3b::gates::fast_v2_prompt)});
+        check.fixed(file, "gates.fast_v2_a8_envelope",
+            Value{std::string(model_data::qwen4_35b_a3b::gates::fast_v2_a8_envelope)});
+        check.fixed(file, "gates.turbo_decode_iu4", Value{std::string(model_data::qwen4_35b_a3b::gates::turbo_decode_iu4)});
+        check.fixed(file, "gates.turbo_decode_iu4_packs", word_list(model_data::qwen4_35b_a3b::gates::turbo_decode_iu4_packs));
+    }
     check.unknown(file.fields);
     if (check.errors.empty()) {
         const auto error = out.validate();
@@ -225,9 +310,9 @@ void assert_matches(const ModelContract& baked, const ModelDescription& file) {
 }
 GraphTemplate graph_template(const ModelDescription& file) {
     const auto contract = contract_from_description(file);
-    // This compiled adapter admits only the existing fixed template. No input
+    // This compiled adapter admits only its described templates. No input
     // file may drive an unbounded graph allocation or substitute a new schedule.
-    assert_matches(ModelContract::qwen38_flash_next(), file);
+    assert_matches(profile_of(file), file);
     return graph_template(contract);
 }
 GraphTemplate graph_template(const ModelContract& contract) {
@@ -259,12 +344,12 @@ std::vector<std::string> assert_gguf_matches(const ModelContract& m, const gguf:
     };
     if (const auto* e = file.find_metadata("general.architecture")) {
         checked.push_back(e->key);
-        if (e->type != gguf::ValueType::string || e->string_value != "qwen4exp")
-            check.mismatch(e->key, "qwen4exp (string)", metadata_value(*e));
+        if (e->type != gguf::ValueType::string || e->string_value != m.gguf_architecture)
+            check.mismatch(e->key, std::string(m.gguf_architecture) + " (string)", metadata_value(*e));
     }
     const std::pair<const char*, std::uint64_t> dimensions[] = {
         {"vocab_size", m.vocab_size}, {"embedding_length", m.hidden_size},
-        {"context_length", m.max_position_embeddings}, {"block_count", m.hidden_layers},
+        {"context_length", m.max_position_embeddings},
         {"attention.head_count", m.attention_heads}, {"attention.head_count_kv", m.kv_heads},
         {"attention.key_length", m.head_dim}, {"attention.value_length", m.head_dim},
         {"attention.full_attention_interval", m.full_attention_interval},
@@ -278,7 +363,16 @@ std::vector<std::string> assert_gguf_matches(const ModelContract& m, const gguf:
         {"indexer.head_dim", m.indexer_head_dim}, {"indexer.top_k", m.indexer_budget},
         {"indexer.compress_ratio", m.indexer_compress_ratio}
     };
-    for (const auto& [suffix, expected] : dimensions) uint_key(std::string("qwen4exp.") + suffix, expected);
+    const std::string prefix = std::string(m.gguf_architecture) + ".";
+    for (const auto& [suffix, expected] : dimensions) uint_key(prefix + suffix, expected);
+    // A pack that carries the MTP layer (published llama.cpp-style files) declares it with nextn_predict_layers and
+    // counts it in block_count (hidden layers + MTP layers); without that key block_count is the hidden depth.
+    std::uint64_t mtp_layers = 0;
+    if (const auto* e = file.find_metadata(prefix + "nextn_predict_layers"); e && integer_type(e->type) &&
+        ((e->unsigned_value && *e->unsigned_value != 0) || (e->signed_value && *e->signed_value != 0)))
+        mtp_layers = m.mtp_full_attention_layers;
+    uint_key(prefix + "nextn_predict_layers", mtp_layers);  // when present: 0 or this contract's MTP depth
+    uint_key(prefix + "block_count", m.hidden_layers + mtp_layers);
     if (const auto* e = file.find_metadata("tokenizer.ggml.tokens")) {
         checked.push_back(e->key);
         if (e->type != gguf::ValueType::array || e->array_element_type != gguf::ValueType::string || e->array_length != m.vocab_size)
@@ -287,7 +381,7 @@ std::vector<std::string> assert_gguf_matches(const ModelContract& m, const gguf:
                 (e->array_element_type ? std::to_string(static_cast<std::uint32_t>(*e->array_element_type)) : "missing") +
                 " length " + (e->array_length ? std::to_string(*e->array_length) : "missing"));
     }
-    if (const auto* e = file.find_metadata("qwen4exp.rope.freq_base")) {
+    if (const auto* e = file.find_metadata(prefix + "rope.freq_base")) {
         checked.push_back(e->key);
         if ((e->type != gguf::ValueType::float32 && e->type != gguf::ValueType::float64) ||
             !e->floating_value || *e->floating_value != static_cast<double>(m.rope_theta))
@@ -295,6 +389,29 @@ std::vector<std::string> assert_gguf_matches(const ModelContract& m, const gguf:
     }
     check.finish("Qwen GGUF metadata refused:");
     return checked;
+}
+
+ModelContract described_contract(const ModelDescription& file) { return profile_of(file); }
+
+ModelContract resolve_gguf_contract(const gguf::FileInfo& file) {
+    const auto* arch = file.find_metadata("general.architecture");
+    if (!arch || arch->type != gguf::ValueType::string || !arch->string_value) return ModelContract::qwen38_flash_next();
+    const auto read_uint = [&](const std::string& key) -> std::optional<std::uint64_t> {
+        const auto* e = file.find_metadata(key);
+        if (!e || !integer_type(e->type)) return std::nullopt;
+        if (e->unsigned_value) return *e->unsigned_value;
+        if (e->signed_value && *e->signed_value >= 0) return static_cast<std::uint64_t>(*e->signed_value);
+        return std::nullopt;
+    };
+    // Two described packs share one converter architecture name (qwen4exp): width and depth pick the model through
+    // the shared Qwen geometry selector (strix/qwen/model_geometry.hpp), the one the CUDA engine uses too.
+    const std::string prefix = *arch->string_value + ".";
+    if (const auto* geometry = qwen::select_geometry(*arch->string_value, read_uint(prefix + "embedding_length"),
+                                                     read_uint(prefix + "block_count")))
+        if (auto described = ModelContract::described_qwen_contract(geometry->name)) return *described;
+    for (auto& m : ModelContract::described_qwen_contracts())
+        if (m.gguf_architecture == *arch->string_value) return m;  // nothing fits: its GGUF check reports every key
+    return ModelContract::qwen38_flash_next();  // assert_gguf_matches refuses it as before
 }
 
 } // namespace strix::qwen_description

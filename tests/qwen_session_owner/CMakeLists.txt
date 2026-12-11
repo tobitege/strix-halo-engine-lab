@@ -6,11 +6,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT TARGET strix_serve
     return()
 endif()
 get_filename_component(QWEN_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
-if(NOT TARGET strix_qwen_http_session_owner)
-    add_library(strix_qwen_http_session_owner STATIC "${QWEN_ROOT}/src/qwen/http_session_owner.cpp")
-    target_include_directories(strix_qwen_http_session_owner PUBLIC "${QWEN_ROOT}/src")
-    target_link_libraries(strix_qwen_http_session_owner PUBLIC strix_session_owner)
-    strix_session_warnings(strix_qwen_http_session_owner)
+if(NOT TARGET strix_native_batch_owner)
+    add_library(strix_native_batch_owner STATIC "${QWEN_ROOT}/src/serve/native_batch_owner.cpp")
+    target_include_directories(strix_native_batch_owner PUBLIC "${QWEN_ROOT}/include")
+    target_link_libraries(strix_native_batch_owner PUBLIC strix_session_owner)
+    strix_session_warnings(strix_native_batch_owner)
 endif()
 
 # Compile the actual production binding against the host ABI. Fail closed on
@@ -42,9 +42,9 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/current_binding.inc" "${binding}")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${QWEN_ROOT}/apps/hip_http_serve.hpp")
 
 add_executable(qwen_session_owner_tests replay_tests.cpp
-    "${QWEN_ROOT}/src/token_sampling.cpp" "${QWEN_ROOT}/src/speculation_rng.cpp")
+    "${QWEN_ROOT}/src/token_sampling.cpp" "${QWEN_ROOT}/src/spec/verify/speculation_rng.cpp")
 target_include_directories(qwen_session_owner_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(qwen_session_owner_tests PRIVATE strix_qwen_http_session_owner strix_serve)
+target_link_libraries(qwen_session_owner_tests PRIVATE strix_native_batch_owner strix_serve)
 if(MSVC)
     target_compile_options(qwen_session_owner_tests PRIVATE /EHsc /utf-8 /UNDEBUG)
 else()
@@ -55,11 +55,13 @@ add_test(NAME qwen-session-owner-queue-protection COMMAND qwen_session_owner_tes
 set_tests_properties(qwen-session-owner-queue-protection PROPERTIES TIMEOUT 30 LABELS "cpu;session;qwen"
     ENVIRONMENT "STRIX_PREFIX_QUEUE_PROTECT=1;STRIX_BATCH_NEST_ROWS=0")
 set_tests_properties(qwen-session-owner PROPERTIES TIMEOUT 30 LABELS "cpu;session;qwen")
+add_test(NAME qwen-session-owner-admission-slot-growth COMMAND qwen_session_owner_tests --admission-slot-growth)
+set_tests_properties(qwen-session-owner-admission-slot-growth PROPERTIES TIMEOUT 15 LABELS "cpu;session;qwen")
 add_test(NAME qwen-session-owner-readiness COMMAND qwen_session_owner_tests --readiness-phases)
 set_tests_properties(qwen-session-owner-readiness PROPERTIES TIMEOUT 15 LABELS "cpu;session;qwen;readiness")
 add_test(NAME qwen-session-owner-counter COMMAND qwen_session_owner_tests --sampling-counter)
 set_tests_properties(qwen-session-owner-counter PROPERTIES TIMEOUT 30 LABELS "cpu;session;qwen"
-    ENVIRONMENT "STRIX_SAMPLING_REQUEST_IDENTITY=counter")
+    ENVIRONMENT "STRIX_SAMPLING_REQUEST_IDENTITY=single")
 add_test(NAME qwen-session-owner-checks COMMAND "${CMAKE_COMMAND}" "-DBINARY=$<TARGET_FILE:qwen_session_owner_tests>"
     -DCHECK_FAILURE=ON -P "${CMAKE_CURRENT_LIST_DIR}/extract_reference.cmake")
 set_tests_properties(qwen-session-owner-checks PROPERTIES TIMEOUT 10 LABELS "cpu;session;qwen")

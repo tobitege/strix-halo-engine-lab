@@ -2,7 +2,7 @@
 
 This opt-in C1 decode path quantizes each routed input activation in groups of 32 and evaluates the original separate Q4_K gate/up weights with signed-activation/unsigned-weight integer dot products. It changes numerical behavior. It does not convert model weights or quantize the down projection. The original path remains the default.
 
-Build with `STRIX_ENABLE_HIP_RUNTIME=ON` and `STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON`, then pass `--q4k-a8g32-gate-up`. The runtime capability defaults to OFF; an OFF build rejects the flag during option parsing. The independent standalone probe remains separately selectable with `STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE`.
+Every `STRIX_ENABLE_HIP_RUNTIME=ON` build contains the A8 kernels. Select them at launch with `STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=1` (or configure `-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON`, which only makes 1 the default), then pass `--q4k-a8g32-gate-up`. The switch defaults to OFF; with it off the flag is rejected during option parsing. The independent standalone probe remains separately selectable with `STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE`.
 
 The supported geometry is one request and one row, H=256..2560 in multiples of 256, I=32..640 in multiples of 32, E=1..512, and K=1..min(E,10). BF16 and FP32 launcher inputs are supported; the complete decoder catalog uses BF16. A host manifest preflight requires unambiguous separate paired Q4_K or paired Q5_K gate/up tensors and a supported down tensor for every routed layer. Fused or mixed gate/up families are rejected. Paired Q5_K layers execute the original launcher without activation quantization. The private canonical manifest has 47 Q4_K layers and one Q5_K layer; this is validated from tensor metadata, not hard-coded in dispatch.
 

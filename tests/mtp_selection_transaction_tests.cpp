@@ -1,5 +1,5 @@
-#include "strix/mtp_selection_transaction.hpp"
-#include "strix/compiled_speculative_verify.hpp"
+#include "strix/spec/verify/mtp_selection_transaction.hpp"
+#include "strix/spec/verify/compiled_speculative_verify.hpp"
 #include "strix/serve/constraint_selection.hpp"
 #include "strix/env_flags.hpp"
 

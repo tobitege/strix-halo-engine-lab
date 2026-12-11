@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""GLM-5.3-Flash MTP draft layer (layer 45): float64 oracle (O-math), per design notes (consensus of
-llama.cpp / vLLM / SGLang; the transformers reference does not implement it).
+"""GLM-5.3-Flash MTP draft layer (layer 45): float64 oracle (O-math), following the design notes.
 
   z  = eh_proj([enorm(embed(x_{p+1})) | hnorm(h_p)])        h_p = the trunk's final-normed hidden (4-stream mean, norm)
   r  = z + MLA_DSA(input_layernorm(z))                       own latent/indexer cache, NoPE, plain residual (no mHC)
   y  = r + MoE(post_attention_layernorm(r))                  288 experts top-8 + shared, sigmoid+bias router x2.5
   h' = shared_head.norm(y);  logits = lm_head(h')            shared head; h' is the next draft step's h
 Declared choices (same as the engine host reference src/glm/spec/glm_spec_host.cpp): no position-0 embedding zeroing
-(llama.cpp/SGLang, F1); a fresh indexer selection per draft row (llama.cpp; identical to vLLM's index sharing up to
-2,051 visible tokens, F2); MTP row j = the pair (h_j, x_{j+1}) at MTP cache index j.
+(F1); a fresh indexer selection per draft row (F2); MTP row j = the pair (h_j, x_{j+1}) at MTP cache index j.
 
 The blocks come from cpu_reference.py (same float64 math as the trunk oracle). Uses: (1) the oracle the engine MTP is
 measured against once the model lands (G-MTP, design notes section 5); (2) offline acceptance with real trunk taps

@@ -9,25 +9,27 @@ deployment's environment (pack paths), listed below.
 | setting | default | off | effect (P17.1 campaign) |
 |---|---|---|---|
 | `STRIX_DS41_PREPARED_LOAD` | discover exact matching per-node pack ([layout and preparation](prepared-load.md)) | `=0`; explicit directory overrides discovery | R1 tokens identical; default discovery vs `=0` whole-run wall -22.1 s mean (66.0 -> 43.8 s; explicit directory -20.6 s), fresh-process ABBA x2, two Strix Halo nodes, production identity, TP packed accepted on both ranks (72 GiB/node) |
-| `STRIX_DS41_BATCH_SEGMENTS` | on (also with `STRIX_DS41_BATCH_ROWS16=1`; server qualification pending below) | `=0` | batch N=8 +9 %; no 9–16-row gain established here |
+| step rows (`[drafter.policy] default_rows` in the model TOML) | 8 rows per `BatchForward` step over every request (one request's segment, a DSpark window included, stays at 8); `forward_rows = 16` is the widest step | `STRIX_DS41_BATCH_ROWS16=1` (16 rows) | 16 rows: bit-exact, served C8 FAST about 3 % slower (the drafter runs for all eight requests, few windows bought); B=1 equal |
+| `STRIX_DS41_BATCH_SEGMENTS` | on (any step row count) | `=0` | batch N=8 +9 % |
 | `STRIX_DS41_TP_DOWN` | on (the expert-TP down, width 1152 only) | `=0` | R6 window -3 %, batch N=8 +1.6 % |
 | `STRIX_DS41_EXPERT_ROWS` | on: routed IQ2_XXS gate/up and Q2_K down hold every weight group of a wave in registers across the staged-row parts | `=0` | same bits (rank in-process ABA, both ranks: R1 tokens + logits slice, window tokens, attention state). EP decode (the serve identity): R1 -0.16 % [-0.060, -0.031 ms], R6 -1.43 % [-1.001, -0.524 ms], 4/4 faster; expert-TP decode: R1 +0.03 % (neutral), R6 -0.39 % (3/3 faster) |
 | `STRIX_DS41_SERVE_SCHED` | `interleave` | `=off` | 8K prompt under load: decode stall <= 1 s instead of ~13 s (its own TTFT about doubles) |
 | serve `--dspark-ranks` | 2 (a drafter on each rank) | `--dspark-ranks 1` | |
-| serve `--dspark-max-inflight` | 4: plain steps while more requests are in flight | `0`: always draft | keeps C1..C4 (+19..+76 %) without the C8 TTFT cost |
+| serve `--dspark-max-inflight` | the requests that can hold their row plus a draft in one step (`serve::drafting_lanes`: 8 at 16 rows, 4 at 8) | `N`, or `0`: always draft | at 8 rows the incumbent cap of 4 (C1..C4 +19..+76 %) |
 | batch app `--draft-ranks` | 2 | `--draft-ranks 1` | |
 | `STRIX_DIST_USB4_EAGER` | 65536 (P17.3) | `=0` | R1 decode +2.8 %, R6 / batch equal |
+| `STRIX_XPORT_DECODE_EAGER` | on: the decode Channel's frames up to its capacity (cap 1 MiB) take the eager loop (agreed by both ranks; printed as `eager=on` in the `ds41 decode xport` line) | `=0` | batch tool, Q2 file without the dense overlay, strict ABAB 2 pairs, ids equal: N1 38.26 -> 37.96, N4 57.20 -> 56.84, N8 78.23 -> 77.69 ms/step |
+| `STRIX_DISPATCH_KEEPALIVE_US` | 40: a doorbell every 40 us on a private stream while a decode / verify step is in flight (printed as `ds41 dispatch keepalive: period=40us (default)` at load); the dispatch after a long kernel no longer waits 4.5-9 us | `=0` | batch tool, Q2 file without the dense overlay, ids equal on both ranks in every arm: off / 25 / 40 / 60 us, 2 rounds: N1 37.67 / 36.68 / 36.66 / 36.80, N8 76.81 / 76.22 / 75.86 / 76.27 ms/step |
 | `STRIX_DS41_LATE_HC_LAYERS` | `all` (P17.5): the attention site's hc mixes run during the o_b exchange (not with `STRIX_DS41_BATCH_PREFETCH`) | `=none` | R1 -0.2 ms, R6 -0.35 ms, batch (no prefetch) N=2/4/8 -1.5/-0.7/-0.6 ms/step; bitwise |
 | `STRIX_DS41_PREFILL_FINAL_KV` | `all` (P17.5): row-split prefill owners send the final ring / compressed entries (+ ratio-2 carry) instead of FP32 K/V and compressor inputs | `=none` | 8K prefill +1.8 % (714.9 -> 729.4 tok/s); prefill --reference bitwise, decode continuation identical |
 | `STRIX_DIST_STAGING` | `fused` (P17.4): the TP o_b product writes the pinned send buffer, the add reads the pinned receive buffer (host-path routes) | `=copy` | R1 -0.2..-0.4 ms/token, batch N=1..2 -0.25 ms/step, R6 / N=8 equal; bitwise in layouts 1 and 2bq |
 | `STRIX_DS41_EXPERT_TP`, `EXPERT_SLOTS`, `ROUTES_FAST`, `F16_PAIR` | on (P16) | `=0` | |
 
 Unchanged (off unless set): the tpserve prefill
-(`STRIX_DS41_PREFILL_EXPERT_TP`, slower than the EP prefill), `STRIX_DS41_BATCH_ROWS16`.
+(`STRIX_DS41_PREFILL_EXPERT_TP`, slower than the EP prefill).
 
-The newly enabled segment path with `STRIX_DS41_BATCH_ROWS16=1` still needs
-server-level qualification of actual 9–16-row steps with mixed segment lengths
-and complete token/logit/state comparisons against `STRIX_DS41_BATCH_SEGMENTS=0`.
+Steps of 9–16 rows are compared per request with its lone run (tokens, rank-local
+logits digests, final state) in the two-node identity receipt of the integration.
 Launch-splitting kernel coverage does not establish this gate. Per-rank
 token-stream checksums are diagnostic only: they omit row/slot identity and step
 boundaries, can collide, and do not replace complete exactness comparisons.
@@ -100,7 +102,7 @@ ranks: tokens, logits slices, attention states; prefill 32K / 400 rows logits + 
 | `STRIX_DS41_IDX_CAND_FILTER` | on (`=0` off) | candidate users read and select only candidate blocks (> 16K entries). 128K R1 -0.8 %, R6 -1.9 % |
 | `STRIX_DS41_ATTN_SEG_HPW` | on (`=0` off) | N8 segments share one heads-per-wave form (Hpw 4 instead of 1). With the above: N8 8K -1.1 %, 32K -1.4 %, 128K -3.3 % |
 
-Still off (measured slower or neutral): `STRIX_DS41_PREFILL_SLABS` (8K +0.76 %), `STRIX_DS41_R1FUSE_QNORM_A8`, CMake `STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT`.
+Still off (measured slower or neutral): `STRIX_DS41_PREFILL_SLABS` (8K +0.76 %), `STRIX_DS41_R1FUSE_QNORM_A8`, `STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT`.
 With the trellis o_b site (below) the o_b product is the trellis plan, so the Q8 o_b ready epilogue does not run there;
 the MoE half-sum ready path does.
 The read-ahead skips trellis sites (their own pack) and runs only in the Q8 o_b exchange windows, so with the trellis
@@ -123,7 +125,7 @@ this publication merge does not establish a new device qualification.
 
 Approximate BF16 attention and FP16 dense prefill remain opt-in. Their projection, layer range, row threshold,
 A8, fast and split-workspace controls are part of the prefix-cache namespace, so incompatible states do not share
-cache entries. The optional FP16 dense backend requires CMake `STRIX_DS41_PREFILL_FP16_LT=ON`.
+cache entries. The optional FP16 dense route uses hipBLASLt when its library and headers were found at configure time.
 
 ## Default invocation = the measured production command (2026-10-26)
 
@@ -137,7 +139,7 @@ strix-deepseek41-serve MODEL.gguf --rank R --transport usb4auto      # rank / ba
 runs what the 2026-10-26 qualification measured, when the binaries were built with the trellis library:
 
 ```
-cmake ... -DSTRIX_DS41_TRELLIS=ON -DSTRIX_DS41_TRELLIS_LIBRARY=<trellis archive> \
+cmake ... -DSTRIX_DS41_TRELLIS_LIBRARY=<trellis archive> \
   -DSTRIX_DS41_TRELLIS_INCLUDE_DIR=<dir with strix_trellis.h>    # STRIX_DS41_TRELLIS_API defaults to dense_r1
 ```
 
@@ -150,8 +152,8 @@ serve C1 43.58 -> 48.00 tok/s; every run exact):
 | trellis mix-B at every dense site: `STRIX_DS41_TRELLIS=<packs>/ours-K4 STRIX_DS41_TRELLIS_MIX=head=<packs>/ours-K5 STRIX_DS41_TRELLIS_SITES=all STRIX_DS41_TRELLIS_DENSE_FULL=1 STRIX_DS41_TRELLIS_HEADOUT=1` (not the EP prefill app) | on when both packs are found and the build links the dense_r1 trellis library | `STRIX_DS41_TRELLIS=0` |
 | rank / batch `--tp-attention --engram-direct` | on (TP attention with two ranks) | `--no-tp-attention`, `--engram-mapped` |
 | prefill `STRIX_DS41_EXPERT_TP=0` (EP prefill) | on | an explicit value |
-| serve `--peer-timeout 120 --prefill-path device --slots 8 --prefill-rows auto` (largest piece of 16384 / 8192 / 4096 rows both ranks admit after the weights and the drafter load (32768-row pieces measured slower than 16384: 8.01 / 28.30 / 39.94 vs 7.94 / 27.44 / 38.98 s at 8,399 / 32,499 / 44,699 tokens, same logits and tokens), else 2048 when it fits; when no piece fits both ranks refuse before READY with the numbers (pass `--prefill-rows N` to override); Pair, context 49152, fresh prompts: 8,399 tokens 14.57 -> 10.34 s, 32,499 tokens 60.8 -> 39.1 s (16384 vs 2048 rows), same logits and tokens) | on | the explicit flag (`--prefill-rows N`) |
-| serve `--dspark <model dir>/*-DSpark-MXFP4.gguf --dspark-vocab auto:<packs>/vocab` | on when the draft (and the vocabulary's `core48k.bin` / `core32k.bin`) are found; off with `STRIX_DS41_BATCH_ROWS16=1` or `--prefix-session-snapshots` | `--no-dspark`, `--dspark-vocab full` |
+| serve `--peer-timeout 120 --prefill-path device --slots 8 --prefill-rows auto` (largest piece of 16384 / 8192 / 4096 rows both ranks admit after the weights and the drafter load (32768-row pieces measured slower than 16384: 8.01 / 28.30 / 39.94 vs 7.94 / 27.44 / 38.98 s at 8,399 / 32,499 / 44,699 tokens, same logits and tokens); FAST / TURBO: a 32,768-row capacity first when it fits, so a fresh in-band prompt without cache capture can run as one D1 piece with the same replay admission as the pair CLI (default pieces stay 16384), else 2048 when it fits; when no piece fits both ranks refuse before READY with the numbers (pass `--prefill-rows N` to override); Pair, context 49152, fresh prompts: 8,399 tokens 14.57 -> 10.34 s, 32,499 tokens 60.8 -> 39.1 s (16384 vs 2048 rows), same logits and tokens) | on | the explicit flag (`--prefill-rows N`) |
+| serve `--dspark <model dir>/*-DSpark-MXFP4.gguf --dspark-vocab auto:<packs>/vocab` | on when the draft is found; the restricted vocabulary also requires `core48k.bin` and `core32k.bin`; explicit prefix session snapshots use the plain target | `--no-dspark`, `--dspark-vocab full` |
 
 `<packs>` is `STRIX_DS41_PACKS` when set, else `<model dir>/packs`, else the model's directory (`STRIX_DS41_PACKS=0`:
 no packs). An argument on the command line wins over the default, a variable already in the environment is never changed,
@@ -169,6 +171,26 @@ session reason OFF_REASON
 ```
 
 All four apps print these session lines, including under `STRIX_DS41_BASELINE=1`.
+The default text server uses the shared cohort scheduler. It can group eligible
+prompts in one device prefill pass and verify up to 16 target rows in one
+forward. Each request still has an eight-row window limit. When the discovered
+DSpark asset is present, the scheduler budgets its proposals against those
+same target rows. Use `--no-dspark` to compare plain decode at the same width.
+The shared text route accepts up to 64 logical slots. When there are more slots
+than physical rows, the scheduler rotates through the ready lanes in bounded
+passes. The batch CLI uses the same physical limit when splitting a wide cohort.
+In that regime the position pool defaults to physical rows times context.
+The server reserves space for each prompt and generation budget. A request
+waits when its reservation fits the pool but no current free range can hold it.
+Use `--pool-positions 0` on the server or `--pool 0` on the batch CLI for dedicated
+slot storage. The server reports the resolved pool and row counts in
+`/v1/capabilities`.
+
+The native route is available through `--serve-route native` and is selected
+automatically for explicit native-only startup features such as vision or frame
+imports. An explicit pool without a route selection keeps the native route at
+the incumbent slot widths. Use the native route for HTTP state imports.
+
 Serve also reports `session cache: off (OFF_REASON)` on stderr when sessions are
 not admitted, including a plain invocation. With the current empty qualification
 table, the reason is `route not yet GPU-qualified: tp2-http-target` or
@@ -183,30 +205,75 @@ to `=0` (`STRIX_DS41_SHARED_GROUPED`, `SHARED_DOWN_FUSED`, `MOE_PREFILL`, `DENSE
 before, without those items. The CPU test `strix-deepseek41-pair-defaults-tests` checks the resolved command against the receipt
 and every off switch.
 
+## External prefill import
+
+The pair serves native prefill by default. For an explicit external import, both ranks reserve and verify the state
+before either makes its slot available to decoding. If either rank refuses the transaction, both discard the provisional
+slot. An HTTP import refusal that permits a local retry reports `imported: false` and `fallback: "pair"`. Retry the prompt
+with the pair's normal completions endpoint.
+
+`STRIX_HANDOFF_PAIR_COMMIT=0` on the lead restores the previous import exchange for comparison. Restart the pair for
+this switch. `--import-timeout-ms` bounds the wait from enqueue to the commit vote (default 300000). The producer's
+arithmetic identity is separate from the import protocol and requires its own qualification.
+
 ## Product profiles
 
-`--profile default|fast|quality` (every pair app, same value on both ranks) resolves before the defaults on this page.
-`default` changes nothing on this page. `fast` adds qualified bit-changing options only; today its two rows (FP16
-sparse attention, relaxed MoE epilogue) are pending and not applied. `quality` = `default` (no quality pack). Rows,
-precedence and receipts: [DeepSeek pair product profiles](../../optimizations.md#product-profiles-pair).
+Use the same `--profile exact|fast|turbo` on both ranks. `exact` (also `default`)
+keeps the production arithmetic above. FAST (the implicit model preset) selects the D1
+prefill composition, per request, for prompts of 4,096-8,192 and 8,193-32,768 tokens on
+the gfx1151 pair with one lane, and, on top of an admitted D1 request of 8,128-8,192
+tokens, the bounded decoder replay R=512. Held-out gate v2 passed for D1 in the 8K and
+32K classes and for D1 + R512 in the 8K class (R=256 failed FAST and stays explicit
+only; the 32K replay row waits for its gate); the timing receipts are pair prefill CLI runs at 8,128 / 8,192 and 32,768 tokens
+(details in [optimizations.md](../../optimizations.md#ds41-fast-d1-band)). The pair
+prefill CLI and the HTTP server enter the same admission: the server sends a fresh whole
+text prompt run as one piece to it whatever its slot count. Pieces cut for prefix-cache
+snapshots, continuations, image rows, group passes and a server with a disk tier
+(prefix cache or session directory) keep the previous route. For a fresh text prompt
+already planned as one piece, the native server can defer optional agent checkpoints
+with `STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS=1` on both ranks. It defers capture
+only when both ranks admit the whole-prompt profile and the prompt has neither an
+observed shared prefix nor a declared stable prefix of at least one cache block.
+Explicit capture settings keep their checkpoints. Deferral skips that prompt's
+cache writes, trading cache population for first-request latency. It is off by
+default pending served qualification.
+TURBO inherits admitted FAST. IU4 has no TURBO cell (measured slower). Explicit arithmetic switches still opt
+into experiments. Startup inspection reports D1 and R=512 pending because the prompt is
+unknown.
+
+DSpark is automatic in every tier for the eligible HIP pair route with its draft asset.
+Use the [DSpark guide](dspark-drafter.md) for discovery and overrides. The HTTP pair enables
+[grouped prompt prefill](../../engine/serving/serving.md#grouped-prompt-prefill) where its
+own group route admits it.
+
+On the CUDA replica, EXACT, FAST and TURBO keep the native decode defaults including
+lean state, Q8 R1, fused decode, automatic eviction, controller and draft policies,
+graph warm-up and the file-backed residency policy. The CUDA prefill service enables
+host promotion. CUDA TURBO projects onto FAST. Pending CUDA prefill rows retain their
+reference fallback. See [CUDA standalone](rtx-standalone.md) for deployment controls.
 
 ## Transport and USB4 layout (P17.4)
 
-The production opener/parser is now shared with GLM, MiniMax and Qwen pair
-prefill in [`dist/open_transport.hpp`](../../../include/strix/dist/open_transport.hpp).
-DeepSeek spellings, defaults, timeouts, size routing and fallback remain unchanged.
-Qwen pair prefill and MiniMax serve default to routed `usb4gpu`; their new native
-gates are pending ([regime decision](../../coord/transport-routing.md)).
+The pair server defaults to `--transport usb4auto` (manifest `usb4_host_auto`).
+To request size-routed GPU-direct exchange, use `--transport usb4gpu`
+(`usb4-gpu` in the prefill CLI, `usb4_gpu_auto` in the serve manifest).
+The opener is shared with GLM, MiniMax and Qwen pair prefill.
+See the [transport routing guide](../../coord/transport-routing.md).
 
-- Every app takes `--transport usb4gpu` (prefill: `usb4-gpu`); the serve manifest kind is `usb4_gpu_auto`.
-  - With gpu_direct streams (layout 2bq: data0 host, data1 gpu_direct + gpu_poll=1, latency_qos_us -1) they build the device exchange. Route A is `65536:host,1048576:gpu:2,inf:mix:2:35`, with prepost.
-  - Without gpu_direct streams (layout 1) they print "gpu-direct unavailable ... host path only" and run the host path. The bits are the same in both layouts.
-- Serve quiesces both ranks when it goes idle after work, so no posted GPU receive outlives the driver's 30 s DMA deadline.
-- 2bq vs layout 1, the same binary and kernel (P17.4):
-  - faster: R6 window +2.9 %, prefill 8K +1.6 %, serve 8K TTFT -10 %, serve C2..C8 +4..7 %;
-  - slower: R1 -1 % (2 host streams instead of 4);
-  - equal: batch.
-- 2b at latency_qos_us 0 is slower everywhere: do not use it.
+- With host and GPU-direct streams, the default table routes up to 64 KiB over
+  host and up to 1 MiB over two direct rings. For larger exchanges, it uses host
+  up to the configured host capacity and mixes host and direct only beyond that
+  capacity. When the initial host capacity is between 64 KiB and 1 MiB, the table
+  uses the mixed path above 1 MiB until the host path grows.
+- With no GPU-direct streams, the requested direct mode falls back to host and
+  reports `gpu-direct unavailable ... host path only`.
+- Both ranks quiesce posted direct receives when serving goes idle. D1 admission
+  still checks the negotiated transport and the measured prefill composition
+  for each request.
+- Historical P17.4 comparison of 2bq vs layout 1 on the same binary and kernel:
+  R6 window +2.9 %, prefill 8K +1.6 %, serve 8K TTFT -10 %, serve C2..C8
+  +4..7 %, R1 -1 % (two host streams instead of four), batch tied.
+  The same comparison found 2b at latency_qos_us 0 slower across these cells.
 - `STRIX_DS41_OB_SPLIT=K` (o_b exchange in K column chunks overlapping the products) is exact but slower on the host path (R6 +1.2 / +3 / +5 ms at K=2 / 4 / 8). It stays opt-in.
 
 ## Production identity (environment of both ranks)

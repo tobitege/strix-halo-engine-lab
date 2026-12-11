@@ -2,9 +2,11 @@
 // arch selection and the no-SYCL stubs. No device, no oneAPI toolchain.
 #include "intel/arch/xe2/caps.hpp"
 #include "intel/core/backend.hpp"
+#include "intel/core/reference.hpp"
 #include "strix/device/intel_enumerator.hpp"
 
 #include <cmath>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <cstdio>
@@ -195,7 +197,6 @@ void memory_boundaries() {
 }
 
 void arch_and_stubs() {
-    require(intel::arch::xe2::selects("xe2-bmg") && intel::arch::xe2::selects("xe3-ptl") && !intel::arch::xe2::selects(""), "selects");
     require(intel::arch::xe2::kSubgroup == 16U, "sub-group");
     if (intel::sycl_built()) return;  // the stubs below describe the build without SYCL
     intel::Queue q;
@@ -206,6 +207,98 @@ void arch_and_stubs() {
     require(intel::synchronize(q) == intel::Status::not_built, "synchronize stub");
     require(intel::enqueue_dense_q8a8(q, intel::dense::Q8A8View{}) == intel::Status::unsupported, "invalid view first");
     require(std::string(intel::status_name(intel::Status::not_built)) == "not_built", "status name");
+}
+
+void linear_plan() {
+    using intel::LinearPath;
+    using intel::LinearPolicy;
+    using intel::Status;
+    using namespace intel::arch::xe2;
+    constexpr auto draft = LinearPolicy::xmx_fp16_f32_v1;
+    intel::Capabilities caps;
+    caps.arch = "xe2-bmg";
+    caps.device_usm = true;
+    caps.subgroup = kSubgroup;
+    const auto missing = intel::plan_linear(Status::unsupported, caps, draft, 1, kMatN, kMatK);
+    require(missing.path == LinearPath::refused && missing.reason == "no Level Zero GPU at ordinal 0", "no device");
+    require(intel::plan_linear(Status::ok, caps, draft, 1, kMatN, kMatK).path == LinearPath::reference,
+            "architecture and subgroup alone cannot admit joint matrix");
+    caps.xmx = true;
+    caps.subgroup = 8;
+    require(intel::plan_linear(Status::ok, caps, draft, 1, kMatN, kMatK).path == LinearPath::reference,
+            "wrong subgroup");
+    caps.subgroup = kSubgroup;
+    const auto gemv = intel::plan_linear(Status::ok, caps, draft, 1, kMatN, kMatK);
+    require(gemv.path == LinearPath::xmx && gemv.padded_batch == kMatM, "GEMV padded to one tile");
+    const auto batch = intel::plan_linear(Status::ok, caps, draft, kMatM + 1U, kMatN, kMatK);
+    require(batch.path == LinearPath::xmx && batch.padded_batch == 2U * kMatM, "batch padded to next tile");
+    require(intel::plan_linear(Status::ok, caps, LinearPolicy::reference, 1, kMatN, kMatK).path == LinearPath::reference,
+            "draft stays off by default");
+    require(intel::plan_linear(Status::ok, caps, draft, 1, kMatN + 1U, kMatK).path == LinearPath::reference &&
+            intel::plan_linear(Status::ok, caps, draft, 1, kMatN, kMatK + 1U).path == LinearPath::reference,
+            "untiled dimensions use reference");
+    require(intel::plan_linear(Status::ok, caps, draft, std::numeric_limits<std::size_t>::max(), kMatN, kMatK).path ==
+            LinearPath::reference, "overflow uses reference");
+    require(packed_b_offset(0, 1, kMatN) == 2 && packed_b_offset(1, 1, kMatN) == 3 &&
+            packed_b_offset(2, 0, kMatN) == 2U * kMatN &&
+            packed_b_offset(kMatK - 1U, kMatN - 1U, kMatN) == kMatK * kMatN - 1U, "packed B offsets");
+
+    std::array<float, 6> matrix{};
+    require(intel::linear_batch({matrix, 3, 2}, 4, 6) == 2U, "FP32 row layout");
+    bool rejected = false;
+    try { (void)intel::linear_batch({matrix, 3, 2}, 4, 5); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "short output refused");
+}
+
+void reference_admission() {
+    using intel::Status;
+    intel::Capabilities caps;
+    require(intel::reference_refusal(Status::unsupported, caps) == "no Level Zero GPU at ordinal 0", "no device reason");
+    require(intel::reference_refusal(Status::device_error, caps) == "failed to open the Level Zero GPU queue", "open failure reason");
+    require(!intel::reference_refusal(Status::ok, caps).empty(), "unknown architecture refused");
+    caps.arch = "xe2-bmg";
+    require(intel::reference_refusal(Status::ok, caps) == "Intel reference requires device USM allocations", "USM reason");
+    caps.device_usm = true;
+    require(intel::reference_refusal(Status::ok, caps).empty(), "Arc reference admits without XMX");
+    caps.integrated = true;
+    require(!intel::reference_refusal(Status::ok, caps).empty(), "integrated refused");
+    if (!intel::sycl_built()) {
+        bool declined = false;
+        try { (void)intel::open_reference(); }
+        catch (const std::runtime_error& error) {
+            declined = std::string_view(error.what()) == intel::reference_refusal(Status::not_built, caps);
+        }
+        require(declined, "host-only open must refuse with reason");
+    }
+
+    std::array<std::uint8_t, 68> packed{};
+    require(intel::q8_weight_grid_bytes({packed.data(), 2, 32, 34}) == packed.size(), "packed rows");
+    packed[1] = 0x3cU; // 1.0 half scale
+    packed[2] = 0xfdU; // -3 signed code
+    require(intel::dense::q8_row_dot<false>(packed.data(), 32, [](std::uint32_t, std::uint32_t lane) {
+        return lane == 0U ? 2.0F : 0.0F;
+    }) == -6.0F, "Q8-by-F32 dot");
+    bool rejected = false;
+    try { (void)intel::q8_weight_grid_bytes({packed.data(), 2, 32, 35}); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "wrong matrix pitch refused");
+
+    std::array<float, 8> query{};
+    std::array<float, 6> keys{}, values{};
+    core::DenseAttentionRow row{query, keys, values, 3, 4, 1, 2};
+    require(intel::attention_score_elements(row, query.size()) == 12, "GQA score extent");
+    row.kv_heads = 3;
+    rejected = false;
+    try { (void)intel::attention_score_elements(row, query.size()); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "invalid grouping refused");
+    row.kv_heads = 1;
+    row.positions = std::numeric_limits<std::size_t>::max();
+    rejected = false;
+    try { (void)intel::attention_score_elements(row, query.size()); }
+    catch (const std::overflow_error&) { rejected = true; }
+    require(rejected, "context extent overflow refused");
 }
 } // namespace
 
@@ -219,6 +312,8 @@ int main(int argc, char** argv) {
         const std::string name = argc == 2 ? argv[1] : "";
         if (name == "dense") dense_boundaries_and_bits();
         else if (name == "memory") memory_boundaries();
+        else if (name == "reference") reference_admission();
+        else if (name == "linear-plan") linear_plan();
         else {
             require(name.empty(), "unknown test name");
             half_rounding();

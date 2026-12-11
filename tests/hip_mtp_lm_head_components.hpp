@@ -1,6 +1,6 @@
 #pragma once
 #include "strix/hip_lm_head_launcher.hpp"
-#include "strix/hip_mtp_resources.hpp"
+#include "strix/spec/mtp/hip_mtp_resources.hpp"
 #include <vector>
 namespace strix::tests {
 struct HipMtpLmHeadGolden {

@@ -14,14 +14,18 @@
 // unless a declared arithmetic deviation is approved. Implementations are installed with Engine::set_*() before load() or between
 // calls; the engine owns weights and state, seams own only their scratch.
 #include "glm/spec/glm_spec_merge.hpp"
+#include "strix/session/embed_splice.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
 #include "strix/pair/producer_publish.hpp"
 #include "strix/block_summary_state.hpp"
+#include "strix/weight/resident_slices.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -31,6 +35,11 @@
 
 namespace strix::dist {
 class Communicator;
+}
+namespace strix::pair { struct TpBinding; }
+
+namespace strix::serve {
+class DecodeOverlap;
 }
 
 namespace strix::glm::engine {
@@ -49,6 +58,10 @@ struct Exl3Raw {
 struct Linear {
     void* prepared = nullptr;  // strix_weights (opaque here)
     Exl3Raw raw;               // filled when the loader keeps raw copies (STRIX_GLM_RAW_LINEARS / a seam asks for it)
+    // STRIX_GLM_DECODE_SP4 (glm_sp4_attn.hpp): this rank's slice of the same matrix as Strix pack SP4 rows, read by the
+    // decode rows of the fast attention seam beside the trellis image above; rows == 0: not bound (the trellis runs).
+    strix::weight::ResidentMatrixView sp4{};
+    [[nodiscard]] bool has_sp4() const noexcept { return sp4.rows != 0; }
 };
 struct Mlp {  // one expert / shared / dense MLP, rank slice: gate, up = output slices; down = input slice
     Linear gate, up, down;
@@ -107,6 +120,8 @@ struct MoeLayerWeights {
     Mlp shared;                             // rank slice
     const std::uint16_t* router_packed = nullptr;  // optional R1b v5 copy
     I4Routed i4;                                   // fast_i4 only (else empty)
+    I4Routed prefill_i4;                           // prefill-only pilot; source EXL3 remains resident
+    std::uint32_t layer = ~0U;                     // layer index (the W4A4 policy's layer set)
 };
 
 // ---------------------------------------------------------------- per-slot state (device memory, owned by the engine)
@@ -155,12 +170,14 @@ public:
     }
     // Grow the shared matmul workspace to >= bytes now (so no call allocates later); default: no workspace to reserve.
     virtual void reserve(std::uint64_t workspace_bytes) const { (void)workspace_bytes; }
+    virtual std::uint64_t workspace_generation() const noexcept { return 0U; }
 };
 // One slot's window inside a multi-slot verify call: rows row0 .. row0 + n - 1 of the call (consecutive positions).
 struct SpecSeg {
     std::uint32_t slot = 0;
     unsigned n_rep = 0, cur = 0;      // as SpecRows, for this slot
     unsigned row0 = 0, n = 0;
+    bool operator==(const SpecSeg&) const = default;
 };
 // Speculative verify call (design notes §1): the call's rows are R <= 8 consecutive positions of ONE slot, or with
 // `seg` (Engine::verify_multi, nseg >= 2) the windows of several slots, sorted by slot; slot / n_rep / cur then
@@ -196,6 +213,8 @@ struct CallCtx {
     strix::pair::ProducerPublish publish_tail{};
     void (*split_mid)(void*) = nullptr;
     void* split_mid_ctx = nullptr;
+    unsigned flag_stride = 0;  // drafter: per-row flags when several slots share DSA
+    unsigned graph_stage = ~0U;  // native decode layer, or eager
 };
 
 // ---------------------------------------------------------------- seams
@@ -203,6 +222,14 @@ struct CallCtx {
 // partial [R][4096] (after o_proj, before the reduction). Updates the layer's state for every row.
 class AttnPath {
 public:
+    struct PairGraphShape {
+        std::uint64_t generation;
+        unsigned index_route, index_tiles;
+        bool query, staged;
+        bool operator==(const PairGraphShape&) const = default;
+    };
+    virtual std::optional<PairGraphShape> pair_graph_shape(std::span<const Row>, bool) const { return std::nullopt; }
+
     virtual ~AttnPath() = default;
     virtual void kda(const KdaLayerWeights& w, KdaState& st, const CallCtx& c, const float* x, float* y) = 0;
     virtual void dsa(const DsaLayerWeights& w, DsaState& st, const CallCtx& c, const float* x, float* y) = 0;
@@ -244,7 +271,9 @@ public:
     virtual void start_reduce(float* p, unsigned rows, hipStream_t s) { reduce(p, rows, s); }
     virtual void finish_reduce(hipStream_t /*s*/) {}
     // (value, id) of each row's local argmax -> the global one on both ranks (larger value, ties -> lower id).
-    virtual void argmax(float* value, std::uint32_t* id, unsigned rows, hipStream_t s) = 0;
+    // `nonfinite` (device, may be null) is this rank's sticky non-finite flag: when set, the rank's candidates travel
+    // as strix::pair::kNonFiniteId, which dominates the merge, so both ranks fail after the same exchange.
+    virtual void argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s) = 0;
     // Completion point of a call that ends without argmax (prefill chunk, gate_residual): returns once every exchange
     // posted on `s` is complete and verified, throws otherwise. Asynchronous exchanges (XferExchange) seal
     // their last deferred CRC here; synchronous ones have nothing to do.
@@ -285,6 +314,9 @@ public:
     using MergeRow = spec::MergeRow;
     using MergeCtl = spec::MergeCtl;
     virtual void merge(MergeRow* rows, unsigned n, MergeCtl& ctl, hipStream_t s);
+    // One packed drafter result, with an independent control word per slot.
+    virtual void merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> controls,
+                             std::span<const unsigned> ends, hipStream_t s);
 };
 // Prefill of one layer over a chunk of rows of ONE slot at consecutive positions. Default: row-by-row decode order
 // (the --reference identity). A chunked implementation must reproduce it bit for bit or carry a declared deviation.
@@ -333,14 +365,20 @@ inline const char* identity_mode_name(IdentityMode mode) {
     }
     throw std::invalid_argument("invalid GLM identity mode");
 }
+inline constexpr unsigned kPrefillIu4Layer = 44U;
+
+inline constexpr auto reference_world = static_cast<std::uint32_t>(model_data::glm_5_3_flash::pair::world);
+
 struct Options {
     std::string model_dir;
-    std::uint32_t rank = 0, world = 2;   // world 1 = one node (all heads / full I / full vocab)
+    std::uint32_t rank = 0, world = reference_world;   // group-local; world 1 holds the full tensors
     std::uint32_t slots = 1;
     std::uint64_t capacity = 8192;       // positions per slot (multiple of 4)
     bool auto_rows = false;             // recheck admission after communication growth, before weights
+    unsigned step_rows = 8;          // target-forward rows reserved by serving
     unsigned exchange_rows = 0;         // 0 uses max_rows; startup may grow Comm buffers after selection
     std::uint32_t max_rows = 1024;       // rows per forward call (prefill chunk)
+    bool prefill_iu4 = false;             // Explicit FAST/TURBO pilot on kPrefillIu4Layer
     // Prefill units (serving under load): reserve 8 decode rows above max_rows in every row buffer a forward writes,
     // so a prefill piece can pause at a layer boundary while decode runs (prefill_mtp_begin / _advance); ~2.2 MiB.
     bool prefill_units = false;
@@ -355,13 +393,22 @@ struct Options {
     // Split-producer chunk frames of the decode exchanges (xport::SplitFramePolicy, resolved once by apps/glm_rank_defaults.hpp
     // for CLI and serve): mode 0 automatic (rows >= split_frame_crossover), 1 off (default), 2 on.
     unsigned split_frame_mode = 1, split_frame_crossover = 4;
-    bool decode_xfer = true;             // TP2: Plain/Verify/MTP with 1..8 rows can borrow its transport.
+    // Decode-join wire format of the Xfer decode exchange (xport::ExchangeFormat value, resolved by
+    // xport/pair_exchange_adapter.hpp in glm_rank_defaults.hpp: STRIX_GLM_XPORT_FMT). 0 = f32, the exact incumbent
+    // path; a packed format is a FAST / TURBO opt-in with its identity. pair_run_ahead (STRIX_GLM_PAIR_RUN_AHEAD=1):
+    // recorded decode rounds are verified while the next round runs (exact schedule). Both default off.
+    std::uint32_t decode_wire_format = 0;
+    std::string decode_wire_identity;
+    bool pair_run_ahead = false;
+    bool decode_xfer = true;             // TP2 decode/verify transport, including wide replay.
                                          // STRIX_GLM_DECODE_XCH=comm|xfer overrides this option on both ranks.
                                          // STRIX_GLM_SPEC_XCH=comm keeps Verify/MTP on Comm (default xfer).
     std::uint64_t host_budget = 0;      // host bytes the caller keeps in this process (the server's prefix cache):
                                          // added to the watchdog's default RSS limit (STRIX_GLM_WD_RSS_GIB overrides)
     unsigned pf_pipeline = 1;           // 1: current schedule; 2: half-row whole-layer overlap
                                          // STRIX_GLM_PF_PIPELINE=1|2 overrides this option on both ranks.
+    bool prefill_hc_wmma = false;        // Explicit FAST/TURBO mHC projection for chunked prefill
+    bool prefill_hc_bank = false;        // STRIX_GLM_PF_HC_BANK=1: resident FP16 fn image for that projection (same bits)
 };
 struct LoadReport {
     double seconds = 0, gib_read = 0, device_gib = 0;
@@ -382,6 +429,8 @@ void set_decode_producer_publish(int mode);
 class Engine {
 public:
     Engine(Options options, dist::Communicator* comm);  // comm may be null when world == 1
+    // The plan supplies the local rank, width and resident layer segment for grouped decode.
+    Engine(Options options, dist::Communicator* comm, const pair::TpBinding& stage);
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
@@ -404,8 +453,21 @@ public:
     // (prefill: set_prefill(pf::make_prefill_path(...))) it runs in chunks of Options::max_rows rows through that seam;
     // the head runs on the last row only, and the slot's MTP cache is not filled (mtp() refuses the slot until reset).
     std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0);
-    // One decode step of up to 8 rows; returns each row's greedy token (identical on both ranks).
+    // Provided embedding rows of the NEXT prefill(), prefill_mtp() or prefill_mtp_begin() call (image input;
+    // strix/session/embed_splice.hpp): the run rows the splice names take their layer-0 input from it instead of the
+    // embedding table, in all four residual streams; run row i is tokens[i] of that call, whose id must still be a
+    // vocabulary token. prefill_mtp also gives the drafter the provided row where it embeds the next prompt row.
+    // Consumed by that call, also when it throws. It needs a chunked PrefillPath (the row-by-row reference prefill
+    // refuses it). With two ranks both must be given the same splice. The device staging (rows of one chunk, 2 bytes
+    // per element) is allocated here, never inside a prefill.
+    void set_embed_rows(session::EmbedSplice splice);
+    // One target forward within the loaded workspace; returns each row's merged greedy token.
+    [[nodiscard]] std::uint32_t max_step_rows() const;
     std::vector<std::uint32_t> step(std::span<const Row> rows);
+    // Both ranks use the binding passed at construction. The front writes FP32
+    // [rows][HC][hidden] to seam. The tail reads it and returns the head's decisions.
+    std::vector<std::uint32_t> step_group(std::span<const Row> rows, const pair::TpBinding& stage, std::span<float> seam);
+    void with_decode_overlap(::strix::serve::DecodeOverlap& overlap, const std::function<void()>& forward);
     // Reset a slot (sequence start): token caches emptied, KDA / conv state zeroed.
     void reset(std::uint32_t slot);
 
@@ -465,6 +527,7 @@ public:
     // The rank's logits slice of the last step's / verify's rows, device [rows][vocab_slice()] (gates: per-row logits
     // of spec vs plain); valid until the next call.
     [[nodiscard]] const float* last_logits() const;
+    [[nodiscard]] hipStream_t execution_stream() const;
     [[nodiscard]] std::uint32_t vocab_slice() const;
     // One vocabulary slice, allocated/planned with MTP: preserve bootstrap trunk logits across the seed drafter.
     void save_trunk_logits();
@@ -474,7 +537,8 @@ public:
     // pairs into the MTP DSA cache (its frontier is implicit: later passes overwrite) and returns each row's merged
     // greedy draft, the last row's merged confidence (softmax probability of its argmax) and a drafter non-finite flag
     // (drafts are then discarded; output exactness never depends on the drafter). h' rows: mtp_hidden().
-    // v1 selects the indexer pools afresh for every row (llama.cpp variant; vLLM/SGLang index sharing to follow).
+    // v1 selects a fresh indexer pool for each row. Index sharing is a separate policy.
+    static constexpr unsigned kMtpRows = 8U;  // row capacity of the packed drafter workspace
     struct MtpOut {
         std::vector<std::uint32_t> id;
         float confidence = 0;
@@ -482,6 +546,17 @@ public:
     };
     MtpOut mtp(std::uint32_t slot, const float* h, std::span<const std::uint32_t> tokens, std::uint64_t mtp_pos0,
                Exchange::MergeCtl& ctl);
+    // Catch up distinct slots after one target verify. The combined rows
+    // fit one drafter pass; each slot keeps its own cache and confidence.
+    struct MtpWindow {
+        std::uint32_t slot;
+        const float* hidden;
+        std::span<const std::uint32_t> tokens;
+        std::uint64_t pos;
+    };
+    // In slot order; each input hidden slice comes from the trunk or the
+    // window's own resident MTP rows. The returned confidence is per window.
+    std::vector<MtpOut> mtp_batch(std::span<const MtpWindow> windows, std::span<Exchange::MergeCtl> controls);
     [[nodiscard]] const float* mtp_hidden() const;
     // The same h' rows of the last mtp() call of `slot`, kept per slot ([<= 8][4096] device) until that slot's next
     // mtp() call: drafter chains of several slots interleave (served batched self-speculation).
@@ -495,6 +570,21 @@ public:
     };
     MtpPrefillOut prefill_mtp(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0,
                              Exchange::MergeCtl& ctl);
+    // Grouped whole prompts (the shared cohort's prefill_group): several slots' prompts, each at most max_rows rows and
+    // started at position 0, as ONE pass per solo route (xfer::group_pieces: the members' sequence-parallel pieces in
+    // one forward, their legacy pieces in a second one). Attention runs per member; row-local work (dense, MoE, linears)
+    // over all rows. Each member's state, y0 and drafter seed equal prefill_mtp(slot, tokens, 0, ctl) with this `ctl`
+    // (every member starts from a copy of it, as solo prompts start from a fresh control; on return `ctl` is the last
+    // member's). out[i].hp is valid only for the last member (mtp_hidden(slot) keeps every member's rows). Refused:
+    // embedding rows, prefill units in progress, pipeline 2, KV sharding, repeated slots.
+    struct GroupPrompt {
+        std::uint32_t slot = 0;
+        std::span<const std::uint32_t> tokens;
+    };
+    std::vector<MtpPrefillOut> prefill_mtp_group(std::span<const GroupPrompt> members, Exchange::MergeCtl& ctl);
+    // Whether prefill_mtp_group admits members on this engine (install-time geometry; rows per member <= max_rows).
+    [[nodiscard]] bool prefill_mtp_group_supported() const;
+    [[nodiscard]] std::uint32_t prefill_max_rows() const;
     // prefill_mtp as a session of layer units (strix/session/prefill_session.hpp LayerUnits: pieces of max_rows rows,
     // `layers` units each). begin takes the prompt (no device work); each advance runs at most `units` layer units of
     // the current piece onward (a piece's MTP cache after its last layer) and returns with no collective in flight;
@@ -507,6 +597,8 @@ public:
     void prefill_mtp_cancel();
     // True only when every piece can honor an exact layer-unit budget.
     [[nodiscard]] bool prefill_units_admit(std::uint64_t rows) const;
+    // True when prefill pieces are cut even (sequence-parallel prefill on): layer-unit totals follow LayerUnits::even.
+    [[nodiscard]] bool prefill_pieces_even() const;
     [[nodiscard]] std::uint32_t prefill_units_done() const;
     [[nodiscard]] std::uint32_t prefill_units_total() const;
     [[nodiscard]] bool prefill_units_active() const;
@@ -521,6 +613,9 @@ public:
     // closed below it (positions written by rejected verify rows beyond the frontier are excluded); KDA S / conv in full
     // (call flush first).
     std::vector<std::uint8_t> state_bytes_upto(std::uint32_t slot, std::uint64_t frontier) const;
+    // Same per-layer bytes for the half-open target range of a grouped stage.
+    std::vector<std::uint8_t> state_bytes_layers(std::uint32_t slot, std::uint64_t frontier,
+                                                unsigned first_layer, unsigned end_layer) const;
     // Inverse of state_bytes_upto (same capacity / layers / mtp): reset(slot), then every segment written back, so the
     // slot continues at `frontier` as if it had run there (G4 runs across turns; gate SR). Throws on a size mismatch.
     void restore_state(std::uint32_t slot, std::span<const std::uint8_t> bytes, std::uint64_t frontier);

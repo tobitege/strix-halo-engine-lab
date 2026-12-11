@@ -86,7 +86,7 @@ __global__ __launch_bounds__(256) void logits_kernel(RouterTileRowsArgs rows, co
                 for (unsigned s = 0; s < Terms; ++s) {
                     const bf16x16 b = *reinterpret_cast<const bf16x16*>(&b_lds[s][wn + 16U * j + col][16U * kk]);
 #pragma unroll
-                    for (unsigned i = 0; i < 2U; ++i) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[i], b, acc[i][j]);
+                    for (unsigned i = 0; i < 2U; ++i) acc[i][j] = STRIX_HIP_WMMA_BF16(a[i], b, acc[i][j]);
                 }
         }
         lds_barrier();
@@ -120,22 +120,29 @@ __global__ __launch_bounds__(256) void split_weights(const float* weights, std::
     }
 }
 constexpr unsigned kK2 = 64U, kPitch2 = kK2 + 8U;
+// OneTerm: wh is the registered BF16 copy of router weights that are exact BF16 values (src/hip_qwen_router_bf16.cpp
+// admits a copy only after router_bf16_exact), so split_weights would write m = bf16(w - h) = +0 for every weight and
+// the m-term WMMA would add a sum of signed zeros to each accumulator. The accumulator starts at +0 and an IEEE
+// round-to-nearest sum is -0 only when both operands are -0, so it is never -0 and acc + (+-0) == acc bit for bit:
+// skipping the m term (and the split launch) keeps every finite logit identical. A non-finite activation gives a
+// non-finite logit either way (Inf * 0 = NaN in the m term). B staging, LDS and WMMAs per K step are halved.
 // Tail: runs after the block's logits are stored (no-op by default). The launcher's select tail (STRIX_PREFILL_ROUTER_FUSE=1)
 // lets the last of the gridDim.y expert blocks of a 128-row tile select those rows' top-k from the fresh logits.
 struct NoTail { __device__ void operator()(const RouterTileRowsArgs&, unsigned, unsigned) const {} };
-template <unsigned N, class Tail = NoTail>
+template <unsigned N, class Tail = NoTail, bool OneTerm = false>
 __global__ __launch_bounds__(256) void logits_presplit_kernel(RouterTileRowsArgs rows, const std::uint16_t* wh, const std::uint16_t* wm_,
     std::uint32_t hidden, std::uint32_t total_rows, Tail tail = Tail{}) {
     static_assert(N == 64U || N == 128U);
-    constexpr unsigned NT = N / 32U, BJ = N / 16U; // B tiles of 16 per wave; B staging tasks per thread
+    constexpr unsigned NT = N / 32U, BJ = N / 16U; // B tiles of 16 per wave; B staging tasks per thread (both terms)
+    constexpr unsigned S = OneTerm ? 1U : 2U, BL = OneTerm ? BJ / 2U : BJ; // terms; staging tasks loaded
     __shared__ __align__(16) std::uint16_t a_lds[kM][kPitch2];
-    __shared__ __align__(16) std::uint16_t b_lds[2][N][kPitch2];
+    __shared__ __align__(16) std::uint16_t b_lds[S][N][kPitch2];
     const unsigned t = threadIdx.x, lane = t % 32U, w = t / 32U, col = lane % 16U;
     const unsigned m0 = blockIdx.x * kM, n0 = blockIdx.y * N, wm = (w % 4U) * 32U, wn = (w / 4U) * (N / 2U);
     // Staging: A task j = (row t / 8 + 32 j, 8 activations 8 (t % 8)), j < 4; B task j = (term j / (BJ / 2), expert t / 8 +
     // 32 (j % (BJ / 2)), 8 weights 8 (t % 8)).
     const std::uint8_t* a_src[4];
-    const std::uint16_t* b_src[BJ];
+    const std::uint16_t* b_src[BL];
 #pragma unroll
     for (unsigned j = 0; j < 4U; ++j) {
         const unsigned g = min(m0 + t / 8U + 32U * j, total_rows - 1U);
@@ -143,14 +150,14 @@ __global__ __launch_bounds__(256) void logits_presplit_kernel(RouterTileRowsArgs
             16U * (t % 8U);
     }
 #pragma unroll
-    for (unsigned j = 0; j < BJ; ++j)
+    for (unsigned j = 0; j < BL; ++j)
         b_src[j] = (j < BJ / 2U ? wh : wm_) + static_cast<std::uint64_t>(n0 + t / 8U + 32U * (j % (BJ / 2U))) * hidden + 8U * (t % 8U);
-    u32x4 a_reg[4], b_reg[BJ];
+    u32x4 a_reg[4], b_reg[BL];
     const auto fetch = [&](unsigned k) {
 #pragma unroll
         for (unsigned j = 0; j < 4U; ++j) a_reg[j] = load16(a_src[j] + 2U * k);
 #pragma unroll
-        for (unsigned j = 0; j < BJ; ++j) b_reg[j] = load16(b_src[j] + k);
+        for (unsigned j = 0; j < BL; ++j) b_reg[j] = load16(b_src[j] + k);
     };
     f32x8 acc[2][NT] = {};
     fetch(0U);
@@ -158,7 +165,7 @@ __global__ __launch_bounds__(256) void logits_presplit_kernel(RouterTileRowsArgs
 #pragma unroll
         for (unsigned j = 0; j < 4U; ++j) *reinterpret_cast<u32x4*>(&a_lds[t / 8U + 32U * j][8U * (t % 8U)]) = a_reg[j];
 #pragma unroll
-        for (unsigned j = 0; j < BJ; ++j)
+        for (unsigned j = 0; j < BL; ++j)
             *reinterpret_cast<u32x4*>(&b_lds[j / (BJ / 2U)][t / 8U + 32U * (j % (BJ / 2U))][8U * (t % 8U)]) = b_reg[j];
         lds_barrier();
         if (k + kK2 < hidden) fetch(k + kK2);
@@ -170,10 +177,10 @@ __global__ __launch_bounds__(256) void logits_presplit_kernel(RouterTileRowsArgs
 #pragma unroll
             for (unsigned j = 0; j < NT; ++j)
 #pragma unroll
-                for (unsigned s = 0; s < 2U; ++s) {
+                for (unsigned s = 0; s < S; ++s) {
                     const bf16x16 b = *reinterpret_cast<const bf16x16*>(&b_lds[s][wn + 16U * j + col][16U * kk]);
 #pragma unroll
-                    for (unsigned i = 0; i < 2U; ++i) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[i], b, acc[i][j]);
+                    for (unsigned i = 0; i < 2U; ++i) acc[i][j] = STRIX_HIP_WMMA_BF16(a[i], b, acc[i][j]);
                 }
         }
         lds_barrier();

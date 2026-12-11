@@ -7,9 +7,13 @@
 // wanted (its pending token, then its first drafts), so shrinking only shortens a draft chain.
 #pragma once
 
+#include "strix/spec/verify/wide_window.hpp"
+#include "strix/serve/cohort_window_plan.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <string>
+#include <span>
 #include <vector>
 
 namespace strix::cuda::qwen_cohort {
@@ -18,46 +22,24 @@ inline constexpr std::uint32_t kWindowRows = 8;       // the default window budg
 inline constexpr std::uint32_t kMaxWindowRows = 16;   // the engine's window cap (9..16: prefill-shaped kernels)
 inline constexpr std::uint32_t kMaxWindowSessions = 8;  // sessions per window (engine segments)
 
-struct Placement {
-    std::uint32_t index = 0;  // the session's index in the input
-    std::uint32_t rows = 0;   // 1 .. want[index]
-};
-struct Window {
-    std::vector<Placement> entries;  // session-major row order
-    std::uint32_t rows = 0;
-};
+using Placement = serve::CohortWindowPlacement;
+using Window = serve::CohortWindow;
 
 // Session counts of the windows of one step: max(ceil(n / budget), ceil(n / 8)) windows (every session >= 1 row, at most 8
 // sessions per window), sizes differing by at most one, larger first.
-inline std::vector<std::uint32_t> window_sizes(std::uint32_t sessions, std::uint32_t budget = kWindowRows) {
+inline std::vector<std::uint32_t> window_sizes(std::uint32_t sessions, std::uint32_t budget = kWindowRows,
+                                              std::uint32_t session_limit = kMaxWindowSessions) {
+    const auto passes = serve::cohort_window_passes(sessions, {budget, std::clamp(session_limit, 1U, kMaxWindowSessions)});
     std::vector<std::uint32_t> sizes;
-    if (sessions == 0 || budget == 0) return sizes;
-    const std::uint32_t k = std::max((sessions + budget - 1U) / budget, (sessions + kMaxWindowSessions - 1U) / kMaxWindowSessions);
-    for (std::uint32_t w = 0; w < k; ++w) sizes.push_back(sessions / k + (w < sessions % k ? 1U : 0U));
+    sizes.reserve(passes.count);
+    for (unsigned pass = 0; pass < passes.count; ++pass) sizes.push_back(passes.rows(pass));
     return sizes;
 }
 
 // want[i] >= 1: rows session i would use (1 + its drafts); 0 is read as 1.
-inline std::vector<Window> pack(const std::vector<std::uint32_t>& want, std::uint32_t budget = kWindowRows) {
-    std::vector<Window> out;
-    if (budget == 0) return out;
-    std::uint32_t next = 0;
-    for (const auto size : window_sizes(static_cast<std::uint32_t>(want.size()), budget)) {
-        Window w;
-        for (std::uint32_t j = 0; j < size; ++j) w.entries.push_back({next + j, 1U});
-        std::uint32_t spare = budget - size;
-        for (bool grew = true; spare > 0 && grew;) {
-            grew = false;
-            for (auto& e : w.entries) {
-                if (spare == 0) break;
-                if (e.rows < std::max<std::uint32_t>(want[e.index], 1U)) { ++e.rows; --spare; grew = true; }
-            }
-        }
-        for (const auto& e : w.entries) w.rows += e.rows;
-        next += size;
-        out.push_back(std::move(w));
-    }
-    return out;
+inline std::vector<Window> pack(const std::vector<std::uint32_t>& want, std::uint32_t budget = kWindowRows,
+                                std::uint32_t session_limit = kMaxWindowSessions) {
+    return serve::pack_cohort_windows(want, {budget, std::clamp(session_limit, 1U, kMaxWindowSessions)});
 }
 
 // Draft depth worth computing for a session whose window holds `window_sessions` sessions: "fair" = its round-robin
@@ -74,13 +56,11 @@ inline std::uint32_t draft_depth_cap(std::uint32_t window_sessions, std::uint32_
 }
 
 // The window size (sessions) of the session at `index` among `sessions` (pack's split).
-inline std::uint32_t window_of(std::uint32_t index, std::uint32_t sessions, std::uint32_t budget = kWindowRows) {
-    std::uint32_t first = 0;
-    for (const auto size : window_sizes(sessions, budget)) {
-        if (index < first + size) return size;
-        first += size;
-    }
-    return 0;
+inline std::uint32_t window_of(std::uint32_t index, std::uint32_t sessions, std::uint32_t budget = kWindowRows,
+                              std::uint32_t session_limit = kMaxWindowSessions) {
+    if (index >= sessions) return 0U;
+    const auto passes = serve::cohort_window_passes(sessions, {budget, std::clamp(session_limit, 1U, kMaxWindowSessions)});
+    return passes.base + (index < passes.first(passes.extra) ? 1U : 0U);
 }
 
 // Window budget of one step when a budget above 8 rows is allowed (STRIX_QRTX_WINDOW_ROWS > 8): the marginal rule. A
@@ -113,6 +93,37 @@ inline double expected_tokens(std::uint32_t rows, double p) {
 inline double window_ms(std::uint32_t rows, const WideModel& m) {
     return rows <= kWindowRows ? m.a_ms + m.b_ms * rows : m.wide_ms;
 }
+
+using PricedWindows = serve::PricedCohortWindows;
+
+// Price the physical verify passes with the same row planner as CohortDecoder. A smaller
+// segment limit can buy draft rows even when every anchor fills a plain physical pass.
+inline PricedWindows price_windows(std::span<const serve::LaneDemand> lanes, std::uint32_t budget,
+                                    const WideModel& model, double draft_row_ms,
+                                    bool compare_narrow = true, std::span<const double> verify_ms = {}) {
+    if (budget == 0U) return {0U, kMaxWindowSessions, {}};
+    double prior_sum = 0.0, observed_sum = 0.0;
+    for (std::size_t i = 0; i < verify_ms.size() && i < kMaxWindowRows; ++i) {
+        if (verify_ms[i] <= 0.0) continue;
+        observed_sum += verify_ms[i];
+        prior_sum += window_ms(static_cast<std::uint32_t>(i + 1U), model);
+    }
+    const double scale = prior_sum > 0.0 ? observed_sum / prior_sum : 1.0;
+    std::array<double, kMaxWindowRows> calibrated{};
+    for (std::uint32_t rows = 1U; rows <= kMaxWindowRows; ++rows) {
+        const double observed = rows <= verify_ms.size() ? verify_ms[rows - 1U] : 0.0;
+        calibrated[rows - 1U] = observed > 0.0 ? observed : scale * window_ms(rows, model);
+    }
+    const auto narrow = compare_narrow ? std::min(budget, kWindowRows) : budget;
+    const std::array<serve::CohortWindowBudget, 3> offers{{
+        {narrow, kMaxWindowSessions},
+        {budget > narrow ? budget : 0U, kMaxWindowSessions},
+        {narrow, std::max(1U, narrow / 2U)},
+    }};
+    const serve::CycleCost cost{model.a_ms, model.b_ms, 0.0, draft_row_ms, 0.0, calibrated};
+    return serve::price_cohort_windows(lanes, offers, cost, model.accept, model.min_gain);
+}
+
 // tokens per ms of a step of `sessions` sessions (each wanting 1 + depth rows, depth capped as the step caps it)
 inline double step_rate(std::uint32_t sessions, std::uint32_t depth, DepthPolicy policy, std::uint32_t budget, const WideModel& m) {
     std::vector<std::uint32_t> want(sessions);
@@ -147,10 +158,11 @@ inline CopyWideModel copy_wide_measured(unsigned decode_rows_cap) {
     m.wide_ms = decode_rows_cap >= 16U ? 29.2 : 62.5;
     return m;
 }
+// The shared wide-window rule (strix/spec/wide_window.hpp): a fully accepted wide window must commit more tokens per
+// ms than a fully accepted narrow one. The CUDA window keeps the accepted prefix row by row (rollback rows), so a miss
+// costs no discarded pass.
 inline bool copy_wide_pays(std::uint32_t rows, const CopyWideModel& m = {}) {
-    if (rows <= kWindowRows || !(m.wide_ms > 0.0)) return false;
-    const double narrow = static_cast<double>(kWindowRows) / (m.narrow_a_ms + m.narrow_b_ms * kWindowRows);
-    return static_cast<double>(rows) / m.wide_ms > narrow;
+    return strix::spec::wide_window_full_pays(rows, m.wide_ms, kWindowRows, m.narrow_a_ms + m.narrow_b_ms * kWindowRows);
 }
 
 }  // namespace strix::cuda::qwen_cohort

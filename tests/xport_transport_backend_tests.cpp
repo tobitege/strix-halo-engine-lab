@@ -2,6 +2,9 @@
 // Channel's existing publication enum must coexist with the shared Backend API.
 namespace strix::xport { enum class Publish : std::uint32_t; }
 #include "xport/transport_backend.hpp"
+#include "xport/failure_log.hpp"
+#include <memory>
+#include <string>
 #include <array>
 #include <stdexcept>
 #include <vector>
@@ -76,7 +79,51 @@ static void minimax_publication_modes() {
         throw std::runtime_error("MiniMax extra publication/wait");
 }
 
+static void first_failure_log() {
+    // No GPU or peer is needed to prove the original cause is emitted once,
+    // before the owning thread calls check(), even if another error follows.
+    const auto close_file = [](std::FILE* f) { std::fclose(f); };
+    std::unique_ptr<std::FILE, decltype(close_file)> file(std::tmpfile(), close_file);
+    require(file != nullptr);
+    std::string failure;
+    require(strix::xport::remember_first_failure(failure, "producer of sequence 42 not published within the timeout"));
+    // Recording is independent of diagnostic I/O.
+    require(std::ftell(file.get()) == 0);
+    strix::xport::log_failure(failure, 1, file.get());
+    require(!strix::xport::remember_first_failure(failure, "peer closed"));
+    std::string empty_reason;
+    require(strix::xport::remember_first_failure(empty_reason, ""));
+    require(!strix::xport::remember_first_failure(empty_reason, "later"));
+    require(empty_reason == "unknown exchange failure");
+    require(failure == "producer of sequence 42 not published within the timeout");
+    std::rewind(file.get());
+    char line[256]{};
+    require(std::fgets(line, sizeof(line), file.get()) != nullptr);
+    require(std::string(line) == "xport: rank=1 exchange failed: producer of sequence 42 not published within the timeout\n");
+    require(std::fgets(line, sizeof(line), file.get()) == nullptr);
+}
+
+static void producer_timeout_log() {
+    using namespace strix::xport;
+    ProducerTimeout s{112416, 112416, 0, 0, 112494, 112416,
+        {112417, 1, 6, 3324, 65536, 0, false},
+        {112416, 2, 5, 3324, 65536, 0, false}};
+    const auto detail = producer_timeout_details(s);
+    require(detail.find("tx=112416 rx=112416 head=0 abort=0 posted=112494 done=112416") != std::string::npos);
+    require(detail.find("current={seq=112417,kind=1,layer=6,step=3324,bytes=65536,head=0,seal=0}") != std::string::npos);
+    require(detail.find("previous={seq=112416,kind=2,layer=5,step=3324,bytes=65536,head=0,seal=0}") != std::string::npos);
+    std::string failure;
+    require(remember_first_failure(failure, detail));
+    s.rx = ~std::uint64_t{0}; // later failure must not overwrite the original snapshot
+    require(!remember_first_failure(failure, producer_timeout_details(s)));
+    require(failure == detail);
+    s.previous = {};
+    require(producer_timeout_details(s).find("previous={none}") != std::string::npos);
+}
+
 int main() {
+    first_failure_log();
+    producer_timeout_log();
     minimax_publication_modes();
     Runtime r;
     // Simulate earlier control traffic on the same Channel before this adapter.

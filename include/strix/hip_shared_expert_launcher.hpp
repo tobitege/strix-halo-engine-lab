@@ -27,20 +27,28 @@ struct HipSharedExpertLauncherConfig {
     bool dense_a8_projections = false;
     // fast-prefill-f16wmma-v1: prompt launches of 32..256 rows run q8_rows::launch_dense_f16 (prefill only).
     bool dense_f16_prefill = false;
+    // The capability prompt route's FP16 family of this launcher (kFastPrefillCap* bit; dense_f16_prefill is then set
+    // without dense A8): every prompt launch of 32..256 rows runs launch_dense_f16, whatever the dense A8 row width and
+    // the STRIX_QPF2K_DENSE tiled forms (same bits), so the family is FP16 at every 32-row group of any row count.
+    bool capability_prompt_f16 = false;
+    bool prefill_q8_bf16 = false;
+    // tail-mask32-v1 (TURBO, explicit STRIX_PREFILL_TAIL_MASK32=1, with dense_f16_prefill): a prompt tail of 8..24 rows
+    // runs one masked 32-row FP16 WMMA launch instead of exact rows (strix/prompt_tail_plan.hpp).
+    bool prefill_tail_mask32 = false;
     // fast-prefill component dense8: prompt launches of 64..256 rows run q8_rows::launch_dense_g64 (prefill only).
     bool dense_g64_prefill = false;
 };
 
-enum class HipSharedQ8ProjectionMode {legacy256,virtual256,prefetch8};
-enum class HipSharedQ8ProjectionRole {gate_up,down};
-struct HipSharedQ8ProjectionView {std::uintptr_t address=0;std::uint64_t bytes=0;};
+enum class HipSharedQ8WeightProjectionMode {legacy256,virtual256,prefetch8};
+enum class HipSharedQ8WeightProjectionRole {gate_up,down};
+struct HipSharedQ8WeightProjectionView {std::uintptr_t address=0;std::uint64_t bytes=0;};
 // Diagnostic uses the exact native kernels, no allocation/sync. Caller owns views
 // through stream drain, including enqueue failure. Gate/up: storage is input
 // dtype, FP32 output and empty gate view. Down: FP32 input, FP32 shared_gate,
 // storage selects the output dtype. Complete exact views, output disjoint.
-void launch_hip_shared_q8_projection_probe(HipSharedQ8ProjectionRole,HipSharedQ8ProjectionMode,
-    HipActivationStorage storage,HipSharedQ8ProjectionView input,HipSharedQ8ProjectionView weights,
-    HipSharedQ8ProjectionView shared_gate,HipSharedQ8ProjectionView output,
+void launch_hip_shared_q8_weight_projection_probe(HipSharedQ8WeightProjectionRole,HipSharedQ8WeightProjectionMode,
+    HipActivationStorage storage,HipSharedQ8WeightProjectionView input,HipSharedQ8WeightProjectionView weights,
+    HipSharedQ8WeightProjectionView shared_gate,HipSharedQ8WeightProjectionView output,
     std::uint32_t width,std::uint32_t outputs,void* stream);
 #ifdef STRIX_BUILD_KNOWN_WINDOW_DIAGNOSTIC
 // Test-only T = 1/2/4/8/16/32/64 rows of the prefetch8 BF16 gate/up (FP32 out) or FP32 down
@@ -51,17 +59,17 @@ enum class HipSharedRowsProbeMode {
     // Explicit A8 organizations for bitwise qualification independent of the environment.
     rows_a8_reference, rows_a8_narrow
 };
-void launch_hip_shared_rows_projection_probe(HipSharedQ8ProjectionRole, HipSharedRowsProbeMode,
-    std::span<const HipSharedQ8ProjectionView> input, HipSharedQ8ProjectionView weights,
-    std::span<const HipSharedQ8ProjectionView> gate, std::span<const HipSharedQ8ProjectionView> output,
+void launch_hip_shared_rows_projection_probe(HipSharedQ8WeightProjectionRole, HipSharedRowsProbeMode,
+    std::span<const HipSharedQ8WeightProjectionView> input, HipSharedQ8WeightProjectionView weights,
+    std::span<const HipSharedQ8WeightProjectionView> gate, std::span<const HipSharedQ8WeightProjectionView> output,
     std::uint32_t width, std::uint32_t outputs, void* stream);
 // T = 1/2/4/8 rows of the dense A8 sites with GSQ-RCO typed segments (ggml types, 8 = Q8_0) through the engine's own
 // site types: gate/up (1..2 segments, output[r] holds every segment's outputs) or down (one segment, per-row FP32
 // gate, BF16 out; narrow = the R8/M640 SharedDownR8NarrowSite organization).
-void launch_hip_shared_gsq_rows_probe(HipSharedQ8ProjectionRole, bool narrow, std::span<const std::uint32_t> types,
-    std::span<const HipSharedQ8ProjectionView> weights, std::span<const std::uint32_t> counts,
-    std::span<const HipSharedQ8ProjectionView> input, std::span<const HipSharedQ8ProjectionView> gate,
-    std::span<const HipSharedQ8ProjectionView> output, std::uint32_t width, void* stream);
+void launch_hip_shared_gsq_rows_probe(HipSharedQ8WeightProjectionRole, bool narrow, std::span<const std::uint32_t> types,
+    std::span<const HipSharedQ8WeightProjectionView> weights, std::span<const std::uint32_t> counts,
+    std::span<const HipSharedQ8WeightProjectionView> input, std::span<const HipSharedQ8WeightProjectionView> gate,
+    std::span<const HipSharedQ8WeightProjectionView> output, std::uint32_t width, void* stream);
 #endif
 
 void register_hip_shared_expert_kernel_variant(
@@ -123,7 +131,7 @@ void shared_expert_known_window_rows_launch_detached(std::span<const ExecutionDi
     const HipSharedExpertLauncherConfig& config, void* stream, std::uintptr_t workspace, std::uint64_t workspace_bytes);
 // Byte-identity fixture seam: force either producer, preserving all production admission checks. Optional device
 // gate/up rows (2 * intermediate floats, compact) replace the projection result before activation on the owned stream.
-// glu_pair: -1 = production STRIX_QPF2K_GLU_PAIR, 0 = activation pre-kernel, 1 / 2 = paired gate|up store (2: form 0).
+// glu_pair: -1 = production, 0 = activation pre-kernel, 1 = paired, 2 = paired form 0, 3 = paired with wave gate.
 // paired_form overrides only the admitted paired launch; route witnesses the producer, effective form and fallback.
 enum class SharedPreProducer { complete_activation, pre_kernel, paired };
 enum class SharedPreFallback { none, disabled, suppressed, short_rows, preimage_unavailable,
@@ -132,6 +140,7 @@ struct SharedPreFixtureRoute {
     SharedPreProducer producer = SharedPreProducer::complete_activation;
     SharedPreFallback fallback = SharedPreFallback::none;
     unsigned form = ~0U;  // Effective paired projection form; sentinel for other producers.
+    bool wave_gate = false;
 };
 unsigned shared_expert_shared_pre_fixture_overflow_count();
 bool shared_expert_shared_pre_fixture_launch(std::span<const ExecutionDispatchContext> rows,

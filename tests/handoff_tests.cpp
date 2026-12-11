@@ -3,12 +3,17 @@
 //      at a time and batched (SenderOptions::encode_batch), on 1 and 3 streams; batched frames are the same bytes
 //      on the wire (per-sequence header and encoded-payload bytes) as serial ones.
 //   2. the cost model: predict() arithmetic, choose() picks the cheapest choice within 1 % of the earliest end.
-//   3. the resolver: family defaults stay unless asked, auto needs a declared link, explicit values and their
+//   3. bad HELLO frames (wrong magic / version, truncated, closed) are refused and the listener survives.
+//   4. the resolver: family defaults stay unless asked, auto needs a declared link, explicit values and their
 //      validation, effective-config lines and envcfg records.
 #include "strix/handoff.hpp"
 #include "strix/handoff_policy.hpp"
+#include "strix/handoff_transaction.hpp"
+#include "strix/pair/state_commit.hpp"
 
 #include <atomic>
+#include <barrier>
+#include <chrono>
 #include <future>
 #include <cmath>
 #include <limits>
@@ -24,6 +29,12 @@
 #ifdef _WIN32
 #include <crtdbg.h>
 #include <stdlib.h>
+#include <winsock2.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -276,6 +287,153 @@ void test_resolver() {
     check(so.codec == hf::Codec::identity && so.streams == 3 && so.encode_threads == 0 && so.encode_batch == 4, "sender_options");
 }
 
+void test_prompt_admission() {
+    namespace hf = strix::handoff;
+    check(hf::PromptOffloadPolicy{}.offload(2), "unconfigured prompt routing preserves offload");
+    const auto policy = hf::PromptOffloadPolicy::parse("4096");
+    check(!policy.offload(4095) && policy.offload(4096) && policy.offload(4097), "inclusive prompt cutoff");
+    bool refused = false;
+    try { (void)hf::PromptOffloadPolicy::parse("-1"); } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "negative prompt cutoff refused");
+}
+
+void test_piece_admission() {
+    namespace hf = strix::handoff;
+    const std::uint32_t lengths[] = {16, 8, 24};
+    check(hf::valid_piece_directory(lengths, 3, 48, 48), "matching directory admitted");
+    check(!hf::valid_piece_directory(lengths, 2, 48, 48), "unexpected segment count refused");
+    check(!hf::valid_piece_directory(lengths, 3, 47, 48), "short allocation refused");
+    check(!hf::valid_piece_directory(lengths, 3, 49, 50), "trailing bytes refused");
+    check(!hf::valid_piece_directory(lengths, 3, 48, 47), "receive cap applied");
+    hf::OrderedImportPieces pieces(2);
+    const auto rejects = [](auto&& call) {
+        try { call(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    pieces.accept(0);
+    check(rejects([&] { pieces.finish(0); }), "missing layer prevents commit");
+    check(rejects([&] { pieces.accept(0); }), "duplicate layer refused");
+    check(rejects([&] { pieces.accept(2); }), "skipped layer refused");
+    pieces.accept(1);
+    check(rejects([&] { pieces.finish(1); }), "payload on end refused");
+    pieces.finish(0);
+    check(hf::legacy_bp_piece_limit(1U << 20U) > 1U << 20U, "encoded bound includes framing");
+}
+
+void test_import_publication() {
+    namespace state = strix::pair::state;
+    state::ImportPublication cancelled;
+    check(cancelled.cancel() && cancelled.cancel(), "receiver cancellation is idempotent");
+    check(cancelled.cancelled() && !cancelled.begin_commit(), "a cancelled import cannot publish");
+    state::ImportPublication committing;
+    check(committing.begin_commit(), "the scheduler can claim an open import");
+    check(!committing.cancel() && !committing.cancelled(), "the receiver waits for an in-flight commit verdict");
+    check(!committing.begin_commit(), "the scheduler cannot claim the same import twice");
+}
+
+void test_pair_commit_after_cut() {
+    namespace state = strix::pair::state;
+    std::array<std::array<std::byte, 48>, 2> records{};
+    std::array<bool, 2> reserved{}, published{}, rejected{}, clean{};
+    std::barrier wire(2);
+    const auto run = [&](std::size_t rank) {
+        const auto exchange = [&](std::span<const std::byte> out, std::span<std::byte> in, std::uint64_t) {
+            std::copy(out.begin(), out.end(), records[rank].begin());
+            wire.arrive_and_wait();
+            std::copy(records[1 - rank].begin(), records[1 - rank].end(), in.begin());
+            wire.arrive_and_wait();
+        };
+        for (bool cut : {true, false}) {
+            try {
+                state::stage_and_restore({}, 42, exchange, [&] { reserved[rank] = true; }, [] {}, [&] {
+                    if (cut && rank == 1) throw std::runtime_error("receiver cut after reserve");
+                });
+                published[rank] = !cut && reserved[rank];
+            } catch (const state::ImportRejected&) {
+                rejected[rank] = cut && reserved[rank];
+                reserved[rank] = false;
+            }
+            if (cut) clean[rank] = !reserved[rank];
+        }
+    };
+    std::thread peer(run, 1);
+    run(0);
+    peer.join();
+    check(rejected[0] && rejected[1] && clean[0] && clean[1], "a cut after both reservations clears both ranks");
+    check(published[0] && published[1], "another import commits on the same pair after the cut");
+}
+
+// Raw bytes at the receiver's HELLO handshake: the junk connection must not become a session, and the listener must
+// stay usable (a valid hand-off right after it still lands byte for byte).
+bool junk_refused_listener_survives(const std::vector<std::uint8_t>& bytes) {
+    namespace hf = strix::handoff;
+    hf::Listener listener(0, "127.0.0.1");
+    std::atomic<bool> accepted{false}, good{false};
+    std::thread rx([&] {
+        try {
+            auto session = listener.accept();
+            accepted = true;
+            hf::Piece p;
+            std::size_t n = 0;
+            while (session->next(p)) { good = p.plain.size() == 3 && p.plain[1] == 2; ++n; }
+            good = good && n == 1 && session->hello().model == "test/handoff-v1";
+            session->reply(1);
+        } catch (const std::exception&) {}
+    });
+#ifdef _WIN32
+    using raw_t = SOCKET;
+#else
+    using raw_t = int;
+#endif
+    raw_t s = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(listener.port());
+    a.sin_addr.s_addr = htonl(0x7f000001U);
+    if (::connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0 && !bytes.empty())
+        (void)::send(s, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()), 0);
+    for (int i = 0; i < 30 && !accepted; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const bool junk_accepted = accepted;
+#ifdef _WIN32
+    ::closesocket(s);
+#else
+    ::close(s);
+#endif
+    bool delivered = false;
+    try {
+        hf::SenderOptions so;
+        so.codec = hf::Codec::identity;
+        so.streams = 1;
+        so.encode_threads = 0;
+        hf::Hello hello;
+        hello.session = 1;
+        hello.model = "test/handoff-v1";
+        hf::Sender tx(hf::Endpoint{"127.0.0.1", listener.port(), ""}, hello, so);
+        const std::uint8_t data[3] = {1, 2, 3};
+        const strix::bp_codec::Region r{data, 3, 1};
+        tx.submit(hf::PieceHeader{3, 0, 0, 0, 1}, std::span<const strix::bp_codec::Region>(&r, 1));
+        delivered = tx.finish().status == 1;
+    } catch (const std::exception&) {}
+    rx.join();
+    return !junk_accepted && delivered && good;
+}
+
+void test_bad_frames() {
+    std::vector<std::uint8_t> frame(64, 0);
+    const std::uint32_t wrong = 0x12345678U;
+    std::memcpy(frame.data(), &wrong, 4);
+    frame[6] = 1;  // HELLO
+    check(junk_refused_listener_survives(frame), "wrong magic frame refused");
+    const std::uint32_t magic = 0x314f4853U;
+    std::memcpy(frame.data(), &magic, 4);
+    const std::uint16_t version = 99;
+    std::memcpy(frame.data() + 4, &version, 2);
+    check(junk_refused_listener_survives(frame), "wrong version frame refused");
+    frame.resize(20);
+    check(junk_refused_listener_survives(frame), "truncated header refused");
+    check(junk_refused_listener_survives({}), "connection closed before any frame refused");
+}
+
 }  // namespace
 
 int main() {
@@ -288,6 +446,11 @@ int main() {
     test_resolver();
     test_sessions();
     test_encoding_budget();
+    test_prompt_admission();
+    test_piece_admission();
+    test_import_publication();
+    test_pair_commit_after_cut();
+    test_bad_frames();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

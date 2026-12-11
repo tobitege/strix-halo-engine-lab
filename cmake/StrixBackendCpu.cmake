@@ -4,17 +4,17 @@ if(TARGET strix_backend_cpu)
     return()
 endif()
 get_filename_component(_strix_cpu_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+set(STRIX_CPU_LINEAR_REQUIRED ON)  # strix_backend_cpu links strix_cpu_linear (standalone projects set no family option)
+include(${CMAKE_CURRENT_LIST_DIR}/StrixCpuLinear.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/StrixWeight.cmake)
 add_library(strix_backend_cpu STATIC
     ${_strix_cpu_root}/src/cpu/core/reference.cpp
     ${_strix_cpu_root}/src/cpu/core/select.cpp
     ${_strix_cpu_root}/src/cpu/core/routed_expert.cpp
     ${_strix_cpu_root}/src/cpu/weight/registry.cpp
-    ${_strix_cpu_root}/src/cpu/arch/avx2/routed_expert_avx2.cpp
-    ${_strix_cpu_root}/src/cpu/arch/avx512/kernels.cpp
-    ${_strix_cpu_root}/src/cpu/arch/neon/kernels.cpp)
+    ${_strix_cpu_root}/src/cpu/arch/avx2/routed_expert_avx2.cpp)
 target_include_directories(strix_backend_cpu PUBLIC ${_strix_cpu_root}/src ${_strix_cpu_root}/include)
-target_link_libraries(strix_backend_cpu PUBLIC strix-weight)
+target_link_libraries(strix_backend_cpu PUBLIC strix-weight strix_cpu_linear)
 target_compile_features(strix_backend_cpu PUBLIC cxx_std_20)
 if(STRIX_WFMT_CAPTURE)
     target_compile_definitions(strix_backend_cpu PUBLIC STRIX_WFMT_CAPTURE=1)
@@ -25,13 +25,13 @@ if(MSVC)
 else()
     target_compile_options(strix_backend_cpu PRIVATE -ffp-contract=off)
 endif()
-# AVX2 row kernels of the host routed expert: only this TU is compiled for AVX2 (runtime-selected by caps().avx2); the
-# float chain uses separate mul/add/sub intrinsics, never FMA. AVX-VNNI is used when cpuid reports it.
+# Routed-expert AVX2/F16C intrinsics live in their own TU. AVX-VNNI is isolated to one helper.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X86_64|x64")
     if(MSVC)
-        set_source_files_properties(${_strix_cpu_root}/src/cpu/arch/avx2/routed_expert_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+        target_compile_options(strix_backend_cpu PRIVATE /arch:SSE2)
     else()
-        set_source_files_properties(${_strix_cpu_root}/src/cpu/arch/avx2/routed_expert_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mf16c;-mavxvnni")
+        target_compile_options(strix_backend_cpu PRIVATE -march=x86-64)
+        set_source_files_properties(${_strix_cpu_root}/src/cpu/arch/avx2/routed_expert_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mf16c")
     endif()
 endif()
 if(BUILD_TESTING)
@@ -50,8 +50,18 @@ if(BUILD_TESTING)
     # STRIX_EXP_TABLES=<dir> selects the real gfx1151 probe tables; otherwise synthetic tables are generated.
     add_executable(strix-cpu-routed-expert-tests ${_strix_cpu_root}/tests/cpu/routed_expert_host_tests.cpp)
     target_link_libraries(strix-cpu-routed-expert-tests PRIVATE strix_backend_cpu Threads::Threads)
+    # The oracle in this TU is a bitwise specification: it must round every product like the library does. A compiler
+    # whose default target has FMA (x86-64-v3 and later) contracts d * i - dm * j and similar forms otherwise.
+    if(NOT MSVC)
+        target_compile_options(strix-cpu-routed-expert-tests PRIVATE -ffp-contract=off -fno-fast-math)
+    endif()
     strix_target_warnings(strix-cpu-routed-expert-tests)
     add_test(NAME strix-cpu-routed-expert-tests COMMAND strix-cpu-routed-expert-tests)
+    add_test(NAME strix-cpu-routed-expert-doorbell-tests COMMAND strix-cpu-routed-expert-tests)
+    set_tests_properties(strix-cpu-routed-expert-doorbell-tests PROPERTIES
+                         ENVIRONMENT "STRIX_CPU_EXPERT_ATOMIC_DOORBELL=1")
+    set_tests_properties(strix-cpu-routed-expert-tests strix-cpu-routed-expert-doorbell-tests
+                         PROPERTIES RESOURCE_LOCK cpu-expert-synthetic-tables)
 endif()
 
 # Microbench of the executor (not a test): scripts/bench/residency/cpu_expert_bench.cpp

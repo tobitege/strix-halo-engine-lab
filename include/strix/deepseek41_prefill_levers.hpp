@@ -50,8 +50,8 @@ inline constexpr std::string_view kPrefillLeverSources[] = {
     "src/hip_ds41_rn_table.hip",
     "src/hip_ds41_rn_wide.hip",
     "src/hip_ds41_routes_fast.hip",
-    "src/hip_ds41_trellis.hip",
-    "src/hip_ds41_trellis_group.hip",
+    "src/core/lowprec_hip/ds41_trellis.hip",
+    "src/core/lowprec_hip/ds41_trellis_group.hip",
 };
 
 inline constexpr PrefillLever kPrefillLevers[] = {
@@ -69,6 +69,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_BATCH_PACKED", PrefillLeverClass::reload},
     {"STRIX_DS41_BATCH_PREFETCH", PrefillLeverClass::reload},
     {"STRIX_DS41_BATCH_QA_KV", PrefillLeverClass::reload},
+    {"STRIX_DS41_BATCH_ROWS", PrefillLeverClass::reload},  // physical step rows: sizes the batch buffers and the admission at load
     {"STRIX_DS41_BATCH_ROWS16", PrefillLeverClass::reload},
     {"STRIX_DS41_BATCH_SEGMENTS", PrefillLeverClass::reload},
     {"STRIX_DS41_BATCH_SHARED", PrefillLeverClass::reload},
@@ -128,7 +129,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_FAST_DENSE_BATCH", PrefillLeverClass::cached},  // scheduling only (batched o_a groups), same bits
     {"STRIX_DS41_FAST_DENSE_MIN_ROWS", PrefillLeverClass::reload},  // startup pair resolver (deepseek41_pair_defaults) reads/exports it once
     {"STRIX_DS41_FAST_ENGRAM", PrefillLeverClass::reload},  // startup pair resolver exports the Engram policy
-    {"STRIX_DS41_FAST_I4", PrefillLeverClass::runtime},
+    {"STRIX_DS41_FAST_I4", PrefillLeverClass::reload},  // startup pair resolver derives FAST_MOE from IU4; use explicit per-object precision for resident A/B
     {"STRIX_DS41_FAST_I4_SCOPE", PrefillLeverClass::reload},
     {"STRIX_DS41_FAST_MOE", PrefillLeverClass::reload},  // startup pair resolver (deepseek41_pair_defaults) reads/exports it once
     {"STRIX_DS41_FAST_MOE_DOWN_ROWS", PrefillLeverClass::runtime},  // getenv on every call
@@ -143,6 +144,8 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_HC_COLLAPSE_ONCE", PrefillLeverClass::cached},  // scheduling only (hc collapse site), same bits
     {"STRIX_DS41_HC_SITE", PrefillLeverClass::reload},
     {"STRIX_DS41_HC_SITE_FAST", PrefillLeverClass::cached},
+    {"STRIX_DS41_HIP_ATTN_FP16_RESIDUAL", PrefillLeverClass::reload},  // function-local static read once per process (FAST query-residual attention)
+    {"STRIX_DS41_HIP_INDEX_BF16", PrefillLeverClass::reload},  // function-local static read once per process (FAST bf16 tensor index scores)
     {"STRIX_DS41_HOST_EXCHANGE", PrefillLeverClass::reload},
     {"STRIX_DS41_IDX_CAND_FILTER", PrefillLeverClass::cached},
     {"STRIX_DS41_IDX_DIRECT", PrefillLeverClass::cached},
@@ -169,6 +172,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_PREFILL_DENSE_MIN_ROWS", PrefillLeverClass::construct},
     {"STRIX_DS41_PREFILL_DENSE_SITES", PrefillLeverClass::construct},
     {"STRIX_DS41_PREFILL_EARLY_QB", PrefillLeverClass::construct},  // row_split only
+    {"STRIX_DS41_PREFILL_EARLY_QB_MIB", PrefillLeverClass::construct},  // extra row-split q_b scratch
     {"STRIX_DS41_PREFILL_EXPERT_TP", PrefillLeverClass::reload},  // expert ownership and the weights loaded
     {"STRIX_DS41_PREFILL_FINAL_KV", PrefillLeverClass::cached},
     {"STRIX_DS41_PREFILL_FP16_A8", PrefillLeverClass::construct},
@@ -184,6 +188,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_PREFILL_JOINT_LAYER_ROWS", PrefillLeverClass::reload},  // construction or capacity policy requires a fresh resident object
     {"STRIX_DS41_PREFILL_JOINT_MAX_ROWS", PrefillLeverClass::construct},
     {"STRIX_DS41_PREFILL_LEASE", PrefillLeverClass::runtime},
+    {"STRIX_DS41_PREFILL_LEASE_PERSIST", PrefillLeverClass::reload},  // the Channel kept between runs outlives an arm
     {"STRIX_DS41_PREFILL_MEM_GUARD_GIB", PrefillLeverClass::reload},  // checked once before loading
     {"STRIX_DS41_PREFILL_MOE_BAND", PrefillLeverClass::reload},
     {"STRIX_DS41_PREFILL_MOE_PASS_WINDOW", PrefillLeverClass::reload},  // startup resolver applies this policy before resident arms
@@ -216,9 +221,11 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_PREFILL_WINDOW_MEAN", PrefillLeverClass::reload},
     {"STRIX_DS41_PREPARED_ROOT", PrefillLeverClass::reload},  // where the weights are loaded from
     {"STRIX_DS41_PROFILE_ALLOW_PENDING", PrefillLeverClass::reload},
+    {"STRIX_DS41_PROMPT_Q8_F16", PrefillLeverClass::construct},
     {"STRIX_DS41_QA_KV", PrefillLeverClass::reload},
     {"STRIX_DS41_R1FUSE_QNORM_A8", PrefillLeverClass::reload},
     {"STRIX_DS41_R1FUSE_ROUTES", PrefillLeverClass::cached},
+    {"STRIX_DS41_RANK_BUDGET_MIB", PrefillLeverClass::reload},  // rank residency budget of the load-time admission
     {"STRIX_DS41_RN_SHAPE", PrefillLeverClass::cached},
     {"STRIX_DS41_RN_WIDE", PrefillLeverClass::cached},
     {"STRIX_DS41_ROUTER_BF16", PrefillLeverClass::reload},
@@ -227,6 +234,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_ROUTES_FAST", PrefillLeverClass::cached},
     {"STRIX_DS41_SEED_EARLY", PrefillLeverClass::reload},
     {"STRIX_DS41_SELECT_V1", PrefillLeverClass::cached},
+    {"STRIX_DS41_SERVE_SCHED_MIN_ROWS", PrefillLeverClass::reload},  // serve prefill group policy (pair resolver, once)
     {"STRIX_DS41_SERVE_WARM", PrefillLeverClass::reload},
     {"STRIX_DS41_SHARED_DOWN_FUSED", PrefillLeverClass::reload},  // admission at load; route frozen once used
     {"STRIX_DS41_SHARED_GROUPED", PrefillLeverClass::reload},  // admission at load

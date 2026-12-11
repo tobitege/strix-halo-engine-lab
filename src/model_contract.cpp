@@ -1,5 +1,7 @@
 #include "strix/model_contract.hpp"
 
+#include "strix/model/bind.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/recurrent_state_policy.hpp"
 
 #include <cmath>
@@ -9,7 +11,100 @@ namespace strix {
 ModelContract ModelContract::qwen38_flash_next() {
     ModelContract model;
     model.recurrent_state = recurrent_state_policy().type;  // STRIX_RECURRENT_STATE: the one resolver, read at plan time
+    model.recurrent_state_cadence = recurrent_state_policy().cadence;  // STRIX_RECURRENT_STATE_ACCUM, same resolver
     return model;
+}
+
+ModelContract ModelContract::qwen4_35b_a3b() {
+    namespace d = model_data::qwen4_35b_a3b;
+    using model::narrow;
+    // Start from the Flash Next contract: every semantic flag, epsilon and storage form is shared; only the
+    // described dimensions below are rebound from the generated header (models/qwen4-35b-a3b.toml).
+    auto m = qwen38_flash_next();
+    m.name = d::name;
+    m.gguf_architecture = d::source::architecture;
+    m.source_pack = d::source::pack;
+    m.fast_gate_v2 = d::gates::fast_v2;
+    m.fast_gate_v2_prompt = d::gates::fast_v2_prompt;
+    m.fast_gate_v2_a8_envelope = d::gates::fast_v2_a8_envelope;
+    m.turbo_decode_iu4_gate = d::gates::turbo_decode_iu4;
+    m.turbo_decode_iu4_packs = d::gates::turbo_decode_iu4_packs;
+    m.vocab_size = narrow<std::uint64_t>(d::dims::vocab);
+    m.hidden_size = narrow<std::uint64_t>(d::dims::hidden);
+    m.max_position_embeddings = narrow<std::uint64_t>(d::dims::max_context);
+    m.hidden_layers = narrow<std::uint64_t>(d::dims::layers);
+    m.attention_heads = narrow<std::uint64_t>(d::dims::n_heads);
+    m.kv_heads = narrow<std::uint64_t>(d::dims::n_kv_heads);
+    m.head_dim = narrow<std::uint64_t>(d::dims::head_dim);
+    m.full_attention_interval = narrow<std::uint64_t>(d::attention::full_interval);
+    m.full_attention_layers = narrow<std::uint64_t>(d::attention::qsa_layers);
+    m.gdn_layers = narrow<std::uint64_t>(d::attention::gdn_layers);
+    m.gdn_key_heads = narrow<std::uint64_t>(d::gdn::key_heads);
+    m.gdn_key_head_dim = narrow<std::uint64_t>(d::gdn::key_head_dim);
+    m.gdn_value_heads = narrow<std::uint64_t>(d::gdn::value_heads);
+    m.gdn_value_head_dim = narrow<std::uint64_t>(d::gdn::value_head_dim);
+    m.gdn_conv_kernel = narrow<std::uint64_t>(d::gdn::conv_kernel);
+    m.indexer_n_heads = narrow<std::uint64_t>(d::indexer::n_heads);
+    m.indexer_kv_heads = narrow<std::uint64_t>(d::indexer::kv_heads);
+    m.indexer_head_dim = narrow<std::uint64_t>(d::indexer::head_dim);
+    m.indexer_budget = narrow<std::uint64_t>(d::indexer::budget);
+    m.indexer_compress_ratio = narrow<std::uint64_t>(d::indexer::compress_ratio);
+    m.moe_intermediate_size = narrow<std::uint64_t>(d::moe::intermediate);
+    m.shared_expert_intermediate_size = narrow<std::uint64_t>(d::moe::shared_intermediate);
+    m.num_experts = narrow<std::uint64_t>(d::moe::experts);
+    m.num_experts_per_token = narrow<std::uint64_t>(d::moe::top_k);
+    m.ple_layer_1based = narrow<std::uint64_t>(d::ple::layer_1based);
+    m.ple_embed_dim = narrow<std::uint64_t>(d::ple::embed_dim);
+    m.ple_conv_kernel_size = narrow<std::uint64_t>(d::ple::conv_kernel_size);
+    m.ngram_size = narrow<std::uint64_t>(d::ple::ngram_size);
+    m.heads_per_ngram = narrow<std::uint64_t>(d::ple::heads_per_ngram);
+    m.ngram_vocab_size_base = narrow<std::uint64_t>(d::ple::ngram_vocab_size_base);
+    m.ngram_vocab_divisor = narrow<std::uint64_t>(d::ple::ngram_vocab_divisor);
+    m.ngram_hash_seed = narrow<std::uint64_t>(d::ple::ngram_hash_seed);
+    m.ple_eos_token_id = narrow<std::uint64_t>(d::ple::eos_token_id);
+    m.hc_count = narrow<std::uint64_t>(d::hc::count);
+    m.hc_lowrank = narrow<std::uint64_t>(d::hc::lowrank);
+    m.mtp_full_attention_layers = narrow<std::uint64_t>(d::mtp::full_attention_layers);
+    m.rope_theta = static_cast<float>(d::rope::theta);
+    m.partial_rotary_factor = static_cast<float>(d::rope::partial);
+    m.rms_norm_epsilon = static_cast<float>(d::norm::rms_epsilon);
+    return m;
+}
+
+std::vector<ModelContract> ModelContract::described_qwen_contracts() {
+    return {qwen38_flash_next(), qwen4_35b_a3b()};
+}
+
+std::optional<ModelContract> ModelContract::described_qwen_contract(std::string_view wanted) {
+    for (auto& m : described_qwen_contracts())
+        if (m.name == wanted) return m;
+    return std::nullopt;
+}
+
+std::string admit_described_qwen_contract(const ModelContract& model, const char* switch_value) {
+    if (model.is_qwen38_flash_next()) return {};
+    std::string_view list = switch_value ? std::string_view(switch_value) : std::string_view{};
+    while (!list.empty()) {
+        const auto comma = list.find(',');
+        const auto item = list.substr(0, comma);
+        if (item == model.name) return {};
+        list = comma == std::string_view::npos ? std::string_view{} : list.substr(comma + 1);
+    }
+    return "described Qwen contract " + std::string(model.name) + " (GGUF architecture " +
+        std::string(model.gguf_architecture) + ") is not admitted: it is unqualified; opt in with "
+        "STRIX_QWEN_DESCRIBED_MODELS=" + std::string(model.name);
+}
+
+std::string described_qwen_contract_receipt(const ModelContract& m) {
+    return "qwen contract: " + std::string(m.name) + " arch " + std::string(m.gguf_architecture) +
+        " hidden " + std::to_string(m.hidden_size) + " layers " + std::to_string(m.hidden_layers) +
+        " (gdn " + std::to_string(m.gdn_layers) + " qsa " + std::to_string(m.full_attention_layers) +
+        ") heads " + std::to_string(m.attention_heads) + "/" + std::to_string(m.kv_heads) +
+        " gdn_v " + std::to_string(m.gdn_value_heads) + " hc_rank " + std::to_string(m.hc_lowrank) +
+        " experts " + std::to_string(m.num_experts) + " top_k " + std::to_string(m.num_experts_per_token) +
+        " ffn " + std::to_string(m.moe_intermediate_size) + "/" + std::to_string(m.shared_expert_intermediate_size) +
+        " ple_dim " + std::to_string(m.ple_head_dim()) + " max_pos " + std::to_string(m.max_position_embeddings) +
+        (m.is_qwen38_flash_next() ? " qualified" : " unqualified (opt-in)");
 }
 
 std::string ModelContract::validate() const {

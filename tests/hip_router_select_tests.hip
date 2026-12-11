@@ -3,8 +3,10 @@
 // usage: strix-hip-router-select-tests [bench_reps]
 #include "strix/hip_moe_route_launcher.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 
 int main(int argc, char** argv) {
     const unsigned reps = argc > 1 ? static_cast<unsigned>(std::atoi(argv[1])) : 50U;
@@ -51,6 +53,26 @@ int main(int argc, char** argv) {
             std::printf("staged logits R1 %s loaders16 flavor %u: %.0f of %.0f logits differ%s\n", f32 ? "f32" : "bf16", flavor, r[1], r[0], r[1] != 0.0 ? " FAIL" : "");
             if (flavor == 8U) std::printf("  bench R1 %s loaders16: incumbent %.2f us, loaders16 %.2f us\n", f32 ? "f32" : "bf16", r[2], r[3]);
         }
+    // Qwen4-35B-A3B (E256 x 2048, Steps 16; opt-in staged rows geometry, STRIX_ROUTER_STAGED_ROWS_OPTIN=1): every staged
+    // rows form against the incumbent staged kernel (flavors 0/1/4/5/8/9) and against the one-row parallel form it serves
+    // without the opt-in (bit 16), rows 1/2/4/8 (the MTP batch runs its tails as groups of 8/4/2/1).
+    constexpr std::uint32_t qwen4_hidden = 2048U;
+    for (const unsigned rows : {1U, 2U, 4U, 8U})
+        for (const bool f32 : {false, true}) {
+            if (f32 && rows > 2U) continue;
+            for (const unsigned base : {0U, 1U, 4U, 5U, 8U, 9U})
+                for (const unsigned reference : {0U, 16U}) {
+                    const unsigned flavor = base | reference;
+                    if (((flavor & 4U) != 0U && rows > 4U) || ((flavor & 8U) != 0U && rows != 1U)) continue;
+                    const auto r = strix::router_staged_logits_selftest(rows, f32, flavor, 31U + rows, 0U, qwen4_hidden);
+                    if (r[1] != 0.0) ++failed;
+                    std::printf("staged logits H2048 R%u %s flavor %u: %.0f of %.0f logits differ%s\n", rows, f32 ? "f32" : "bf16",
+                        flavor, r[1], r[0], r[1] != 0.0 ? " FAIL" : "");
+                }
+        }
+    bool refused = false;
+    try { (void)strix::router_staged_logits_selftest(1U, false, 0U, 1U, 0U, 2176U); } catch (const std::invalid_argument&) { refused = true; }
+    if (!refused) { ++failed; std::printf("staged logits H2176: accepted a width without a staged rows geometry FAIL\n"); }
     std::printf("router select: %s\n", failed ? "FAIL" : "PASS");
     return failed ? 1 : 0;
 }

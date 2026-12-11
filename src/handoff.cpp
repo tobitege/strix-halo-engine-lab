@@ -1,4 +1,5 @@
 #include "strix/handoff.hpp"
+#include "strix/handoff_transaction.hpp"
 #include "strix/env_flags.hpp"
 
 #include <algorithm>
@@ -1063,7 +1064,8 @@ bool Session::next_checked(Piece& piece) {
             if (I.error) std::rethrow_exception(I.error);
             // every stream ended: the session is complete only if nothing is missing and the manifest agrees
             const Manifest& man = I.manifest;
-            if (I.next_seq != man.pieces || !I.ready.empty() || man.plain != I.plain_total || man.wire != I.wire_total || man.fold != I.fold.digest()) {
+            if (ManifestCounts{I.next_seq, I.plain_total} != ManifestCounts{man.pieces, man.plain} ||
+                !I.ready.empty() || man.wire != I.wire_total || man.fold != I.fold.digest()) {
                 I.error = std::make_exception_ptr(std::runtime_error("handoff: manifest mismatch (pieces, bytes or checksums differ from what arrived)"));
                 g.unlock();
                 I.cut();

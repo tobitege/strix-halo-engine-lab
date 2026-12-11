@@ -206,6 +206,8 @@ std::uint64_t model_manifest_layout_identity(
             hash_u64(hash, dimension);
         }
         hash_u64(hash, tensor.ggml_type);
+        if (tensor.source_q8_layout == q8_decode::Layout::planes4)
+            hash_u64(hash, gguf::type_strix_q8_0_planes4);
         hash_u64(hash, tensor.byte_size);
         hash_u64(hash, tensor.absolute_offset);
         hash_u64(
@@ -244,6 +246,7 @@ ModelManifest build_model_manifest(const gguf::FileInfo& info) {
         entry.name = tensor.name;
         entry.dimensions = tensor.dimensions;
         entry.ggml_type = tensor.ggml_type;
+        entry.source_q8_layout = tensor.source_q8_layout;
         entry.byte_size = tensor.byte_size;
         entry.absolute_offset = tensor.absolute_offset;
         entry.role = classify_tensor_role(tensor.name);

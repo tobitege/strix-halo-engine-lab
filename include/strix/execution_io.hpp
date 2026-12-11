@@ -69,9 +69,11 @@ struct SerialExecutionIoPlan {
 // The only output allowed to have a terminal-only extent in a tiled owner.
 [[nodiscard]] bool execution_use_is_logits(ExecutionBufferUse use) noexcept;
 
+// fp32_router_input (HipResidualPrecision): the MLP mixer also writes the FP32 router input to hidden slot 3 and the
+// router reads it from there instead of hidden slot 0 (the expert inputs keep slot 0).
 [[nodiscard]] SerialExecutionIoPlan build_serial_execution_io_plan(
     const SerialExecutionPlan& execution_plan,
-    bool parallel_moe_router = false);
+    bool parallel_moe_router = false, bool fp32_router_input = false);
 
 void validate_serial_execution_io_plan(
     const SerialExecutionPlan& execution_plan,

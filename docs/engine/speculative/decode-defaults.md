@@ -6,7 +6,7 @@ summary, an agent prompt with tool calls). These defaults follow from it. Every 
 drafts are proposed and which verify window runs; the target verifies every token, so the output is the output
 of the same command with the switches given explicitly (the gates below check it).
 
-## Draft profiles (`include/strix/mtp_draft_profiles.hpp`)
+## Draft profiles (`include/strix/qwen35/mtp/mtp_draft_profiles.hpp`)
 
 The engine takes every asset explicitly: the MTP sidecar is a local file with SHA-256 and provenance pins. A
 *draft profile* names a qualified sidecar and its best decode setting:
@@ -53,6 +53,44 @@ reports `ngram_rows` and `ngram_accepted`.
 
 Campaign (tok/s, decode): document correction English 81.1 → 85.8 (+5.8 %), Spanish 80.3 → 86.5 (+7.7 %);
 English chat 46.1 → 46.2 and Spanish summary 55.2 → 55.0 (the gate did not open: within noise).
+
+## Greedy lookup draft (history copy): opt-in
+
+The history-copy drafter (`include/strix/spec/lookup/history_copy.hpp`, identity `mtp-history-copy-gpu-v1`) keeps the
+last 2,048 committed tokens of the request. Before each greedy MTP cycle it looks for the newest earlier occurrence of
+the last eight tokens (the pending token included). On a hit it proposes the tokens that followed, as many rows as
+every matching occurrence agrees on (at most the 7 draft rows of the window), and the cycle skips the predictor
+forward. A miss costs one host scan and the cycle drafts as before.
+
+- Default: off (`STRIX_MTP_HISTORY_COPY` unset or `off`). Opt in with `STRIX_MTP_HISTORY_COPY=gpu` at startup. It
+  is admitted in FAST and TURBO on greedy native prefix windows with the ordinary controller. It only proposes; the
+  target verifies every row on the same window owners. EXACT, QUALITY loops, baseline, YaRN, golden dumps, sampling
+  and the survival controller decline it with a named reason. A server request with `"ngram_draft": false` turns it
+  off for that request.
+- One binding covers the command line, the served lone lane and every served cohort lane (each lane's greedy runtime).
+  `--print-effective-config` and `GET /v1/capabilities` report `mtp_history_copy` (requested, admitted, reason,
+  identity). Responses report the probe counts, hits, proposed, verified and accepted rows and `probe_ms`.
+- The probe runs on the host: the history ring is host memory and the cycle branches on the result. The proposal is
+  the same rule the earlier one-block device pass computed (`strix-mtp-history-copy-tests` checks both forms).
+- Device evidence required before it becomes a model's default: identical ids and state digests with `off` and `gpu`
+  (command line, served C1 and C4) and a per-class decode-time win (copy and control prompts) on that model:
+  `tests/mtp_history_copy_gpu_gate.py`. EXACT admission additionally needs that identity receipt in EXACT.
+
+## Adaptive depth by decode regime
+
+Set `STRIX_SPEC_ADAPTIVE_DEPTH=regime` to evaluate separate model acceptance histories in the shared block arbiter.
+The policy learns a history for each context band, content class, and solo or cohort request. It prices the draft and
+the physical verification width before selecting depth. The production policy remains the default, and
+`STRIX_SPEC_ADAPTIVE_DEPTH=off` explicitly selects it.
+
+Set `STRIX_SPEC_CONTENT=code` or `STRIX_SPEC_CONTENT=prose` for homogeneous workloads. The other accepted classes
+are `general`, `math`, and `copy`. Request bindings can pass a content class in `StepParams`.
+The native MTP depth controller also reads this content setting when `STRIX_MTP_DOMAIN` is unset.
+
+In `strix-spec-stats`, `depth_proposed` counts proposals sent to verification at each depth. The historical field
+`depth_offered` counts comparable positions, and `depth_accepted` counts their accepted prefix. Use
+`depth_accepted[d] / depth_offered[d]` to estimate conditional acceptance. The warm verify cost table uses
+linear windows. Tree observations supply their own surcharge estimate.
 
 ## Gates
 

@@ -52,6 +52,7 @@ struct ManifestTensor {
     ResidencyPolicy residency = ResidencyPolicy::resident;
     TensorPlacement placement{};
     std::optional<std::uint32_t> layer;
+    q8_decode::Layout source_q8_layout = q8_decode::Layout::native;
 };
 
 struct ModelManifest {

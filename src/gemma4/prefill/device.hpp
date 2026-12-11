@@ -1,4 +1,6 @@
 #pragma once
+
+#include "low_bit.hpp"
 #include "prefill.hpp"
 #include "attention.hpp"
 #include "gemma4/kernels/device.hpp"
@@ -28,7 +30,8 @@ class PreparedLinear {
 void linear(LinearView weights, const float* x, unsigned rows, float* out, void* scratch,
             std::uint32_t* failure, std::uint32_t* maximum, gpu::Queue queue = nullptr, bool tiled = true,
             const PreparedLinear* prepared = nullptr, void* converted_event = nullptr, bool converted = false,
-            LinearPrecision precision = LinearPrecision::fp16);
+            LinearPrecision precision = LinearPrecision::fp16, bool packed = false);
+[[nodiscard]] bool packed_f16_supported(LinearView weights);
 // hilo / hilo_k128 (g4-wmma-pf-v2, emulate_linear_v2) need prepared panels and
 // twice the scratch: high panels then low panels (rows * stride FP16 each).
 // Exact fusion of gate, up, gelu_tanh(gate)*up and the next linear's FP16
@@ -148,6 +151,8 @@ struct Stats {
     };
     std::map<std::string, Kernel> kernels;
     std::size_t prepared_bytes = 0;
+    unsigned low_bit_matrices = 0;
+    unsigned packed_ple_matrices = 0;
     bool tiled = false, prepared = false;
     unsigned direct = 0;
     AttentionMode attention = AttentionMode::canonical;
@@ -169,7 +174,8 @@ class DevicePrefill {
     // Linears::exact prepares no FP16 panels. With WMMA attention it is only a
     // diagnostic arm (exact linears + g4-wmma-attn-v1), never an identity.
     DevicePrefill(HostWeights weights, RopeTables tables, Residency residency = Residency::host, bool profile = false,
-                  AttentionMode attention = attention_mode(), Linears linears = Linears::wmma);
+                  AttentionMode attention = attention_mode(), Linears linears = Linears::wmma,
+                  LowBit low_bit = LowBit::off, bool packed_ple = false);
     ~DevicePrefill();
     DevicePrefill(const DevicePrefill&) = delete;
     DevicePrefill& operator=(const DevicePrefill&) = delete;
@@ -178,21 +184,23 @@ class DevicePrefill {
     // logits=false skips the head for a chunk that may not end the prompt; the
     // last row's final-norm output is kept so last_logits() can produce the
     // same logits later if that chunk turns out to be the last one.
-    // hidden=true also returns every row's final-norm output (the decode
-    // target's RowPlan::export_hidden row).
+    // hidden = HiddenDemand::all_rows also returns every row's final-norm output (the decode target's
+    // RowPlan::export_hidden row); last_committed returns the pass's last row alone (one row: rows below it
+    // then stop at the last K/V owner, LAST_KV).
     // views=true admits PINNED_TAPS: taps (only when taps=true) and hidden rows
     // arrive as ChunkResult views of pinned host memory, copied asynchronously
     // (taps overlap the layers after the last tap layer). With the lever off,
     // or views=false, taps and hidden are vectors as before.
     ChunkResult forward(KvTxn& transaction, std::span<const std::uint32_t> tokens, bool all_logits = false, bool logits = true,
-                        bool hidden = false, bool taps = true, bool views = false);
+                        HiddenDemand hidden = HiddenDemand::none, bool taps = true, bool views = false);
     // Several fresh transactions in one pass without logits, at most chunk_rows rows in total: the linears and
     // epilogues run once over the segments' concatenated rows, while KV reads/writes and attention stay per segment.
     // A many-row linear's output row reads only its own input row, so each segment's KV, taps and hidden rows equal
     // forward() on that segment alone (the WMMA route also needs the same kernel choice: every segment > 8 rows).
     // One result per segment, in order; views point into this object's pinned rows until the next pass. A failure
-    // fails every transaction of the pass.
-    std::vector<ChunkResult> forward_batch(std::span<const PrefillSegment> segments, bool hidden = false, bool taps = true,
+    // fails every transaction of the pass. hidden = last_committed returns each segment's last row: with several
+    // segments the pass keeps every row (the plan keeps only the pass's last row) and exports those rows alone.
+    std::vector<ChunkResult> forward_batch(std::span<const PrefillSegment> segments, HiddenDemand hidden = HiddenDemand::none, bool taps = true,
                                            bool views = false);
     [[nodiscard]] std::vector<float> last_logits();
     // Development only: per-op precision of the WMMA linears (see LinearPolicy).
@@ -210,10 +218,15 @@ class DevicePrefill {
     void use_canonical_kernel(bool enabled);
     // Turns per-op event timing (Stats::linear_ms/attention_ms/kernels) on or off.
     void set_profile(bool enabled);
+    // Whether a pass without logits keeps its last row for last_logits() (default true). A caller that never asks for
+    // a deferred head (the engine: the decode tail owns the prompt's last rows) passes false; then, by the shared row
+    // liveness rule (strix/prefill_row_liveness.hpp), no row of such a pass runs past the last K/V-owning layer
+    // that something reads.
+    void keep_last_row(bool keep);
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
-    std::vector<ChunkResult> pass(std::span<const PrefillSegment> segments, bool all_logits, bool logits, bool hidden, bool taps,
+    std::vector<ChunkResult> pass(std::span<const PrefillSegment> segments, bool all_logits, bool logits, HiddenDemand hidden, bool taps,
                                   bool views);
 };
 

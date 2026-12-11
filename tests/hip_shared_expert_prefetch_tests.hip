@@ -60,7 +60,7 @@ struct Owner {
             (void)hipFree(p);
         (void)hipStreamDestroy(stream);
     }
-    HipSharedQ8ProjectionView allocate(std::uint64_t n) {
+    HipSharedQ8WeightProjectionView allocate(std::uint64_t n) {
         void *p = nullptr;
         check(hipMalloc(&p, n + 128U), "guarded shared projection allocation");
         allocations.push_back(p);
@@ -68,11 +68,11 @@ struct Owner {
         return {reinterpret_cast<std::uintptr_t>(p) + 64U, n};
     }
 };
-void upload(HipSharedQ8ProjectionView v, const void *data) {
+void upload(HipSharedQ8WeightProjectionView v, const void *data) {
     check(hipMemcpy(reinterpret_cast<void *>(v.address), data, v.bytes, hipMemcpyHostToDevice),
           "upload shared probe");
 }
-void guard(HipSharedQ8ProjectionView v) {
+void guard(HipSharedQ8WeightProjectionView v) {
     std::array<unsigned char, 64> bytes{};
     for (auto addr : {v.address - 64U, v.address + v.bytes}) {
         check(hipMemcpy(bytes.data(), reinterpret_cast<void *>(addr), 64, hipMemcpyDeviceToHost),
@@ -135,15 +135,15 @@ std::vector<unsigned char> oracle(const std::vector<float> &input,
     }
     return result;
 }
-void family(unsigned width, unsigned outputs, HipSharedQ8ProjectionRole role,
+void family(unsigned width, unsigned outputs, HipSharedQ8WeightProjectionRole role,
             HipActivationStorage storage, unsigned flavor) {
-    const bool down = role == HipSharedQ8ProjectionRole::down,
+    const bool down = role == HipSharedQ8WeightProjectionRole::down,
                output_bf16 = down && storage == HipActivationStorage::bf16;
     const auto element = static_cast<unsigned>(storage);
     Owner o;
     const auto input = o.allocate(static_cast<std::uint64_t>(width) * (down ? 4U : element)),
                weights = o.allocate(shared_expert_prefetch::required_weight_bytes(width, outputs)),
-               gate = down ? o.allocate(4) : HipSharedQ8ProjectionView{},
+               gate = down ? o.allocate(4) : HipSharedQ8WeightProjectionView{},
                output = o.allocate(static_cast<std::uint64_t>(outputs) * (output_bf16 ? 2U : 4U));
     std::vector<float> values(width);
     std::vector<unsigned short> hidden(width);
@@ -204,15 +204,15 @@ void family(unsigned width, unsigned outputs, HipSharedQ8ProjectionRole role,
                     "NaN fixture must distinguish every reduction-stride pair");
     }
     upload(weights, packed.data());
-    const std::array modes{HipSharedQ8ProjectionMode::legacy256,
-                           HipSharedQ8ProjectionMode::virtual256,
-                           HipSharedQ8ProjectionMode::prefetch8};
+    const std::array modes{HipSharedQ8WeightProjectionMode::legacy256,
+                           HipSharedQ8WeightProjectionMode::virtual256,
+                           HipSharedQ8WeightProjectionMode::prefetch8};
     for (auto mode : modes) {
         hipGraph_t graph{};
         check(hipStreamBeginCapture(o.stream, hipStreamCaptureModeThreadLocal),
               "capture shared projection");
         try {
-            launch_hip_shared_q8_projection_probe(role, mode, storage, input, weights, gate, output,
+            launch_hip_shared_q8_weight_projection_probe(role, mode, storage, input, weights, gate, output,
                                                   width, outputs, o.stream);
         } catch (...) {
             (void)hipStreamEndCapture(o.stream, &graph);
@@ -233,8 +233,8 @@ void family(unsigned width, unsigned outputs, HipSharedQ8ProjectionRole role,
         check(hipGraphGetNodes(graph, &node, &count), "shared graph node");
         hipKernelNodeParams params{};
         check(hipGraphKernelNodeGetParams(node, &params), "shared graph parameters");
-        require(params.blockDim.x == (mode == HipSharedQ8ProjectionMode::virtual256 ? 32U : 256U) &&
-                    params.gridDim.x == (mode == HipSharedQ8ProjectionMode::prefetch8
+        require(params.blockDim.x == (mode == HipSharedQ8WeightProjectionMode::virtual256 ? 32U : 256U) &&
+                    params.gridDim.x == (mode == HipSharedQ8WeightProjectionMode::prefetch8
                                              ? outputs / 8U + (outputs % 8U != 0U)
                                              : outputs),
                 "shared projection geometry");
@@ -274,7 +274,7 @@ void family(unsigned width, unsigned outputs, HipSharedQ8ProjectionRole role,
                                  o.stream),
                   "poison shared output");
             if (replay == 0)
-                launch_hip_shared_q8_projection_probe(role, modes[mode], storage, input, weights,
+                launch_hip_shared_q8_weight_projection_probe(role, modes[mode], storage, input, weights,
                                                       gate, output, width, outputs, o.stream);
             else
                 check(hipGraphLaunch(o.executions[mode], o.stream), "replay shared projection");
@@ -323,7 +323,7 @@ void family(unsigned width, unsigned outputs, HipSharedQ8ProjectionRole role,
         }
         bool rejected = false;
         try {
-            launch_hip_shared_q8_projection_probe(role, HipSharedQ8ProjectionMode::prefetch8,
+            launch_hip_shared_q8_weight_projection_probe(role, HipSharedQ8WeightProjectionMode::prefetch8,
                                                   storage, in, w, g, out, n, outputs, o.stream);
         } catch (const std::invalid_argument &) {
             rejected = true;
@@ -349,13 +349,13 @@ void family(unsigned width, unsigned outputs, HipSharedQ8ProjectionRole role,
 int main(int argc,char** argv) try {
     if(argc==2 && std::string_view(argv[1])=="--nonfinite") {
         for(auto storage:{HipActivationStorage::bf16,HipActivationStorage::fp32})
-            for(auto role:{HipSharedQ8ProjectionRole::gate_up,HipSharedQ8ProjectionRole::down})
+            for(auto role:{HipSharedQ8WeightProjectionRole::gate_up,HipSharedQ8WeightProjectionRole::down})
                 for(unsigned flavor:{4U,5U})family(640,9,role,storage,flavor);
         return 0;
     }
     require(argc==1,"expected no arguments or --nonfinite");
     for (auto storage : {HipActivationStorage::bf16, HipActivationStorage::fp32}) {
-        for (auto role : {HipSharedQ8ProjectionRole::gate_up, HipSharedQ8ProjectionRole::down})
+        for (auto role : {HipSharedQ8WeightProjectionRole::gate_up, HipSharedQ8WeightProjectionRole::down})
             for (auto shape : {std::pair{32U, 1U},
                                {96U, 7U},
                                {288U, 9U},
@@ -363,15 +363,15 @@ int main(int argc,char** argv) try {
                                {2560U, 65U},
                                {2592U, 31U}})
                 family(shape.first, shape.second, role, storage, 0);
-        family(2560, 640, HipSharedQ8ProjectionRole::gate_up, storage, 0);
-        family(640, 2560, HipSharedQ8ProjectionRole::down, storage, 0);
-        for (auto role : {HipSharedQ8ProjectionRole::gate_up, HipSharedQ8ProjectionRole::down}) {
+        family(2560, 640, HipSharedQ8WeightProjectionRole::gate_up, storage, 0);
+        family(640, 2560, HipSharedQ8WeightProjectionRole::down, storage, 0);
+        for (auto role : {HipSharedQ8WeightProjectionRole::gate_up, HipSharedQ8WeightProjectionRole::down}) {
             family(2560, 7, role, storage, 1);
-            family(role == HipSharedQ8ProjectionRole::down ? 640U : 2560U, 7, role, storage, 2);
+            family(role == HipSharedQ8WeightProjectionRole::down ? 640U : 2560U, 7, role, storage, 2);
             family(640, 9, role, storage, 4);
             family(640, 9, role, storage, 5);
         }
-        family(640, 9, HipSharedQ8ProjectionRole::down, storage, 3);
+        family(640, 9, HipSharedQ8WeightProjectionRole::down, storage, 3);
     }
     std::cout << "Shared expert prefetch exact diagnostic fixtures PASS\n";
     return 0;

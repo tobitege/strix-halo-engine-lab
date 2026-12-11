@@ -32,8 +32,11 @@ CLEANUP_GRACE_SECONDS = 1.0
 
 def _private_temp_directory() -> pathlib.Path:
     directory = pathlib.Path(tempfile.gettempdir()).resolve(strict=True)
-    if any((parent / ".git").exists() for parent in (directory, *directory.parents)):
-        raise ValueError("benchmark temporary outputs must remain outside Git")
+    for parent in (directory, *directory.parents):
+        marker = parent / ".git"
+        # A worktree uses a gitfile. An initialized Git directory has a HEAD.
+        if marker.is_symlink() or marker.is_file() or (marker / "HEAD").is_file():
+            raise ValueError("benchmark temporary outputs must remain outside Git")
     return directory
 
 

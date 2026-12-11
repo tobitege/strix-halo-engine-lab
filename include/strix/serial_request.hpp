@@ -54,6 +54,51 @@ struct SerialGreedyContinuationRequest {
     GreedyEmissionHook emission_hook{};
 };
 
+// Continue after a backend has committed the prompt and selected its next ID.
+// Decode consumes the preceding ID and returns the checked selection for the
+// next row. Emit sees each published ID, including EOS, without consuming it.
+struct SerialTokenContinuationRequest {
+    std::uint32_t initial_token;
+    std::uint64_t start_position, vocab_size, context_capacity, max_new_tokens;
+    std::uint32_t eos_token_id;
+    bool stop_on_eos = true;
+};
+
+[[nodiscard]] SerialGreedyRequestResult execute_serial_token_continuation(
+    const SerialTokenContinuationRequest& request,
+    const std::function<std::uint32_t(std::uint32_t, std::uint64_t)>& decode,
+    const std::function<void(std::uint32_t)>& emit = {});
+
+// A window consumes the anchor and commits one input for each returned ID.
+using SerialTokenWindow = std::function<void(std::uint32_t, std::uint64_t, std::uint32_t,
+                                             std::vector<std::uint32_t>&)>;
+[[nodiscard]] SerialGreedyRequestResult execute_window_token_continuation(
+    const SerialTokenContinuationRequest&, std::uint32_t max_rows, const SerialTokenWindow&,
+    const std::function<void(std::uint32_t)>& emit = {});
+
+// One request on an ordered device stream, with two separately fenced reply slots.
+// Selection and feedback of the next input are owned by the backend. With EOS
+// enabled, a queued step after EOS must leave state and RNG untouched.
+class ResidentDecodeQueue {
+public:
+    static constexpr std::uint32_t slots = 2;
+    virtual ~ResidentDecodeQueue() = default;
+    [[nodiscard]] virtual std::uint32_t window_size() const noexcept = 0;
+    virtual void begin(const SerialTokenContinuationRequest&) = 0;
+    // Enqueue up to steps picks after the last submitted input and return
+    // before reading any IDs. Feed the preceding device pick across slots.
+    virtual void enqueue(std::uint32_t slot, std::uint32_t steps) = 0;
+    // Return a view valid until this slot is reused. Short replies end in
+    // EOS, or are empty when an earlier slot already ended the request.
+    [[nodiscard]] virtual std::span<const std::uint32_t> wait(std::uint32_t slot) = 0;
+    // Drain outstanding work on failure and invalidate partially advanced state.
+    virtual void abort() noexcept = 0;
+};
+
+[[nodiscard]] SerialGreedyRequestResult execute_resident_decode(
+    const SerialTokenContinuationRequest&, ResidentDecodeQueue&,
+    const std::function<void(std::span<const std::uint32_t>)>& emit = {});
+
 struct GreedyPrefixRestore {
     std::uint64_t consumed_prefix = 0;
     // Present only for an exact full-prefix hit. This token has NOT been

@@ -18,9 +18,10 @@
 #include "minimax/engine/mm_common.hpp"
 #include "minimax/dspark/hip_minimax_dspark.hpp"
 
-#include <strix_trellis.h>
+#include "strix/core/trellis_sdk.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -144,7 +145,7 @@ public:
             st.struct_size = sizeof(st);
             st.abi_version = STRIX_TRELLIS_ABI_VERSION;
             strix_weights w = nullptr;
-            lok(strix_weights_prepare_parts(ctx_, &pd, &st, &w), "prepare " + p);
+            lok(strix_stage_resident_weights_parts(ctx_, &pd, &st, &w), "prepare " + p);
             hok(hipDeviceSynchronize(), "prepare");
             w_.push_back(w);
             rows_.push_back(svh.shape[0]);
@@ -242,7 +243,7 @@ int main(int argc, char** argv) try {
                      argv[0]);
         return 2;
     }
-    const char* lv = std::getenv("STRIX_MMX_LINEAR_V");
+    const char* lv = ::strix::levers::raw("STRIX_MMX_LINEAR_V");
     std::printf("draft bench: exl3 %s, STRIX_MMX_LINEAR_V=%s\n", exl3.c_str(), lv ? lv : "(unset: schedule)");
     RefLib ref(exl3);
     DraftLinears prod(exl3, DraftLinears::Mode::opt);

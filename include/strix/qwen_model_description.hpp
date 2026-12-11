@@ -31,9 +31,21 @@ struct GraphTemplate {
 // Every mismatch is collected in one std::invalid_argument, with field names,
 // expected and actual values (including missing/invalid types).
 void assert_matches(const ModelContract& baked, const model_description::ModelDescription& file);
+// Checked description graph used by both host inspection commands.
+// The described contract a description names (Flash Next when its name is not described).
+[[nodiscard]] ModelContract described_contract(const model_description::ModelDescription& file);
+[[nodiscard]] inline GraphTemplate inspect(const model_description::ModelDescription& file) {
+    assert_matches(described_contract(file), file);
+    return graph_template(file);
+}
 // Checks recognized keys only when present; no missing metadata is invented.
 // Returns the checked metadata keys, so tooling can disclose partial coverage.
 [[nodiscard]] std::vector<std::string> assert_gguf_matches(const ModelContract& baked, const gguf::FileInfo& file);
+// The described contract a GGUF header names: general.architecture, then width/depth when two described packs
+// share an architecture name. Flash Next when nothing is described for the file (its GGUF check then refuses
+// a foreign file exactly as before). Admission of a non-Flash-Next contract is a separate, opt-in step
+// (admit_described_qwen_contract).
+[[nodiscard]] ModelContract resolve_gguf_contract(const gguf::FileInfo& file);
 inline void validate_file(const ModelContract& baked, const std::string& description_path, const gguf::FileInfo& weights) {
     assert_matches(baked, model_description::load(description_path));
     (void)assert_gguf_matches(baked, weights);

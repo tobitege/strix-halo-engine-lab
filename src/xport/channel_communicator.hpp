@@ -10,7 +10,10 @@ namespace strix::xport {
 // Adapt a borrowed Channel to the Communicator byte interface. Framing, wire
 // progress, validation and device readiness stay in Channel. Cross-stream
 // consumers retain their physical slot until its next producer waits on their
-// last-use event. Runtime contains only device API operations; host tests use a
+// last-use event. A consumer on the Channel's own stream is already ordered
+// before the slot's next publication by that stream, so its release records no
+// event (a marker packet costs a device dispatch gap) and the reuse waits on
+// nothing. Runtime contains only device API operations; host tests use a
 // recorder. No host synchronization occurs in start/finish/release or reuse.
 template<class Channel, class Legacy, class Runtime>
 class ChannelCommunicator {
@@ -21,6 +24,7 @@ class ChannelCommunicator {
     Channel* channel_;
     Runtime& runtime_;
     std::vector<Event> consumers_;
+    std::vector<unsigned char> armed_;  // the slot's last release recorded consumers_[i] (cross-stream consumer)
     const std::byte* local_ = nullptr;
     std::size_t bytes_ = 0;
     Tag tag_{};
@@ -32,8 +36,8 @@ class ChannelCommunicator {
     void before_send(Stream producer) {
         drained_ = false;
         runtime_.order(producer, channel_->options().stream);
-        auto& event = consumers_[static_cast<std::size_t>(channel_->sent() % consumers_.size())];
-        if (event) runtime_.wait(event, channel_->options().stream);
+        const auto i = static_cast<std::size_t>(channel_->sent() % consumers_.size());
+        if (armed_[i]) runtime_.wait(consumers_[i], channel_->options().stream);
     }
     const void* receive(Stream consumer) {
         const auto view = channel_->recv_view();
@@ -44,7 +48,7 @@ class ChannelCommunicator {
 public:
     ChannelCommunicator(Legacy* legacy, Channel* channel, Runtime& runtime)
         : legacy_(legacy), channel_(channel), runtime_(runtime),
-          consumers_(channel ? channel->options().depth : 0U) {}
+          consumers_(channel ? channel->options().depth : 0U), armed_(consumers_.size()) {}
     ChannelCommunicator(const ChannelCommunicator&) = delete;
     ChannelCommunicator& operator=(const ChannelCommunicator&) = delete;
     ~ChannelCommunicator() {
@@ -89,8 +93,10 @@ public:
     }
     void release_staged(Stream stream) {
         if (!channel_) return legacy_->release_staged(stream);
-        auto& event = consumers_[static_cast<std::size_t>((held_ - 1U) % consumers_.size())];
-        runtime_.record(event, stream);
+        const auto i = static_cast<std::size_t>((held_ - 1U) % consumers_.size());
+        // Same stream as the posting stream: stream order already retires the consumer before the next producer.
+        armed_[i] = static_cast<unsigned char>(stream != channel_->options().stream);
+        if (armed_[i]) runtime_.record(consumers_[i], stream);
     }
     // Device-local producer output (e.g. a GEMV plan that cannot write host-coherent memory): one Channel kernel copies
     // it into the TX slot and publishes; the consumer then takes the zero-copy view of finish_staged() and retires it

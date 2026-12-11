@@ -2,6 +2,7 @@
 option(STRIX_GEMMA4_DEVICE_BACKEND "Build the Linux/HIP Gemma 4 device backend adapter" OFF)
 add_library(strix_gemma4_engine STATIC
     src/gemma4/engine/coordinator.cpp
+    src/gemma4/engine/cohort_decoder.cpp
     src/gemma4/engine/host_backend.cpp
     src/gemma4/engine/chat_runner.cpp
     src/gemma4/engine/session_engine.cpp
@@ -13,8 +14,15 @@ if(MSVC)
     target_compile_definitions(strix_gemma4_engine PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 target_link_libraries(strix_gemma4_engine PUBLIC strix_gemma4_serve strix_session_runtime)
-add_library(strix_gemma4_session_service STATIC src/gemma4/engine/session_service.cpp)
-target_link_libraries(strix_gemma4_session_service PUBLIC strix_gemma4_engine strix_gemma4_description)
+if(TARGET strix_intel_core)
+    # Link only: the engine includes SDK-free headers and must not inherit -fsycl (its exact-rounding host flags are
+    # not supported in device compilation).
+    target_link_libraries(strix_gemma4_engine PRIVATE $<LINK_ONLY:strix_intel_core>)
+    target_compile_definitions(strix_gemma4_engine PRIVATE STRIX_GEMMA4_INTEL_BACKEND=1)
+endif()
+add_library(strix_gemma4_session_service STATIC src/gemma4/engine/session_service.cpp src/gemma4/engine/cohort_service.cpp)
+target_link_libraries(strix_gemma4_session_service PUBLIC strix_gemma4_engine strix_gemma4_description strix_cohort_session)
+target_compile_definitions(strix_gemma4_session_service PRIVATE STRIX_G4_COHORT_SERVICE=1)
 strix_target_warnings(strix_gemma4_session_service)
 if(STRIX_GEMMA4_DEVICE_BACKEND)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT STRIX_ENABLE_HIP_RUNTIME OR NOT TARGET strix_gemma4_device)
@@ -28,10 +36,13 @@ endif()
 add_executable(strix-gemma4-decode apps/gemma4_decode_main.cpp)
 target_link_libraries(strix-gemma4-decode PRIVATE strix_gemma4_engine)
 strix_target_warnings(strix-gemma4-decode)
-if(STRIX_LEGACY_MAINS)
-    add_executable(strix-gemma4-serve apps/gemma4_serve_main.cpp)
-    target_link_libraries(strix-gemma4-serve PRIVATE strix_gemma4_engine)
-    strix_target_warnings(strix-gemma4-serve)
+# Legacy serve main: part of the default build only with STRIX_LEGACY_MAINS; otherwise built when named
+# (CI does), and not installed.
+add_executable(strix-gemma4-serve apps/gemma4_serve_main.cpp)
+target_link_libraries(strix-gemma4-serve PRIVATE strix_gemma4_engine)
+strix_target_warnings(strix-gemma4-serve)
+if(NOT STRIX_LEGACY_MAINS)
+    set_target_properties(strix-gemma4-serve PROPERTIES EXCLUDE_FROM_ALL ON)
 endif()
 if(BUILD_TESTING)
     if(WIN32 AND STRIX_LEGACY_MAINS)
@@ -55,6 +66,12 @@ if(BUILD_TESTING)
         set_tests_properties(gemma4-deployment-fixture PROPERTIES FIXTURES_SETUP gemma4_deployment TIMEOUT 60)
         add_test(NAME gemma4-deployment-http-host COMMAND strix-gemma4-integration-tests --chat ${deployment_tokenizer})
         set_tests_properties(gemma4-deployment-http-host PROPERTIES FIXTURES_REQUIRED gemma4_deployment TIMEOUT 60)
+        add_executable(strix-gemma4-sampling-tests tests/gemma4_session/sampling_tests.cpp)
+        target_link_libraries(strix-gemma4-sampling-tests PRIVATE strix_gemma4_engine)
+        strix_target_warnings(strix-gemma4-sampling-tests)
+        add_test(NAME gemma4-session-sampling-host COMMAND strix-gemma4-sampling-tests ${deployment_tokenizer})
+        set_tests_properties(gemma4-session-sampling-host PROPERTIES FIXTURES_REQUIRED gemma4_deployment TIMEOUT 60
+            LABELS "cpu;session;gemma4" ENVIRONMENT "STRIX_G4_DFLASH=on;STRIX_G4_LOGITS_DIGEST=0;STRIX_SAMPLING_REQUEST_IDENTITY=single")
     endif()
     set_tests_properties(gemma4-integration-off PROPERTIES ENVIRONMENT "STRIX_G4_DFLASH=0")
     if(STRIX_GEMMA4_DEVICE_BACKEND)

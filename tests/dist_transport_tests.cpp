@@ -255,6 +255,23 @@ void test_silent_peer() {
     expect(ms < 1500.0, "the deadline is honoured (" + std::to_string(ms) + " ms)");
     std::cout << "silent peer: failed after " << ms << " ms: " << message << '\n';
 }
+// verifies_delivery(): true exactly when every delivered byte was checked below the caller (USB4 integrity links,
+// in-process pair); the raw stream (STRIX_DIST_USB4_INTEGRITY=0) proves nothing, so payload CRCs above it must be
+// checked before a consumer sees the payload.
+void test_verifies_delivery() {
+    {
+        auto pair = make_pair(2, 0, std::chrono::milliseconds(3000));
+        expect(pair.a->verifies_delivery() && pair.b->verifies_delivery(), "integrity links (default) verify delivery");
+    }
+    ::setenv("STRIX_DIST_USB4_INTEGRITY", "0", 1);
+    {
+        auto pair = make_pair(2, 0, std::chrono::milliseconds(3000));
+        expect(!pair.a->verifies_delivery() && !pair.b->verifies_delivery(), "the raw stream does not verify delivery");
+    }
+    ::unsetenv("STRIX_DIST_USB4_INTEGRITY");
+    auto memory = strix::dist::memory_pair();
+    expect(memory.first->verifies_delivery() && memory.second->verifies_delivery(), "the in-process pair verifies delivery");
+}
 void test_small_ordered() {
     // Cross the former eager limit and the opt-in cap, with partial I/O and a
     // peer delayed beyond the spin budget. Also preserve eager=0's worker route.
@@ -334,6 +351,48 @@ void test_on_wire() {
 }
 } // namespace
 
+// Transport::exchange_eager (the latency hint of a decode Channel, xport-decode-eager): messages above the transport's
+// own eager limit and up to the hint move on the calling thread's poll loop, over non-blocking 4 KiB-buffer streams
+// (partial reads and writes on both streams, both ranks writing at once), byte for byte. Above the 1 MiB cap the hint
+// is ignored (stream threads). The move is wire-compatible: one rank hinted and the other not still delivers. With
+// STRIX_DIST_USB4_EAGER=0 the hint does not turn the eager loop back on, and the exchange still completes.
+void test_eager_hint() {
+    const std::size_t cap = std::size_t{1} << 20U;
+    for (const char* eager : {static_cast<const char*>(nullptr), "0"}) {
+        if (eager) ::setenv("STRIX_DIST_USB4_EAGER", eager, 1);
+        auto pair = make_pair(2, 0, std::chrono::milliseconds(5000), true, 4096);
+        ::unsetenv("STRIX_DIST_USB4_EAGER");
+        if (!eager) expect(pair.a->name().find("eager up to 65536") != std::string::npos, "default eager limit: " + pair.a->name());
+        std::size_t checked = 0;
+        for (const std::size_t size : {std::size_t{64}, std::size_t{65537}, std::size_t{163840}, std::size_t{819200}, cap,
+                                       cap + 4096U}) {
+            for (int mode = 0; mode < 3; ++mode) {  // 0: both hinted, 1: only rank a, 2: only rank b
+                const auto out_a = pattern(size, 11U), out_b = pattern(size, 12U);
+                std::vector<std::byte> in_a(size), in_b(size);
+                std::string error_a, error_b;
+                const auto run = [&](strix::dist::Transport& t, bool hinted, const std::vector<std::byte>& out, std::vector<std::byte>& in,
+                                     std::string& error) {
+                    try {
+                        if (hinted) t.exchange_eager(out, in, cap);
+                        else t.exchange(out, in);
+                    } catch (const std::exception& e) { error = e.what(); }
+                };
+                std::thread peer([&] { run(*pair.b, mode != 1, out_b, in_b, error_b); });
+                run(*pair.a, mode != 2, out_a, in_a, error_a);
+                peer.join();
+                const std::string what = "exchange_eager " + std::to_string(size) + " B mode " + std::to_string(mode) +
+                                         (eager ? " (STRIX_DIST_USB4_EAGER=0)" : "");
+                expect(error_a.empty() && error_b.empty(), what + " completes (" + error_a + " / " + error_b + ")");
+                if (!error_a.empty() || !error_b.empty()) return;  // the transports are unusable after a failure
+                expect(in_a == out_b && in_b == out_a, what + " delivers both messages intact");
+                ++checked;
+            }
+        }
+        std::cout << "eager hint" << (eager ? " (eager=0)" : "") << ": " << checked
+                  << " exchanges of 64 B .. 1 MiB + 4 KiB intact, hinted on both, one or the other rank\n";
+    }
+}
+
 int main() try {
     test_worker_affinity();
     test_invalid_affinity_closes_owned_descriptors();
@@ -345,7 +404,9 @@ int main() try {
     test_on_wire();
     test_peer_failure();
     test_silent_peer();
+    test_verifies_delivery();
     test_small_ordered();
+    test_eager_hint();
     if (failures == 0) std::cout << "dist transport tests passed\n";
     return failures == 0 ? 0 : 1;
 } catch (const std::exception& error) {

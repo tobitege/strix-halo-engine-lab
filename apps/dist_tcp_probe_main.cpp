@@ -10,6 +10,7 @@
 // Prints one JSON line per message size and gap (rank 0).
 
 #include "strix/dist/communicator.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -58,10 +59,10 @@ int main(int argc, char** argv) try {
     for (; next < argc; ++next) sizes.push_back(std::stoull(argv[next]));
     if (sizes.empty()) sizes = {64, 4096, 20480, 102400, 409600};
     unsigned keepalive = 0;
-    if (const char* k = std::getenv("STRIX_PROBE_KEEPALIVE_US")) keepalive = static_cast<unsigned>(std::stoul(k));
+    if (const char* k = ::strix::levers::raw("STRIX_PROBE_KEEPALIVE_US")) keepalive = static_cast<unsigned>(std::stoul(k));
     std::vector<std::byte> tick(64, std::byte{0x11}), tock(64);
     std::vector<unsigned> gaps{0};
-    if (const char* g = std::getenv("STRIX_PROBE_GAPS_US")) {
+    if (const char* g = ::strix::levers::raw("STRIX_PROBE_GAPS_US")) {
         gaps.clear();
         for (const auto& item : split(g)) gaps.push_back(static_cast<unsigned>(std::stoul(item)));
     }
@@ -69,7 +70,7 @@ int main(int argc, char** argv) try {
         for (const auto gap : gaps) {
             std::vector<std::byte> out(size, std::byte{0x5a}), in(size);
             unsigned iterations = size > (std::size_t{1} << 20U) ? 10U : gap >= 1000U ? 200U : size <= 4096 ? 2000U : 300U;
-            if (const char* it = std::getenv("STRIX_PROBE_ITERATIONS"); it && *it) iterations = static_cast<unsigned>(std::stoul(it));
+            if (const char* it = ::strix::levers::raw("STRIX_PROBE_ITERATIONS"); it && *it) iterations = static_cast<unsigned>(std::stoul(it));
             std::vector<double> rtt, xchg;
             for (unsigned i = 0; i < iterations + (iterations >= 100U ? 20U : 2U); ++i) {
                 if (gap && keepalive) {

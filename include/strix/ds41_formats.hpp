@@ -5,6 +5,7 @@
 // and the reference of every device product, evaluated in the device's exact operation order so
 // that host and device results are bitwise comparable.
 
+#include "strix/weight/decoder_format.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -39,7 +40,7 @@ inline constexpr std::size_t cb4_block_bytes = 18;
 inline constexpr std::size_t u5_block_bytes = 22;
 inline constexpr std::size_t u6_block_bytes = 26;
 
-enum class WeightFormat : std::uint32_t { iq2_xxs = 0, q2_k = 1, mxfp4 = 2, q8_0 = 3, cb4 = 4, u5 = 5, u6 = 6 };
+using WeightFormat = ::strix::weight::DecoderFormat;
 [[nodiscard]] constexpr std::size_t block_elements(WeightFormat format) noexcept {
     return format == WeightFormat::mxfp4 ? mxfp4_block_elements
         : format == WeightFormat::q8_0   ? q8_0_block_elements
@@ -67,7 +68,7 @@ extern const std::array<std::uint64_t, 256> iq2_xxs_grid;
     return static_cast<std::uint8_t>(index | ((parity & 1U) << 7U));
 }
 // E2M1 values times two (the MXFP4 integer form): codes 0-7 positive, 8-15 negative.
-inline constexpr std::array<std::int8_t, 16> e2m1_doubled{0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+inline constexpr std::array<std::int8_t, 16> fp4_e2m1_times_two{0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
 // Scalar formats. E8M0: 2^(e - 127), with e = 0 giving 2^-127 and e = 255 giving NaN.
 [[nodiscard]] float e8m0_to_float(std::uint8_t code) noexcept;

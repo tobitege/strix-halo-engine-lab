@@ -1,6 +1,8 @@
 #pragma once
+#include "strix/qpf2k_defaults.hpp"
 #include "qwen_effective_config.hpp"
 #include "strix/session_state_cache.hpp"
+#include "strix/levers.hpp"
 
 namespace strix::decode_cli {
 // Family matching only. Never use this filtered contract as a storage namespace.
@@ -18,7 +20,7 @@ inline ModelContentIdentity cache_family_execution_signature(std::string_view cl
             "STRIX_QSA_DECODE_SELECT","STRIX_QSA_DECODE_POOL_BF16"})
         long_context+=std::string(";")+name+"="+(qpf2k::long_context_item_enabled(name,gsq)?"1":"0");
     std::vector<std::string> executed;
-    if (const char* v = std::getenv("STRIX_QPF2K_SCHED")) {
+    if (const char* v = ::strix::qpf2k::raw("STRIX_QPF2K_SCHED")) {
         const auto raw = static_cast<std::uint64_t>(std::strtoull(v, nullptr, 0));
         if (const auto run = qpf2k::effective_sched(raw, sched_defers); run != raw)
             executed.push_back("STRIX_QPF2K_SCHED=" + std::to_string(run));

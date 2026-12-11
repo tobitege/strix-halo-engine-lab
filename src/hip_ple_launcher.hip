@@ -1,32 +1,48 @@
+#include "strix/weight/decoder_format.hpp"
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
+#include "strix/numeric/bf16_bits.hpp"
+#include "core/gemv_tree.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
+#include "strix/profile/all_on_engaged.hpp"
+#include "strix/profile/decline.hpp"
+#include <iostream>
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "core/ordered_reduce.hpp"
+#include "core/ple_value_norm.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/known_prefill_limits.hpp"
 #include "strix/hip_ple_launcher.hpp"
 #include "strix/hip_model_residency.hpp"
+#include "strix/ple_projection_format.hpp"
 #include "strix/ple_projection_tile.hpp"
 
 #include "strix/dispatch_resources.hpp"
 #include "strix/prepared_tensor_views.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
+#include "strix/ple_paged.hpp"
 #include "strix/ple_reclaim.hpp"
 #include "strix/ple_gap_witness.hpp"
 #include "strix/ple_staged_gather.hpp"
 #include "strix/iq4_nl.hpp"
 #include "strix/ple_workspace.hpp"
 #include "strix/graph_ple.hpp"
+#include "strix/ple_device_gather.hpp"
+#include "strix/weight/formats/ggml_exact.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/prefill_identity.hpp"
 #include "hip_q8_rows_gemv.hpp"
 #include "hip_dense_f16_tiled.hpp"
+#include "core/bf16_rows_f16.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
@@ -42,8 +58,8 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
-#include <thread>
 #include <type_traits>
+#include <thread>
 #include <vector>
 #include <string>
 #include <string_view>
@@ -92,12 +108,12 @@ struct Warmer {
     std::weak_ptr<ple_reclaim::ResidencyManager::Turn> turn;
     std::uintptr_t table = 0;
     std::uint64_t generation = 0;
-    PleHashContract contract{};
+    PleHistoryHashContract contract{};
     bool source = false, history_valid = false;
-    std::array<std::uint32_t, PleHashContract::maximum_ngram - 1> history{};
+    std::array<std::uint32_t, PleHistoryHashContract::maximum_ngram - 1> history{};
     // The cycle being warmed: row ids of rows [0, rows), queued rows not yet loaded.
-    std::array<std::uint32_t, PleHashContract::maximum_ngram - 1> previous{};
-    std::array<std::uint64_t, 8U * PleHashContract::maximum_heads> ids{};
+    std::array<std::uint32_t, PleHistoryHashContract::maximum_ngram - 1> previous{};
+    std::array<std::uint64_t, 8U * PleHistoryHashContract::maximum_heads> ids{};
     std::uint32_t rows = 0, queued_from = 0, heads = 0;
     bool cycle = false;
     unsigned jobs = 0;   // queued or running warm calls
@@ -107,7 +123,7 @@ struct Warmer {
         window_rows = 0, matched_rows = 0, pending_at_window = 0;
     double warm_ms = 0, ahead_ms = 0, warm_wait_ms = 0;
     unsigned long long ahead_n = 0;
-    bool timing = std::getenv("STRIX_CYCLE_TIMING") != nullptr;
+    bool timing = ::strix::levers::raw("STRIX_CYCLE_TIMING") != nullptr;
     ~Warmer() {
         {
             const std::lock_guard lock(mutex);
@@ -180,12 +196,8 @@ Warmer& warmer() {
 }  // namespace
 
 bool enabled() noexcept {
-    static const bool on = [] {
-        if (const char* v = std::getenv("STRIX_PLE_WINDOW_WARM")) return std::strcmp(v, "0") != 0;
-        const char* defaults = std::getenv("STRIX_QPF2K_DEFAULTS");
-        const char* baseline = std::getenv("STRIX_BASELINE");
-        return !(defaults && defaults[0] == '0') && !(baseline && std::strcmp(baseline, "1") == 0);
-    }();
+    static const bool on = qpf2k::ple_window_warm_switch(
+        ::strix::levers::raw("STRIX_PLE_WINDOW_WARM"), ::strix::levers::raw("STRIX_QPF2K_DEFAULTS"), ::strix::levers::raw("STRIX_BASELINE"));
     return on;
 }
 void begin(std::uint32_t token) noexcept {
@@ -196,7 +208,7 @@ void begin(std::uint32_t token) noexcept {
         w.cycle = w.source && w.history_valid && !w.turn.expired();
         if (!w.cycle) return;
         w.previous = w.history; w.rows = 0; w.queued_from = 0; w.heads = w.contract.head_count;
-        if (!w.heads || w.heads > PleHashContract::maximum_heads) { w.cycle = false; return; }
+        if (!w.heads || w.heads > PleHistoryHashContract::maximum_heads) { w.cycle = false; return; }
         ++w.cycles;
         w.add(token);
     } catch (...) { w.cycle = false; }
@@ -211,7 +223,7 @@ void draft(std::uint32_t step, std::uint32_t token) noexcept {
 }
 namespace {
 // launch(): a verify window starts; compares its row ids with the warmed ones and ends the cycle.
-void window(std::span<const PleHashResult> hashes, std::chrono::steady_clock::time_point start) noexcept {
+void window(std::span<const PleHistoryHashResult> hashes, std::chrono::steady_clock::time_point start) noexcept {
     if (!enabled()) return;
     auto& w = warmer();
     const std::lock_guard lock(w.mutex);
@@ -227,7 +239,7 @@ void window(std::span<const PleHashResult> hashes, std::chrono::steady_clock::ti
     w.cycle = false;
 }
 void register_source(const std::shared_ptr<ple_reclaim::ResidencyManager::Turn>& turn, const RuntimeTensorBinding& table,
-    const PleHashContract& contract) noexcept {
+    const PleHistoryHashContract& contract) noexcept {
     if (!enabled()) return;
     auto& w = warmer();
     const std::lock_guard lock(w.mutex);
@@ -235,7 +247,7 @@ void register_source(const std::shared_ptr<ple_reclaim::ResidencyManager::Turn>&
     if (!turn) return;
     w.turn = turn; w.table = table.address; w.generation = table.allocation_generation; w.contract = contract;
 }
-void register_history(const PleHashResult& hash) noexcept {
+void register_history(const PleHistoryHashResult& hash) noexcept {
     if (!enabled()) return;
     auto& w = warmer();
     const std::lock_guard lock(w.mutex);
@@ -247,6 +259,8 @@ void register_history(const PleHashResult& hash) noexcept {
 
 namespace {
 
+namespace value_norm_math = core::ple_value_norm;
+
 constexpr std::uint32_t kThreads = 256;
 constexpr std::uint64_t kLauncherTag =
     0x504c454c41554e32ULL;
@@ -255,45 +269,12 @@ constexpr std::uint64_t fnv_offset =
 constexpr std::uint64_t fnv_prime =
     1099511628211ULL;
 
-struct Q8Block {
-    __half scale;
-    std::int8_t values[32];
-};
+using hip_ggml::Q8Block;
+using hip_ggml::IQ4XSBlock;
 
-struct IQ4XSBlock {
-    __half d;
-    std::uint16_t scales_h;
-    std::uint8_t scales_l[4];
-    std::uint8_t qs[128];
-};
+using WeightKind = ::strix::weight::DecoderFormat;
 
-static_assert(sizeof(Q8Block) == 34);
-static_assert(sizeof(IQ4XSBlock) == 136);
-
-__device__ __constant__
-std::int8_t iq4_codebook[16] = {
-    -127, -104, -83, -65,
-    -49, -35, -22, -10,
-       1,   13,  25,  38,
-      53,   69,  89, 113,
-};
-
-enum class WeightKind {
-    f32,
-    f16,
-    bf16,
-    q8_0,
-    iq4_xs,
-#define STRIX_GGML_KIND_ENUM(kind, type) kind,
-    STRIX_GGML_KINDS_K(STRIX_GGML_KIND_ENUM) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_ENUM) STRIX_GGML_KIND_ENUM(iq4_nl, 20)
-#undef STRIX_GGML_KIND_ENUM
-};
-
-enum class SmallWeightKind {
-    f32,
-    f16,
-    bf16,
-};
+using SmallWeightKind = ::strix::weight::DecoderFormat;
 
 struct TensorPair {
     const ManifestTensor* manifest = nullptr;
@@ -345,13 +326,23 @@ void validate_config(
         throw std::invalid_argument(
             "HIP PLE v1 targets canonical BF16 activations only");
     }
+    if (config.stream_activation.has_value() &&
+        *config.stream_activation != HipActivationStorage::bf16 &&
+        *config.stream_activation != HipActivationStorage::fp32) {
+        throw std::invalid_argument(
+            "HIP PLE supports BF16 or FP32 HC streams only");
+    }
+    // Described Qwen PLE geometry: 16 n-gram heads (ngram 3 x 8), conv 4, four HC streams. The gather and the
+    // projections take the head width at run time (multiple of 32: Q8_0 block rows); Flash Next 160, the
+    // described 35B-A3B contract 128.
     if (config.model.ple_head_count() != 16 ||
-        config.model.ple_head_dim() != 160 ||
+        config.model.ple_head_dim() == 0 || config.model.ple_head_dim() % 32U != 0 ||
+        config.model.ple_head_dim() > 160 ||
         config.model.ple_conv_kernel_size != 4 ||
         config.model.ngram_size != 3 ||
         config.model.hc_count != 4) {
         throw std::invalid_argument(
-            "HIP PLE v1 requires pinned Qwen4Exp PLE geometry");
+            "HIP PLE v1 requires the described Qwen PLE geometry (16 heads, width %32 <= 160, conv 4, ngram 3, 4 HC)");
     }
 }
 
@@ -360,12 +351,12 @@ WeightKind weight_kind(
     switch (type) {
     case 0: return WeightKind::f32;
     case 1: return WeightKind::f16;
-    case 8: return WeightKind::q8_0;
+    case ple_projection::ggml_q8_0: return WeightKind::q8_0;
     case 23: return WeightKind::iq4_xs;
 #define STRIX_GGML_KIND_MAP(kind, type) case type: return WeightKind::kind;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_MAP) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_MAP) STRIX_GGML_KIND_MAP(iq4_nl, 20)
 #undef STRIX_GGML_KIND_MAP
-    case 30: return WeightKind::bf16;
+    case ple_projection::ggml_bf16: return WeightKind::bf16;
     default:
         throw std::invalid_argument(
             "HIP PLE projection supports F32, F16, BF16, Q8_0 and IQ4_XS");
@@ -384,47 +375,8 @@ SmallWeightKind small_weight_kind(
     }
 }
 
-__device__ float bf16_to_float(
-    std::uint16_t bits) {
-    return __uint_as_float(
-        static_cast<std::uint32_t>(
-            bits) << 16U);
-}
-
-__device__ std::uint16_t float_to_bf16(
-    float value) {
-    const auto bits =
-        __float_as_uint(value);
-    const auto rounded =
-        bits +
-        0x7fffU +
-        ((bits >> 16U) & 1U);
-    return static_cast<std::uint16_t>(
-        rounded >> 16U);
-}
-
-__device__ std::uint8_t iq4_local_scale(
-    const IQ4XSBlock& block,
-    std::uint32_t subblock) {
-    const auto packed =
-        block.scales_l[
-            subblock / 2U];
-    const auto low =
-        static_cast<std::uint8_t>(
-            (packed >>
-             (4U *
-              (subblock % 2U))) &
-            0x0fU);
-    const auto high =
-        static_cast<std::uint8_t>(
-            (block.scales_h >>
-             (2U * subblock)) &
-            0x03U);
-    return static_cast<std::uint8_t>(
-        low |
-        static_cast<std::uint8_t>(
-            high << 4U));
-}
+using numeric::bf16_bits::bf16_to_float;
+using numeric::bf16_bits::float_to_bf16;
 
 template <WeightKind Kind>
 __device__ float load_weight(
@@ -478,21 +430,7 @@ __device__ float load_weight<WeightKind::q8_0>(
     std::uint32_t row_width,
     std::uint64_t row,
     std::uint32_t feature) {
-    const auto* blocks =
-        static_cast<const Q8Block*>(
-            weights);
-    const auto blocks_per_row =
-        row_width / 32U;
-    const auto& block =
-        blocks[
-            row *
-                blocks_per_row +
-            feature / 32U];
-    return __half2float(
-               block.scale) *
-           static_cast<float>(
-               block.values[
-                   feature % 32U]);
+    return hip_ggml::q8_0_value(weights, row_width, row, feature);
 }
 
 template <>
@@ -501,44 +439,7 @@ __device__ float load_weight<WeightKind::iq4_xs>(
     std::uint32_t row_width,
     std::uint64_t row,
     std::uint32_t feature) {
-    const auto* blocks =
-        static_cast<const IQ4XSBlock*>(
-            weights);
-    const auto blocks_per_row =
-        row_width / 256U;
-    const auto& block =
-        blocks[
-            row *
-                blocks_per_row +
-            feature / 256U];
-
-    const auto within =
-        feature % 256U;
-    const auto subblock =
-        within / 32U;
-    const auto suboffset =
-        within % 32U;
-    const auto packed =
-        block.qs[
-            subblock * 16U +
-            suboffset % 16U];
-    const auto code =
-        suboffset < 16U
-            ? static_cast<std::uint8_t>(
-                  packed & 0x0fU)
-            : static_cast<std::uint8_t>(
-                  packed >> 4U);
-    const int local =
-        static_cast<int>(
-            iq4_local_scale(
-                block,
-                subblock)) -
-        32;
-
-    return __half2float(block.d) *
-           static_cast<float>(local) *
-           static_cast<float>(
-               iq4_codebook[code]);
+    return hip_ggml::iq4_xs_value(weights, row_width, row, feature);
 }
 
 __device__ float load_small(
@@ -558,6 +459,7 @@ __device__ float load_small(
             static_cast<
                 const std::uint16_t*>(
                     values)[index]);
+        default: break;
     }
     return 0.0F;
 }
@@ -637,64 +539,36 @@ std::uint64_t small_weight_bytes(
     case SmallWeightKind::f16:
     case SmallWeightKind::bf16:
         return elements * 2ULL;
+        default: break;
     }
     throw std::logic_error(
         "unreachable PLE small weight kind");
 }
 
-template <WeightKind Kind>
-__global__ void project_bf16_to_fp32_kernel(
-    const std::uint16_t* input,
-    const void* weights,
-    std::uint32_t input_width,
-    std::uint32_t output_width,
-    float* output) {
-    const auto out =
-        static_cast<std::uint32_t>(
-            blockIdx.x);
-    if (out >= output_width) {
-        return;
-    }
+// HC stream element access: BF16 (canonical) or FP32 streams; the arithmetic around them is unchanged.
+__device__ __forceinline__ float ple_stream_load(const std::uint16_t* p) { return bf16_to_float(*p); }
+__device__ __forceinline__ float ple_stream_load(const float* p) { return *p; }
+__device__ __forceinline__ void ple_stream_store(std::uint16_t* p, float v) { *p = float_to_bf16(v); }
+__device__ __forceinline__ void ple_stream_store(float* p, float v) { *p = v; }
 
-    __shared__ float scratch[kThreads];
-    float sum = 0.0F;
-    for (std::uint32_t feature =
-             static_cast<std::uint32_t>(
-                 threadIdx.x);
-         feature < input_width;
-         feature += kThreads) {
-        sum +=
-            bf16_to_float(
-                input[feature]) *
-            load_weight<Kind>(
-                weights,
-                input_width,
-                out,
-                feature);
-    }
-    scratch[threadIdx.x] = sum;
-    __syncthreads();
-
-    for (std::uint32_t stride =
-             kThreads / 2U;
-         stride > 0;
-         stride >>= 1U) {
-        if (threadIdx.x < stride) {
-            scratch[threadIdx.x] +=
-                scratch[
-                    threadIdx.x +
-                    stride];
-        }
-        __syncthreads();
-    }
-
-    if (threadIdx.x == 0) {
-        output[out] =
-            scratch[0];
-    }
+// True when the launcher's HC streams are FP32 (activation stays BF16).
+bool ple_fp32_streams(const HipPleLauncherConfig& config) noexcept {
+    return hip_stream_storage(config.activation, config.stream_activation) == HipActivationStorage::fp32;
 }
 
-// Same 256-leaf DAG as project_bf16_to_fp32_kernel<q8_0> inside one wave per row:
+template <WeightKind Kind>
+struct ProjectBf16ToFp32 {
+    using Input = std::uint16_t;
+    using Output = float;
+    static constexpr std::uint32_t threads = kThreads;
+    static __device__ __forceinline__ float activation(const Input* input, std::uint32_t feature) { return bf16_to_float(input[feature]); }
+    static __device__ __forceinline__ float weight(const void* weights, std::uint32_t width, std::uint32_t row, std::uint32_t feature) {
+        return load_weight<Kind>(weights, width, row, feature);
+    }
+    static __device__ __forceinline__ Output finish(float sum) { return sum; }
+};
+
+// Same 256-leaf DAG as rows_kernel<ProjectBf16ToFp32<q8_0>> (core/gemv_tree.hpp) inside one wave per row:
 // leaf t=8*lane+local accumulates features t, t+256, ... in order, then the
 // LDS tree (strides 128..8 are lane shuffles 16..1, strides 4..1 are local).
 __global__ __launch_bounds__(256) void project_wave8_q8_bf16_to_fp32_kernel(
@@ -732,56 +606,209 @@ __global__ __launch_bounds__(256) void project_wave8_q8_bf16_to_fp32_kernel(
     }
 }
 
-// project_wave8_q8_bf16_to_fp32_kernel for Rows inputs at once: each Q8 block is decoded once and
-// applied to every row with that row's own leaf accumulation and tree (bit-identical per row).
-template <unsigned Rows>
-__global__ __launch_bounds__(256) void project_wave8_q8_bf16_to_fp32_rows_kernel(
+// Weight kinds of the wave8 rows kernel: the eight weights of features feature .. feature + 7 of one
+// output row as float, each the value load_weight<Kind> returns for it, and the eight BF16
+// activations of the same features as float.
+//   q8_0: width % 32 == 0 (the eight features sit in one block); activations read element-wise.
+//   bf16: width % 8 == 0, weights, input rows and the input stride 16-byte aligned; weights and
+//         activations read as one 16-byte vector each.
+template <WeightKind Kind>
+struct Wave8Weights;
+
+template <>
+struct Wave8Weights<WeightKind::q8_0> {
+    static __device__ __forceinline__ void weights(const void* weights, std::uint32_t width, std::uint32_t row,
+                                                   std::uint32_t feature, float (&weight)[8]) {
+        const auto& block = (static_cast<const Q8Block*>(weights) + static_cast<std::uint64_t>(row) * (width / 32U))[feature / 32U];
+#pragma unroll
+        for (unsigned local = 0; local < 8; ++local)
+            weight[local] = __half2float(block.scale) * static_cast<float>(block.values[feature % 32U + local]);
+    }
+    static __device__ __forceinline__ void activations(const std::uint16_t* input, float (&activation)[8]) {
+#pragma unroll
+        for (unsigned local = 0; local < 8; ++local) activation[local] = bf16_to_float(input[local]);
+    }
+};
+
+template <>
+struct Wave8Weights<WeightKind::bf16> {
+    static __device__ __forceinline__ void unpack(const uint4 bits, float (&value)[8]) {
+        const std::uint32_t words[4] = {bits.x, bits.y, bits.z, bits.w};
+#pragma unroll
+        for (unsigned word = 0; word < 4; ++word) {
+            value[2U * word] = bf16_to_float(static_cast<std::uint16_t>(words[word]));
+            value[2U * word + 1U] = bf16_to_float(static_cast<std::uint16_t>(words[word] >> 16U));
+        }
+    }
+    static __device__ __forceinline__ void weights(const void* weights, std::uint32_t width, std::uint32_t row,
+                                                   std::uint32_t feature, float (&weight)[8]) {
+        unpack(*reinterpret_cast<const uint4*>(static_cast<const std::uint16_t*>(weights) +
+                                               static_cast<std::uint64_t>(row) * width + feature), weight);
+    }
+    static __device__ __forceinline__ void activations(const std::uint16_t* input, float (&activation)[8]) {
+        unpack(*reinterpret_cast<const uint4*>(input), activation);
+    }
+};
+
+// project_wave8_q8_bf16_to_fp32_kernel for Rows inputs at once, tiles times over consecutive groups of
+// Rows rows (input and output advance by Rows strides per tile): the eight weights of a lane are read
+// once per tile and applied to every row of the tile with that row's own leaf accumulation and tree.
+// Per row this is the 256-leaf DAG of core::gemv_tree::rows_kernel<ProjectBf16ToFp32<Kind>>: leaf
+// t = 8 * lane + local accumulates features t, t + 256, ... in ascending order as sum += activation *
+// weight from +0 (the same expression), then the tree folds leaf t + stride into leaf t for strides
+// 128 .. 1 (strides 128 .. 8 are the lane shuffles 16 .. 1 of the same local leaf, strides 4 .. 1 the
+// local pairs), so every row is bit-identical to its block-per-output launch.
+template <WeightKind Kind, unsigned Rows>
+__global__ __launch_bounds__(256) void project_wave8_bf16_to_fp32_rows_kernel(
     const std::uint16_t* input, std::uint32_t input_stride, const void* weights,
-    std::uint32_t input_width, std::uint32_t output_width, float* output, std::uint32_t output_stride) {
+    std::uint32_t input_width, std::uint32_t output_width, float* output, std::uint32_t output_stride,
+    std::uint32_t tiles) {
     const auto row = static_cast<std::uint32_t>(blockIdx.x) * 8U + static_cast<std::uint32_t>(threadIdx.x) / 32U;
     if (row >= output_width) return;
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
-    float partial[Rows][8]{};
-    const auto* blocks = static_cast<const Q8Block*>(weights) + static_cast<std::uint64_t>(row) * (input_width / 32U);
-    for (std::uint32_t chunk = 0; chunk < input_width; chunk += kThreads) {
-        const auto feature = chunk + 8U * lane;
-        if (feature < input_width) {
-            const auto& block = blocks[feature / 32U];
-            float weight[8];
+    for (std::uint32_t tile = 0; tile < tiles; ++tile) {
+        const auto* tile_input = input + static_cast<std::uint64_t>(tile) * Rows * input_stride;
+        float partial[Rows][8]{};
+        for (std::uint32_t chunk = 0; chunk < input_width; chunk += kThreads) {
+            const auto feature = chunk + 8U * lane;
+            if (feature < input_width) {
+                float weight[8];
+                Wave8Weights<Kind>::weights(weights, input_width, row, feature, weight);
 #pragma unroll
-            for (unsigned local = 0; local < 8; ++local)
-                weight[local] = __half2float(block.scale) * static_cast<float>(block.values[feature % 32U + local]);
+                for (unsigned r = 0; r < Rows; ++r) {
+                    float activation[8];
+                    Wave8Weights<Kind>::activations(tile_input + r * input_stride + feature, activation);
 #pragma unroll
-            for (unsigned r = 0; r < Rows; ++r)
-#pragma unroll
-                for (unsigned local = 0; local < 8; ++local)
-                    partial[r][local] += bf16_to_float(input[r * input_stride + feature + local]) * weight[local];
-        }
-    }
-#pragma unroll
-    for (unsigned r = 0; r < Rows; ++r) {
-#pragma unroll
-        for (unsigned distance = 16; distance > 0; distance /= 2) {
-#pragma unroll
-            for (unsigned local = 0; local < 8; ++local) {
-                const auto partner = strix::qwen_dpp::down_tree32(partial[r][local], distance);
-                if (lane < distance) partial[r][local] += partner;
+                    for (unsigned local = 0; local < 8; ++local)
+                        partial[r][local] += activation[local] * weight[local];
+                }
             }
         }
-        if (lane == 0) {
-            auto* p = partial[r];
-            p[0] += p[4]; p[1] += p[5];
-            p[2] += p[6]; p[3] += p[7];
-            p[0] += p[2]; p[1] += p[3];
-            p[0] += p[1];
-            output[static_cast<std::uint64_t>(r) * output_stride + row] = p[0];
+        auto* tile_output = output + static_cast<std::uint64_t>(tile) * Rows * output_stride;
+#pragma unroll
+        for (unsigned r = 0; r < Rows; ++r) {
+#pragma unroll
+            for (unsigned distance = 16; distance > 0; distance /= 2) {
+#pragma unroll
+                for (unsigned local = 0; local < 8; ++local) {
+                    const auto partner = strix::qwen_dpp::down_tree32(partial[r][local], distance);
+                    if (lane < distance) partial[r][local] += partner;
+                }
+            }
+            if (lane == 0) {
+                auto* p = partial[r];
+                p[0] += p[4]; p[1] += p[5];
+                p[2] += p[6]; p[3] += p[7];
+                p[0] += p[2]; p[1] += p[3];
+                p[0] += p[1];
+                tile_output[static_cast<std::uint64_t>(r) * output_stride + row] = p[0];
+            }
         }
     }
 }
 
+// Rows * tiles consecutive rows of one projection (outputs per row, output stride = outputs).
+template <WeightKind Kind, unsigned Rows>
+void launch_wave8_rows(const std::uint16_t* input, std::uint32_t input_stride, const void* weights, std::uint32_t width,
+    std::uint32_t outputs, float* output, std::uint32_t tiles, auto stream) {
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_wave8_bf16_to_fp32_rows_kernel<Kind, Rows>),
+        dim3((outputs + 7U) / 8U), dim3(256), 0, stream, input, input_stride, weights, width, outputs, output, outputs, tiles);
+}
+
+// The launch shapes of the rows paths: count <= 8 rows (one tile of count rows; eight rows as two
+// tiles of four, since eight register-resident rows run 3x slower than two four-row passes) and the
+// prefill wide group of kPleWideRows rows (tiles of four). False when count is outside 1 .. 8.
+template <WeightKind Kind>
+bool launch_wave8_rows_count(std::uint32_t count, const std::uint16_t* input, std::uint32_t input_stride, const void* weights,
+    std::uint32_t width, std::uint32_t outputs, float* output, auto stream) {
+    const auto launch = [&](auto rows, std::uint32_t tiles) {
+        launch_wave8_rows<Kind, decltype(rows)::value>(input, input_stride, weights, width, outputs, output, tiles, stream);
+    };
+    switch (count) {
+    case 1: launch(std::integral_constant<unsigned, 1>{}, 1U); return true;
+    case 2: launch(std::integral_constant<unsigned, 2>{}, 1U); return true;
+    case 3: launch(std::integral_constant<unsigned, 3>{}, 1U); return true;
+    case 4: launch(std::integral_constant<unsigned, 4>{}, 1U); return true;
+    case 5: launch(std::integral_constant<unsigned, 5>{}, 1U); return true;
+    case 6: launch(std::integral_constant<unsigned, 6>{}, 1U); return true;
+    case 7: launch(std::integral_constant<unsigned, 7>{}, 1U); return true;
+    case 8: launch(std::integral_constant<unsigned, 4>{}, 2U); return true;
+    default: return false;
+    }
+}
+constexpr unsigned kWave8WideTile = 4U;
+template <WeightKind Kind>
+void launch_wave8_rows_wide(std::uint32_t rows, const std::uint16_t* input, std::uint32_t input_stride, const void* weights,
+    std::uint32_t width, std::uint32_t outputs, float* output, auto stream) {
+    launch_wave8_rows<Kind, kWave8WideTile>(input, input_stride, weights, width, outputs, output, rows / kWave8WideTile, stream);
+}
+
+// Select the wave8 rows form for a key/value pair and a strided input. Scalar uses the per-row projection.
+ple_projection::Rows wave8_rows_admit(std::uint32_t key, std::uint32_t value, const void* key_weights, const void* value_weights,
+    std::uint32_t width, const void* input, std::uint64_t stride, bool bf16_rows) {
+    const auto aligned = (reinterpret_cast<std::uintptr_t>(key_weights) | reinterpret_cast<std::uintptr_t>(value_weights) |
+                          reinterpret_cast<std::uintptr_t>(input) | stride) % 16U == 0U;
+    return ple_projection::rows(key, value, width, aligned, stride / 2U <= UINT32_MAX, bf16_rows);
+}
+
+__device__ __forceinline__ void grouped_norm_lane(
+    const float* input, const void* norm_weight, SmallWeightKind norm_kind,
+    float* output, std::uint32_t hidden_size, float epsilon, std::uint32_t lane,
+    std::uint64_t base, float* reduction, float& inverse_rms) {
+    float square = 0.0F;
+    for (std::uint32_t feature = lane;
+         feature < hidden_size;
+         feature += kThreads) {
+        const float value =
+            input[base + feature];
+        square = value_norm_math::square_add(square, value);
+    }
+    reduction[lane] = square;
+    __syncthreads();
+
+    for (std::uint32_t stride =
+             kThreads / 2U;
+         stride > 0;
+         stride >>= 1U) {
+        if (lane < stride) {
+            reduction[lane] +=
+                reduction[
+                    lane + stride];
+        }
+        __syncthreads();
+    }
+    if (lane == 0) {
+        inverse_rms =
+            rsqrtf(
+                reduction[0] /
+                    static_cast<float>(
+                        hidden_size) +
+                epsilon);
+    }
+    __syncthreads();
+
+    for (std::uint32_t feature = lane;
+         feature < hidden_size;
+         feature += kThreads) {
+        const auto index =
+            base + feature;
+        output[index] = value_norm_math::scale(
+            input[index], inverse_rms, load_small(norm_weight, norm_kind, index));
+    }
+}
+
+struct PleValueNorm {
+    const float* value;
+    float* gated;
+    const void* norm;
+    SmallWeightKind norm_kind;
+    float* normalized;
+};
+
+template <typename StreamT = std::uint16_t, bool FuseValueNorm = false>
 __global__ void normalize_key_and_gate_kernel(
     float* key,
-    const std::uint16_t* query,
+    const StreamT* query,
     const void* key_norm,
     SmallWeightKind key_norm_kind,
     const void* query_norm,
@@ -789,7 +816,7 @@ __global__ void normalize_key_and_gate_kernel(
     float* gates,
     std::uint32_t hidden_size,
     std::uint32_t hc_count,
-    float epsilon) {
+    float epsilon, PleValueNorm value_norm) {
     const auto stream =
         static_cast<std::uint32_t>(
             blockIdx.x);
@@ -818,8 +845,8 @@ __global__ void normalize_key_and_gate_kernel(
         const float k =
             key[base + feature];
         const float q =
-            bf16_to_float(
-                query[base + feature]);
+            ple_stream_load(
+                &query[base + feature]);
         key_square += k * k;
         query_square += q * q;
     }
@@ -878,8 +905,8 @@ __global__ void normalize_key_and_gate_kernel(
             normalized_key;
 
         const float normalized_query =
-            bf16_to_float(
-                query[index]) *
+            ple_stream_load(
+                &query[index]) *
             inverse_query *
             load_small(
                  query_norm,
@@ -925,6 +952,18 @@ __global__ void normalize_key_and_gate_kernel(
             1.0F /
             (1.0F +
              expf(-signed_root));
+    }
+
+    if constexpr (FuseValueNorm) {
+        __syncthreads();
+        const float gate = gates[stream];
+        for (std::uint32_t feature = lane; feature < hidden_size; feature += kThreads) {
+            value_norm.gated[base + feature] = value_norm_math::gated_product(value_norm.value[feature], gate);
+        }
+        // Each lane reads its own gated values, with the original FP32 rounding
+        // before the norm's sum of squares. Reuse the gate's LDS reduction.
+        grouped_norm_lane(value_norm.gated, value_norm.norm, value_norm.norm_kind,
+            value_norm.normalized, hidden_size, epsilon, lane, base, key_reduce, inverse_key);
     }
 }
 
@@ -979,67 +1018,19 @@ __global__ void grouped_norm_kernel(
 
     __shared__ float reduction[kThreads];
     __shared__ float inverse_rms;
-
-    const auto base =
-        static_cast<std::uint64_t>(
-            stream) *
-        hidden_size;
-    float square = 0.0F;
-    for (std::uint32_t feature = lane;
-         feature < hidden_size;
-         feature += kThreads) {
-        const float value =
-            input[base + feature];
-        square +=
-            value * value;
-    }
-    reduction[lane] = square;
-    __syncthreads();
-
-    for (std::uint32_t stride =
-             kThreads / 2U;
-         stride > 0;
-         stride >>= 1U) {
-        if (lane < stride) {
-            reduction[lane] +=
-                reduction[
-                    lane + stride];
-        }
-        __syncthreads();
-    }
-    if (lane == 0) {
-        inverse_rms =
-            rsqrtf(
-                reduction[0] /
-                    static_cast<float>(
-                        hidden_size) +
-                epsilon);
-    }
-    __syncthreads();
-
-    for (std::uint32_t feature = lane;
-         feature < hidden_size;
-         feature += kThreads) {
-        const auto index =
-            base + feature;
-        output[index] =
-            input[index] *
-            inverse_rms *
-            load_small(
-                 norm_weight,
-                 norm_kind,
-                 index);
-    }
+    grouped_norm_lane(input, norm_weight, norm_kind, output, hidden_size, epsilon,
+        lane, static_cast<std::uint64_t>(stream) * hidden_size, reduction, inverse_rms);
 }
 
+template <typename StreamT = std::uint16_t>
 __global__ void conv_residual_kernel(
-    const std::uint16_t* hidden,
+    const StreamT* hidden,
     const float* gated,
     const float* normalized,
     std::uint16_t* conv_state,
     const void* conv_weight,
     SmallWeightKind conv_kind,
-    std::uint16_t* output,
+    StreamT* output,
     std::uint32_t channels,
     std::uint32_t history,
     std::uint32_t kernel_size,
@@ -1099,10 +1090,10 @@ __global__ void conv_residual_kernel(
         conv /
         (1.0F +
          expf(-conv));
-    output[channel] =
-        float_to_bf16(
-            bf16_to_float(
-                hidden[channel]) +
+    ple_stream_store(
+        &output[channel],
+        ple_stream_load(
+            &hidden[channel]) +
             gated[channel] +
             silu);
 }
@@ -1112,15 +1103,12 @@ __global__ void conv_residual_kernel(
 // gate, gated product, norm and convolution tap order. The convolution state of every row is
 // the bf16 of the previous rows' normalized values, so a row's taps read either the old state
 // (lag beyond the block's start) or the bf16 of an earlier row's normalized value; the state
-// after the block is written by a separate kernel once every row has read the old state.
-__device__ __forceinline__ float ple_rows_exact_mul(float a, float b) {
-    float result;  // a plain product, never contracted into the sum that consumes it
-    asm("v_mul_f32 %0, %1, %2" : "=v"(result) : "v"(a), "v"(b));
-    return result;
-}
+// after the block is written either by a separate kernel or by the last row
+// of the convolution using a snapshot of the old state.
 // Gate (normalize_key_and_gate_kernel) and grouped norm of the gated value (gated_value_kernel,
 // grouped_norm_kernel) of one row's stream; the normalized values overwrite the row's key, which
 // the per-row path does not read after the gate.
+template <bool Snapshot>
 __global__ void ple_rows_gate_norm_kernel(
     float* key, std::uint32_t key_stride,
     const float* value, std::uint32_t value_stride,
@@ -1128,7 +1116,8 @@ __global__ void ple_rows_gate_norm_kernel(
     const void* key_norm, SmallWeightKind key_norm_kind,
     const void* query_norm, SmallWeightKind query_norm_kind,
     const void* conv_norm, SmallWeightKind conv_norm_kind,
-    float* gates, std::uint32_t hidden_size, std::uint32_t hc_count, float epsilon) {
+    float* gates, std::uint32_t hidden_size, std::uint32_t hc_count, float epsilon,
+    const std::uint16_t* conv_state, std::uint16_t* snapshot, std::uint32_t history) {
     const auto stream = static_cast<std::uint32_t>(blockIdx.x);
     const auto row = static_cast<std::uint32_t>(blockIdx.y);
     const auto lane = static_cast<std::uint32_t>(threadIdx.x);
@@ -1147,6 +1136,13 @@ __global__ void ple_rows_gate_norm_kernel(
     float key_square = 0.0F;
     float query_square = 0.0F;
     const auto base = static_cast<std::uint64_t>(stream) * hidden_size;
+    if constexpr (Snapshot) {
+        if (row == 0U) {
+            const auto first = base * history;
+            const auto count = static_cast<std::uint64_t>(hidden_size) * history;
+            for (std::uint64_t i = lane; i < count; i += kThreads) snapshot[first + i] = conv_state[first + i];
+        }
+    }
     for (std::uint32_t feature = lane; feature < hidden_size; feature += kThreads) {
         const float k = key[base + feature];
         const float q = bf16_to_float(query[base + feature]);
@@ -1186,7 +1182,7 @@ __global__ void ple_rows_gate_norm_kernel(
     const float g = gate;
     float square = 0.0F;
     for (std::uint32_t feature = lane; feature < hidden_size; feature += kThreads) {
-        const float gated = ple_rows_exact_mul(value[feature], g);
+        const float gated = value_norm_math::gated_product(value[feature], g);
         square += gated * gated;
     }
     square = tree::tree_to_lane0<kThreads>(key_reduce, square, lane);
@@ -1194,12 +1190,22 @@ __global__ void ple_rows_gate_norm_kernel(
     __syncthreads();
     for (std::uint32_t feature = lane; feature < hidden_size; feature += kThreads) {
         const auto index = base + feature;
-        const float gated = ple_rows_exact_mul(value[feature], g);
+        const float gated = value_norm_math::gated_product(value[feature], g);
         key[index] = gated * inverse_rms * load_small(conv_norm, conv_norm_kind, index);
     }
 }
 
-// conv_residual_kernel for every row of the block; the old state is only read.
+// The convolution state after `rows` rows is the last `history` entries of old state ++ bf16(rows).
+__device__ __forceinline__ void ple_rows_write_history(const float* normalized, std::uint32_t stride,
+    const std::uint16_t* old, std::uint16_t* next, std::uint32_t channel, std::uint32_t history, std::uint32_t rows) {
+    for (std::uint32_t index = 0; index < history; ++index) {
+        const auto source = rows + index;  // ascending also permits old == next
+        next[index] = source < history ? old[source]
+            : float_to_bf16(normalized[static_cast<std::uint64_t>(source - history) * stride + channel]);
+    }
+}
+
+template <bool CommitHistory>
 __global__ void ple_rows_conv_residual_kernel(
     const std::uint16_t* hidden, std::uint32_t hidden_stride,
     const float* value, std::uint32_t value_stride,
@@ -1208,7 +1214,7 @@ __global__ void ple_rows_conv_residual_kernel(
     const std::uint16_t* conv_state, const void* conv_weight, SmallWeightKind conv_kind,
     std::uint16_t* output, std::uint32_t output_stride,
     std::uint32_t hidden_size, std::uint32_t hc_count, std::uint32_t history, std::uint32_t kernel_size,
-    std::uint32_t dilation, std::uint32_t* graph_status) {
+    std::uint32_t dilation, std::uint32_t* graph_status, std::uint16_t* next_state) {
     if (graph_status && atomicAdd(graph_status, 0U) != 0U) return;
     const auto channel = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const auto row = static_cast<std::uint32_t>(blockIdx.y);
@@ -1228,11 +1234,16 @@ __global__ void ple_rows_conv_residual_kernel(
             load_small(conv_weight, conv_kind, static_cast<std::uint64_t>(channel) * kernel_size + tap);
     }
     const auto stream = channel / hidden_size, feature = channel % hidden_size;
-    const float gated = ple_rows_exact_mul(value[static_cast<std::uint64_t>(row) * value_stride + feature],
+    const float gated = value_norm_math::gated_product(value[static_cast<std::uint64_t>(row) * value_stride + feature],
         gates[static_cast<std::uint64_t>(row) * hc_count + stream]);
     const float silu = conv / (1.0F + expf(-conv));
     output[static_cast<std::uint64_t>(row) * output_stride + channel] =
         float_to_bf16(bf16_to_float(hidden[static_cast<std::uint64_t>(row) * hidden_stride + channel]) + gated + silu);
+    if constexpr (CommitHistory) {
+        if (row + 1U == gridDim.y)
+            ple_rows_write_history(normalized, normalized_stride, state, next_state + static_cast<std::uint64_t>(channel) * history,
+                channel, history, gridDim.y);
+    }
 }
 
 // The convolution state after `rows` rows: the last `history` entries of old state ++ bf16(rows).
@@ -1243,11 +1254,7 @@ __global__ void ple_rows_conv_state_kernel(
     const auto channel = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (channel >= channels) return;
     auto* state = conv_state + static_cast<std::uint64_t>(channel) * history;
-    for (std::uint32_t index = 0; index < history; ++index) {
-        const auto source = rows + index;  // ascending: reads only entries not yet rewritten
-        state[index] = source < history ? state[source]
-            : float_to_bf16(normalized[static_cast<std::uint64_t>(source - history) * normalized_stride + channel]);
-    }
+    ple_rows_write_history(normalized, normalized_stride, state, state, channel, history, rows);
 }
 
 // Arguments of the rows-form PLE tail (prefill rows and the test fixture).
@@ -1263,20 +1270,67 @@ struct PleTailRows {
     std::uint32_t rows, hidden_size, hc_count, kernel_size, ngram_size;
     float epsilon;
 };
-void enqueue_ple_tail_rows(const PleTailRows& t, std::uint32_t* graph_status, hipStream_t stream) {
+bool ple_fused_decode_tail() {
+    static const bool enabled = strix::envcfg::flag("STRIX_DECODE_PLE_FUSED", true);
+    return enabled;
+}
+
+void enqueue_ple_tail_one(const PleTailRows& t, float* gated, float* normalized,
+    bool fuse_value_norm, std::uint32_t* graph_status, hipStream_t stream) {
+    const auto channels = t.hidden_size * t.hc_count;
+    const auto blocks = static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(channels) + kThreads - 1U) / kThreads);
+    const auto history = (t.kernel_size - 1U) * t.ngram_size;
+    if (fuse_value_norm) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(normalize_key_and_gate_kernel<std::uint16_t, true>),
+            dim3(t.hc_count), dim3(kThreads), 0, stream, t.keys, t.input, t.norm_key, t.norm_key_kind,
+            t.norm_query, t.norm_query_kind, t.gates, t.hidden_size, t.hc_count, t.epsilon,
+            (PleValueNorm{t.values, gated, t.norm_conv, t.norm_conv_kind, normalized}));
+        check_hip(hipGetLastError(), "HIP PLE gate and value norm launch");
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(normalize_key_and_gate_kernel<std::uint16_t, false>),
+            dim3(t.hc_count), dim3(kThreads), 0, stream, t.keys, t.input, t.norm_key, t.norm_key_kind,
+            t.norm_query, t.norm_query_kind, t.gates, t.hidden_size, t.hc_count, t.epsilon, PleValueNorm{});
+        check_hip(hipGetLastError(), "HIP PLE key/query gate launch");
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gated_value_kernel, dim3(blocks), dim3(kThreads), 0, stream,
+            t.values, t.gates, gated, t.hidden_size, t.hc_count);
+        check_hip(hipGetLastError(), "HIP PLE gated value launch");
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, grouped_norm_kernel, dim3(t.hc_count), dim3(kThreads), 0, stream,
+            gated, t.norm_conv, t.norm_conv_kind, normalized, t.hidden_size, t.hc_count, t.epsilon);
+        check_hip(hipGetLastError(), "HIP PLE conv norm launch");
+    }
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(conv_residual_kernel<std::uint16_t>), dim3(blocks), dim3(kThreads), 0, stream,
+        t.input, gated, normalized, t.conv_state, t.conv, t.conv_kind, t.output, channels, history,
+        t.kernel_size, t.ngram_size, graph_status);
+    check_hip(hipGetLastError(), "HIP PLE convolution launch");
+}
+
+void enqueue_ple_tail_rows(const PleTailRows& t, std::uint32_t* graph_status, hipStream_t stream,
+    std::uint16_t* history_snapshot = nullptr) {
+    // An empty row span has no output and must leave the convolution history alone.
+    if (t.rows == 0U) return;
     const auto channels = t.hidden_size * t.hc_count;
     const auto history = (t.kernel_size - 1U) * t.ngram_size;
-    hipLaunchKernelGGL(ple_rows_gate_norm_kernel, dim3(t.hc_count, t.rows), dim3(kThreads), 0, stream,
-        t.keys, t.key_stride, t.values, t.value_stride, t.input, t.input_stride, t.norm_key, t.norm_key_kind,
-        t.norm_query, t.norm_query_kind, t.norm_conv, t.norm_conv_kind, t.gates, t.hidden_size, t.hc_count, t.epsilon);
-    check_hip(hipGetLastError(), "HIP PLE rows gate/norm launch");
     const auto blocks = (channels + kThreads - 1U) / kThreads;
-    hipLaunchKernelGGL(ple_rows_conv_residual_kernel, dim3(blocks, t.rows), dim3(kThreads), 0, stream,
-        t.input, t.input_stride, t.values, t.value_stride, t.gates, t.keys, t.key_stride, t.conv_state, t.conv,
-        t.conv_kind, t.output, t.output_stride, t.hidden_size, t.hc_count, history, t.kernel_size, t.ngram_size,
-        graph_status);
-    check_hip(hipGetLastError(), "HIP PLE rows convolution launch");
-    hipLaunchKernelGGL(ple_rows_conv_state_kernel, dim3(blocks), dim3(kThreads), 0, stream,
+    const auto launch = [&]<bool CommitHistory>() {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(ple_rows_gate_norm_kernel<CommitHistory>),
+            dim3(t.hc_count, t.rows), dim3(kThreads), 0, stream, t.keys, t.key_stride, t.values, t.value_stride,
+            t.input, t.input_stride, t.norm_key, t.norm_key_kind, t.norm_query, t.norm_query_kind, t.norm_conv,
+            t.norm_conv_kind, t.gates, t.hidden_size, t.hc_count, t.epsilon, t.conv_state, history_snapshot, history);
+        check_hip(hipGetLastError(), "HIP PLE rows gate/norm launch");
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(ple_rows_conv_residual_kernel<CommitHistory>),
+            dim3(blocks, t.rows), dim3(kThreads), 0, stream, t.input, t.input_stride, t.values, t.value_stride,
+            t.gates, t.keys, t.key_stride, CommitHistory ? history_snapshot : t.conv_state, t.conv, t.conv_kind,
+            t.output, t.output_stride, t.hidden_size, t.hc_count, history, t.kernel_size, t.ngram_size,
+            graph_status, t.conv_state);
+        check_hip(hipGetLastError(), "HIP PLE rows convolution launch");
+    };
+    if (history_snapshot) {
+        launch.template operator()<true>();
+        return;
+    }
+    launch.template operator()<false>();
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, ple_rows_conv_state_kernel, dim3(blocks), dim3(kThreads), 0, stream,
         t.keys, t.key_stride, t.conv_state, channels, history, t.rows, graph_status);
     check_hip(hipGetLastError(), "HIP PLE rows convolution state launch");
 }
@@ -1288,10 +1342,9 @@ void launch_projection(
     std::uint32_t input_width,
     std::uint32_t output_width,
     float* output) {
-    hipLaunchKernelGGL(
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
         HIP_KERNEL_NAME(
-            project_bf16_to_fp32_kernel<
-                Kind>),
+            core::gemv_tree::rows_kernel<ProjectBf16ToFp32<Kind>>),
         dim3(output_width),
         dim3(kThreads),
         0, hip_execution_stream(),
@@ -1308,13 +1361,13 @@ void launch_projection(
 }
 
 void launch_projection_by_kind(
-    WeightKind kind,
+    std::uint32_t type,
     const std::uint16_t* input,
     const RuntimeTensorBinding& weights,
     std::uint32_t input_width,
     std::uint32_t output_width,
     float* output) {
-    switch (kind) {
+    switch (weight_kind(type)) {
     case WeightKind::f32:
         launch_projection<
             WeightKind::f32>(
@@ -1343,8 +1396,8 @@ void launch_projection_by_kind(
                 output);
         return;
     case WeightKind::q8_0:
-        if (input_width % 32U == 0U) {
-            hipLaunchKernelGGL(project_wave8_q8_bf16_to_fp32_kernel, dim3((output_width + 7U) / 8U), dim3(256), 0,
+        if (ple_projection::q8_gemv(type, input_width)) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, project_wave8_q8_bf16_to_fp32_kernel, dim3((output_width + 7U) / 8U), dim3(256), 0,
                 hip_execution_stream(), input, reinterpret_cast<const void*>(weights.address), input_width, output_width, output);
             check_hip(hipGetLastError(), "HIP PLE wave8 Q8 projection launch");
             return;
@@ -1378,6 +1431,7 @@ void launch_projection_by_kind(
         return;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE) STRIX_GGML_KIND_CASE(iq4_nl, 20)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
 }
 
@@ -1593,11 +1647,32 @@ void validate_small(
     }
 }
 
-struct DevicePleHash {
-    std::uint32_t ngram, heads_per_ngram, heads, width, eos;
-    std::uint64_t multipliers[8], offsets[32], vocabularies[32];
+// The hash contract as a kernel argument: the shared layout of strix/ple_device_gather.hpp.
+using DevicePleHistoryHash = ple_device::HistoryHash;
+// Hot row cache operands of the device gather (strix/ple_device_gather.hpp): tags[slots] and
+// rows[slots * width] BF16, the row ids of the gather's heads for the fill, and hit / miss counters.
+struct DevicePleHotCache {
+    std::uint64_t* tags;
+    std::uint16_t* rows;
+    std::uint64_t* row_ids;
+    std::uint32_t* stats;
+    std::uint32_t shift;
 };
-__global__ void graph_ple_gather_kernel(DevicePleHash h, const std::uint16_t* table,
+// Resident table format of the device gather (a trait of each kernel below; admission in
+// ple_resident_row_bytes). Q5_1 decodes with weight::ggml_exact::q5_1_value and Q8_0 with the device
+// Q8_0 element decoder (hip_ggml::q8_0_value). The host lookup decodes rows through ggml_dequant
+// (llama.cpp's expressions kept verbatim), a separate decoder: the two routes are bit-equal by test
+// (ple_device_gather_tests, graph_ple_tests, --device-ple-gather), not by shared code. Both end in
+// the BF16 RNE epilogue of the host lookup; a non-finite block scale or
+// minimum is refused through the graph status (the host lookup throws for it), so both routes give
+// the same gathered bits or no output.
+inline constexpr std::uint32_t kGraphPleTableScaleStatus = 64U;
+// The incumbent captured gather (no cache). Its body stays in the kernel itself: the BF16 and Q8_0
+// instantiations are then the machine code of the kernel before Q5_1 was admitted (compared per kernel in
+// the generated gfx1151 assembly; forwarding to a force-inlined body changed their register allocation).
+// Q5_1 is one more arm of the table trait. Keep the hash walk in step with device_ple_cached_hash_gather.
+template <std::uint32_t TableType>
+__global__ void graph_ple_gather_kernel(DevicePleHistoryHash h, const void* table,
     const std::uint32_t* token, const std::uint64_t* position, const std::uint32_t* previous,
     std::uint16_t* gathered, std::uint32_t vocabulary, std::uint64_t context,
     std::uint32_t* status) {
@@ -1617,8 +1692,73 @@ __global__ void graph_ple_gather_kernel(DevicePleHash h, const std::uint16_t* ta
     auto mixed = values[0] * h.multipliers[0];
     for (std::uint32_t shift = 1; shift < ngram; ++shift) mixed ^= values[shift] * h.multipliers[shift];
     const auto row = mixed % h.vocabularies[head] + h.offsets[head];
-    gathered[element] = table[row * h.width + element % h.width];
+    const auto feature = element % h.width;
+    if constexpr (TableType == 30U) {
+        gathered[element] = static_cast<const std::uint16_t*>(table)[row * h.width + feature];
+    } else if constexpr (TableType == 7U) {
+        const auto* block = static_cast<const std::uint8_t*>(table) + (row * (h.width / 32U) + feature / 32U) * 24U;
+        if (!weight::ggml_exact::q5_1_finite(block)) { atomicOr(status, kGraphPleTableScaleStatus); return; }
+        gathered[element] = float_to_bf16(weight::ggml_exact::q5_1_value(block, feature % 32U));
+    } else {
+        static_assert(TableType == 8U, "resident PLE gather admits BF16, Q8_0 and Q5_1 tables");
+        const auto* blocks = static_cast<const hip_ggml::Q8Block*>(table);
+        const auto scale = __half_as_ushort(blocks[row * (h.width / 32U) + feature / 32U].scale);
+        if ((scale & 0x7c00U) == 0x7c00U) { atomicOr(status, kGraphPleTableScaleStatus); return; }
+        gathered[element] = float_to_bf16(hip_ggml::q8_0_value(table, h.width, row, feature));
+    }
 }
+// Body of the device PLE hash + gather through the hot row cache (HotCache = true is its only
+// instantiation): the hash walk and table trait of the kernel above plus a read-only probe (the fill is
+// device_ple_cache_fill_kernel, after this kernel on the same stream). A hit reads the BF16 row a previous
+// gather stored for the same table row, the bits the decode below would produce. The probe leaves each
+// head's fill word (row id and hit bit) for the fill.
+template <std::uint32_t TableType, bool HotCache>
+__device__ __forceinline__ void device_ple_cached_hash_gather(const DevicePleHistoryHash& h, const void* table,
+    const std::uint32_t* token, const std::uint64_t* position, const std::uint32_t* previous,
+    std::uint16_t* gathered, std::uint32_t vocabulary, std::uint64_t context,
+    std::uint32_t* status, const DevicePleHotCache* cache) {
+    static_assert(HotCache, "the gather without the cache is graph_ple_gather_kernel");
+    if (atomicAdd(status, 0U)) return;
+    if (*token >= vocabulary || *position >= context) { atomicOr(status, 16U); return; }
+    std::uint64_t values[8]; values[0] = *token;
+    bool cut = false;
+    for (std::uint32_t shift = 1; shift < h.ngram; ++shift) {
+        const auto value = *position == 0 ? h.eos : previous[h.ngram - 1U - shift];
+        if (value >= vocabulary) { atomicOr(status, 16U); return; }
+        cut = cut || value == h.eos; values[shift] = cut ? h.eos : value;
+    }
+    const auto element = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (element >= h.heads * h.width) return;
+    const auto head = element / h.width;
+    const auto ngram = head / h.heads_per_ngram + 2U;
+    auto mixed = values[0] * h.multipliers[0];
+    for (std::uint32_t shift = 1; shift < ngram; ++shift) mixed ^= values[shift] * h.multipliers[shift];
+    const auto row = mixed % h.vocabularies[head] + h.offsets[head];
+    const auto feature = element % h.width;
+    if constexpr (HotCache) {
+        const auto slot = ple_device::hot_cache_slot(row, cache->shift);
+        const bool hit = cache->tags[slot] == ple_device::hot_cache_tag(row);
+        if (feature == 0U) {
+            cache->row_ids[head] = ple_device::hot_cache_fill_word(row, hit);
+            atomicAdd(cache->stats + (hit ? 0 : 1), 1U);
+        }
+        if (hit) { gathered[element] = cache->rows[slot * h.width + feature]; return; }
+    }
+    if constexpr (TableType == 30U) {
+        gathered[element] = static_cast<const std::uint16_t*>(table)[row * h.width + feature];
+    } else if constexpr (TableType == 7U) {
+        const auto* block = static_cast<const std::uint8_t*>(table) + (row * (h.width / 32U) + feature / 32U) * 24U;
+        if (!weight::ggml_exact::q5_1_finite(block)) { atomicOr(status, kGraphPleTableScaleStatus); return; }
+        gathered[element] = float_to_bf16(weight::ggml_exact::q5_1_value(block, feature % 32U));
+    } else {
+        static_assert(TableType == 8U, "resident PLE gather admits BF16, Q8_0 and Q5_1 tables");
+        const auto* blocks = static_cast<const hip_ggml::Q8Block*>(table);
+        const auto scale = __half_as_ushort(blocks[row * (h.width / 32U) + feature / 32U].scale);
+        if ((scale & 0x7c00U) == 0x7c00U) { atomicOr(status, kGraphPleTableScaleStatus); return; }
+        gathered[element] = float_to_bf16(hip_ggml::q8_0_value(table, h.width, row, feature));
+    }
+}
+#include "core/lowprec_hip/device_ple_cache_kernels.inc"
 __global__ void graph_ple_history_kernel(const std::uint32_t* token, const std::uint64_t* position,
     const std::uint32_t* previous, std::uint32_t* next, std::uint32_t count,
     std::uint32_t eos, std::uint32_t* status) {
@@ -1634,7 +1774,7 @@ struct PreparedPleLaunch {
     std::uint64_t expanded;
     PleTensors tensors;
     SessionStateAddress ngram_state, conv_state;
-    PleHashContract hash_contract;
+    PleHistoryHashContract hash_contract;
 };
 PreparedPleLaunch prepare_ple_launch(const ExecutionDispatchContext& context, void* user_data) {
     if (context.op !=
@@ -1656,7 +1796,7 @@ PreparedPleLaunch prepare_ple_launch(const ExecutionDispatchContext& context, vo
     if (user_data == nullptr ||
         context.resources == nullptr ||
         ((!current_hip_launch_context() || !current_hip_launch_context()->graph_capture) &&
-        context.resources->ple_lookup == nullptr)) {
+        context.resources->ple_embedding_lookup == nullptr)) {
         throw std::invalid_argument(
             "HIP PLE requires config and lookup backend");
     }
@@ -1686,11 +1826,14 @@ PreparedPleLaunch prepare_ple_launch(const ExecutionDispatchContext& context, vo
     const auto expanded_bytes =
         expanded *
         config.model.bytes_bf16;
+    // HC stream buffers (input read, output write) are sized in stream bytes.
+    const auto stream_bytes =
+        ple_fp32_streams(config) ? expanded * sizeof(float) : expanded_bytes;
 
     if (input.bytes <
-            expanded_bytes ||
+            stream_bytes ||
         output.bytes <
-            expanded_bytes ||
+            stream_bytes ||
         temporary.bytes <
             workspace_layout.total_bytes) {
         throw std::invalid_argument(
@@ -1762,7 +1905,7 @@ PreparedPleLaunch prepare_ple_launch(const ExecutionDispatchContext& context, vo
     }
 
     const auto hash_contract =
-        build_ple_hash_contract(
+        build_ple_history_hash_contract(
             config.model);
 
     return {&config, input, output, temporary, workspace_layout, expanded, tensors,
@@ -1776,29 +1919,23 @@ void preflight_ple(const ExecutionDispatchContext& context, void* user_data) {
     // finish the single pending backend lookup during metadata admission.
     if (prepared.config->upload_pool || prepared.config->enable_owned_event_upload)
         throw std::invalid_argument("known window PLE requires synchronous upload without an event pool");
-    if (!dynamic_cast<FileMappedPleLookupBackend*>(context.resources->ple_lookup))
+    if (!dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(context.resources->ple_embedding_lookup))
         throw std::invalid_argument("known window PLE currently admits the synchronous file-mapped backend only");
     const auto& table = *prepared.tensors.table.manifest;
     const auto& binding = *prepared.tensors.table.runtime;
     if (table.dimensions.size() != 2 || !table.dimensions[0] ||
         table.dimensions[1] < prepared.hash_contract.minimum_table_rows ||
-        (table.ggml_type != 30U && table.ggml_type != 20U) ||
         table.dimensions[0] > std::numeric_limits<std::uint64_t>::max() / 2U ||
         table.dimensions[0] * 2U != prepared.hash_contract.row_bytes ||
         binding.storage != RuntimeTensorStorage::file_mapped || !binding.address ||
         binding.bytes > std::numeric_limits<std::uintptr_t>::max() - binding.address)
         throw std::invalid_argument("known window PLE table metadata or mapping is incompatible");
-    auto stored_row_bytes = prepared.hash_contract.row_bytes;
-    if (table.ggml_type == 20U) {
-        if (table.dimensions[0] % iq4_nl::block_elements != 0U)
-            throw std::invalid_argument("known window PLE IQ4_NL rows require complete blocks");
-        stored_row_bytes = table.dimensions[0] / iq4_nl::block_elements * iq4_nl::block_bytes;
-    }
+    const auto stored_row_bytes = ple_stored_row_bytes(table.ggml_type, table.dimensions[0]);
     if (!stored_row_bytes || table.dimensions[1] > std::numeric_limits<std::uint64_t>::max() / stored_row_bytes ||
         table.byte_size < table.dimensions[1] * stored_row_bytes || binding.bytes < table.byte_size)
         throw std::invalid_argument("known window PLE declared table rows exceed the retained mapping");
-    if (context.resources->ple_hash_contract) {
-        const auto& a = *context.resources->ple_hash_contract;
+    if (context.resources->ple_history_hash_contract) {
+        const auto& a = *context.resources->ple_history_hash_contract;
         const auto& b = prepared.hash_contract;
         if (a.ngram_size != b.ngram_size || a.heads_per_ngram != b.heads_per_ngram ||
             a.head_count != b.head_count || a.head_dim != b.head_dim || a.eos_token_id != b.eos_token_id ||
@@ -1807,13 +1944,13 @@ void preflight_ple(const ExecutionDispatchContext& context, void* user_data) {
             throw std::invalid_argument("known window PLE prefetch hash contract differs from the selected launcher");
     }
     const auto bytes = static_cast<std::uint64_t>(prepared.hash_contract.head_count) * prepared.hash_contract.row_bytes;
-    if (bytes != prepared.workspace_layout.gathered_bytes || bytes > PleHashContract::maximum_heads * 512ULL)
+    if (bytes != prepared.workspace_layout.gathered_bytes || bytes > PleHistoryHashContract::maximum_heads * 512ULL)
         throw std::invalid_argument("PLE gathered upload does not match its exact workspace region");
 }
 
 // key/value: the row's key and value projections when a window computed them already for all its rows.
 void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gathered, float* key_rows = nullptr,
-    float* value_rows = nullptr) {
+    float* value_rows = nullptr, bool fuse_value_norm = false) {
     const auto& config = *prepared.config;
     const auto& input = prepared.input;
     const auto& output = prepared.output;
@@ -1850,9 +1987,7 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
         key = key_rows; value = value_rows;
     } else {
     launch_projection_by_kind(
-        weight_kind(
-            tensors.key.manifest->
-                ggml_type),
+        tensors.key.manifest->ggml_type,
         gathered,
         *tensors.key.runtime,
         static_cast<std::uint32_t>(
@@ -1862,9 +1997,7 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
         key);
 
     launch_projection_by_kind(
-        weight_kind(
-            tensors.value.manifest->
-                ggml_type),
+        tensors.value.manifest->ggml_type,
         gathered,
         *tensors.value.runtime,
         static_cast<std::uint32_t>(
@@ -1874,17 +2007,39 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
         value);
     }
 
-    hipLaunchKernelGGL(
-        normalize_key_and_gate_kernel,
+    const bool fp32_streams = ple_fp32_streams(config);
+    if (!fp32_streams) {
+        const auto hidden_size = static_cast<std::uint32_t>(config.model.hidden_size);
+        const auto channels = static_cast<std::uint32_t>(expanded);
+        const PleTailRows tail{key, channels, value, hidden_size,
+            reinterpret_cast<const std::uint16_t*>(input.address), channels,
+            reinterpret_cast<std::uint16_t*>(output.address), channels,
+            reinterpret_cast<std::uint16_t*>(conv_state.address),
+            reinterpret_cast<const void*>(tensors.norm_key.runtime->address),
+            reinterpret_cast<const void*>(tensors.norm_query.runtime->address),
+            reinterpret_cast<const void*>(tensors.norm_conv.runtime->address),
+            reinterpret_cast<const void*>(tensors.conv.runtime->address),
+            small_weight_kind(tensors.norm_key.manifest->ggml_type),
+            small_weight_kind(tensors.norm_query.manifest->ggml_type),
+            small_weight_kind(tensors.norm_conv.manifest->ggml_type),
+            small_weight_kind(tensors.conv.manifest->ggml_type),
+            gates, 1U, hidden_size, static_cast<std::uint32_t>(config.model.hc_count),
+            static_cast<std::uint32_t>(config.model.ple_conv_kernel_size),
+            static_cast<std::uint32_t>(config.model.ngram_size), config.model.rms_norm_epsilon};
+        enqueue_ple_tail_one(tail, gated, normalized, fuse_value_norm, hip_graph_status(), hip_execution_stream());
+        return;
+    }
+    const auto normalize_gate = [&](auto* query) {
+        using Stream = std::remove_const_t<std::remove_pointer_t<decltype(query)>>;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
+        HIP_KERNEL_NAME(normalize_key_and_gate_kernel<Stream>),
         dim3(
             static_cast<std::uint32_t>(
                 config.model.hc_count)),
         dim3(kThreads),
         0, hip_execution_stream(),
         key,
-        reinterpret_cast<
-            const std::uint16_t*>(
-                input.address),
+        query,
         reinterpret_cast<
             const void*>(
                 tensors.norm_key.
@@ -1904,7 +2059,12 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
             config.model.hidden_size),
         static_cast<std::uint32_t>(
             config.model.hc_count),
-        config.model.rms_norm_epsilon);
+        config.model.rms_norm_epsilon, PleValueNorm{});
+    };
+    if (fp32_streams)
+        normalize_gate(reinterpret_cast<const float*>(input.address));
+    else
+        normalize_gate(reinterpret_cast<const std::uint16_t*>(input.address));
     check_hip(
         hipGetLastError(),
         "HIP PLE key/query gate launch");
@@ -1913,7 +2073,7 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
         (expanded +
          kThreads - 1ULL) /
         kThreads;
-    hipLaunchKernelGGL(
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
         gated_value_kernel,
         dim3(
             static_cast<std::uint32_t>(
@@ -1931,7 +2091,7 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
         hipGetLastError(),
         "HIP PLE gated value launch");
 
-    hipLaunchKernelGGL(
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
         grouped_norm_kernel,
         dim3(
             static_cast<std::uint32_t>(
@@ -1966,16 +2126,16 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
          kThreads - 1ULL) /
         kThreads;
 
-    hipLaunchKernelGGL(
-        conv_residual_kernel,
+    const auto conv_residual = [&](auto* stream_in, auto* stream_out) {
+        using Stream = std::remove_const_t<std::remove_pointer_t<decltype(stream_in)>>;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
+        HIP_KERNEL_NAME(conv_residual_kernel<Stream>),
         dim3(
             static_cast<std::uint32_t>(
                 conv_blocks)),
         dim3(kThreads),
         0, hip_execution_stream(),
-        reinterpret_cast<
-            const std::uint16_t*>(
-                input.address),
+        stream_in,
         gated,
         normalized,
         reinterpret_cast<
@@ -1988,9 +2148,7 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
         small_weight_kind(
             tensors.conv.manifest->
                 ggml_type),
-        reinterpret_cast<
-            std::uint16_t*>(
-                output.address),
+        stream_out,
         static_cast<std::uint32_t>(
             expanded),
         history,
@@ -1998,12 +2156,331 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
             config.model.ple_conv_kernel_size),
         static_cast<std::uint32_t>(
             config.model.ngram_size), hip_graph_status());
+    };
+    if (fp32_streams)
+        conv_residual(reinterpret_cast<const float*>(input.address), reinterpret_cast<float*>(output.address));
+    else
+        conv_residual(reinterpret_cast<const std::uint16_t*>(input.address), reinterpret_cast<std::uint16_t*>(output.address));
     check_hip(
         hipGetLastError(),
         "HIP PLE convolution launch");
 
 }
 
+// Record the device hash + gather of one input row on `stream`: through the hot row cache and its fill
+// when `hot` is set, otherwise the incumbent captured gather. One launch site for the launcher's capture
+// path, the Layer-0 overlap fork and the no-model fixture.
+void enqueue_device_ple_kernels(const DevicePleHistoryHash& h, std::uint32_t table_type, const void* table,
+    const std::uint32_t* token, const std::uint64_t* position, const std::uint32_t* previous, std::uint16_t* gathered,
+    std::uint32_t vocabulary, std::uint64_t context, std::uint32_t* status, const DevicePleHotCache* hot,
+    hipStream_t stream) {
+    if (table_type != 30U && table_type != 8U && table_type != 7U)
+        throw std::invalid_argument("device PLE gather admits BF16, Q8_0 and Q5_1 tables");
+    const dim3 grid((h.heads * h.width + kThreads - 1U) / kThreads), threads(kThreads);
+    if (hot) {
+        auto* const gather = table_type == 8U ? &device_ple_hash_gather_kernel<8U>
+                           : table_type == 7U ? &device_ple_hash_gather_kernel<7U>
+                                              : &device_ple_hash_gather_kernel<30U>;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gather, grid, threads, 0, stream, h, table, token, position, previous,
+            gathered, vocabulary, context, status, *hot);
+        check_hip(hipGetLastError(), "device PLE hash/gather");
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, device_ple_cache_fill_kernel, grid, threads, 0, stream, *hot,
+            static_cast<const std::uint16_t*>(gathered), h.heads, h.width, status);
+        check_hip(hipGetLastError(), "device PLE hot cache fill");
+    } else {
+        auto* const gather = table_type == 8U ? &graph_ple_gather_kernel<8U>
+                           : table_type == 7U ? &graph_ple_gather_kernel<7U>
+                                              : &graph_ple_gather_kernel<30U>;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gather, grid, threads, 0, stream, h, table, token, position, previous,
+            gathered, vocabulary, context, status);
+        check_hip(hipGetLastError(), "device PLE hash/gather");
+    }
+}
+std::atomic<std::uint64_t> next_device_gather_generation{1};
+// Fixture only (testing::set_device_ple_fork_delay): a spin ahead of the forked gather on the auxiliary
+// stream, so a replay whose main stream does not honour the join edge projects before the gather stored.
+std::atomic<std::uint32_t> device_ple_fork_delay_iterations{0};
+#include "core/lowprec_hip/device_ple_fork_delay.inc"
+}  // namespace
+void testing::set_device_ple_fork_delay(std::uint32_t iterations) {
+    device_ple_fork_delay_iterations.store(iterations, std::memory_order_relaxed);
+}
+
+struct HipPleDeviceGather::Impl {
+    PleHistoryHashContract contract;
+    ple_device::HotCacheLayout layout;
+    hipStream_t aux = nullptr;
+    hipEvent_t fork_event = nullptr, join_event = nullptr;
+    // One device allocation: staging rows | head row ids | counters | cache tags | cache rows.
+    std::byte* block = nullptr;
+    std::uint64_t block_bytes = 0, staging_bytes = 0, generation = 0;
+    std::uint16_t* staging = nullptr;
+    DevicePleHotCache cache{};
+    // The table binding the cache content belongs to (zero address: none bound).
+    RuntimeTensorBinding table{};
+    std::uint32_t table_type = 0;
+    bool forked = false;
+    const HipLaunchContext* fork_scope = nullptr;
+    // The one execution stream this owner records on (first fork or inline gather until release_stream).
+    hipStream_t main = nullptr;
+    // A failed capture left the auxiliary stream inside it: nothing may be recorded until it is out.
+    bool quarantined = false;
+    HipPleDeviceGatherStats counters;
+
+    std::uint64_t ids_offset = 0, stats_offset = 0, tags_offset = 0, rows_offset = 0;
+
+    // Host geometry only: the catalog may construct this owner without device work.
+    Impl(const ModelContract& model, std::uint64_t hot_cache_bytes) : contract(build_ple_history_hash_contract(model)) {
+        if (contract.head_count == 0U || contract.head_count > PleHistoryHashContract::maximum_heads ||
+            contract.head_dim == 0U || contract.row_bytes != std::uint64_t{contract.head_dim} * 2U)
+            throw std::invalid_argument("device PLE gather requires a valid hash contract");
+        // The budget is a ceiling; the table's own row count bounds the slots.
+        layout = ple_device::hot_cache_layout(hot_cache_bytes, contract.row_bytes, contract.head_count,
+            contract.minimum_table_rows);
+        const auto align = [](std::uint64_t bytes) { return (bytes + 255U) & ~std::uint64_t{255U}; };
+        staging_bytes = std::uint64_t{contract.head_count} * contract.row_bytes;
+        ids_offset = align(staging_bytes);
+        stats_offset = ids_offset + align(std::uint64_t{PleHistoryHashContract::maximum_heads} * 8U);
+        tags_offset = stats_offset + 256U;
+        rows_offset = tags_offset + align(layout.tag_bytes);
+        block_bytes = rows_offset + align(layout.total_bytes - layout.tag_bytes);
+        counters.cache_slots = layout.slots;
+        counters.cache_bytes = layout.total_bytes;
+    }
+    // Device allocation, auxiliary stream and events, on the first prepare().
+    void ensure_device() {
+        if (block) return;
+        generation = next_device_gather_generation.fetch_add(1U, std::memory_order_relaxed);
+        try {
+            void* memory = nullptr;
+            check_hip(hipMalloc(&memory, static_cast<std::size_t>(block_bytes)), "device PLE gather allocation");
+            block = static_cast<std::byte*>(memory);
+            // Staging, row ids, counters and tags start at zero; cache rows are read only under a tag.
+            check_hip(hipMemset(block, 0, static_cast<std::size_t>(rows_offset)), "device PLE gather reset");
+            check_hip(hipStreamCreateWithFlags(&aux, hipStreamNonBlocking), "device PLE auxiliary stream");
+            check_hip(hipEventCreateWithFlags(&fork_event, hipEventDisableTiming), "device PLE fork event");
+            check_hip(hipEventCreateWithFlags(&join_event, hipEventDisableTiming), "device PLE join event");
+        } catch (...) { release(); throw; }
+        staging = reinterpret_cast<std::uint16_t*>(block);
+        cache.row_ids = reinterpret_cast<std::uint64_t*>(block + ids_offset);
+        cache.stats = reinterpret_cast<std::uint32_t*>(block + stats_offset);
+        cache.tags = reinterpret_cast<std::uint64_t*>(block + tags_offset);
+        cache.rows = reinterpret_cast<std::uint16_t*>(block + rows_offset);
+        cache.shift = layout.shift;
+    }
+    // Drain the auxiliary stream first: its queued work may still wait on or record these events.
+    void release() noexcept {
+        if (aux) (void)hipStreamSynchronize(aux);
+        if (join_event) { (void)hipEventDestroy(join_event); join_event = nullptr; }
+        if (fork_event) { (void)hipEventDestroy(fork_event); fork_event = nullptr; }
+        if (aux) { (void)hipStreamDestroy(aux); aux = nullptr; }
+        if (block) { (void)hipFree(block); block = nullptr; }
+    }
+    ~Impl() { release(); }
+
+    // True when the auxiliary stream is in no capture (or does not exist yet).
+    [[nodiscard]] bool aux_outside_capture() const noexcept {
+        if (!aux) return true;
+        hipStreamCaptureStatus status{};
+        return hipStreamIsCapturing(aux, &status) == hipSuccess && status == hipStreamCaptureStatusNone;
+    }
+    // Refuse a quarantined owner; the quarantine lifts once the auxiliary stream has left the failed capture.
+    void require_usable() {
+        if (quarantined && aux_outside_capture()) quarantined = false;
+        if (quarantined) throw std::logic_error("device PLE gather auxiliary stream is still inside a failed capture");
+    }
+    // Staging rows, events, the auxiliary stream and the cache are shared by everything recorded through this
+    // owner, and the cache's probe / fill order is a stream order: one execution stream only.
+    void bind(hipStream_t stream) {
+        if (!stream) throw std::invalid_argument("device PLE gather requires an explicit execution stream");
+        if (main && main != stream) throw std::invalid_argument("device PLE gather is bound to another execution stream");
+        main = stream;
+    }
+
+    struct Table { const ManifestTensor* manifest; const RuntimeTensorBinding* runtime; };
+    // The model's one n-gram table and its runtime binding.
+    [[nodiscard]] static Table find_table(const ExecutionRuntimeResources& resources) {
+        if (!resources.model_manifest || !resources.model_weights)
+            throw std::invalid_argument("device PLE gather requires the model manifest and weights");
+        Table found{nullptr, nullptr};
+        const auto& tensors = resources.model_manifest->tensors;
+        for (std::size_t index = 0; index < tensors.size(); ++index) {
+            if (tensors[index].role != TensorRole::ngram_table) continue;
+            if (found.manifest) throw std::invalid_argument("device PLE gather requires one n-gram table");
+            found.manifest = &tensors[index];
+            for (const auto& binding : resources.model_weights->tensors)
+                if (binding.tensor_index == index) found.runtime = &binding;
+        }
+        if (!found.manifest || !found.runtime) throw std::invalid_argument("device PLE gather found no bound n-gram table");
+        return found;
+    }
+    [[nodiscard]] bool same_table(const RuntimeTensorBinding& runtime, std::uint32_t type) const noexcept {
+        return table.address != 0U && table.address == runtime.address && table.bytes == runtime.bytes &&
+            table.allocation_generation == runtime.allocation_generation && table.storage == runtime.storage &&
+            table_type == type;
+    }
+    void admit(const Table& candidate) const {
+        const auto& m = *candidate.manifest;
+        const auto& r = *candidate.runtime;
+        const auto row_bytes = m.dimensions.size() == 2U ? ple_resident_row_bytes(m.ggml_type, m.dimensions[0]) : 0U;
+        if (!row_bytes || m.dimensions[0] != contract.head_dim || m.dimensions[1] < contract.minimum_table_rows ||
+            contract.minimum_table_rows > std::numeric_limits<std::uint64_t>::max() / row_bytes ||
+            (r.storage != RuntimeTensorStorage::resident && r.storage != RuntimeTensorStorage::repacked_cache) ||
+            !r.address || !r.allocation_generation || r.bytes < contract.minimum_table_rows * row_bytes)
+            throw std::invalid_argument("device PLE gather requires a resident BF16, Q8_0 or Q5_1 n-gram table");
+    }
+    // The cache serves the bound table unless its rows already are the gathered bytes (BF16).
+    [[nodiscard]] const DevicePleHotCache* hot_cache() const noexcept {
+        return layout.slots && ple_device::hot_cache_serves(table_type) ? &cache : nullptr;
+    }
+
+    // Record hash + gather (+ cache fill) of the scope's token on `stream`, into `gathered`.
+    void enqueue(const HipLaunchContext& graph, std::uint16_t* gathered, hipStream_t stream) const {
+        enqueue_device_ple_kernels(ple_device::history_hash(contract), table_type, reinterpret_cast<const void*>(table.address),
+            reinterpret_cast<const std::uint32_t*>(graph.arguments.memory.arena_base + graph.arguments.token_offset),
+            reinterpret_cast<const std::uint64_t*>(graph.arguments.memory.arena_base + graph.arguments.position_offset),
+            reinterpret_cast<const std::uint32_t*>(graph.ngram_input.arena_base), gathered, graph.vocabulary_size,
+            graph.context_tokens, reinterpret_cast<std::uint32_t*>(graph.status.arena_base), hot_cache(), stream);
+    }
+    // The staging rows as a graph view, for the shared binding validation.
+    [[nodiscard]] ExecutionBufferAddress staging_view() const {
+        ExecutionBufferAddress view;
+        view.address = reinterpret_cast<std::uintptr_t>(staging);
+        view.bytes = staging_bytes;
+        view.allocation_generation = generation;
+        view.use.generation = 1;
+        return view;
+    }
+    void validate(const HipLaunchContext& graph, const ExecutionBufferAddress& gathered) const {
+        validate_graph_ple_bindings(contract, graph.vocabulary_size, graph.context_tokens, table, graph.arguments,
+            graph.status, gathered, graph.ngram_input, graph.ngram_output, table_type,
+            graph.ngram_input.arena_base == graph.ngram_output.arena_base);
+    }
+    // The main stream joins a recorded fork; returns the staged gathered rows.
+    [[nodiscard]] std::uint16_t* join(const HipLaunchContext& graph) {
+        if (!forked || fork_scope != &graph || graph.stream != main)
+            throw std::logic_error("device PLE join has no fork of this capture scope");
+        check_hip(hipStreamWaitEvent(graph.stream, join_event, 0), "main joins the device PLE gather");
+        forked = false; fork_scope = nullptr;
+        ++counters.joins;
+        return staging;
+    }
+};
+
+HipPleDeviceGather::HipPleDeviceGather(const ModelContract& model, std::uint64_t hot_cache_bytes)
+    : impl_(std::make_unique<Impl>(model, hot_cache_bytes)) {}
+HipPleDeviceGather::~HipPleDeviceGather() = default;
+// The launcher's access to the owner's state (the class exposes no Impl accessor).
+struct HipPleDeviceGatherAccess {
+    [[nodiscard]] static HipPleDeviceGather::Impl& impl(HipPleDeviceGather& owner) noexcept { return *owner.impl_; }
+};
+
+void HipPleDeviceGather::prepare(const ExecutionRuntimeResources& resources) {
+    auto& p = *impl_;
+    if (p.forked || current_hip_launch_context()) throw std::logic_error("device PLE gather binds its table outside a launch scope");
+    p.require_usable();
+    const auto found = Impl::find_table(resources);
+    p.admit(found);
+    if (p.same_table(*found.runtime, found.manifest->ggml_type)) return;
+    p.ensure_device();
+    // Another table (or another generation of it): cached rows no longer describe it.
+    if (p.table.address != 0U) {
+        check_hip(hipStreamSynchronize(p.aux), "device PLE auxiliary stream idle before rebind");
+        if (p.layout.slots)
+            check_hip(hipMemset(p.cache.tags, 0, static_cast<std::size_t>(p.layout.tag_bytes)), "device PLE hot cache reset");
+        ++p.counters.cache_resets;
+    }
+    p.table = *found.runtime;
+    p.table_type = found.manifest->ggml_type;
+}
+
+bool HipPleDeviceGather::prepared_for(const ExecutionRuntimeResources& resources) const {
+    const auto found = Impl::find_table(resources);
+    return impl_->same_table(*found.runtime, found.manifest->ggml_type);
+}
+
+void HipPleDeviceGather::fork(const ExecutionRuntimeResources& resources) {
+    auto& p = *impl_;
+    const auto* graph = current_hip_launch_context();
+    if (!graph || !graph->graph_capture || p.forked)
+        throw std::logic_error("device PLE fork requires an idle owner inside a capture scope");
+    p.require_usable();
+    if (!prepared_for(resources)) throw std::invalid_argument("device PLE fork requires the prepared n-gram table");
+    p.validate(*graph, p.staging_view());
+    // The fork is a pair of graph edges only if the main stream is capturing and the auxiliary stream is in
+    // no capture now and inside the main one after its wait. Checked on both sides: nothing is enqueued on
+    // the auxiliary stream unless it joined, so a runtime that keeps it out fails here instead of running
+    // the gather once, eagerly, against inputs no replay uploaded.
+    hipStreamCaptureStatus main_capture{}, aux_capture{};
+    check_hip(hipStreamIsCapturing(graph->stream, &main_capture), "query device PLE main capture");
+    check_hip(hipStreamIsCapturing(p.aux, &aux_capture), "query device PLE auxiliary capture");
+    if (main_capture != hipStreamCaptureStatusActive || aux_capture != hipStreamCaptureStatusNone)
+        throw std::logic_error("device PLE fork requires a capturing main stream and an idle auxiliary stream");
+    p.bind(graph->stream);
+    try {
+        check_hip(hipEventRecord(p.fork_event, graph->stream), "record device PLE fork");
+        check_hip(hipStreamWaitEvent(p.aux, p.fork_event, 0), "auxiliary stream waits for the device PLE fork");
+        aux_capture = hipStreamCaptureStatusNone;
+        check_hip(hipStreamIsCapturing(p.aux, &aux_capture), "query device PLE auxiliary capture after fork");
+        if (aux_capture != hipStreamCaptureStatusActive)
+            throw std::runtime_error("device PLE fork did not join the graph capture");
+        if (const auto delay = device_ple_fork_delay_iterations.load(std::memory_order_relaxed)) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, device_ple_fork_delay_kernel, dim3(1), dim3(1), 0, p.aux, delay);
+            check_hip(hipGetLastError(), "device PLE fork delay (fixture)");
+        }
+        p.enqueue(*graph, p.staging, p.aux);
+        check_hip(hipEventRecord(p.join_event, p.aux), "record device PLE gather done");
+    } catch (...) {
+        // Not forked. If the auxiliary stream is inside the capture it stays quarantined until the capture's
+        // owner has ended it and called reset(); if it stayed outside, only an event wait was submitted on it.
+        p.forked = false; p.fork_scope = nullptr;
+        p.quarantined = !p.aux_outside_capture();
+        throw;
+    }
+    p.forked = true; p.fork_scope = graph;
+    ++p.counters.forks;
+}
+
+bool HipPleDeviceGather::forked() const noexcept { return impl_->forked; }
+bool HipPleDeviceGather::usable() const noexcept { return !impl_->quarantined; }
+bool HipPleDeviceGather::reset() noexcept {
+    auto& p = *impl_;
+    p.forked = false; p.fork_scope = nullptr;
+    // An unjoined fork leaves the auxiliary stream inside the capture until that capture has ended. If it is
+    // still there (the capture was not ended, or the runtime kept it), the owner refuses prepare() and fork().
+    p.quarantined = !p.aux_outside_capture();
+    return !p.quarantined;
+}
+bool HipPleDeviceGather::join_failed_capture(void* stream) noexcept {
+    auto& p = *impl_;
+    if (!stream || !p.aux) return stream != nullptr;
+    hipStreamCaptureStatus aux_capture{};
+    if (hipStreamIsCapturing(p.aux, &aux_capture) != hipSuccess) return false;
+    if (aux_capture == hipStreamCaptureStatusNone) return true;
+    return hipEventRecord(p.join_event, p.aux) == hipSuccess &&
+           hipStreamWaitEvent(static_cast<hipStream_t>(stream), p.join_event, 0) == hipSuccess;
+}
+void HipPleDeviceGather::release_stream(void* stream) noexcept {
+    auto& p = *impl_;
+    if (!p.main || p.main != static_cast<hipStream_t>(stream)) return;
+    // The stream's graphs are gone; let queued auxiliary work finish before another stream binds.
+    if (p.aux && p.aux_outside_capture()) (void)hipStreamSynchronize(p.aux);
+    p.main = nullptr;
+}
+
+HipPleDeviceGatherStats HipPleDeviceGather::stats() const {
+    auto result = impl_->counters;
+    result.cache_active = impl_->hot_cache() != nullptr;
+    if (!impl_->block) return result;
+    std::array<std::uint32_t, 2> device{};
+    check_hip(hipStreamSynchronize(impl_->aux), "device PLE auxiliary stream idle before counters");
+    check_hip(hipMemcpy(device.data(), impl_->cache.stats, sizeof(device), hipMemcpyDeviceToHost), "device PLE counters");
+    result.cache_hits = device[0];
+    result.cache_misses = device[1];
+    return result;
+}
+
+namespace {
 void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
     const auto prepared = prepare_ple_launch(context, user_data);
     const auto& config = *prepared.config;
@@ -2016,15 +2493,15 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
     alignas(64)
     std::array<
         std::byte,
-        PleHashContract::maximum_heads * 512>
+        PleHistoryHashContract::maximum_heads * 512>
         host_staging{};
 
-    PleHashResult hash;
+    PleHistoryHashResult hash;
     const auto* graph = current_hip_launch_context();
     if (graph && graph->graph_capture) {
         if (!config.enable_resident_graph || config.upload_pool || config.enable_owned_event_upload ||
-            tensors.table.manifest->ggml_type != 30)
-            throw std::invalid_argument("captured PLE requires opt-in resident BF16 table without host upload");
+            !ple_resident_row_bytes(tensors.table.manifest->ggml_type, hash_contract.head_dim))
+            throw std::invalid_argument("captured PLE requires opt-in resident BF16, Q8_0 or Q5_1 table without host upload");
         hash.row_count = hash_contract.head_count;
     } else {
     // STRIX_PLE_GAP_WITNESS: bracket this step's host gather on the stream (diagnostic only).
@@ -2034,7 +2511,7 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
     const int gap_pair = ple_gap::eager_site().begin(hip_execution_stream());
     if (gap_pair >= 0) { gap_activity.emplace(); gap_scope.emplace(false, &*gap_activity); }
     auto& backend =
-        *context.resources->ple_lookup;
+        *context.resources->ple_embedding_lookup;
 
     if (context.resources->ple_prefetch != nullptr &&
         context.resources->ple_prefetch->active) {
@@ -2047,7 +2524,7 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
                 "PLE prefetched lookup exceeds fixed host staging");
         }
         hash =
-            finish_ple_lookup_prefetch(
+            finish_ple_embedding_lookup_prefetch(
                 context.input_token_id,
                 context.position,
                 backend,
@@ -2059,7 +2536,7 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
     } else {
         std::array<
             std::uint32_t,
-            PleHashContract::maximum_ngram - 1>
+            PleHistoryHashContract::maximum_ngram - 1>
             previous{};
         const auto context_count =
             static_cast<std::size_t>(
@@ -2088,7 +2565,7 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
                     previous.data(),
                     context_count));
 
-        PleLookupRequest lookup;
+        PleEmbeddingLookupRequest lookup;
         lookup.row_ids =
             std::span<const std::uint64_t>(
                 hash.row_ids.data(),
@@ -2110,7 +2587,7 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
                 "PLE lookup exceeds fixed host staging");
         }
 
-        PleLookupHandle handle = 0;
+        PleEmbeddingLookupHandle handle = 0;
         try {
             handle =
                 backend.start(
@@ -2156,21 +2633,42 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
         auto gathered_view = temporary;
         gathered_view.address = reinterpret_cast<std::uintptr_t>(gathered);
         gathered_view.bytes = workspace_layout.gathered_bytes;
+        // One in-place history binding is the device-resident form; two views are the incumbent one.
+        const bool resident_history = graph->ngram_input.arena_base == graph->ngram_output.arena_base;
         validate_graph_ple_bindings(hash_contract, graph->vocabulary_size, graph->context_tokens,
             *tensors.table.runtime, graph->arguments, graph->status, gathered_view,
-            graph->ngram_input, graph->ngram_output);
-        DevicePleHash h{};
+            graph->ngram_input, graph->ngram_output, tensors.table.manifest->ggml_type, resident_history);
+        auto* const device = config.device_gather ? &HipPleDeviceGatherAccess::impl(*config.device_gather) : nullptr;
+        if (device && device->same_table(*tensors.table.runtime, tensors.table.manifest->ggml_type)) {
+            // Device PLE mode. A recorded fork already gathered on the auxiliary stream: join it and
+            // project from its staging rows. Otherwise the same kernels run here on the main stream.
+            device->require_usable();
+            if (device->forked) {
+                gathered = device->join(*graph);
+            } else {
+                device->bind(graph->stream);
+                device->enqueue(*graph, gathered, graph->stream);
+                ++device->counters.inline_gathers;
+            }
+        } else {
+        if (device && device->forked) throw std::logic_error("device PLE fork belongs to another table binding");
+        DevicePleHistoryHash h{};
         h.ngram = hash_contract.ngram_size; h.heads_per_ngram = hash_contract.heads_per_ngram;
         h.heads = hash_contract.head_count; h.width = hash_contract.head_dim; h.eos = hash_contract.eos_token_id;
         std::copy_n(hash_contract.multipliers.begin(), 8, h.multipliers);
         std::copy_n(hash_contract.head_offsets.begin(), 32, h.offsets);
         std::copy_n(hash_contract.head_vocab_sizes.begin(), 32, h.vocabularies);
-        hipLaunchKernelGGL(graph_ple_gather_kernel, dim3((h.heads * h.width + 255U) / 256U), dim3(256),
-            0, graph->stream, h, reinterpret_cast<const std::uint16_t*>(tensors.table.runtime->address),
+        const auto table_type = tensors.table.manifest->ggml_type;
+        auto* const gather = table_type == 8U ? &graph_ple_gather_kernel<8U>
+                           : table_type == 7U ? &graph_ple_gather_kernel<7U>
+                                              : &graph_ple_gather_kernel<30U>;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gather, dim3((h.heads * h.width + 255U) / 256U), dim3(256),
+            0, graph->stream, h, reinterpret_cast<const void*>(tensors.table.runtime->address),
             reinterpret_cast<const std::uint32_t*>(graph->arguments.memory.arena_base + graph->arguments.token_offset),
             hip_graph_position(), reinterpret_cast<const std::uint32_t*>(graph->ngram_input.arena_base),
             gathered, graph->vocabulary_size, graph->context_tokens, hip_graph_status());
         check_hip(hipGetLastError(), "resident PLE graph hash/gather");
+        }
     } else {
     // The synchronous host upload uses the backend/default copy stream. An
     // explicit nonblocking eager stream must first release reused arena views.
@@ -2192,10 +2690,10 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
     }
     }
 
-    enqueue_ple_device(prepared, gathered);
+    enqueue_ple_device(prepared, gathered, nullptr, nullptr, ple_fused_decode_tail());
 
     if (graph && graph->graph_capture) {
-        hipLaunchKernelGGL(graph_ple_history_kernel, dim3(1), dim3(1), 0, graph->stream,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, graph_ple_history_kernel, dim3(1), dim3(1), 0, graph->stream,
             reinterpret_cast<const std::uint32_t*>(graph->arguments.memory.arena_base + graph->arguments.token_offset),
             hip_graph_position(), reinterpret_cast<const std::uint32_t*>(graph->ngram_input.arena_base),
             reinterpret_cast<std::uint32_t*>(graph->ngram_output.arena_base), hash_contract.ngram_size - 1U,
@@ -2231,6 +2729,7 @@ std::string kernel_id(
                     HipActivationStorage::bf16
                 ? "bf16"
                 : "fp32") +
+        (ple_fp32_streams(config) && config.activation != HipActivationStorage::fp32 ? ".sfp32" : "") +
         ".h" +
         std::to_string(
             config.model.hidden_size) +
@@ -2269,47 +2768,53 @@ std::uint64_t implementation_identity(
         static_cast<std::uint64_t>(
             config.activation));
     hash_u64(hash, config.enable_resident_graph ? 1 : 0);
+    // Distinct stream storage enters the identity only when set and different from the activation.
+    if (config.stream_activation.has_value() && *config.stream_activation != config.activation)
+        hash_u64(hash, 0x73747265616d7331ULL ^ static_cast<std::uint64_t>(*config.stream_activation));
     if (config.upload_pool != nullptr || config.enable_owned_event_upload) {
         hash_u64(hash, 0x484f535455504c31ULL);
+    }
+    // The device PLE mode enters the identity only when bound, so the incumbent identity is unchanged.
+    if (config.device_gather != nullptr || config.enable_device_gather) {
+        hash_u64(hash, 0x504c454445563031ULL);
     }
     return hash;
 }
 
 }  // namespace
-void testing::enqueue_ple_q8_projection(bool wave8,const std::uint16_t* input,const void* q8,std::uint32_t input_width,
+void testing::enqueue_ple_q8_weight_projection(bool wave8,const std::uint16_t* input,const void* q8,std::uint32_t input_width,
     std::uint32_t output_width,float* output,void* stream) {
     const auto s=static_cast<hipStream_t>(stream);
-    if(wave8) hipLaunchKernelGGL(project_wave8_q8_bf16_to_fp32_kernel,dim3((output_width+7U)/8U),dim3(256),0,s,input,q8,input_width,output_width,output);
-    else hipLaunchKernelGGL(HIP_KERNEL_NAME(project_bf16_to_fp32_kernel<WeightKind::q8_0>),dim3(output_width),dim3(kThreads),0,s,
+    if(wave8) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, project_wave8_q8_bf16_to_fp32_kernel,dim3((output_width+7U)/8U),dim3(256),0,s,input,q8,input_width,output_width,output);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::rows_kernel<ProjectBf16ToFp32<WeightKind::q8_0>>),dim3(output_width),dim3(kThreads),0,s,
         input,q8,input_width,output_width,output);
     check_hip(hipGetLastError(),"PLE Q8 projection test launch");
 }
 void testing::enqueue_ple_tail(bool rows_form,float* keys,const float* values,const std::uint16_t* input,std::uint32_t input_stride,
     std::uint16_t* output,std::uint32_t output_stride,std::uint16_t* conv_state,const void* norm_key,const void* norm_query,
     const void* norm_conv,const void* conv,bool bf16_weights,std::uint32_t rows,std::uint32_t hidden_size,std::uint32_t hc_count,
-    std::uint32_t kernel_size,std::uint32_t ngram_size,float epsilon,float* scratch,void* stream) {
+    std::uint32_t kernel_size,std::uint32_t ngram_size,float epsilon,float* scratch,void* stream,bool fuse_value_norm,
+    std::uint16_t* history_snapshot) {
     const auto s=static_cast<hipStream_t>(stream);
     const auto kind=bf16_weights?SmallWeightKind::bf16:SmallWeightKind::f32;
-    const auto expanded=hidden_size*hc_count,history=(kernel_size-1U)*ngram_size,blocks=(expanded+kThreads-1U)/kThreads;
+    const auto expanded = hidden_size * hc_count;
     if(rows_form){
         const PleTailRows t{keys,expanded,values,hidden_size,input,input_stride,output,output_stride,conv_state,norm_key,norm_query,
             norm_conv,conv,kind,kind,kind,kind,scratch,rows,hidden_size,hc_count,kernel_size,ngram_size,epsilon};
-        enqueue_ple_tail_rows(t,nullptr,s);
+        enqueue_ple_tail_rows(t,nullptr,s,history_snapshot);
         return;
     }
-    // The launch sequence of enqueue_ple_device after its projections, one row at a time.
-    float* gates=scratch;float* gated=scratch+hc_count;float* normalized=gated+expanded;
-    for(std::uint32_t r=0;r<rows;++r){
-        float* key=keys+static_cast<std::uint64_t>(r)*expanded;const float* value=values+static_cast<std::uint64_t>(r)*hidden_size;
-        const auto* in=input+static_cast<std::uint64_t>(r)*input_stride;auto* out=output+static_cast<std::uint64_t>(r)*output_stride;
-        hipLaunchKernelGGL(normalize_key_and_gate_kernel,dim3(hc_count),dim3(kThreads),0,s,key,in,norm_key,kind,norm_query,kind,gates,
-            hidden_size,hc_count,epsilon);
-        hipLaunchKernelGGL(gated_value_kernel,dim3(blocks),dim3(kThreads),0,s,value,gates,gated,hidden_size,hc_count);
-        hipLaunchKernelGGL(grouped_norm_kernel,dim3(hc_count),dim3(kThreads),0,s,gated,norm_conv,kind,normalized,hidden_size,hc_count,epsilon);
-        hipLaunchKernelGGL(conv_residual_kernel,dim3(blocks),dim3(kThreads),0,s,in,gated,normalized,conv_state,conv,kind,out,expanded,
-            history,kernel_size,ngram_size,nullptr);
+    float* gated = scratch + hc_count;
+    float* normalized = gated + expanded;
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        const PleTailRows t{keys + static_cast<std::uint64_t>(r) * expanded, expanded,
+            values + static_cast<std::uint64_t>(r) * hidden_size, hidden_size,
+            input + static_cast<std::uint64_t>(r) * input_stride, input_stride,
+            output + static_cast<std::uint64_t>(r) * output_stride, output_stride,
+            conv_state, norm_key, norm_query, norm_conv, conv, kind, kind, kind, kind,
+            scratch, 1U, hidden_size, hc_count, kernel_size, ngram_size, epsilon};
+        enqueue_ple_tail_one(t, gated, normalized, fuse_value_norm, nullptr, s);
     }
-    check_hip(hipGetLastError(),"PLE tail test launch");
 }
 
 struct HipPleLauncherBundle::OwnedUploads {
@@ -2329,9 +2834,26 @@ HipPleLauncherBundle::HipPleLauncherBundle(HipPleLauncherConfig config)
         uploads_ = std::make_unique<OwnedUploads>();
         config_.upload_pool = &uploads_->pool;
     }
+    if (config_.enable_device_gather) {
+        if (config_.device_gather != nullptr || !config_.enable_resident_graph) {
+            throw std::invalid_argument("PLE device gather is an owned or an injected owner of the resident graph path");
+        }
+        device_ = std::make_unique<HipPleDeviceGather>(config_.model, config_.device_hot_cache_bytes);
+        config_.device_gather = device_.get();
+    }
 }
 
 HipPleLauncherBundle::~HipPleLauncherBundle() = default;
+
+void testing::enqueue_device_ple_gather(const PleHistoryHashContract& contract, std::uint32_t table_ggml_type,
+    const void* table, const std::uint32_t* token, const std::uint64_t* position, const std::uint32_t* previous,
+    std::uint16_t* gathered, std::uint32_t vocabulary, std::uint64_t context, std::uint32_t* status,
+    const DevicePleGatherCache* cache, void* stream) {
+    DevicePleHotCache hot{};
+    if (cache) hot = {cache->tags, cache->rows, cache->row_ids, cache->stats, cache->shift};
+    enqueue_device_ple_kernels(ple_device::history_hash(contract), table_ggml_type, table, token, position, previous,
+        gathered, vocabulary, context, status, cache ? &hot : nullptr, static_cast<hipStream_t>(stream));
+}
 
 void register_hip_ple_kernel_variant(
     const ModelContract& model,
@@ -2482,6 +3004,34 @@ register_for_compiled_execution(
 }
 
 #include "hip_ple_rows_site.inc"
+void testing::enqueue_ple_bf16_projection_rows(bool rows_form, const std::uint16_t* input, std::uint32_t input_stride,
+    const void* bf16, std::uint32_t input_width, std::uint32_t output_width, std::uint32_t rows, float* output, void* stream) {
+    const auto s = static_cast<decltype(hip_execution_stream())>(stream);
+    std::uint32_t first = 0;
+    if (rows_form) {
+        if (wave8_rows_admit(ple_projection::ggml_bf16, ple_projection::ggml_bf16, bf16, bf16, input_width, input,
+                std::uint64_t{input_stride} * sizeof(std::uint16_t), true) != ple_projection::Rows::bf16)
+            throw std::invalid_argument("PLE BF16 rows fixture: operands outside the rows admission");
+        for (; rows - first >= kPleWideRows; first += kPleWideRows)
+            launch_wave8_rows_wide<WeightKind::bf16>(kPleWideRows, input + std::uint64_t{first} * input_stride, input_stride, bf16,
+                input_width, output_width, output + std::uint64_t{first} * output_width, s);
+        for (; first < rows; first += 8U)
+            static_cast<void>(launch_wave8_rows_count<WeightKind::bf16>(std::min<std::uint32_t>(8U, rows - first),
+                input + std::uint64_t{first} * input_stride, input_stride, bf16, input_width, output_width,
+                output + std::uint64_t{first} * output_width, s));
+    } else {
+        // The production per-row path: the launcher's launch_projection_by_kind on the stream s.
+        HipLaunchContext context;
+        context.stream = s;
+        const HipLaunchScope scope(context);
+        RuntimeTensorBinding weights;
+        weights.address = reinterpret_cast<std::uintptr_t>(bf16);
+        for (; first < rows; ++first)
+            launch_projection_by_kind(ple_projection::ggml_bf16, input + std::uint64_t{first} * input_stride, weights, input_width,
+                output_width, output + std::uint64_t{first} * output_width);
+    }
+    check_hip(hipGetLastError(), "PLE BF16 rows projection test launch");
+}
 // FAST ple_rows_f16: the same rows and FP32 stores for q8_rows::tiled (row r at input0 + r * input_stride).
 struct PleTiledSite {
     using Input = std::uint16_t;
@@ -2532,38 +3082,111 @@ bool testing::enqueue_ple_projection_pair(int mode, const std::uint16_t* input, 
     // Same per-row arithmetic as the production narrow remainder. Leave it out
     // of the candidate; no speculative row padding or masked arithmetic.
     for (; first < rows; ++first) {
-        testing::enqueue_ple_q8_projection(true, input + std::uint64_t{first} * input_stride,
+        testing::enqueue_ple_q8_weight_projection(true, input + std::uint64_t{first} * input_stride,
             key_weights, width, key_outputs, keys + std::uint64_t{first} * key_stride, stream);
-        testing::enqueue_ple_q8_projection(true, input + std::uint64_t{first} * input_stride,
+        testing::enqueue_ple_q8_weight_projection(true, input + std::uint64_t{first} * input_stride,
             value_weights, width, value_outputs, values + std::uint64_t{first} * value_stride, stream);
     }
     check_hip(hipGetLastError(), "PLE pair fixture launch");
     return reused;
 }
 
+static bool prefill_ple_timing_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_PREFILL_TIMING", false);
+    return enabled;
+}
+
+// Keep absolute steady-clock bounds as well as elapsed time for correlation with kernel traces.
+static void report_prefill_ple_host_span(const char* phase, std::uint64_t first, std::uint64_t rows,
+    std::chrono::steady_clock::time_point begin, std::chrono::steady_clock::time_point end) noexcept {
+    using std::chrono::duration_cast;
+    using std::chrono::nanoseconds;
+    std::fprintf(stderr, "prefill ple host phase=%s first=%llu rows=%llu begin_ns=%lld end_ns=%lld ms=%.6f\n",
+        phase, static_cast<unsigned long long>(first), static_cast<unsigned long long>(rows),
+        static_cast<long long>(duration_cast<nanoseconds>(begin.time_since_epoch()).count()),
+        static_cast<long long>(duration_cast<nanoseconds>(end.time_since_epoch()).count()),
+        std::chrono::duration<double, std::milli>(end - begin).count());
+}
+
+// A stage owns one output slot per head. The lookup places each unique raw
+// row at its first occurrence. Unpack those anchors in place, then copy from
+// anchors to the repeated slots. No GPU write targets an anchor in the scatter.
+template <bool Scatter>
+__global__ void ple_raw_iq4_stage_kernel(unsigned char* base, std::uint64_t stride, unsigned heads, unsigned width) {
+    const unsigned slot = blockIdx.x, row = slot / heads, head = slot % heads;
+    auto* staging = base + row * stride;
+    const unsigned row_bytes = 2U * width;
+    const unsigned anchor = reinterpret_cast<const unsigned*>(staging + heads * row_bytes)[head];
+    if ((anchor != slot) != Scatter) return;
+    auto* values = reinterpret_cast<std::uint16_t*>(staging + head * row_bytes);
+    const unsigned column = threadIdx.x;
+    if constexpr (Scatter) {
+        const auto* source = reinterpret_cast<const std::uint16_t*>(base + (anchor / heads) * stride +
+            (anchor % heads) * row_bytes);
+        if (column < width) values[column] = source[column];
+    } else {
+        const float value = column < width ? hip_ggml::iq4_nl_value(values, width, 0U, column) : 0.0F;
+        // Every raw byte in the head is read before a BF16 store may overwrite it.
+        __syncthreads();
+        if (column < width) values[column] = numeric::bf16_bits::float_to_bf16(value);
+    }
+}
+
+static bool prefill_ple_raw_gpu() {
+    static const bool enabled = strix::envcfg::flag("STRIX_PREFILL_PLE_RAW_GPU", false, strix::EnvFlagMatch::exact);
+    return enabled;
+}
+
+static bool prefill_ple_dedup_iq4() {
+    static const bool enabled = strix::envcfg::flag("STRIX_PREFILL_PLE_DEDUP_IQ4", false, strix::EnvFlagMatch::exact);
+    return enabled;
+}
+
 // Gathers rows (heads row ids each) from the file-mapped table into staging + r * stride on up to 8 threads, each with
-// its own stateless FileMappedPleLookupBackend: the same calls as the launch path's deferred gather.
-static void gather_staged_rows(std::byte* staging, std::uint64_t stride, std::span<const std::uint32_t> row_ids, std::uint32_t heads,
+// its own stateless FileMappedPleEmbeddingLookupBackend: the same calls as the launch path's deferred gather.
+static bool gather_staged_rows(std::byte* staging, std::uint64_t stride, std::uint64_t first,
+    std::span<const std::uint32_t> row_ids, std::uint32_t heads,
     std::uint64_t row_bytes, TensorPair table, std::uint64_t* majflt,
     const ple_reclaim::Prefetcher::PromptSource* source = nullptr,
     const std::shared_ptr<ple_reclaim::ResidencyManager::Turn>& turn = {},
-    std::size_t worker_limit = 0) {
-    if (!heads || heads > PleHashContract::maximum_heads || row_ids.size() % heads || heads * row_bytes > stride)
+    std::size_t worker_limit = 0, bool allow_raw = false, const std::shared_ptr<PagedPleSource>& paged_source = {}) {
+    if (!heads || heads > PleHistoryHashContract::maximum_heads || row_ids.size() % heads || heads * row_bytes > stride)
         throw std::invalid_argument("PLE staged gather geometry is invalid");
     const auto rows = row_ids.size() / heads;
+    const bool timing = prefill_ple_timing_enabled();
+    const auto gather_begin = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto workers = worker_limit ? worker_limit
         : static_cast<std::size_t>(std::min(8U, std::max(1U, std::thread::hardware_concurrency())));
     std::vector<std::exception_ptr> errors(workers);
+    if (((allow_raw && prefill_ple_raw_gpu()) || prefill_ple_dedup_iq4()) && !source && !turn && !paged_source &&
+        table.manifest->ggml_type == 20U) {
+        const std::vector<std::uint64_t> ids(row_ids.begin(), row_ids.end());
+        const PleEmbeddingLookupRequest lookup{ids, row_bytes, table.manifest, table.runtime};
+        const std::span<std::byte> destination(staging, static_cast<std::size_t>(rows * stride));
+        if (allow_raw && prefill_ple_raw_gpu() &&
+            stage_file_mapped_iq4_nl_raw(lookup, heads, static_cast<std::size_t>(stride), destination)) {
+            if (timing) report_prefill_ple_host_span("staged-raw-gather", first, rows, gather_begin, std::chrono::steady_clock::now());
+            return true;
+        }
+        if (prefill_ple_dedup_iq4() && gather_file_mapped_iq4_nl_unique(lookup, heads,
+            static_cast<std::size_t>(stride), destination, workers, majflt)) {
+            if (timing) report_prefill_ple_host_span("staged-unique-gather", first, rows, gather_begin, std::chrono::steady_clock::now());
+            return false;
+        }
+    }
     std::vector<std::uint64_t> faults(workers, 0);
     const auto gather = [&](std::size_t worker) {
         try {
-            FileMappedPleLookupBackend local;
+            // Staging is ahead of the consumer. Its direct reads let demand work take priority.
+            std::optional<ple_reclaim::DirectReadScope> background;
+            if (paged_source) background.emplace(true);
+            FileMappedPleEmbeddingLookupBackend local(false, 0U, paged_source);
             local.bind_residency(turn);
             if (source) local.bind_prompt_source(source->view, source->table, source->offset);
-            std::array<std::uint64_t, PleHashContract::maximum_heads> ids{};
+            std::array<std::uint64_t, PleHistoryHashContract::maximum_heads> ids{};
             for (std::size_t r = worker; r < rows; r += workers) {
                 for (std::uint32_t h = 0; h < heads; ++h) ids[h] = row_ids[r * heads + h];
-                PleLookupRequest lookup;
+                PleEmbeddingLookupRequest lookup;
                 lookup.row_ids = std::span<const std::uint64_t>(ids.data(), heads);
                 lookup.row_bytes = row_bytes;
                 lookup.table_manifest = table.manifest;
@@ -2588,6 +3211,8 @@ static void gather_staged_rows(std::byte* staging, std::uint64_t stride, std::sp
     for (auto& thread : threads) thread.join();
     for (const auto& error : errors) if (error) std::rethrow_exception(error);
     if (majflt) for (const auto f : faults) *majflt += f;   // worker threads are fresh: their totals are this gather's
+    if (timing) report_prefill_ple_host_span("staged-gather", first, rows, gather_begin, std::chrono::steady_clock::now());
+    return false;
 }
 
 struct HipPleKnownWindow::Impl {
@@ -2603,7 +3228,7 @@ struct HipPleKnownWindow::Impl {
     q8_rows::LaneBuffer batch_rows; // barrier-ordered scratch owned by this window
     float* gates = nullptr;         // prefill: every row's stream gates (rows-form tail)
     std::uintptr_t conv_address = 0, ngram_address = 0;
-    std::vector<PleHashResult> hashes;
+    std::vector<PleHistoryHashResult> hashes;
     // STRIX_PLE_RECLAIMABLE c1 (src/ple_reclaim.cpp): a worker gathers the next prompt block's rows into the idle
     // staging slot while the GPU runs the current block; the next launch joins it and uses the slot only if every
     // row id it hashes equals the worker's (same rows, same gather, same staging bytes).
@@ -2618,6 +3243,7 @@ struct HipPleKnownWindow::Impl {
         std::exception_ptr error;
         bool active = false;
         bool serve = false;
+        bool raw = false;
         unsigned workers = 0;
         ple_detail::StageSource source;
     } stage;
@@ -2631,7 +3257,7 @@ struct HipPleKnownWindow::Impl {
         // window's capacity (clipped to the prompt); the next launch uses its first rows.size() rows.
         if (const auto staged = reclaim->stage_rows(next, max_rows, ids)) {
             auto& st = stage;
-            st.serve = false;
+            st.serve = false; st.raw = false;
             st.first = next; st.rows = staged; st.slot = slot ^ 1U; st.heads = reclaim->heads();
             st.row_ids = std::move(ids); st.error = nullptr; st.ns = 0; st.majflt = 0; st.copy_ns = 0; st.activity = {}; st.active = true;
             st.row_bytes = row_bytes; st.table_runtime = table.runtime;
@@ -2656,7 +3282,7 @@ struct HipPleKnownWindow::Impl {
                             auto source = turn ? ple_reclaim::Prefetcher::PromptSource{
                                 turn->prompt_view(first, count), table.runtime->address, table.manifest->absolute_offset}
                                 : reclaim->prompt_source(first, count);
-                            gather_staged_rows(destination + offset * stride, stride,
+                            gather_staged_rows(destination + offset * stride, stride, first,
                                 std::span<const std::uint32_t>(st.row_ids).subspan(offset * st.heads, count * st.heads),
                                 st.heads, row_bytes, table, &st.majflt, &source, turn);
                             if (stats) st.copy_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2686,13 +3312,19 @@ struct HipPleKnownWindow::Impl {
         if (gates) (void)hipFree(gates);
         if (batch_rows.base) (void)hipFree(batch_rows.base);
     }
-    // Key and value projections of all rows, each Q8 weight block read once (the per-row
-    // wave8 arithmetic). False when a projection is not wave8 Q8: rows project one by one.
-    // project_rows for kPleWideRows rows at once (prefill); false when the shapes or alignment do not fit.
+    // Key and value projections for kPleWideRows inputs (prefill). The Q8_0 pair uses the shared rows launcher.
+    // BF16 weights: one launch per projection over all kPleWideRows rows in tiles of four rows, each
+    // weight row read from memory once per launch (the per-row gemv_tree arithmetic, bitwise).
     bool project_rows_wide(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t first) const {
         const auto width = static_cast<std::uint32_t>(config.model.ple_embed_dim);
-        if (weight_kind(p.tensors.key.manifest->ggml_type) != WeightKind::q8_0 ||
-            weight_kind(p.tensors.value.manifest->ggml_type) != WeightKind::q8_0 || width % 32U ||
+        const auto kind = wave8_rows_kind(p, gathered);
+        if (kind == ple_projection::Rows::bf16) {
+            static_assert(kPleWideRows % kWave8WideTile == 0U);
+            project_rows_wave8<WeightKind::bf16>(p, gathered, kPleWideRows, true, first);
+            check_hip(hipGetLastError(), "prefill PLE wide BF16 rows projection launch");
+            return true;
+        }
+        if (kind != ple_projection::Rows::q8_0 ||
             (reinterpret_cast<std::uintptr_t>(gathered) | stride) % 16U) return false;
         const auto expanded = static_cast<std::uint32_t>(p.expanded), hidden = static_cast<std::uint32_t>(config.model.hidden_size);
         const auto project = [&](const void* weights, std::uint32_t outputs, float* out) {
@@ -2711,8 +3343,7 @@ struct HipPleKnownWindow::Impl {
     }
     bool project_rows_batch(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t groups) {
         const auto width = static_cast<std::uint32_t>(config.model.ple_embed_dim);
-        if (!groups || weight_kind(p.tensors.key.manifest->ggml_type) != WeightKind::q8_0 ||
-            weight_kind(p.tensors.value.manifest->ggml_type) != WeightKind::q8_0 ||
+        if (!groups || wave8_rows_kind(p, gathered) != ple_projection::Rows::q8_0 ||
             (reinterpret_cast<std::uintptr_t>(gathered) | stride) % 16U || stride / 2U > UINT32_MAX) return false;
         const auto expanded = static_cast<std::uint32_t>(p.expanded), hidden = static_cast<std::uint32_t>(config.model.hidden_size);
         const auto site = [&](const void* weights, std::uint32_t outputs, float* out) {
@@ -2743,6 +3374,11 @@ struct HipPleKnownWindow::Impl {
             if (q8_rows::tiled::supported(tk, tiled_rows) && q8_rows::tiled::supported(tv, tiled_rows)) {
                 static const bool witness = [] { std::fprintf(stderr, "qpf2k ple rows f16 tiled active (FAST ple_rows_f16)\n"); return true; }();
                 (void)witness;
+                static const bool noted_tile = [] {
+                    strix::profile::all_on::engaged("STRIX_QPF2K_PLE_TILE", false, "the FAST tiled PLE rows route runs instead", std::cerr);
+                    return true;
+                }();
+                (void)noted_tile;
                 q8_rows::tiled::launch(tk, tiled_rows, hip_execution_stream());
                 q8_rows::tiled::launch(tv, tiled_rows, hip_execution_stream());
                 check_hip(hipGetLastError(), "prefill PLE tiled f16 projection launch");
@@ -2759,51 +3395,120 @@ struct HipPleKnownWindow::Impl {
             (void)witness;
             ple_tile_launch(key, value, groups, packed, hip_execution_stream());
         } else {
+            static const bool noted = [] {
+                strix::profile::all_on::engaged("STRIX_QPF2K_PLE_TILE", false,
+                    "input panel is not shared by key and value or its ranges overlap", std::cerr);
+                return true;
+            }();
+            (void)noted;
             ple_batch_launch(key, q8_rows::lane_weights(key, hip_execution_stream()), groups, packed, hip_execution_stream());
             ple_batch_launch(value, q8_rows::lane_weights(value, hip_execution_stream()), groups, packed, hip_execution_stream());
         }
         check_hip(hipGetLastError(), "prefill PLE batched projection launch");
         return true;
     }
-    bool project_rows(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t count, std::uint32_t first = 0U) const {
+    // FAST ple_rows_f16 with BF16 key and value weights: every row of the call in one launch of the shared FP16 tall
+    // GEMM (core/bf16_rows_f16.hpp over [key | value]): BF16 rows and weights rounded to FP16, FP32 accumulation over
+    // ascending K16 tiles, the same FP32 projection rows as the wave8 route. Changes logits (identity tag plef16).
+    // False when the plan refuses the shapes or operands (the caller keeps its FP32 route).
+    bool project_rows_f16(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t count) const {
+        namespace plan = ::strix::bf16_rows_f16;
+        namespace core16 = ::strix::core::bf16_rows_f16;
+        if (!count || count > max_rows || p.tensors.key.manifest->ggml_type != ple_projection::ggml_bf16 ||
+            p.tensors.value.manifest->ggml_type != ple_projection::ggml_bf16 || stride % 2U)
+            return false;
         const auto width = static_cast<std::uint32_t>(config.model.ple_embed_dim);
-        if (weight_kind(p.tensors.key.manifest->ggml_type) != WeightKind::q8_0 ||
-            weight_kind(p.tensors.value.manifest->ggml_type) != WeightKind::q8_0 || width % 32U) return false;
+        const auto expanded = static_cast<std::uint32_t>(p.expanded), hidden = static_cast<std::uint32_t>(config.model.hidden_size);
+        const plan::Segment segments[2] = {
+            {p.tensors.key.runtime->address, expanded, reinterpret_cast<std::uintptr_t>(projections), expanded},
+            {p.tensors.value.runtime->address, hidden,
+                reinterpret_cast<std::uintptr_t>(projections + static_cast<std::uint64_t>(max_rows) * expanded), hidden}};
+        const std::uint64_t in_stride = stride / 2U;
+        const auto admitted = plan::plan(count, width, reinterpret_cast<std::uintptr_t>(gathered), in_stride, segments, 2U);
+        if (!admitted.ok) return false;
+        core16::launch(admitted, core16::columns(admitted, width, gathered, in_stride, segments), count, hip_execution_stream());
+        check_hip(hipGetLastError(), "prefill PLE rows f16 BF16 projection launch");
+        return true;
+    }
+    // The wave8 rows kind of this launch's key/value pair for input rows at gathered (stride bytes apart).
+    ple_projection::Rows wave8_rows_kind(const PreparedPleLaunch& p, const std::uint16_t* gathered) const {
+        static const bool bf16_rows = strix::envcfg::flag("STRIX_PLE_BF16_ROWS", true, strix::EnvFlagMatch::exact);
+        return wave8_rows_admit(p.tensors.key.manifest->ggml_type, p.tensors.value.manifest->ggml_type,
+            reinterpret_cast<const void*>(p.tensors.key.runtime->address), reinterpret_cast<const void*>(p.tensors.value.runtime->address),
+            static_cast<std::uint32_t>(config.model.ple_embed_dim), gathered, stride, bf16_rows);
+    }
+    // Key and value projections of the rows from gathered into the projection rows from first on: count
+    // <= 8 rows (launch_wave8_rows_count), or wide (kPleWideRows rows, launch_wave8_rows_wide).
+    template <WeightKind Kind>
+    bool project_rows_wave8(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t count, bool wide,
+        std::uint32_t first) const {
+        const auto width = static_cast<std::uint32_t>(config.model.ple_embed_dim);
         const auto expanded = static_cast<std::uint32_t>(p.expanded), hidden = static_cast<std::uint32_t>(config.model.hidden_size);
         const auto in_stride = static_cast<std::uint32_t>(stride / sizeof(std::uint16_t));
         float* keys = projections + static_cast<std::uint64_t>(first) * expanded;
         float* values = projections + static_cast<std::uint64_t>(max_rows) * expanded + static_cast<std::uint64_t>(first) * hidden;
-        const auto launch = [&](auto rows) {
-            constexpr unsigned R = decltype(rows)::value;
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(project_wave8_q8_bf16_to_fp32_rows_kernel<R>), dim3((expanded + 7U) / 8U), dim3(256), 0,
-                hip_execution_stream(), gathered, in_stride, reinterpret_cast<const void*>(p.tensors.key.runtime->address), width,
-                expanded, keys, expanded);
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(project_wave8_q8_bf16_to_fp32_rows_kernel<R>), dim3((hidden + 7U) / 8U), dim3(256), 0,
-                hip_execution_stream(), gathered, in_stride, reinterpret_cast<const void*>(p.tensors.value.runtime->address), width,
-                hidden, values, hidden);
-        };
-        switch (count) {
-        case 1: launch(std::integral_constant<unsigned, 1>{}); break;
-        case 2: launch(std::integral_constant<unsigned, 2>{}); break;
-        case 3: launch(std::integral_constant<unsigned, 3>{}); break;
-        case 4: launch(std::integral_constant<unsigned, 4>{}); break;
-        case 5: launch(std::integral_constant<unsigned, 5>{}); break;
-        case 6: launch(std::integral_constant<unsigned, 6>{}); break;
-        case 7: launch(std::integral_constant<unsigned, 7>{}); break;
-        case 8: {
-            // Eight register-resident rows run 3x slower than two four-row passes (same rows' arithmetic).
-            launch(std::integral_constant<unsigned, 4>{});
-            const auto* upper = gathered + 4U * in_stride;
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(project_wave8_q8_bf16_to_fp32_rows_kernel<4>), dim3((expanded + 7U) / 8U), dim3(256), 0,
-                hip_execution_stream(), upper, in_stride, reinterpret_cast<const void*>(p.tensors.key.runtime->address), width,
-                expanded, keys + 4ULL * expanded, expanded);
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(project_wave8_q8_bf16_to_fp32_rows_kernel<4>), dim3((hidden + 7U) / 8U), dim3(256), 0,
-                hip_execution_stream(), upper, in_stride, reinterpret_cast<const void*>(p.tensors.value.runtime->address), width,
-                hidden, values + 4ULL * hidden, hidden);
-            break;
+        const auto* key_weights = reinterpret_cast<const void*>(p.tensors.key.runtime->address);
+        const auto* value_weights = reinterpret_cast<const void*>(p.tensors.value.runtime->address);
+        if (wide) {
+            launch_wave8_rows_wide<Kind>(count, gathered, in_stride, key_weights, width, expanded, keys, hip_execution_stream());
+            launch_wave8_rows_wide<Kind>(count, gathered, in_stride, value_weights, width, hidden, values, hip_execution_stream());
+            return true;
         }
-        default: return false;
+        return launch_wave8_rows_count<Kind>(count, gathered, in_stride, key_weights, width, expanded, keys, hip_execution_stream()) &&
+            launch_wave8_rows_count<Kind>(count, gathered, in_stride, value_weights, width, hidden, values, hip_execution_stream());
+    }
+    // Dense key/value weights the wave8 rows path does not admit (F16, F32, or BF16 operands off its
+    // alignment): count <= 8 rows; false for other kinds (rows project one by one).
+    bool project_rows_dense(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t count, std::uint32_t first) const {
+        const auto width = static_cast<std::uint32_t>(config.model.ple_embed_dim);
+        const auto expanded = static_cast<std::uint32_t>(p.expanded), hidden = static_cast<std::uint32_t>(config.model.hidden_size);
+        const auto in_stride = static_cast<std::uint32_t>(stride / sizeof(std::uint16_t));
+        float* keys = projections + static_cast<std::uint64_t>(first) * expanded;
+        float* values = projections + static_cast<std::uint64_t>(max_rows) * expanded + static_cast<std::uint64_t>(first) * hidden;
+        const auto key_kind = weight_kind(p.tensors.key.manifest->ggml_type), value_kind = weight_kind(p.tensors.value.manifest->ggml_type);
+        if (key_kind == value_kind && (key_kind == WeightKind::bf16 || key_kind == WeightKind::f16 || key_kind == WeightKind::f32)) {
+            // Dense key/value weights: the per-row projection's tree GEMV (rows_kernel<ProjectBf16ToFp32<Kind>>) over up
+            // to four rows per weight pass (gemv_tree::multi_rows_kernel; each row's leaves and tree unchanged).
+            const auto dense = [&]<WeightKind Kind>() {
+                for (std::uint32_t done = 0; done < count;) {
+                    const auto n = std::min<std::uint32_t>(4U, count - done);
+                    const auto* in = gathered + static_cast<std::uint64_t>(done) * in_stride;
+                    const auto pass = [&]<unsigned R>() {
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::multi_rows_kernel<ProjectBf16ToFp32<Kind>, R>),
+                            dim3(expanded), dim3(kThreads), 0, hip_execution_stream(), in, in_stride,
+                            reinterpret_cast<const void*>(p.tensors.key.runtime->address), width, expanded,
+                            keys + static_cast<std::uint64_t>(done) * expanded, expanded);
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::multi_rows_kernel<ProjectBf16ToFp32<Kind>, R>),
+                            dim3(hidden), dim3(kThreads), 0, hip_execution_stream(), in, in_stride,
+                            reinterpret_cast<const void*>(p.tensors.value.runtime->address), width, hidden,
+                            values + static_cast<std::uint64_t>(done) * hidden, hidden);
+                    };
+                    switch (n) {
+                    case 1: pass.template operator()<1U>(); break;
+                    case 2: pass.template operator()<2U>(); break;
+                    case 3: pass.template operator()<3U>(); break;
+                    default: pass.template operator()<4U>(); break;
+                    }
+                    done += n;
+                }
+            };
+            if (count == 0U || count > 8U) return false;
+            if (key_kind == WeightKind::bf16) dense.template operator()<WeightKind::bf16>();
+            else if (key_kind == WeightKind::f16) dense.template operator()<WeightKind::f16>();
+            else dense.template operator()<WeightKind::f32>();
+            check_hip(hipGetLastError(), "known-window PLE dense rows projection launch");
+            return true;
         }
+        return false;
+    }
+    // Key and value projections of count <= 8 rows (Q8_0 or BF16 key/value weights), each weight row
+    // read once per launch; false when the weights or operands do not fit (rows project one by one).
+    bool project_rows(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t count, std::uint32_t first = 0U) const {
+        const auto kind = wave8_rows_kind(p, gathered);
+        if (count == 0U || count > 8U) return false;
+        if (kind == ple_projection::Rows::scalar) return project_rows_dense(p, gathered, count, first);
+        if (kind == ple_projection::Rows::bf16) project_rows_wave8<WeightKind::bf16>(p, gathered, count, false, first);
+        else project_rows_wave8<WeightKind::q8_0>(p, gathered, count, false, first);
         check_hip(hipGetLastError(), "known-window PLE rows projection launch");
         return true;
     }
@@ -2849,7 +3554,7 @@ struct HipPleKnownWindow::Impl {
     std::vector<PreparedPleLaunch> prepare(std::span<const ExecutionDispatchContext> spans) {
         if (spans.empty() || spans.size() > max_rows)
             throw std::invalid_argument("known-window PLE row count exceeds its staging");
-        if (!spans[0].resources || !spans[0].resources->ple_lookup)
+        if (!spans[0].resources || !spans[0].resources->ple_embedding_lookup)
             throw std::invalid_argument("known-window PLE requires a host lookup backend");
         std::vector<PreparedPleLaunch> out;
         out.reserve(spans.size());
@@ -2858,8 +3563,8 @@ struct HipPleKnownWindow::Impl {
         const auto same_sources = [](const ExecutionRuntimeResources* a, const ExecutionRuntimeResources* b) {
             return a == b || (a && b && a->model_manifest == b->model_manifest && a->model_weights == b->model_weights &&
                 a->tensor_access == b->tensor_access && a->session_state_layout == b->session_state_layout &&
-                a->session_state_memory == b->session_state_memory && a->ple_lookup == b->ple_lookup &&
-                a->ple_hash_contract == b->ple_hash_contract && a->distributed_stage == b->distributed_stage);
+                a->session_state_memory == b->session_state_memory && a->ple_embedding_lookup == b->ple_embedding_lookup &&
+                a->ple_history_hash_contract == b->ple_history_hash_contract && a->distributed_stage == b->distributed_stage);
         };
         for (std::size_t r = 0; r < spans.size(); ++r) {
             const bool shared = r > 0U && (prefill || (same_sources(spans[r].resources, spans[0].resources) &&
@@ -2889,7 +3594,7 @@ struct HipPleKnownWindow::Impl {
             if (spans[r].position != spans[0].position + r || b.conv_state.address != a.conv_state.address ||
                 b.conv_state.bytes != a.conv_state.bytes || b.ngram_state.address != a.ngram_state.address ||
                 b.tensors.table.runtime != a.tensors.table.runtime ||
-                spans[r].resources->ple_lookup != spans[0].resources->ple_lookup)
+                spans[r].resources->ple_embedding_lookup != spans[0].resources->ple_embedding_lookup)
                 throw std::invalid_argument("known-window PLE rows do not share one ordered session");
         }
         if (out[0].conv_state.bytes < conv_bytes)
@@ -2908,7 +3613,7 @@ HipPleKnownWindow::HipPleKnownWindow(const ModelContract& model, HipActivationSt
     w.prefill = prefill;
     w.config.model = model; w.config.activation = activation; validate_config(w.config);
     w.max_rows = max_rows;
-    w.stride = PleHashContract::maximum_heads * 512ULL;
+    w.stride = ple_window_staging_stride(model, ple_paged_enabled());
     w.conv_bytes = static_cast<std::uint64_t>(model.hidden_size * model.hc_count) *
         (model.ple_conv_kernel_size - 1ULL) * model.ngram_size * model.bytes_bf16;
     for (std::size_t i = 0; i < 2; ++i) {
@@ -2934,12 +3639,12 @@ HipPleKnownWindow::HipPleKnownWindow(const ModelContract& model, HipActivationSt
     // setup task only; the prompt ids and capped direct lookahead already exist.
     auto* reclaim = ple_reclaim::active();
     if (prefill && prime_resources && prime_resources->model_manifest && prime_resources->model_weights &&
-        prime_resources->ple_hash_contract && reclaim && reclaim->claim_stage_prime()) {
+        prime_resources->ple_history_hash_contract && reclaim && reclaim->claim_stage_prime()) {
         const auto& tensors = prime_resources->model_manifest->tensors;
         for (std::size_t i = 0; i < tensors.size(); ++i) if (tensors[i].role == TensorRole::ngram_table) {
             const auto* runtime = find_runtime_tensor_binding(*prime_resources->model_weights, static_cast<std::uint32_t>(i));
             if (!runtime) throw std::invalid_argument("PLE setup prime lacks its actual table binding");
-            w.start_rolling_stage(reclaim, reclaim->prompt_begin(), prime_resources->ple_hash_contract->row_bytes, {&tensors[i], runtime});
+            w.start_rolling_stage(reclaim, reclaim->prompt_begin(), prime_resources->ple_history_hash_contract->row_bytes, {&tensors[i], runtime});
             break;
         }
     }
@@ -2953,7 +3658,7 @@ void HipPleKnownWindow::preflight(std::span<const ExecutionDispatchContext> rows
     // Start its copy while the preflight and earlier GPU steps are still ahead.
     auto* reclaim = ple_reclaim::active();
     if (impl_->prefill && reclaim && rows[0].position == reclaim->prompt_begin() && reclaim->rolling() && !impl_->stage.active) {
-        const auto* backend = dynamic_cast<FileMappedPleLookupBackend*>(rows[0].resources->ple_lookup);
+        const auto* backend = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(rows[0].resources->ple_embedding_lookup);
         if (backend && !(rows[0].resources->ple_prefetch && rows[0].resources->ple_prefetch->active)) {
             const auto turn = backend->residency();
             impl_->start_rolling_stage(reclaim, reclaim->prompt_begin(), prepared[0].hash_contract.row_bytes, prepared[0].tensors.table, turn);
@@ -2961,62 +3666,80 @@ void HipPleKnownWindow::preflight(std::span<const ExecutionDispatchContext> rows
     }
 }
 
-void HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> rows) {
+bool HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> rows, bool current) {
     auto& w=*impl_;
-    static const bool enabled=strix::envcfg::flag("STRIX_PLE_STAGE_SERVE", true);
-    if(!enabled || !w.prefill || rows.size()<32U || ple_reclaim::active() || w.stage.active) return;
+    static const bool enabled=strix::envcfg::flag("STRIX_PLE_PREPARED_ROWS_SERVE", true);
+    if(!enabled || !w.prefill || rows.size()<32U || ple_reclaim::active() || w.stage.active) return false;
     const auto workers=ple_detail::serve_stage_workers(std::thread::hardware_concurrency());
-    if(!workers) return;
-    if(hip_model_copy_all_mode()) return;
-    auto* backend=dynamic_cast<FileMappedPleLookupBackend*>(rows[0].resources->ple_lookup);
-    if(!backend || backend->residency() || (rows[0].resources->ple_prefetch && rows[0].resources->ple_prefetch->active)) return;
+    if(!workers) return false;
+    if(hip_model_copy_all_mode()) return false;
+    auto* backend=dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(rows[0].resources->ple_embedding_lookup);
+    if(!backend || backend->residency() ||
+        (rows[0].resources->ple_prefetch && rows[0].resources->ple_prefetch->active)) return false;
     const auto prepared=w.prepare(rows);
     const auto& p=prepared[0];
     if(p.tensors.table.manifest->residency!=ResidencyPolicy::file_backed_candidate ||
-        p.tensors.table.runtime->storage!=RuntimeTensorStorage::file_mapped) return;
+        p.tensors.table.runtime->storage!=RuntimeTensorStorage::file_mapped) return false;
     w.join_stage();
     auto& st=w.stage;
-    // Called before the predecessor launch: it flips to slot^1, and the
-    // successor flips back to slot. Never fill the predecessor's inline slot.
-    st.serve=true;st.active=true;st.error=nullptr;st.slot=w.slot;st.workers=workers;
+    st.serve=true;st.raw=false;st.active=true;st.error=nullptr;
+    st.slot=ple_detail::serve_stage_slot(w.slot,current);st.workers=workers;
     st.first=rows[0].position;st.rows=rows.size();st.row_bytes=p.hash_contract.row_bytes;
     st.table_runtime=p.tensors.table.runtime;st.turn_id=0;st.epoch=0;
     st.ns=0;st.majflt=0;st.copy_ns=0;st.activity={};
     st.source={st.first,st.rows,st.row_bytes,st.table_runtime->allocation_generation,
         st.table_runtime,p.tensors.table.manifest,st.table_runtime->address};
     try {
+        static const bool async_hash = strix::envcfg::flag("STRIX_PREFILL_PLE_PREPARED_ROWS_HASH_ASYNC", false);
         const auto context_count=static_cast<std::size_t>(w.config.model.ngram_size-1ULL);
-        std::array<std::uint32_t,PleHashContract::maximum_ngram-1> previous{};
+        std::array<std::uint32_t,PleHistoryHashContract::maximum_ngram-1> previous{};
         if(!st.first) std::fill_n(previous.begin(),context_count,static_cast<std::uint32_t>(w.config.model.ple_eos_token_id));
         else std::memcpy(previous.data(),reinterpret_cast<const void*>(p.ngram_state.address),context_count*sizeof(std::uint32_t));
-        st.row_ids.clear();st.row_ids.reserve(rows.size()*PleHashContract::maximum_heads);
-        for(const auto& row:rows) {
-            const auto hash=hash_ple_token(p.hash_contract,row.input_token_id,
-                std::span<const std::uint32_t>(previous.data(),context_count));
-            st.heads=hash.row_count;
-            for(std::uint32_t h=0;h<hash.row_count;++h) st.row_ids.push_back(static_cast<std::uint32_t>(hash.row_ids[h]));
-            std::copy_n(hash.next_context.begin(),context_count,previous.begin());
+        auto hash_rows = [&st, previous, context_count, contract = p.hash_contract](const auto& token_at) mutable {
+            const bool timing = prefill_ple_timing_enabled();
+            const auto hash_begin = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            st.row_ids.clear();
+            st.row_ids.reserve(st.rows * PleHistoryHashContract::maximum_heads);
+            for (std::size_t r = 0; r < st.rows; ++r) {
+                const auto hash = hash_ple_token(contract, token_at(r), std::span<const std::uint32_t>(previous.data(), context_count));
+                st.heads = hash.row_count;
+                for (std::uint32_t h = 0; h < hash.row_count; ++h)
+                    st.row_ids.push_back(static_cast<std::uint32_t>(hash.row_ids[h]));
+                std::copy_n(hash.next_context.begin(), context_count, previous.begin());
+            }
+            if (timing) report_prefill_ple_host_span("serve-hash", st.first, st.rows, hash_begin, std::chrono::steady_clock::now());
+        };
+        std::vector<std::uint32_t> tokens;
+        if (async_hash) {
+            tokens.reserve(rows.size());
+            for (const auto& row : rows) tokens.push_back(row.input_token_id);
+        } else {
+            hash_rows([&](std::size_t r) { return rows[r].input_token_id; });
         }
         st.thread=std::thread([&st,destination=w.staging[st.slot],event=w.released[st.slot],
-            wait=w.recorded[st.slot],stride=w.stride,table=p.tensors.table] {
+            wait=w.recorded[st.slot],stride=w.stride,table=p.tensors.table,
+            hash_rows=std::move(hash_rows), tokens=std::move(tokens), paged_source=backend->paged_source()]() mutable {
             try {
+                if (!tokens.empty()) hash_rows([&](std::size_t r) { return tokens[r]; });
                 const auto t0=std::chrono::steady_clock::now();
                 if(wait) check_hip(hipEventSynchronize(event),"PLE serve staged slot reuse");
-                gather_staged_rows(destination,stride,st.row_ids,st.heads,st.row_bytes,table,&st.majflt,nullptr,{},st.workers);
+                st.raw = gather_staged_rows(destination, stride, st.first, st.row_ids, st.heads, st.row_bytes,
+                    table, &st.majflt, nullptr, {}, st.workers, true, paged_source);
                 st.ns=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now()-t0).count());
             } catch(...) { st.error=std::current_exception(); }
         });
-    } catch(...) { st.error=std::current_exception(); }
+    } catch(...) { st.error=std::current_exception(); return false; }
+    return true;
 }
 
 void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     auto& w = *impl_;
     const auto launch_start = std::chrono::steady_clock::now();
-    static const bool timing = strix::envcfg::flag("STRIX_PREFILL_TIMING", false);
+    const bool timing = prefill_ple_timing_enabled() && w.prefill;
     auto mark = std::chrono::steady_clock::now();
     const auto lap = [&](const char* name) {
-        if (!timing || !w.prefill) return;
+        if (!timing) return;
         const auto now = std::chrono::steady_clock::now();
         std::fprintf(stderr, "prefill ple %-8s %8.2f ms\n", name, std::chrono::duration<double, std::milli>(now - mark).count());
         mark = now;
@@ -3025,10 +3748,10 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     lap("prepare");
     const auto prepared_at = std::chrono::steady_clock::now();
     const auto& contract = prepared[0].hash_contract;
-    auto& backend = *rows[0].resources->ple_lookup;
+    auto& backend = *rows[0].resources->ple_embedding_lookup;
     auto* prefetch = rows[0].resources->ple_prefetch;
     const auto context_count = static_cast<std::size_t>(w.config.model.ngram_size - 1ULL);
-    std::array<std::uint32_t, PleHashContract::maximum_ngram - 1> previous{};
+    std::array<std::uint32_t, PleHistoryHashContract::maximum_ngram - 1> previous{};
     if (rows[0].position == 0)
         std::fill_n(previous.begin(), context_count, static_cast<std::uint32_t>(w.config.model.ple_eos_token_id));
     else
@@ -3050,9 +3773,11 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     if (join_stage) {
         const auto wait0 = std::chrono::steady_clock::now();
         w.join_stage();
+        const auto wait_end = std::chrono::steady_clock::now();
+        if (timing) report_prefill_ple_host_span("stage-join", w.stage.first, w.stage.rows, wait0, wait_end);
         reclaim_receipt.stage_attempted = true;
         reclaim_receipt.stage_wait_ns = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait0).count());
+            std::chrono::duration_cast<std::chrono::nanoseconds>(wait_end - wait0).count());
         reclaim_receipt.stage_ns = w.stage.ns;
         if (block_stats) {
             reclaim_receipt.bytes_read = w.stage.activity.bytes;
@@ -3068,12 +3793,13 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
             catch (...) { std::fprintf(stderr, "ple-reclaim: staged gather failed; gathering inline\n"); }
         }
     }
-    const auto* staged_backend = dynamic_cast<FileMappedPleLookupBackend*>(&backend);
+    const auto* staged_backend = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(&backend);
     const auto staged_turn = staged_backend ? staged_backend->residency() : nullptr;
     const bool same_stage_turn = staged_turn ? w.stage.turn_id == staged_turn->id() && w.stage.epoch == staged_turn->epoch()
         : w.stage.turn_id == 0U;
     const bool stage_candidate = join_stage && same_stage_turn && !w.stage.error && w.stage.slot == (w.slot ^ 1U) &&
         (!w.stage.serve || stage_action==ple_detail::ServeStageAction::consume) &&
+        (!w.stage.raw || !(prefetch && prefetch->active)) &&
         w.stage.first == rows[0].position && rows.size() <= w.stage.rows;   // any plan block size that fits
     if (join_stage) w.stage.active = false;
     w.slot ^= 1U;
@@ -3089,8 +3815,9 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     // Prefill blocks on the file-mapped backend: the n-gram hashes chain row to row, but each row's
     // gather (IQ4_NL decode to BF16) is independent, so the rows are hashed in order on this thread and
     // gathered by up to 8 threads, each with its own stateless file-mapped backend.
-    static const std::uint64_t mapped_identity = FileMappedPleLookupBackend{}.implementation_identity();
-    auto* const mapped_backend = dynamic_cast<FileMappedPleLookupBackend*>(&backend);
+    static const std::uint64_t mapped_identity = FileMappedPleEmbeddingLookupBackend{false}.implementation_identity();
+    auto* const mapped_backend = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(&backend);
+    const auto paged_source = mapped_backend ? mapped_backend->paged_source() : nullptr;
     const auto source_turn = mapped_backend ? mapped_backend->residency() : nullptr;
     const bool leased_prompt = source_turn && w.prefill && source_turn->prompt();
     const bool leased_verify = source_turn && !w.prefill;
@@ -3110,6 +3837,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         }
     }
 #endif
+    const auto hash_begin = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::vector<std::size_t> deferred;
     const bool parallel_hash = reclaim && reclaim->rolling() && parallel && !(prefetch && prefetch->active);
     if (parallel_hash) {
@@ -3117,12 +3845,12 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         tokens.reserve(rows.size());
         for (const auto& row : rows) tokens.push_back(row.input_token_id);
         hash_ple_tokens(contract, tokens, std::span<const std::uint32_t>(previous.data(), context_count),
-            std::span<PleHashResult>(w.hashes.data(), rows.size()));
+            std::span<PleHistoryHashResult>(w.hashes.data(), rows.size()));
     }
     bool first_row_consumed = false;
     for (std::size_t r = 0; r < rows.size(); ++r) {
         auto* destination = staging + r * w.stride;
-        PleHashResult hash;
+        PleHistoryHashResult hash;
         if ((parallel || leased_verify) && !(r == 0 && prefetch && prefetch->active)) {
             hash = parallel_hash ? w.hashes[r] : hash_ple_token(contract, rows[r].input_token_id,
                 std::span<const std::uint32_t>(previous.data(), context_count));
@@ -3131,7 +3859,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
             deferred.push_back(r);
         } else if (r == 0 && prefetch && prefetch->active) {
             if (prefetch->lookup_bytes > w.stride) throw std::overflow_error("PLE prefetched lookup exceeds window staging");
-            hash = finish_ple_lookup_prefetch(rows[0].input_token_id, rows[0].position, backend, *prefetch,
+            hash = finish_ple_embedding_lookup_prefetch(rows[0].input_token_id, rows[0].position, backend, *prefetch,
                 std::span<std::byte>(destination, static_cast<std::size_t>(prefetch->lookup_bytes)));
             first_row_consumed = true;
         } else {
@@ -3139,12 +3867,12 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
                 std::span<const std::uint32_t>(previous.data(), context_count));
             const auto bytes = static_cast<std::uint64_t>(hash.row_count) * contract.row_bytes;
             if (bytes > w.stride) throw std::overflow_error("PLE lookup exceeds window staging");
-            PleLookupRequest lookup;
+            PleEmbeddingLookupRequest lookup;
             lookup.row_ids = std::span<const std::uint64_t>(hash.row_ids.data(), hash.row_count);
             lookup.row_bytes = contract.row_bytes;
             lookup.table_manifest = prepared[r].tensors.table.manifest;
             lookup.table_runtime = prepared[r].tensors.table.runtime;
-            PleLookupHandle handle = 0;
+            PleEmbeddingLookupHandle handle = 0;
             try {
                 handle = backend.start(lookup);
                 backend.finish(handle, std::span<std::byte>(destination, static_cast<std::size_t>(bytes)));
@@ -3158,18 +3886,20 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     }
     if (stage_candidate && (reclaim || w.stage.serve) && parallel &&
         w.stage.row_bytes == contract.row_bytes && w.stage.table_runtime == prepared[0].tensors.table.runtime) {
-        const auto hashes=std::span<const PleHashResult>(w.hashes.data(),rows.size());
+        const auto hashes=std::span<const PleHistoryHashResult>(w.hashes.data(),rows.size());
         if(w.stage.serve) {
             reclaim_receipt.staged_rows=ple_detail::accept_serve_staged_gather(w.stage.source,needed,
                 hashes,w.stage.heads,w.stage.row_ids,first_row_consumed,deferred);
         } else reclaim_receipt.staged_rows = ple_detail::accept_staged_gather(
             hashes, w.stage.heads, w.stage.row_ids, first_row_consumed, deferred);
     }
+    const auto host_hash_end = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     lap("hash");
-    if (!w.prefill) ple_window_warm::window(std::span<const PleHashResult>(w.hashes.data(), rows.size()), launch_start);
+    if (!w.prefill) ple_window_warm::window(std::span<const PleHistoryHashResult>(w.hashes.data(), rows.size()), launch_start);
     const auto hash_end = block_stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (block_stats) reclaim_receipt.hash_ns = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(hash_end - reclaim_t0).count());
+    const auto gather_begin = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto gather_chunk = [&](std::size_t first, std::size_t last) {
         const auto copy0 = block_stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         ple_reclaim::Prefetcher::PromptSource source;
@@ -3180,18 +3910,22 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         // remain parallel. Both consume immutable owned bytes on leased turns.
         const auto hardware=std::max(1U,std::thread::hardware_concurrency());
         const auto available=w.stage.active && w.stage.serve ? hardware-w.stage.workers : hardware;
-        const auto workers = w.prefill ? static_cast<std::size_t>(std::min(8U,available)) : 1U;
+        const bool page_ple = ple_paged_enabled();
+        const auto* backend = dynamic_cast<const FileMappedPleEmbeddingLookupBackend*>(rows[0].resources->ple_embedding_lookup);
+        const auto override_limit = backend ? backend->paged_inflight_ios() : 0U;
+        const auto reader_limit = page_ple ? (override_limit ? override_limit : ple_paged_max_readers) : 8U;
+        const auto workers = w.prefill ? static_cast<std::size_t>(std::min(reader_limit,available)) : 1U;
         std::vector<std::exception_ptr> errors(workers);
         const auto gather = [&](std::size_t worker) {
             try {
-                FileMappedPleLookupBackend local;
+                FileMappedPleEmbeddingLookupBackend local(!w.prefill && page_ple,override_limit,paged_source);
                 local.bind_residency(source_turn);
                 if (source.view) local.bind_prompt_source(source.view, source.table, source.offset);
                 for (std::size_t i = worker; i < deferred.size(); i += workers) {
                     const auto r = deferred[i];
                     if (r < first || r >= last) continue;
                     const auto& hash = w.hashes[r];
-                    PleLookupRequest lookup;
+                    PleEmbeddingLookupRequest lookup;
                     lookup.row_ids = std::span<const std::uint64_t>(hash.row_ids.data(), hash.row_count);
                     lookup.row_bytes = contract.row_bytes;
                     lookup.table_manifest = prepared[r].tensors.table.manifest;
@@ -3214,6 +3948,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         if (block_stats) reclaim_receipt.copy_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - copy0).count());
     };
+    unsigned raw_gpu_heads = stage_candidate && w.stage.raw && reclaim_receipt.staged_rows ? w.stage.heads : 0U;
     if (leased_prompt && !reclaim_receipt.staged_rows) {
         source_turn->gather_prompt(rows[0].position, rows.size(), [&](auto first, auto count) {
             const auto offset = static_cast<std::size_t>(first - rows[0].position);
@@ -3233,8 +3968,38 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
             const auto offset = static_cast<std::size_t>(first - rows[0].position);
             gather_chunk(offset, offset + static_cast<std::size_t>(count));
         });
-    } else if (!deferred.empty()) gather_chunk(0, rows.size());
+    } else if (!deferred.empty()) {
+        bool gathered = false;
+        const bool raw_gpu = w.prefill && prefill_ple_raw_gpu();
+        if (w.prefill && !paged_source && (raw_gpu || prefill_ple_dedup_iq4()) && deferred.size() == rows.size() &&
+            prepared[0].tensors.table.manifest->ggml_type == 20U) {
+            const auto table = prepared[0].tensors.table;
+            const auto heads = w.hashes[0].row_count;
+            std::vector<std::uint64_t> ids;
+            ids.reserve(rows.size() * heads);
+            for (std::size_t r = 0; r < rows.size(); ++r)
+                ids.insert(ids.end(), w.hashes[r].row_ids.begin(), w.hashes[r].row_ids.begin() + heads);
+            const auto hardware = std::max(1U, std::thread::hardware_concurrency());
+            const auto available = w.stage.active && w.stage.serve ? hardware - w.stage.workers : hardware;
+            const PleEmbeddingLookupRequest lookup{ids, contract.row_bytes, table.manifest, table.runtime};
+            const std::span<std::byte> destination(staging, static_cast<std::size_t>(rows.size() * w.stride));
+            if (raw_gpu && !reclaim_receipt.staged_rows && !source_turn &&
+                stage_file_mapped_iq4_nl_raw(lookup, heads, static_cast<std::size_t>(w.stride), destination)) {
+                gathered = true;
+                raw_gpu_heads = heads;
+            } else if (prefill_ple_dedup_iq4()) {
+                gathered = gather_file_mapped_iq4_nl_unique(lookup, heads, static_cast<std::size_t>(w.stride),
+                    destination, std::min(8U, std::max(1U, available)));
+            }
+        }
+        if (!gathered) gather_chunk(0, rows.size());
+    }
+    const auto host_gather_end = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     lap("gather");
+    if (timing) {
+        report_prefill_ple_host_span("inline-hash", rows[0].position, rows.size(), hash_begin, host_hash_end);
+        report_prefill_ple_host_span("inline-gather", rows[0].position, rows.size(), gather_begin, host_gather_end);
+    }
     if (gap_pair >= 0)
         ple_gap::window_site().end(gap_pair, hip_execution_stream(), ple_gap::since_ms(gap_t0), activity.wait_ns - gap_wait0,
             gap_fence_ms);
@@ -3258,11 +4023,11 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
             for (std::size_t r = 0; r < rows.size(); ++r)
                 ids.insert(ids.end(), w.hashes[r].row_ids.begin(), w.hashes[r].row_ids.begin() + w.hashes[r].row_count);
             source_turn->observe(rows[0].position, ids, reclaim_receipt.gather_ns, minflt, majflt);
-        } else reclaim->on_gather(rows[0].position, std::span<const PleHashResult>(w.hashes.data(), rows.size()), reclaim_receipt);
+        } else reclaim->on_gather(rows[0].position, std::span<const PleHistoryHashResult>(w.hashes.data(), rows.size()), reclaim_receipt);
     }
     if (!w.prefill) {
         // STRIX_CYCLE_TIMING=1: host time of a window's PLE prepare + hash + gather, printed at exit.
-        struct Totals { double ms = 0, prep = 0; unsigned long long n = 0; bool on = std::getenv("STRIX_CYCLE_TIMING") != nullptr;
+        struct Totals { double ms = 0, prep = 0; unsigned long long n = 0; bool on = ::strix::levers::raw("STRIX_CYCLE_TIMING") != nullptr;
             ~Totals() { if (on && n) std::fprintf(stderr, "window PLE host prepare+gather: %llu x %.4f ms (prepare %.4f ms)\n", n,
                 ms / static_cast<double>(n), prep / static_cast<double>(n)); } };
         static Totals totals;
@@ -3276,6 +4041,17 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     void* device = nullptr;
     check_hip(hipHostGetDevicePointer(&device, staging, 0), "known-window PLE staging device view");
     const auto stream = hip_execution_stream();
+    if (raw_gpu_heads) {
+        const auto width = static_cast<unsigned>(contract.row_bytes / 2U);
+        const dim3 grid(static_cast<unsigned>(rows.size()) * raw_gpu_heads), block(width);
+        auto* const image = static_cast<unsigned char*>(device);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, ple_raw_iq4_stage_kernel<false>, grid, block, 0, stream,
+            image, w.stride, raw_gpu_heads, width);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, ple_raw_iq4_stage_kernel<true>, grid, block, 0, stream,
+            image, w.stride, raw_gpu_heads, width);
+        check_hip(hipGetLastError(), "PLE IQ4_NL device unpack and scatter");
+        if (timing) std::fprintf(stderr, "prefill ple raw device unpack rows=%zu heads=%u\n", rows.size(), raw_gpu_heads);
+    }
     bool projected = true;
     if (w.prefill) {
         // 64-row wide projections, then eight-row groups for the rest (the window path's arithmetic
@@ -3288,17 +4064,34 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         };
         const auto total = static_cast<std::uint32_t>(rows.size());
         std::uint32_t first = 0;
-        static const bool batch = strix::envcfg::flag("STRIX_PREFILL_PLE_BATCH", false, strix::EnvFlagMatch::exact);
+        static const bool batch = ::strix::qpf2k::flag("STRIX_PREFILL_PLE_BATCH", false, strix::EnvFlagMatch::exact);
         // The draft FP16 arithmetic exists only on the batch route. Refuse controls
         // that would silently execute or restore FP32 projections under plef16.
         if (prefill_option_enabled(PrefillOption::ple_rows_f16)) {
-            if (!wide || !batch || qpf2k::suppressed(qpf2k::Item::ple_batch))
-                throw std::invalid_argument("ple_rows_f16 requires STRIX_PREFILL_PLE_WIDE=1 and "
-                    "STRIX_PREFILL_PLE_BATCH=1 with PLE batching unsuppressed");
             if (check)
                 throw std::invalid_argument("ple_rows_f16 is incompatible with STRIX_PREFILL_PLE_WIDE_CHECK=1");
+            // BF16 key/value weights: one shared FP16 tall GEMM launch over every row (no wide / batch form needed).
+            const bool bf16_pair = prepared[0].tensors.key.manifest->ggml_type == ple_projection::ggml_bf16 &&
+                prepared[0].tensors.value.manifest->ggml_type == ple_projection::ggml_bf16;
+            if (bf16_pair && w.project_rows_f16(prepared[0], at(0), total)) {
+                static const bool witness = [] {
+                    std::fprintf(stderr, "qpf2k ple rows f16 active: BF16 key/value on the shared FP16 tall GEMM (FAST ple_rows_f16)\n");
+                    return true;
+                }();
+                (void)witness;
+                first = total;
+            } else if (bf16_pair) {
+                static const bool declined = [] {
+                    return strix::profile::record_decline({"ple_rows_f16", "1", "0", strix::profile::DeclineOrigin::backend, {},
+                                                           "qpf2k: BF16 key/value shape or operands outside the tall GEMM plan"},
+                                                          std::cerr);
+                }();
+                (void)declined;
+            } else if (!wide || !batch || qpf2k::suppressed(qpf2k::Item::ple_batch))
+                throw std::invalid_argument("ple_rows_f16 requires STRIX_PREFILL_PLE_WIDE=1 and "
+                    "STRIX_PREFILL_PLE_BATCH=1 with PLE batching unsuppressed");
         }
-        if (wide && batch && !qpf2k::suppressed(qpf2k::Item::ple_batch) &&
+        if (first == 0U && wide && batch && !qpf2k::suppressed(qpf2k::Item::ple_batch) &&
             total >= kPleWideRows && w.project_rows_batch(prepared[0], at(0), total / kPleWideRows)) {
             static const bool witness = [] { std::fprintf(stderr, "qpf2k ple row batch active\n"); return true; }();
             (void)witness;
@@ -3336,10 +4129,12 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     // from the same inputs and state and compares every output and the final state bitwise.
     static const bool tail_rows = strix::envcfg::flag("STRIX_PREFILL_PLE_ROWS", true);
     static const bool tail_check = strix::envcfg::flag("STRIX_PREFILL_PLE_ROWS_CHECK", false);
+    static const bool fuse_history = strix::envcfg::flag("STRIX_PREFILL_PLE_FUSED_HISTORY", false);
     PleTailRows tail{};
     if (w.prefill && projected && tail_rows && w.tail_rows(prepared, tail)) {
         const auto n = static_cast<std::uint32_t>(rows.size());
-        if (!tail_check) enqueue_ple_tail_rows(tail, hip_graph_status(), stream);
+        auto* snapshot = fuse_history ? reinterpret_cast<std::uint16_t*>(w.snapshots) : nullptr;
+        if (!tail_check) enqueue_ple_tail_rows(tail, hip_graph_status(), stream, snapshot);
         else {
             const auto key_bytes = static_cast<std::size_t>(n) * expanded * 4U;
             const auto in_bytes = static_cast<std::size_t>(n - 1U) * tail.input_stride * 2U + expanded * 2U;
@@ -3360,7 +4155,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
                 check_hip(hipStreamSynchronize(stream), "PLE rows check read");
                 return out;
             };
-            enqueue_ple_tail_rows(tail, hip_graph_status(), stream);
+            enqueue_ple_tail_rows(tail, hip_graph_status(), stream, snapshot);
             const auto rows_values = read();
             copy(tail.keys, keys.data(), key_bytes, hipMemcpyHostToDevice);
             copy(tail.conv_state, conv.data(), w.conv_bytes, hipMemcpyHostToDevice);
@@ -3375,10 +4170,11 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         }
     } else for (std::size_t r = 0; r < rows.size(); ++r) {
         auto* gathered = reinterpret_cast<std::uint16_t*>(static_cast<std::byte*>(device) + r * w.stride);
+        const bool fuse_value_norm = !w.prefill && ple_fused_decode_tail();
         if (projected)
             enqueue_ple_device(prepared[r], gathered, w.projections + r * expanded,
-                w.projections + w.max_rows * expanded + r * hidden);
-        else enqueue_ple_device(prepared[r], gathered);
+                w.projections + w.max_rows * expanded + r * hidden, fuse_value_norm);
+        else enqueue_ple_device(prepared[r], gathered, nullptr, nullptr, fuse_value_norm);
         if (w.prefill) continue;
         check_hip(hipMemcpyAsync(w.snapshots + r * w.conv_bytes, reinterpret_cast<const void*>(prepared[r].conv_state.address),
             w.conv_bytes, hipMemcpyDeviceToDevice, stream), "known-window PLE convolution snapshot");
@@ -3392,7 +4188,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         // window's capacity (clipped to the prompt); the next launch uses its first rows.size() rows.
         if (const auto staged = reclaim->stage_rows(next, w.max_rows, ids)) {
             auto& st = w.stage;
-            st.first = next; st.rows = staged; st.slot = w.slot ^ 1U; st.heads = reclaim->heads();
+            st.raw = false; st.first = next; st.rows = staged; st.slot = w.slot ^ 1U; st.heads = reclaim->heads();
             st.row_ids = std::move(ids); st.error = nullptr; st.ns = 0; st.majflt = 0; st.active = true;
             st.row_bytes = contract.row_bytes; st.table_runtime = prepared[0].tensors.table.runtime;
             const bool tracked_stage = reclaim->rolling();
@@ -3408,11 +4204,11 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
                     if (reclaim->rolling()) {
                         reclaim->gather_range(st.first, st.rows, [&](auto first, auto count) {
                             const auto offset = first - st.first;
-                            gather_staged_rows(destination + offset * stride, stride,
+                            gather_staged_rows(destination + offset * stride, stride, first,
                                 std::span<const std::uint32_t>(st.row_ids).subspan(offset * st.heads, count * st.heads),
                                 st.heads, row_bytes, table, &st.majflt);
                         });
-                    } else gather_staged_rows(destination, stride, st.row_ids, st.heads, row_bytes, table, &st.majflt);
+                    } else gather_staged_rows(destination, stride, st.first, st.row_ids, st.heads, row_bytes, table, &st.majflt);
                     st.ns = static_cast<std::uint64_t>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
                 } catch (...) { st.error = std::current_exception(); }

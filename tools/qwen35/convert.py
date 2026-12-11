@@ -124,6 +124,8 @@ def _kv(key, typ, val):
 
 
 class GGUFWriter:
+    quantizers = {}  # ggml type -> f(float32 [rows, K]) -> bytes, beyond Q8_0 / BF16 / F32
+
     def __init__(self, path):
         self.path, self.kvs, self.tensors = path, [], []  # (name, shape_np, ggml_type, nbytes, producer)
 
@@ -149,7 +151,11 @@ class GGUFWriter:
             for (name, shape, gt, nb, prod), o in zip(self.tensors, offs):
                 n = 0
                 for chunk in prod():
-                    if gt == GGML_Q8_0:
+                    if isinstance(chunk, bytes):  # already in the stored format (a reused pack's bytes)
+                        b = bytes(chunk)
+                    elif gt in self.quantizers:  # further block formats, registered by subclasses
+                        b = self.quantizers[gt](as_f32(chunk))
+                    elif gt == GGML_Q8_0:
                         b = quant_q8_0(as_f32(chunk))
                     elif gt == GGML_BF16:
                         b = to_bf16(chunk).tobytes()

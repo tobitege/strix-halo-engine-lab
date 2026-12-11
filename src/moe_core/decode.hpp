@@ -16,6 +16,18 @@ struct Decode {
     using Exl3 = typename Traits::Exl3;
     using WideV4 = typename Traits::WideV4;
     using SlotInfo = typename Traits::SlotInfo;
+
+template <unsigned Width, unsigned Threads>
+static __device__ __forceinline__ void stage_down_input(const Args& a, _Float16* xs, unsigned first,
+                                                         unsigned nrows, unsigned start) {
+    if (nrows == 1U && stage_decode_down_wide<Threads>(xs, a.at(first) + start, Width, a.wide_down_stage)) return;
+    for (unsigned q = threadIdx.x; q < nrows * (Width / 2U); q += Threads) {
+        const unsigned row = q / (Width / 2U), word = q % (Width / 2U);
+        reinterpret_cast<std::uint32_t*>(xs)[q] =
+            reinterpret_cast<const std::uint32_t*>(a.at(first + row) + start)[word];
+    }
+}
+
 template <int MaxR, int Depth, int W, int DepthBig, bool Wide = false, bool Single = false>
 static __device__ void gate_up4_body(const Args& a, const Dispatch* dp, const ExpertSlices& E, unsigned slot, unsigned nrows,
                               unsigned first, unsigned cg, unsigned split, unsigned m, _Float16* xs, WideV4* rowbuf = nullptr,
@@ -169,11 +181,7 @@ static __device__ __forceinline__ void down4_cta(const Args& a, unsigned bx, uns
         __syncthreads();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     }
-    for (unsigned q = threadIdx.x; q < nrows * (Traits::kSplitCh / 2); q += 32U * W) {  // the split's transformed channels
-        const unsigned lr = q / (Traits::kSplitCh / 2), c = q % (Traits::kSplitCh / 2);
-        reinterpret_cast<std::uint32_t*>(xs)[lr * (Traits::kSplitCh / 2) + c] =
-            reinterpret_cast<const std::uint32_t*>(a.at(first + lr) + split * Traits::kSplitCh)[c];
-    }
+    stage_down_input<Traits::kSplitCh, 32U * W>(a, xs, first, nrows, split * Traits::kSplitCh);
     __syncthreads();
     if constexpr (Wide) {
         const unsigned col0 = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(cg * 16U + wave * 4U)));
@@ -208,7 +216,9 @@ static __device__ __forceinline__ void down4_cta(const Args& a, unsigned bx, uns
     }
 }
 
-template <int MaxR, unsigned SG, bool Pipe>
+// AltOperand: Traits::alt_gate_up<MaxR, SG>(a, si, slot, m, sg, col0, xs, lane) may claim the matvec of a slot (another
+// weight operand class writing the same raw split partials); it returns false to keep the EXL3 chains. Default = incumbent.
+template <int MaxR, unsigned SG, bool Pipe, bool AltOperand = false>
 static __device__ __forceinline__ void gate_up4_body(const Args& a, const SlotInfo& si, unsigned slot, unsigned cg, unsigned sg, unsigned m,
                              unsigned char* smem) {
     auto* xs = reinterpret_cast<_Float16*>(smem);
@@ -224,8 +234,14 @@ static __device__ __forceinline__ void gate_up4_body(const Args& a, const SlotIn
     __syncthreads();
     const unsigned col0 = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(cg * 16U + wave * 4U)));
     const unsigned k0 = sg * SG * Traits::kGateKps;
-    Traits::template wide_rows<MaxR, Traits::kGateKps, true, Pipe>(w, Traits::kInter, k0, k0 + SG * Traits::kGateKps, col0, xs, SG * Traits::kSplitCh, nrows, wave, lane, rowbuf,
-                                    a.part(first, m, sg * SG), std::size_t{2} * Traits::kGateSplits * Traits::kInter, nullptr, 0U, 0U);
+    if constexpr (AltOperand) {
+        if (!Traits::template alt_gate_up<MaxR, SG>(a, si, slot, m, sg, col0, xs, lane))
+            Traits::template wide_rows<MaxR, Traits::kGateKps, true, Pipe>(w, Traits::kInter, k0, k0 + SG * Traits::kGateKps, col0, xs, SG * Traits::kSplitCh, nrows, wave, lane, rowbuf,
+                                            a.part(first, m, sg * SG), std::size_t{2} * Traits::kGateSplits * Traits::kInter, nullptr, 0U, 0U);
+    } else {
+        Traits::template wide_rows<MaxR, Traits::kGateKps, true, Pipe>(w, Traits::kInter, k0, k0 + SG * Traits::kGateKps, col0, xs, SG * Traits::kSplitCh, nrows, wave, lane, rowbuf,
+                                        a.part(first, m, sg * SG), std::size_t{2} * Traits::kGateSplits * Traits::kInter, nullptr, 0U, 0U);
+    }
     auto finish = [&](unsigned block) {
         const std::uint16_t* gsvh = Traits::slot_matrix(a, si, slot, 0U).svh;
         const std::uint16_t* usvh = Traits::slot_matrix(a, si, slot, 1U).svh;
@@ -269,22 +285,30 @@ static __device__ __forceinline__ void gate_up4_body(const Args& a, const SlotIn
         if (Traits::last_arrival(a.gu_counter(slot, cg * 2U + h), 2 * (Traits::kGateSplits / SG))) finish(cg * 2U + h);
 }
 
-template <int MaxR, bool Pipe>
+// AltOperand: Traits::alt_down<MaxR>(a, si, slot, cg, col0, xs, fin, lane) may claim the matvec of a slot (fin = the down
+// splits accumulated in ascending order); false keeps the EXL3 chains. Part: DownFrame (0 = every column group, the
+// incumbent; 1 / 2 = the halves of a 2-way column split). Publish: Traits::publish_down(a, Frame::kLaunchGroups) after R16
+// in the last-arriving CTA of each group. Defaults = incumbent statements.
+template <int MaxR, bool Pipe, bool AltOperand = false, unsigned Part = 0, bool Publish = false>
 static __device__ __forceinline__ void down4_cta(Args a, _Float16* xs, WideV4* rowbuf, float* fin, SlotInfo& si, std::uint32_t* ids, std::uint32_t* mask, std::uint32_t* pairs) {
-    const unsigned slot = blockIdx.y, cg = blockIdx.x;
+    using Frame = DownFrame<Part, Traits::kHidden>;
+    const unsigned slot = blockIdx.y, cg = Frame::group(blockIdx.x);
     Traits::slot_info(a, slot, true, si, ids, mask);
     if (!si.active) return;
     const unsigned wave = threadIdx.x >> 5U, lane = threadIdx.x & 31U;
     const Exl3 w = Traits::slot_matrix(a, si, slot, 2U);
     const unsigned nrows = si.nrows, first = si.first;
-    for (unsigned q = threadIdx.x; q < nrows * (Traits::kInter / 2); q += 128) {
-        const unsigned lr = q / (Traits::kInter / 2), c = q % (Traits::kInter / 2);
-        reinterpret_cast<std::uint32_t*>(xs)[lr * (Traits::kInter / 2) + c] = reinterpret_cast<const std::uint32_t*>(a.at(first + lr))[c];
-    }
+    stage_down_input<Traits::kInter, 128U>(a, xs, first, nrows, 0U);
     __syncthreads();
     const unsigned col0 = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(cg * 16U + wave * 4U)));
-    Traits::template wide_rows<MaxR, Traits::kDownKps, false, Pipe>(w, Traits::kHidden, 0U, Traits::kDownKt, col0, xs, Traits::kInter, nrows, wave, lane, rowbuf, nullptr, std::size_t{0}, fin, 256U,
-                                     wave * 4U);
+    if constexpr (AltOperand) {
+        if (!Traits::template alt_down<MaxR>(a, si, slot, cg, col0, xs, fin, lane))
+            Traits::template wide_rows<MaxR, Traits::kDownKps, false, Pipe>(w, Traits::kHidden, 0U, Traits::kDownKt, col0, xs, Traits::kInter, nrows, wave, lane, rowbuf, nullptr, std::size_t{0}, fin, 256U,
+                                             wave * 4U);
+    } else {
+        Traits::template wide_rows<MaxR, Traits::kDownKps, false, Pipe>(w, Traits::kHidden, 0U, Traits::kDownKt, col0, xs, Traits::kInter, nrows, wave, lane, rowbuf, nullptr, std::size_t{0}, fin, 256U,
+                                         wave * 4U);
+    }
     __syncthreads();
     for (unsigned job = wave; job < nrows * 2; job += 4) {  // output transform per (row, 128-output block)
         const unsigned lr = job / 2, b = job % 2;
@@ -300,16 +324,23 @@ static __device__ __forceinline__ void down4_cta(Args a, _Float16* xs, WideV4* r
         }
     }
     if (!Traits::last_arrival(a.dn_counter(cg), si.count + 1)) return;
-    // R16 for the group's 256 outputs: pairs of (row, k-th expert ascending), from the same ids rule as slot_info.
+    // R16 for the group's 256 outputs, with pairs in ascending expert order.
     const unsigned R = a.rows, n = R * Traits::kTopE;
     if (threadIdx.x < n) {
-        const unsigned r = threadIdx.x / Traits::kTopE, e = ids[threadIdx.x];
-        unsigned below = 0, before = 0;
-        for (unsigned j = 0; j < n; ++j) {
-            below += ids[j] < e ? 1U : 0U;
-            before += (ids[j] == e && j / Traits::kTopE < r) ? 1U : 0U;
+        unsigned& pair = pairs[threadIdx.x];
+        bool planned = false;
+        if constexpr (requires { Traits::planned_pair(a, 0U, pair); }) {
+            planned = Traits::planned_pair(a, threadIdx.x, pair);
         }
-        pairs[threadIdx.x] = R + below + before;
+        if (!planned) {
+            const unsigned r = threadIdx.x / Traits::kTopE, e = ids[threadIdx.x];
+            unsigned below = 0, before = 0;
+            for (unsigned j = 0; j < n; ++j) {
+                below += ids[j] < e ? 1U : 0U;
+                before += (ids[j] == e && j / Traits::kTopE < r) ? 1U : 0U;
+            }
+            pair = R + below + before;
+        }
     }
     __syncthreads();
     for (unsigned r = wave; r < R; r += 4) {
@@ -319,9 +350,10 @@ static __device__ __forceinline__ void down4_cta(Args a, _Float16* xs, WideV4* r
             float acc = 0.0F;
             for (unsigned k = 0; k < Traits::kTopE; ++k)
                 acc = __builtin_fmaf(a.weights[r * Traits::kTopE + k], Traits::load_agent(a.yslot(pairs[r * Traits::kTopE + k]) + o), acc);
-            a.out[static_cast<std::size_t>(r) * Traits::kHidden + o] = acc + Traits::load_agent(a.yslot(r) + o);
+            a.out[Frame::out_index(r, o)] = acc + Traits::load_agent(a.yslot(r) + o);
         }
     }
+    if constexpr (Publish) Traits::publish_down(a, Frame::kLaunchGroups);
 }
 template <int MaxR, int Depth, int W, int DepthBig, bool Wide, bool Single, bool SharedFirst>
 static __device__ __forceinline__ void pipe4(Args a, unsigned gu_x, unsigned gu_z, unsigned slots, unsigned dn_x,

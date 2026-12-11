@@ -7,7 +7,7 @@
 bit, the one the decode window kernels (`hip_ds41_formats.hpp`) produce for that row alone, so prefill
 results do not depend on T, on the batching or on the other rows of the block.
 
-Routes (`enqueue_build_prefill_routes`, host reference `build_prefill_routes`):
+Routes (`enqueue_build_prefill_expert_assignments`, host reference `build_prefill_expert_assignments`):
 - slot = row * top_k + k, as in the decode window;
 - CSR dense over expert ids, the entries of an expert in ascending slot;
 - each expert's entries cut into batches of 16 or 32 in ascending expert id, one workgroup per batch

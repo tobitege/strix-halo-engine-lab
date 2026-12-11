@@ -1,0 +1,7 @@
+# The three modules share the patched core's internal API and symbol versions.
+obj-m := drivers/thunderbolt/ drivers/net/thunderbolt/
+
+subdir-ccflags-y := -DCONFIG_USB4_GPU_STREAM=1 -DCONFIG_USB4_STREAM_MODULE=1
+subdir-ccflags-y += -I$(src)/include/uapi
+# The target kernel has its own copy of this header earlier in the search path.
+subdir-ccflags-y += -include $(src)/include/linux/thunderbolt.h

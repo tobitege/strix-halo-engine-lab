@@ -1,4 +1,4 @@
-#include "strix/prompt_lookup_draft.hpp"
+#include "strix/spec/lookup/prompt_lookup_draft.hpp"
 
 #include <iostream>
 #include <stdexcept>

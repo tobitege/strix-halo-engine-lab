@@ -2,6 +2,8 @@
 // MiniMax DSpark drafter: gfx1151 kernels of "mm-dspark-v1" (see minimax_dspark.hpp for the declared orders) and the
 // DeviceDrafter. Build with -ffp-contract=off: every product and sum below is one FP32 operation, as in the host code.
 #include "hip_minimax_dspark.hpp"
+#include "core/pointwise.hpp"
+#include "strix/hip_stream_readback.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -24,7 +26,7 @@ __device__ inline float wave_sum(float v) {
 
 // out[r][o] = W[o] . x[r], chunk-16 wave order; one wave per output, 8 outputs per block of 256.
 template <int R>
-__global__ void mxfp8_rows_kernel(const std::uint8_t* codes, const std::uint8_t* scales, const float* lut_g, const float* x,
+__global__ void quantize_rows_to_mxfp8_kernel(const std::uint8_t* codes, const std::uint8_t* scales, const float* lut_g, const float* x,
                                   float* out, std::uint32_t outputs, std::uint32_t width) {
     __shared__ float lut[256];
     lut[threadIdx.x] = lut_g[threadIdx.x];
@@ -50,7 +52,7 @@ __global__ void mxfp8_rows_kernel(const std::uint8_t* codes, const std::uint8_t*
 }
 
 // The same per-lane order with the activations staged in LDS tile by tile (1024 inputs = 64 chunks, two per lane): lane
-// l still takes the chunks l, l + 32, ... in ascending order, so the bits equal mxfp8_rows_kernel; the 8 waves of a
+// l still takes the chunks l, l + 32, ... in ascending order, so the bits equal quantize_rows_to_mxfp8_kernel; the 8 waves of a
 // block share each tile instead of every wave reading all R rows from L2. width must be a multiple of 1024. The tile is
 // stored transposed (element e of chunk c at e * 64 + c) so the 32 lanes of a read hit 32 consecutive banks.
 constexpr std::uint32_t kTile = 1024;
@@ -88,7 +90,7 @@ __global__ void mxfp8_rows_tiled_kernel(const std::uint8_t* codes, const std::ui
         for (int r = 0; r < R; ++r) out[static_cast<std::size_t>(r) * outputs + o] = acc[r];
 }
 // Tiled with the lane's weight slice prefetched into registers before the tile loop (CPL = chunks per lane = width/512):
-// the barrier per tile no longer serializes the weight stream. Same per-lane order and bits as mxfp8_rows_kernel.
+// the barrier per tile no longer serializes the weight stream. Same per-lane order and bits as quantize_rows_to_mxfp8_kernel.
 template <int R, int CPL>
 __global__ void mxfp8_rows_tiled_pf_kernel(const std::uint8_t* codes, const std::uint8_t* scales, const float* lut_g, const float* x,
                                            float* out, std::uint32_t outputs, std::uint32_t width) {
@@ -162,7 +164,7 @@ __global__ void bf16_rows_tiled_kernel(const std::uint16_t* bits, const float* x
 
 // Four outputs per wave (32 per block of 256): every activation element a lane loads is used for four weight rows, so
 // the f32 activation traffic per weight byte drops 4x (d4: the multi-row linears were bound by activation reads). Per
-// (row, output) the order is mxfp8_rows_kernel's (lane l: chunks l, l + 32, ... ascending, then the butterfly): same bits.
+// (row, output) the order is quantize_rows_to_mxfp8_kernel's (lane l: chunks l, l + 32, ... ascending, then the butterfly): same bits.
 constexpr std::uint32_t kOpw = 4;
 template <int R>
 __global__ void mxfp8_rows_multi_kernel(const std::uint8_t* codes, const std::uint8_t* scales, const float* lut_g, const float* x,
@@ -243,7 +245,7 @@ __global__ void rms_norm_kernel(const float* x, const std::uint16_t* w, float* y
 
 // One wave per (row, head): Gemma norm over 128 (lane l holds l, l + 32, l + 64, l + 96) then NeoX RoPE on the pair
 // (l, l + 32), in place. Optional BF16 copy of the result.
-__global__ void head_norm_rope_kernel(float* x, std::uint32_t rows, std::uint32_t count, const std::uint16_t* w, const float* cos_t,
+__global__ void normalize_and_rotate_heads_kernel(float* x, std::uint32_t rows, std::uint32_t count, const std::uint16_t* w, const float* cos_t,
                                       const float* sin_t, std::uint64_t pos0, std::uint16_t* copy16) {
     const std::uint32_t lane = threadIdx.x & 31U, unit = blockIdx.x * 8U + (threadIdx.x >> 5U);
     const std::uint32_t row = unit / count;
@@ -286,10 +288,6 @@ __global__ void ring_store_kernel(const std::uint16_t* k16, const float* v, std:
 __global__ void embed_block_kernel(const std::uint16_t* anchor, const std::uint16_t* noise, float* r) {
     const std::uint16_t* src = blockIdx.x == 0 ? anchor : noise;
     for (std::uint32_t i = threadIdx.x; i < hidden; i += 256U) r[static_cast<std::size_t>(blockIdx.x) * hidden + i] = bf16_value(src[i]);
-}
-__global__ void add_kernel(float* r, const float* o, std::size_t n) {
-    const std::size_t i = blockIdx.x * std::size_t{256} + threadIdx.x;
-    if (i < n) r[i] = r[i] + o[i];
 }
 __global__ void swiglu_kernel(float* g, const float* u, std::size_t n) {
     const std::size_t i = blockIdx.x * std::size_t{256} + threadIdx.x;
@@ -570,14 +568,26 @@ __global__ __launch_bounds__(256) void attn_pv2_kernel(const float* scores, cons
 
 // One wave per vocabulary row v in [v0, v1): bias = W2[v] . W1[prev] (lane l: 8l..8l + 7), value = base + bias; the block's
 // best (value desc, id asc) into cand[blockIdx.x].
+struct PackedPrevious {
+    std::uint32_t ids[kPackedBlocks]{};
+};
+
+template<bool Packed>
 __global__ void markov_kernel(const std::uint16_t* w1, const std::uint16_t* w2, const std::uint32_t* prev, const float* base,
-                              std::uint32_t v0, std::uint32_t v1, Candidate* cand) {
+                              std::uint32_t v0, std::uint32_t v1, Candidate* cand, std::uint32_t active,
+                              PackedPrevious packed_prev) {
+    if constexpr (Packed) {
+        if ((active & (1U << blockIdx.y)) == 0U) return;
+        base += std::size_t{blockIdx.y} * block * (v1 - v0);
+        cand += std::size_t{blockIdx.y} * gridDim.x;
+    }
     __shared__ float best_v[8];
     __shared__ std::uint32_t best_i[8];
     const std::uint32_t lane = threadIdx.x & 31U, wave = threadIdx.x >> 5U, v = v0 + blockIdx.x * 8U + wave;
     Candidate c{-__builtin_huge_valf(), 0xffffffffU};
     if (v < v1) {
-        const uint4 mw = *reinterpret_cast<const uint4*>(w1 + static_cast<std::size_t>(*prev) * markov_rank + 8U * lane);
+        const auto previous = Packed ? packed_prev.ids[blockIdx.y] : *prev;
+        const uint4 mw = *reinterpret_cast<const uint4*>(w1 + static_cast<std::size_t>(previous) * markov_rank + 8U * lane);
         const uint4 ww = *reinterpret_cast<const uint4*>(w2 + static_cast<std::size_t>(v) * markov_rank + 8U * lane);
         const std::uint32_t ma[4] = {mw.x, mw.y, mw.z, mw.w}, wa[4] = {ww.x, ww.y, ww.z, ww.w};
         float acc = 0.0F;
@@ -601,7 +611,17 @@ __global__ void markov_kernel(const std::uint16_t* w1, const std::uint16_t* w2, 
         cand[blockIdx.x] = b;
     }
 }
-__global__ void pick_kernel(const Candidate* cand, std::uint32_t n, Candidate* out, std::uint32_t* prev_out) {
+template<bool Packed>
+__global__ void pick_kernel(const Candidate* cand, std::uint32_t n, Candidate* out, std::uint32_t* prev_out,
+                            std::uint32_t active = 0U) {
+    if constexpr (Packed) {
+        out += blockIdx.x;
+        if ((active & (1U << blockIdx.x)) == 0U) {
+            if (threadIdx.x == 0U) *out = Candidate{};
+            return;
+        }
+        cand += std::size_t{blockIdx.x} * n;
+    }
     __shared__ float rv[256];
     __shared__ std::uint32_t ri[256];
     Candidate b{-__builtin_huge_valf(), 0xffffffffU};
@@ -652,6 +672,10 @@ T* DeviceDrafter::alloc(std::size_t count) {
     allocations_.push_back(p);
     return static_cast<T*>(p);
 }
+
+struct DeviceDrafter::PackedReply {
+    strix::device::HipStreamReadback<std::array<Candidate, kBatchBlocks>> readback;
+};
 
 DeviceDrafter::DeviceDrafter(const Weights& host, Options options) : opt_(options) {
     int dev = 0, warp = 0;
@@ -719,29 +743,32 @@ DeviceDrafter::DeviceDrafter(const Weights& host, Options options) : opt_(option
         staged_pos_.push_back(0);
     }
     constexpr std::size_t chunk = 32;  // context rows per launch
-    r_ = alloc<float>(block * hidden);
-    x_ = alloc<float>(block * hidden);
-    q_ = alloc<float>(block * q_width);
-    kb_ = alloc<float>(block * kv_width);
-    vb_ = alloc<float>(block * kv_width);
-    att_ = alloc<float>(block * q_width);
-    o_ = alloc<float>(block * hidden);
-    gate_ = alloc<float>(block * inter);
-    up_ = alloc<float>(block * inter);
-    y_ = alloc<float>(block * hidden);
+    const std::size_t block_rows = opt_.packed_blocks ? 32U : block;
+    r_ = alloc<float>(block_rows * hidden);
+    x_ = alloc<float>(block_rows * hidden);
+    q_ = alloc<float>(block_rows * q_width);
+    kb_ = alloc<float>(block_rows * kv_width);
+    vb_ = alloc<float>(block_rows * kv_width);
+    att_ = alloc<float>(block_rows * q_width);
+    o_ = alloc<float>(block_rows * hidden);
+    gate_ = alloc<float>(block_rows * inter);
+    up_ = alloc<float>(block_rows * inter);
+    y_ = alloc<float>(block_rows * hidden);
     ctx_fc_ = alloc<float>(chunk * hidden);
     ctx_c_ = alloc<float>(chunk * hidden);
     ctx_k_ = alloc<float>(chunk * kv_width);
     ctx_v_ = alloc<float>(chunk * kv_width);
-    kb16_ = alloc<std::uint16_t>(std::max<std::size_t>(block, chunk) * kv_width);
-    vb16_ = alloc<std::uint16_t>(block * kv_width);
+    kb16_ = alloc<std::uint16_t>(std::max(block_rows, static_cast<std::size_t>(chunk)) * kv_width);
+    vb16_ = alloc<std::uint16_t>(block_rows * kv_width);
+    if (opt_.packed_blocks) batch_logits_ = alloc<float>(kBatchBlocks * block * vocab);
     if (opt_.attn_chunk != 0 && opt_.attn_chunk != kChunk) throw std::invalid_argument("dspark: attn_chunk must be 0 or 64");
     const std::size_t max_chunks = (kKeysMax + kChunk - 1) / kChunk;
     att_s_ = alloc<float>(static_cast<std::size_t>(block) * heads * kKeysMax);
     att_po_ = alloc<float>(max_chunks * block * heads * head_dim);
     att_ps_ = alloc<float>(max_chunks * block * heads);
-    cand_ = alloc<Candidate>(blocks_of(vocab, 8));
-    pick_ = alloc<Candidate>(1);
+    const auto markov_blocks = opt_.packed_blocks ? kBatchBlocks : 1U;
+    cand_ = alloc<Candidate>(markov_blocks * blocks_of(vocab, 8));
+    pick_ = alloc<Candidate>(markov_blocks);
     conf_ = alloc<float>(block);
     prev_dev_ = alloc<std::uint32_t>(block + 1);
 }
@@ -800,7 +827,7 @@ void DeviceDrafter::mxfp8_linear(const Mxfp8Matrix& w, const float* x, std::size
     if (tiled)                                                                                                                   \
         hipLaunchKernelGGL(mxfp8_rows_tiled_kernel<R>, grid, threads, 0, st, w.codes, w.scales, e4m3_lut_, x, out, w.outputs, w.width); \
     else                                                                                                                         \
-        hipLaunchKernelGGL(mxfp8_rows_kernel<R>, grid, threads, 0, st, w.codes, w.scales, e4m3_lut_, x, out, w.outputs, w.width)
+        hipLaunchKernelGGL(quantize_rows_to_mxfp8_kernel<R>, grid, threads, 0, st, w.codes, w.scales, e4m3_lut_, x, out, w.outputs, w.width)
     switch (rows) {
     case 1: STRIX_MMDS_MX(1); break;
     case 2: STRIX_MMDS_MX(2); break;
@@ -810,11 +837,11 @@ void DeviceDrafter::mxfp8_linear(const Mxfp8Matrix& w, const float* x, std::size
     case 6: STRIX_MMDS_MX(6); break;
     case 7: STRIX_MMDS_MX(7); break;
     case 8: STRIX_MMDS_MX(8); break;
-    case 32: hipLaunchKernelGGL(mxfp8_rows_kernel<32>, grid, threads, 0, st, w.codes, w.scales, e4m3_lut_, x, out, w.outputs, w.width); break;
+    case 32: hipLaunchKernelGGL(quantize_rows_to_mxfp8_kernel<32>, grid, threads, 0, st, w.codes, w.scales, e4m3_lut_, x, out, w.outputs, w.width); break;
     default: throw std::invalid_argument("dspark: mxfp8_linear rows must be 1..8 or 32");
     }
 #undef STRIX_MMDS_MX
-    hip_ok(hipGetLastError(), "mxfp8_rows_kernel");
+    hip_ok(hipGetLastError(), "quantize_rows_to_mxfp8_kernel");
 }
 
 void DeviceDrafter::linear(std::uint32_t layer, std::uint32_t kind, const float* x, std::size_t rows, float* out,
@@ -897,12 +924,12 @@ void DeviceDrafter::rms_norm(const float* x, const std::uint16_t* weight, std::s
     hip_ok(hipGetLastError(), "rms_norm_kernel");
 }
 
-void DeviceDrafter::head_norm_rope(float* x, std::size_t rows, std::uint32_t count, const std::uint16_t* weight, std::uint64_t pos0,
+void DeviceDrafter::normalize_and_rotate_heads(float* x, std::size_t rows, std::uint32_t count, const std::uint16_t* weight, std::uint64_t pos0,
                                    hipStream_t st) const {
     if (pos0 + rows > opt_.capacity) throw std::out_of_range("dspark: position beyond the RoPE table");
-    hipLaunchKernelGGL(head_norm_rope_kernel, dim3(blocks_of(rows * count, 8)), dim3(256), 0, st, x, static_cast<std::uint32_t>(rows),
+    hipLaunchKernelGGL(normalize_and_rotate_heads_kernel, dim3(blocks_of(rows * count, 8)), dim3(256), 0, st, x, static_cast<std::uint32_t>(rows),
                        count, weight, rope_cos_, rope_sin_, pos0, nullptr);
-    hip_ok(hipGetLastError(), "head_norm_rope_kernel");
+    hip_ok(hipGetLastError(), "normalize_and_rotate_heads_kernel");
 }
 
 void DeviceDrafter::append(std::uint32_t slot, const float* taps_rows, std::size_t n, std::uint64_t pos0, hipStream_t st) {
@@ -953,7 +980,7 @@ void DeviceDrafter::append_now(std::uint32_t slot, const float* taps_rows, std::
         for (std::uint32_t L = 0; L < layers; ++L) {
             const LayerWeights& y = dev_.layer[L];
             linear_group(L, {lin_k, lin_v}, ctx_c_, m, {ctx_k_, ctx_v_}, st);
-            hipLaunchKernelGGL(head_norm_rope_kernel, dim3(blocks_of(m * kv_heads, 8)), dim3(256), 0, st, ctx_k_,
+            hipLaunchKernelGGL(normalize_and_rotate_heads_kernel, dim3(blocks_of(m * kv_heads, 8)), dim3(256), 0, st, ctx_k_,
                                static_cast<std::uint32_t>(m), kv_heads, y.k_norm, rope_cos_, rope_sin_, p, kb16_);
             const std::size_t off = static_cast<std::size_t>(L) * window * kv_width;
             hipLaunchKernelGGL(ring_store_kernel, dim3(static_cast<unsigned>(m)), dim3(256), 0, st, kb16_, ctx_v_,
@@ -967,80 +994,146 @@ void DeviceDrafter::append_now(std::uint32_t slot, const float* taps_rows, std::
 
 void DeviceDrafter::forward_block(std::uint32_t slot, const std::uint16_t* anchor_row, const std::uint16_t* noise_row, std::uint64_t position,
                           hipStream_t st) {
-    if (slot >= opt_.slots) throw std::invalid_argument("dspark: block slot");
-    flush(slot, st);
-    if (position + block > opt_.capacity) throw std::out_of_range("dspark: block beyond capacity");
-    const std::uint64_t first = position > context_keys ? position - context_keys : 0;
-    const auto ctx = static_cast<std::uint32_t>(position - first);
-    for (std::uint64_t p = first; p < position; ++p)
-        if (ring_pos_[slot][p % window] != static_cast<std::int64_t>(p))
-            throw std::runtime_error("dspark block: context position " + std::to_string(p) + " missing from the ring");
-    const std::size_t nr = static_cast<std::size_t>(block) * hidden;
-    hipLaunchKernelGGL(embed_block_kernel, dim3(block), dim3(256), 0, st, anchor_row, noise_row, r_);
+    const BlockInput lane{slot, anchor_row, position};
+    forward_blocks(std::span(&lane, 1), noise_row, st);
+}
+
+void DeviceDrafter::forward_blocks(std::span<const BlockInput> lanes, const std::uint16_t* noise_row, hipStream_t st) {
+    if (lanes.empty() || lanes.size() > (opt_.packed_blocks ? kBatchBlocks : 1U))
+        throw std::invalid_argument("dspark: invalid block batch width");
+    std::array<std::uint64_t, kBatchBlocks> firsts{};
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+        const auto [slot, anchor, position] = lanes[i];
+        if (slot >= opt_.slots) throw std::invalid_argument("dspark: block slot");
+        flush(slot, st);
+        if (position + block > opt_.capacity) throw std::out_of_range("dspark: block beyond capacity");
+        auto& first = firsts[i];
+        first = position > context_keys ? position - context_keys : 0U;
+        for (std::uint64_t p = first; p < position; ++p)
+            if (ring_pos_[slot][p % window] != static_cast<std::int64_t>(p))
+                throw std::runtime_error("dspark block: context position " + std::to_string(p) + " missing from the ring");
+        hipLaunchKernelGGL(embed_block_kernel, dim3(block), dim3(256), 0, st, anchor, noise_row, r_ + i * block * hidden);
+    }
+    const std::size_t live_rows = lanes.size() * block;
+    const std::size_t rows = lanes.size() == 1U ? block : 32U;
+    if (rows > live_rows)
+        hip_ok(hipMemsetAsync(r_ + live_rows * hidden, 0, (rows - live_rows) * hidden * sizeof(float), st), "block padding");
+    const std::size_t nr = rows * hidden;
     for (std::uint32_t L = 0; L < layers; ++L) {
         const LayerWeights& w = dev_.layer[L];
-        rms_norm(r_, w.input_norm, block, x_, st);
-        linear_group(L, {lin_q, lin_k, lin_v}, x_, block, {q_, kb_, vb_}, st);
-        head_norm_rope(q_, block, heads, w.q_norm, position, st);
-        hipLaunchKernelGGL(head_norm_rope_kernel, dim3(blocks_of(block * kv_heads, 8)), dim3(256), 0, st, kb_, block, kv_heads,
-                           w.k_norm, rope_cos_, rope_sin_, position, kb16_);
-        hipLaunchKernelGGL(to_bf16_kernel, dim3(blocks_of(block * kv_width, 256)), dim3(256), 0, st, vb_, vb16_,
-                           static_cast<std::size_t>(block) * kv_width);
-        const std::size_t off = static_cast<std::size_t>(L) * window * kv_width;
-        if (opt_.attn_chunk == 0 || ctx + block <= kChunk) {  // one chunk is the v1 order: the single-kernel path, same bits
-            hipLaunchKernelGGL(attention_kernel, dim3(block * heads), dim3(128), (ctx + block) * sizeof(float), st, q_,
-                               ring_k_[slot] + off, ring_v_[slot] + off, kb16_, vb16_, first, ctx, att_);
-        } else {
-            const std::uint32_t keys = ctx + block, chunks = (keys + kChunk - 1) / kChunk;
-            if (opt_.attn_variant == 1)
-                hipLaunchKernelGGL(attn_scores2_kernel, dim3(kv_heads, chunks), dim3(256), 0, st, q_, ring_k_[slot] + off, kb16_, first, ctx,
-                                   att_s_);
-            else if (opt_.attn_variant == 2 || opt_.attn_variant == 3)
-                hipLaunchKernelGGL((attn_scores3_kernel<0>), dim3(kv_heads, (keys + 31) / 32, block), dim3(128), 0, st, q_, ring_k_[slot] + off,
-                                   kb16_, first, ctx, att_s_);
-            else if (opt_.attn_variant == 4)
-                hipLaunchKernelGGL((attn_scores3_kernel<8>), dim3(kv_heads, (keys + 31) / 32, block), dim3(128), 0, st, q_, ring_k_[slot] + off,
-                                   kb16_, first, ctx, att_s_);
-            else if (opt_.attn_variant == 5)
-                hipLaunchKernelGGL((attn_scores3_kernel<12>), dim3(kv_heads, (keys + 31) / 32, block), dim3(128), 0, st, q_, ring_k_[slot] + off,
-                                   kb16_, first, ctx, att_s_);
-            else
-                hipLaunchKernelGGL(attn_scores_kernel, dim3(kv_heads, chunks, block), dim3(256), 0, st, q_, ring_k_[slot] + off, kb16_, first,
-                                   ctx, att_s_);
-            hipLaunchKernelGGL(attn_exp_kernel, dim3(block * heads), dim3(256), 0, st, att_s_, keys);
-            if (opt_.attn_variant == 1)
-                hipLaunchKernelGGL(attn_pv2_kernel, dim3(kv_heads, chunks), dim3(256), 0, st, att_s_, ring_v_[slot] + off, vb16_, first, ctx,
-                                   att_po_, att_ps_);
-            else if (opt_.attn_variant >= 3)
-                hipLaunchKernelGGL(attn_pv3_kernel, dim3(kv_heads, chunks, block), dim3(128), 0, st, att_s_, ring_v_[slot] + off, vb16_, first,
-                                   ctx, att_po_, att_ps_);
-            else
-                hipLaunchKernelGGL(attn_pv_kernel, dim3(kv_heads, chunks, block), dim3(256), 0, st, att_s_, ring_v_[slot] + off, vb16_, first,
-                                   ctx, att_po_, att_ps_);
-            hipLaunchKernelGGL(attn_combine_kernel, dim3(block * heads), dim3(head_dim), 0, st, att_po_, att_ps_, chunks, att_);
+        rms_norm(r_, w.input_norm, rows, x_, st);
+        linear_group(L, {lin_q, lin_k, lin_v}, x_, rows, {q_, kb_, vb_}, st);
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            const auto slot = lanes[i].slot;
+            const auto position = lanes[i].position;
+            const auto first = firsts[i];
+            const auto ctx = static_cast<std::uint32_t>(position - first);
+            auto* q = q_ + i * block * q_width;
+            auto* k = kb_ + i * block * kv_width;
+            auto* v = vb_ + i * block * kv_width;
+            auto* k16 = kb16_ + i * block * kv_width;
+            auto* v16 = vb16_ + i * block * kv_width;
+            auto* att = att_ + i * block * q_width;
+            normalize_and_rotate_heads(q, block, heads, w.q_norm, position, st);
+            hipLaunchKernelGGL(normalize_and_rotate_heads_kernel, dim3(blocks_of(block * kv_heads, 8)), dim3(256), 0, st, k, block,
+                               kv_heads, w.k_norm, rope_cos_, rope_sin_, position, k16);
+            hipLaunchKernelGGL(to_bf16_kernel, dim3(blocks_of(block * kv_width, 256)), dim3(256), 0, st, v, v16,
+                               static_cast<std::size_t>(block) * kv_width);
+            const std::size_t off = static_cast<std::size_t>(L) * window * kv_width;
+            if (opt_.attn_chunk == 0 || ctx + block <= kChunk) {  // one chunk is the v1 order: the single-kernel path, same bits
+                hipLaunchKernelGGL(attention_kernel, dim3(block * heads), dim3(128), (ctx + block) * sizeof(float), st, q,
+                                   ring_k_[slot] + off, ring_v_[slot] + off, k16, v16, first, ctx, att);
+            } else {
+                const std::uint32_t keys = ctx + block, chunks = (keys + kChunk - 1) / kChunk;
+                if (opt_.attn_variant == 1)
+                    hipLaunchKernelGGL(attn_scores2_kernel, dim3(kv_heads, chunks), dim3(256), 0, st, q, ring_k_[slot] + off, k16, first, ctx,
+                                       att_s_);
+                else if (opt_.attn_variant == 2 || opt_.attn_variant == 3)
+                    hipLaunchKernelGGL((attn_scores3_kernel<0>), dim3(kv_heads, (keys + 31) / 32, block), dim3(128), 0, st, q, ring_k_[slot] + off,
+                                       k16, first, ctx, att_s_);
+                else if (opt_.attn_variant == 4)
+                    hipLaunchKernelGGL((attn_scores3_kernel<8>), dim3(kv_heads, (keys + 31) / 32, block), dim3(128), 0, st, q, ring_k_[slot] + off,
+                                       k16, first, ctx, att_s_);
+                else if (opt_.attn_variant == 5)
+                    hipLaunchKernelGGL((attn_scores3_kernel<12>), dim3(kv_heads, (keys + 31) / 32, block), dim3(128), 0, st, q, ring_k_[slot] + off,
+                                       k16, first, ctx, att_s_);
+                else
+                    hipLaunchKernelGGL(attn_scores_kernel, dim3(kv_heads, chunks, block), dim3(256), 0, st, q, ring_k_[slot] + off, k16, first,
+                                       ctx, att_s_);
+                hipLaunchKernelGGL(attn_exp_kernel, dim3(block * heads), dim3(256), 0, st, att_s_, keys);
+                if (opt_.attn_variant == 1)
+                    hipLaunchKernelGGL(attn_pv2_kernel, dim3(kv_heads, chunks), dim3(256), 0, st, att_s_, ring_v_[slot] + off, v16, first, ctx,
+                                       att_po_, att_ps_);
+                else if (opt_.attn_variant >= 3)
+                    hipLaunchKernelGGL(attn_pv3_kernel, dim3(kv_heads, chunks, block), dim3(128), 0, st, att_s_, ring_v_[slot] + off, v16, first,
+                                       ctx, att_po_, att_ps_);
+                else
+                    hipLaunchKernelGGL(attn_pv_kernel, dim3(kv_heads, chunks, block), dim3(256), 0, st, att_s_, ring_v_[slot] + off, v16, first,
+                                       ctx, att_po_, att_ps_);
+                hipLaunchKernelGGL(attn_combine_kernel, dim3(block * heads), dim3(head_dim), 0, st, att_po_, att_ps_, chunks, att);
+            }
         }
-        linear(L, lin_o, att_, block, o_, st);
-        hipLaunchKernelGGL(add_kernel, dim3(blocks_of(nr, 256)), dim3(256), 0, st, r_, o_, nr);
-        rms_norm(r_, w.post_norm, block, x_, st);
-        linear_group(L, {lin_gate, lin_up}, x_, block, {gate_, up_}, st);
-        hipLaunchKernelGGL(swiglu_kernel, dim3(blocks_of(static_cast<std::size_t>(block) * inter, 256)), dim3(256), 0, st, gate_, up_,
-                           static_cast<std::size_t>(block) * inter);
-        linear(L, lin_down, gate_, block, o_, st);
-        hipLaunchKernelGGL(add_kernel, dim3(blocks_of(nr, 256)), dim3(256), 0, st, r_, o_, nr);
+        if (rows > live_rows)
+            hip_ok(hipMemsetAsync(att_ + live_rows * q_width, 0, (rows - live_rows) * q_width * sizeof(float), st),
+                   "block attention padding");
+        linear(L, lin_o, att_, rows, o_, st);
+        hipLaunchKernelGGL(core::pointwise::contiguous_kernel<256>, dim3(blocks_of(nr, 256)), dim3(256), 0, st,
+                           nr, core::pointwise::NativeAdd{r_, o_, r_});
+        rms_norm(r_, w.post_norm, rows, x_, st);
+        linear_group(L, {lin_gate, lin_up}, x_, rows, {gate_, up_}, st);
+        hipLaunchKernelGGL(swiglu_kernel, dim3(blocks_of(rows * inter, 256)), dim3(256), 0, st, gate_, up_,
+                           rows * inter);
+        linear(L, lin_down, gate_, rows, o_, st);
+        hipLaunchKernelGGL(core::pointwise::contiguous_kernel<256>, dim3(blocks_of(nr, 256)), dim3(256), 0, st,
+                           nr, core::pointwise::NativeAdd{r_, o_, r_});
     }
-    rms_norm(r_, dev_.final_norm, block, y_, st);
+    rms_norm(r_, dev_.final_norm, rows, y_, st);
     hip_ok(hipGetLastError(), "block");
 }
 
-void DeviceDrafter::markov_step(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, Candidate* out,
+void DeviceDrafter::save_block_logits(std::size_t index, const float* logits, std::size_t width, hipStream_t st) {
+    if (!batch_logits_ || index >= kBatchBlocks || width == 0U || width > vocab)
+        throw std::invalid_argument("dspark: invalid batch logits extent");
+    hip_ok(hipMemcpyAsync(batch_logits_ + index * block * width, logits, block * width * sizeof(float),
+                          hipMemcpyDeviceToDevice, st), "save block logits");
+}
+
+const float* DeviceDrafter::block_logits_row(std::size_t index, std::size_t row, std::size_t width) const {
+    return batch_logits_ + (index * block + row) * width;
+}
+
+void DeviceDrafter::apply_transition_bias(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, Candidate* out,
                                 hipStream_t st) {
     if (v1 <= v0 || v1 > vocab) throw std::invalid_argument("dspark: markov range");
     hip_ok(hipMemcpyAsync(prev_dev_, &prev, 4, hipMemcpyHostToDevice, st), "prev");
     const unsigned nb = blocks_of(v1 - v0, 8);
-    hipLaunchKernelGGL(markov_kernel, dim3(nb), dim3(256), 0, st, dev_.markov_w1, dev_.markov_w2, prev_dev_, base, v0, v1, cand_);
-    hipLaunchKernelGGL(pick_kernel, dim3(1), dim3(256), 0, st, cand_, nb, out, nullptr);
+    hipLaunchKernelGGL(markov_kernel<false>, dim3(nb), dim3(256), 0, st,
+                       dev_.markov_w1, dev_.markov_w2, prev_dev_, base, v0, v1, cand_, 0U, PackedPrevious{});
+    hipLaunchKernelGGL(pick_kernel<false>, dim3(1), dim3(256), 0, st, cand_, nb, out, nullptr, 0U);
     hip_ok(hipGetLastError(), "markov");
     hip_ok(hipStreamSynchronize(st), "markov sync");  // `prev` is a host value read by the copy above
+}
+
+void DeviceDrafter::apply_packed_transition_bias(std::uint32_t depth, std::uint32_t active,
+                                                  std::span<const std::uint32_t> prev, std::span<Candidate> out,
+                                                  std::uint32_t v0, std::uint32_t v1, hipStream_t st) {
+    if (!batch_logits_ || depth >= block || prev.empty() || prev.size() > kBatchBlocks ||
+        prev.size() != out.size() || active == 0U || (active >> prev.size()) != 0U || v1 <= v0 || v1 > vocab)
+        throw std::invalid_argument("dspark: invalid packed Markov geometry");
+    if (!packed_reply_) packed_reply_ = std::make_unique<PackedReply>();
+    PackedPrevious previous{};
+    std::ranges::copy(prev, previous.ids);
+    const auto lanes = static_cast<unsigned>(prev.size());
+    const auto nb = blocks_of(v1 - v0, 8);
+    const auto reply = packed_reply_->readback.receive(st, [&](auto& storage, const auto& copy) {
+        hipLaunchKernelGGL(markov_kernel<true>, dim3(nb, lanes), dim3(256), 0, st, dev_.markov_w1, dev_.markov_w2,
+                           nullptr, block_logits_row(0U, depth, v1 - v0), v0, v1, cand_, active, previous);
+        hipLaunchKernelGGL(pick_kernel<true>, dim3(lanes), dim3(256), 0, st, cand_, nb, pick_, nullptr, active);
+        hip_ok(hipGetLastError(), "packed Markov");
+        copy(std::span(storage).first(out.size()), pick_, "packed pick");
+    }, "packed Markov sync");
+    for (std::size_t i = 0; i < out.size(); ++i)
+        if ((active & (1U << i)) != 0U) out[i] = reply[i];
 }
 
 void DeviceDrafter::confidence(const std::array<std::uint32_t, block>& prev, float* out, hipStream_t st) {
@@ -1051,8 +1144,8 @@ void DeviceDrafter::confidence(const std::array<std::uint32_t, block>& prev, flo
     hip_ok(hipStreamSynchronize(st), "confidence sync");
 }
 
-Candidate DeviceDrafter::markov_step_host(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, hipStream_t st) {
-    markov_step(prev, base, v0, v1, pick_, st);
+Candidate DeviceDrafter::apply_transition_bias_host(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, hipStream_t st) {
+    apply_transition_bias(prev, base, v0, v1, pick_, st);
     Candidate c;
     hip_ok(hipMemcpy(&c, pick_, sizeof c, hipMemcpyDeviceToHost), "pick");
     return c;
@@ -1071,7 +1164,7 @@ Draft DeviceDrafter::sample(std::uint32_t anchor, const float* base, hipStream_t
     std::uint32_t t = anchor;
     for (std::uint32_t k = 0; k < block; ++k) {
         prev[k] = t;
-        markov_step(t, base + static_cast<std::size_t>(k) * vocab, 0, vocab, pick_, st);
+        apply_transition_bias(t, base + static_cast<std::size_t>(k) * vocab, 0, vocab, pick_, st);
         Candidate c;
         hip_ok(hipMemcpy(&c, pick_, sizeof c, hipMemcpyDeviceToHost), "pick");
         t = c.id;

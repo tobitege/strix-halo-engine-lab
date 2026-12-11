@@ -7,6 +7,7 @@
 //   GLM_MEM_TEST_GIB=N (default 4) total pack size, GLM_MEM_TEST_KEEP=1 keeps the files.
 #include "glm/engine/glm_mem.hpp"
 #include "glm/engine/glm_pack.hpp"
+#include "strix/levers.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -271,7 +272,7 @@ void test_e1_plan() {
 
 // ---------------------------------------------------------------- watchdog thresholds: caller-budgeted host memory
 void test_watchdog_budget() {
-    const char* previous = std::getenv("STRIX_GLM_WD_RSS_GIB");
+    const char* previous = ::strix::levers::raw("STRIX_GLM_WD_RSS_GIB");
     const bool had_previous = previous != nullptr;
     const std::string saved = previous ? previous : "";
     ::unsetenv("STRIX_GLM_WD_RSS_GIB");

@@ -1,0 +1,240 @@
+# Checkpoint description for host inspection.
+schema = "strix-model/v1"
+name = "ernie-5.5-flash-preview"
+license = "Apache-2.0"
+architecture = "Ernie5_5_MoeForCausalLM"
+model_type = "ernie5_5_moe"
+
+[dims]
+hidden = 4096
+intermediate = 14336
+layers = 43
+max_context = 1048576
+n_heads = 64
+n_kv_heads = 1
+head_dim = 512
+vocab = 201216
+
+[attention]
+kind = "dsv4_hybrid"
+compress_ratios = [128, 128, 128, 128, 128, 128, 128, -2,
+                   128, 128, 128, 128, 128, 128, -2,
+                   128, 128, 128, 128, 128, 128, -2,
+                   128, 128, 128, 128, 128, 128, -2,
+                   128, 128, 128, 128, 128, 128, -2,
+                   128, 128, 128, 128, 128, 128, -2]
+csa_dense_mode = true
+sliding_window = 128
+q_lora_rank = 1024
+kv_lora_rank = 512
+qk_nope_head_dim = 448
+qk_rope_head_dim = 64
+v_head_dim = 512
+o_groups = 8
+o_lora_rank = 1024
+gated = true
+gate_use_q_lora = true
+gate_activation = "sigmoid"
+qk_norm = "per_head"
+rms_norm_eps = 0.000001
+use_vha = true
+vha_rank = 16
+use_attn_merger = true
+use_fast_hadamard = true
+add_full_attention_sink_bias = true
+rope_interleave = true
+rope_theta = 8000000
+compress_rope_theta = 160000.0
+hca_rope_type = "yarn"
+
+[attention.mla]
+kind = "mqa_dsa"
+layers = [7, 14, 21, 28, 35, 42]
+n_heads = 64
+n_kv_heads = 64
+q_lora_rank = 1024
+kv_lora_rank = 512
+qk_nope_head_dim = 192
+qk_rope_head_dim = 64
+v_head_dim = 256
+split_kv_b_projection = true
+
+[attention.indexer]
+index_head_dim = 128
+index_n_heads = 64
+index_topk = 2048
+prefill_head_topk = 8
+sidecar = "flashindexer/flashindexer.safetensors"
+
+[attention.rope_scaling]
+type = "yarn"
+factor = 16.0
+beta_fast = 32.0
+beta_slow = 1.0
+original_max_position_embeddings = 65536
+
+[moe]
+first_k_dense_replace = 1
+moe_layer_freq = 1
+moe_intermediate_size = 2048
+moe_latent_size = 2048
+latent_moe_use_norm = true
+moe_split_feature_routing = true
+n_routed_experts = 512
+num_experts_per_tok = 10
+n_shared_experts = 1
+moe_shared_expert_gate = false
+n_group = 1
+topk_group = 1
+scoring_func = "sigmoid"
+topk_method = "noaux_tc"
+norm_topk_prob = true
+router_renorm_floor = 1e-20
+routed_scaling_factor = 3.0
+routed_scaling_factor_learnable = true
+hidden_act = "situ"
+activation_situ_beta = 4.0
+activation_situ_linear_beta = 25.0
+
+# W4A4 expert activation recipe (strix/lowprec/a4_policy.hpp, contract moe-a4-policy-v1): [gate_up, down] pairs.
+# A FAST candidate until its gate v2 receipt (wave4 TICKET); EXACT never reads it. a8_layers keep the A8 class.
+[moe.a4_policy]
+rotation = [128, 128]
+group = [32, 32]
+weight = "mse_clip"
+smooth_gate_up = "off"
+smooth_down = "off"
+smooth_alpha = 0.5
+a8_layers = ["1:all", "42:all"]
+evidence = "tools/a4_quality/README.md"
+
+[extras]
+hc_mult = 4
+hc_post_magnitude = 2.0
+hc_sinkhorn_iters = 20
+hc_eps = 0.000001
+tie_word_embeddings = false
+head_logit_transform = "linear_quadratic_hinges"
+multimax_parameters = 4
+dspark_attention_kind = "uncompressed"
+dspark_confidence_input = 4352
+dspark_feature_projection = [4096, 12288]
+dspark_noise_token_id = 1024
+dspark_shared_lm_head = true
+num_nextn_predict_layers = 0
+
+[tokens]
+pad_token_id = 0
+bos_token_id = 1
+eos_token_id = 2
+generation_eos_ids = [2, 8]
+
+[weights.checkpoint]
+container = "safetensors"
+shards = 128
+dense = "fp8_e4m3"
+weight_block_size = [128, 128]
+config_scale_format = "ue8m0"
+observed_dense_scale_dtype = "F32"
+experts = ["mxfp4_e2m1_ue8m0"]
+expert_block_columns = 32
+
+[weights.checkpoint.tensor_names]
+attention = "self_attn."
+attention_hc = "self_attention_hyper_connection."
+attention_norm = "input_layernorm.weight"
+dense_down = "mlp.down_proj.weight"
+dense_gate = "mlp.gate_proj.weight"
+dense_up = "mlp.up_proj.weight"
+drafter_prefix = "model.mtp."
+embedding = "model.embed_tokens.weight"
+experts_prefix = "experts."
+ffn_hc = "mlp_hyper_connection."
+ffn_norm = "post_attention_layernorm.weight"
+head = "lm_head.weight"
+head_base = "model.mhc_contract.hc_head_base"
+head_fn = "model.mhc_contract.hc_head_fn"
+head_norm = "model.norm.weight"
+head_scale = "model.mhc_contract.hc_head_scale"
+latent_down = "fc2_latent_proj.weight"
+latent_norm = "latent_norm.weight"
+latent_up = "fc1_latent_proj.weight"
+layer_prefix = "model.layers."
+moe_prefix = "block_sparse_moe."
+routed_down = "w2.weight"
+routed_gate = "w1.weight"
+routed_up = "w3.weight"
+router_bias = "e_score_correction_bias"
+router_gain = "gate.routed_scaling_factor_param"
+router_mix = "gate.weight_1"
+router_select = "gate.weight"
+shared_experts_prefix = "shared_experts."
+
+[weights.expert_pack]
+role = "routed_expert"
+exact = "checkpoint"
+fast = "checkpoint" # SP2 requires a gate v2 pass and a measured gain.
+turbo = "sp2_explicit"
+
+[drafter]
+kind = "block"
+layers = 3
+block = 7
+rank = 256
+taps = [40, 41, 42]
+
+# Arm preference order: arm 0 starts the decode (the shared selector probes the others from measured passes) and the
+# first available arm takes over when the active one cannot draft. DSpark first: on the pair it emitted 4.2-5.7 tokens
+# per pass where it drafts (code 22.07 tok/s alone vs 19.84 starting on lookup), and the selector probes lookup.
+arms = ["dspark", "lookup"]
+
+[presets]
+default = "fast"
+
+[presets.native_resolution]
+hip = ["implicit", "exact", "fast", "turbo"]
+
+[presets.exact]
+levers = "exact"
+
+[presets.fast]
+levers = "fast"
+
+[presets.turbo]
+levers = "turbo"
+
+[drafter.policy]
+block_arm = "dspark"
+default_arm = "auto"
+lookup_arm = "lookup"
+# The selector probes lookup only while the active arm emits at most this many tokens per pass: a lookup pass emits
+# ~1 token per one-row step (73.8 ms on the pair) and a DSpark pass costs ~190-215 ms, so lookup can only win below
+# ~2.9 tokens per DSpark pass (measured: a lookup probe at 5.6 tokens per pass cost 6-7 serial passes per 64 ids).
+lookup_probe_max_tokens = 3.0
+# Position bound of the drafter (its sliding-window cache and RoPE tables are sized by it: ~3 KiB per position for the
+# three blocks). The drafter attends the last 128 rows (attention.sliding_window), so any bound past it is valid.
+context_positions = 32768
+pass_prior_ms = 25
+# Initial wall estimate of a verify window of 1..8 rows, one forward per rank (batched; measured one-rank costs plus the
+# routed-expert union of distinct tokens). The selector measures actual pass costs.
+verify_prior_ms = [77, 100, 118, 137, 160, 183, 207, 230]
+
+# Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
+[catalogue]
+engines = []
+
+[multi_device.partition]
+# Weight byte counts are derived from the selected tensor table.
+layers = 43
+width = 4096
+mixer_units = 64
+dense_units = 1
+experts = 512
+top_k = 10
+vocab_units = 201216
+join_bytes_per_row = 16384
+seam_bytes_per_row = 8192
+join = "gather"
+expert_join = "slots"
+reduce_reference_world = 0
+drafter = true

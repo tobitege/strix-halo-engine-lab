@@ -1,7 +1,7 @@
 // SOURCE fixture for binding independent full payloads. No fake native backend
 // or synthesized qualification. Real candidate replay uses the public function
 // with actual target tickets/resources and independently supplied full goldens.
-#include "strix/hip_mtp_forward_replay.hpp"
+#include "strix/spec/mtp/hip_mtp_forward_replay.hpp"
 #include <iostream>
 #include <stdexcept>
 namespace {

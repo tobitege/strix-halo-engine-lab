@@ -12,6 +12,7 @@
 #include "glm/prefill/glm_pf_wmma.hpp"
 #include "moe_core/grouped_f16.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -25,7 +26,7 @@ namespace d = moe::dev;
 // Full tiles of 128 rows (MT 8: each decoded weight tile feeds eight WMMAs; measured whole-call MoE -27..-30 % vs
 // -24..-26 % at 64 rows); STRIX_GLM_PF_WMMA_ROWS=64 keeps 64-row tiles. Same arithmetic per (row, output): same bits.
 inline unsigned tile_rows() {
-    const char* p = std::getenv("STRIX_GLM_PF_WMMA_ROWS");
+    const char* p = ::strix::levers::raw("STRIX_GLM_PF_WMMA_ROWS");
     return p && std::strcmp(p, "64") == 0 ? 64U : 128U;
 }
 
@@ -33,21 +34,21 @@ inline unsigned tile_rows() {
 // 1.5 instead of 2.25 b128 LDS reads per WMMA) or one output tile x eight row tiles (CP 1,
 // STRIX_GLM_PF_WMMA_CP=1). Decode and every (row tile, output tile) WMMA chain are unchanged: same bits.
 inline unsigned cols_per_wave() {
-    const char* p = std::getenv("STRIX_GLM_PF_WMMA_CP");
+    const char* p = ::strix::levers::raw("STRIX_GLM_PF_WMMA_CP");
     return p && std::strcmp(p, "1") == 0 ? 1U : 2U;
 }
 
 // Routed MoE groups: a remainder of 65..127 rows joins the 128-row tiles (STRIX_GLM_PF_WMMA_TAIL128=0 keeps it on the
 // 64-row tail kernel). Same arithmetic per (row, output): same bits.
 inline unsigned tail128() {
-    const char* p = std::getenv("STRIX_GLM_PF_WMMA_TAIL128");
+    const char* p = ::strix::levers::raw("STRIX_GLM_PF_WMMA_TAIL128");
     return p && std::strcmp(p, "0") == 0 ? 0U : 1U;
 }
 
 // Routed MoE full tiles over S CTAs per (expert, output block): STRIX_GLM_PF_WMMA_SPLIT=1..8, default 2 (t8: MoE whole
 // call -0.3..-1.3 % vs 1). Same bits.
 inline unsigned split() {
-    const char* p = std::getenv("STRIX_GLM_PF_WMMA_SPLIT");
+    const char* p = ::strix::levers::raw("STRIX_GLM_PF_WMMA_SPLIT");
     const unsigned v = p ? static_cast<unsigned>(std::strtoul(p, nullptr, 10)) : 2U;
     return v >= 1U && v <= 8U ? v : 2U;
 }

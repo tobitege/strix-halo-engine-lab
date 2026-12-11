@@ -4,12 +4,22 @@
 #include <map>
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/deepseek41_pair_profile_table.hpp"
+#include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_serve_cache_policy.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/deepseek41_serve_sched.hpp"
+#include "strix/ds41_prefill.hpp"
+#include "strix/device/profiles.hpp"
+#include "strix/host_memory.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
+#include "strix/serve/decode_route.hpp"
+#include "strix/serve/prefill_group.hpp"
+#include "strix/model_data/deepseek_v4_1_flash.hpp"
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <string_view>
+#include <system_error>
 #include <chrono>
 #include <stdexcept>
 #include <cstdio>
@@ -90,7 +100,12 @@ void resolve_sessions(App app, Resolved& r, const Getenv& env, const Probe& prob
         try { return probe.available_memory ? probe.available_memory() : 0; }
         catch (const std::exception&) { return 0; }
     }();
-    const auto default_ram = std::min<std::uint64_t>(8ULL << 30U, available / 10U);
+    // The pool never takes the shared host floor (unchanged while MemAvailable >= 10/9 of the floor).
+    const auto usable = [&]() -> std::uint64_t {
+        try { return probe.usable_memory ? probe.usable_memory() : UINT64_MAX; }
+        catch (const std::exception&) { return 0; }
+    }();
+    const auto default_ram = std::min<std::uint64_t>({8ULL << 30U, available / 10U, usable});
     c.ram_bytes = number(value("--session-ram-bytes", "STRIX_SESSION_RAM_BYTES",
         std::to_string(default_ram)), default_ram);
     const auto legacy_mb = last_value(r.args, "--session-cache-mb");
@@ -172,6 +187,32 @@ void resolve_sessions(App app, Resolved& r, const Getenv& env, const Probe& prob
 
 }  // namespace
 
+bool serve_sessions_requested(std::span<const std::string> args, const char* setting) {
+    bool requested = set(setting) && std::string_view(setting) != "off" &&
+                     std::string_view(setting) != "false" && !zero(setting);
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--session-cache" && i + 1U < args.size()) {
+            const auto& value = args[++i];
+            requested = value != "off" && value != "false" && value != "0";
+        } else if (args[i].starts_with("--session-")) {
+            return true;
+        }
+    }
+    return requested;
+}
+
+strix::serve::PrefillGroupPolicy serve_prefill_group_policy(bool cohort, const Getenv& env) {
+    using strix::serve::PrefillGroupPolicy;
+    const auto text = [&](const char* key) {
+        const char* value = env(key);
+        return value ? std::string(value) : std::string{};
+    };
+    const auto limit = text("STRIX_DS41_SERVE_SCHED_MIN_ROWS");
+    const auto short_rows = limit.empty() ? sched::Options{}.min_rows : static_cast<std::uint32_t>(std::stoul(limit));
+    const auto policy = PrefillGroupPolicy::from_env(text, PrefillGroupPolicy::Mode::automatic, short_rows);
+    return cohort ? policy.sized_to_pass(PrefillOptions{}.chunk_rows) : policy;
+}
+
 const char* app_name(App app) {
     switch (app) {
     case App::rank: return "strix-deepseek41-rank";
@@ -184,7 +225,7 @@ const char* app_name(App app) {
 
 const strix::profile::Engine& profile_engine() {
     static const strix::profile::Engine engine{"deepseek41-pair", "STRIX_DS41_PROFILE_ALLOW_PENDING", profile_table, false,
-                                              "ds41-turbo-v1"};
+                                              "ds41-turbo-v1", {}, {}, ladder_rows};
     return engine;
 }
 
@@ -205,6 +246,143 @@ const strix::profile::Resolution& profile_resolution() {
     auto& r = profile_storage();
     if (!r) r = strix::profile::resolve(profile_engine(), {});  // no Effective (tests): the default resolution
     return *r;
+}
+
+namespace {
+// A startup entry switched off or set explicitly leaves the band rows (their receipts measured the resolved tier alone).
+bool startup_explicit(const strix::profile::Resolution& startup) {
+    namespace p = strix::profile;
+    return std::any_of(startup.entries.begin(), startup.entries.end(), [](const p::Entry& entry) {
+        if (entry.lever->name == "prompt_q8_f16" && entry.value == "0") return false;
+        return entry.status == p::Status::off || entry.status == p::Status::explicit_env ||
+               entry.status == p::Status::explicit_cli;
+    });
+}
+}  // namespace
+
+bool promotion_key_wanted(const char* request) {
+    return strix::profile::promotion_key_wanted(ladder_rows, request != nullptr ? request : "");
+}
+
+PromptBand whole_prompt_band(const strix::profile::Resolution& startup) {
+    namespace p = strix::profile;
+    if ((startup.profile != p::Name::fast && !startup.is_turbo()) || startup_explicit(startup)) return {};
+    PromptBand band;
+    for (const auto& row : ladder_rows) {
+        if (row.lever != std::string_view("d1_prefill") || row.value != std::string_view("1") || row.tier != p::Name::fast ||
+            row.phase != p::Phase::prefill)
+            continue;
+        const auto lo = static_cast<std::uint32_t>(row.min_context), hi = static_cast<std::uint32_t>(row.max_context);
+        band.min = band.max == 0U ? lo : std::min(band.min, lo);
+        band.max = std::max(band.max, hi);
+    }
+    return band;
+}
+
+PrefillExecutions prefill_executions(const PrefillOptions& o, std::uint64_t prompt_tokens, std::uint32_t lanes,
+                                    std::string_view device_product) {
+    namespace p = strix::profile;
+    // The settings carry no pack / route / ranks: the promotion key spells those from the run's scope.
+    const std::string settings = "ds41-1017-q2,usb4-host-pair,ep,tp-attention," + std::string(o.row_split ? "row-split," : "no-row-split,") +
+            (o.cone ? "cone," : "no-cone,") + "head" + std::to_string(o.quality_head_rows) +
+            ",window8,attention-lanes4," + (o.moe_chunk_rows == 0U ? "moe-chunk-auto" : "moe-chunk-auto4096");
+    const p::JointWorkload workload{prompt_tokens, o.max_positions, lanes, o.chunk_rows,
+                                    o.max_rows == 0U ? o.max_positions : o.max_rows};
+    const auto capacity = o.promotion.route == "cli" && o.max_rows == 0U && o.max_positions == prompt_tokens
+        ? p::PromotionCapacity::prompt_sized : p::PromotionCapacity::fixed;
+    // The promotion key beside the ordinary execution (empty: the run did not read its scope, so no sealed promotion
+    // row decides). The ordinary spelling is the one the literal rows and receipts bind through.
+    return {p::ladder_execution({"hip", device_product, workload, settings}),
+            o.promotion.known() ? p::ladder_promotion_execution({"hip", device_product, workload, settings, o.promotion.scope()}, capacity)
+                                : std::string{}};
+}
+
+std::string prefill_profile_decline(const strix::profile::Resolution& startup, const PrefillOptions& o,
+    std::uint64_t prompt_tokens, std::string_view device_product, bool measured_reference) {
+    // Both measured executions bind the band receipts: the pair CLI / serve request (row split, exact cone, head1) and
+    // the quality arms (no row split, no cone, head64). The execution key spells which one ran. The capacity geometry
+    // (max_positions >= prompt, max_rows, the drafter seed) is not a term: the band rows bind the prompt, the lanes
+    // and the device, and the seed is decided against the resolved replay bound below.
+    const std::pair<bool, const char*> terms[] = {
+        {!measured_reference, "outside the measured execution route"},
+        {!device::hip_receipt_profile_matches("strix-halo-128", device_product), "device product"},
+        {o.world != 2U, "world"}, {!o.tp_attention, "tp-attention off"}, {o.expert_tp, "expert-tp"},
+        {o.stream_experts, "stream-experts"}, {o.layers != 40U, "layers"},
+        {prompt_tokens > o.max_positions, "prompt above max_positions"},
+        {o.chunk_rows != 1024U, "chunk_rows != 1024"}, {o.window_rows != 8U, "window_rows != 8"},
+        {o.attention_lanes != 4U, "attention_lanes != 4"},
+        {o.moe_chunk_rows != 0U && o.moe_chunk_rows != 4096U, "moe_chunk_rows"},
+        {!o.engram_direct_io, "engram direct I/O off"}, {o.fp16_dense, "explicit fp16 dense"},
+        {o.prompt_q8_f16, "explicit prompt Q8 FP16"},
+        {o.bf16_attention, "explicit bf16 attention"}, {o.fast_attention, "explicit fast attention"},
+        {o.fast_dense, "explicit fast dense"}, {o.fast_moe, "explicit fast moe"}, {o.fast_engram, "explicit fast engram"},
+        {o.fast_shared, "explicit fast shared"}, {o.fast_moe_f16, "explicit fast moe f16"}, {o.fast_i4 > 0, "explicit fast i4"},
+        {o.null_ulp_layer >= 0, "null-ulp diagnostic"},
+        {o.approx_layer_first != 0U || o.approx_layer_end != PrefillOptions{}.approx_layer_end, "approx layer range"},
+        {o.decoder_replay_rows != 0U, "explicit decoder replay"}, {o.trace, "trace"},
+        {startup_explicit(startup), "explicit or switched-off startup profile entry"}};
+    for (const auto& [fail, name] : terms)
+        if (fail) return name;
+    return {};
+}
+
+std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::profile::Resolution& startup,
+    const PrefillOptions& o, std::uint64_t prompt_tokens, std::uint32_t lanes, std::string_view device_product,
+    bool measured_reference) {
+    namespace p = strix::profile;
+    if (!prefill_profile_decline(startup, o, prompt_tokens, device_product, measured_reference).empty()) return std::nullopt;
+
+    const auto [execution, promotion] = prefill_executions(o, prompt_tokens, lanes, device_product);
+    p::Inputs inputs;
+    inputs.profile = startup.profile;
+    inputs.env = [](const char*) -> const char* { return nullptr; };
+    // --allow-pending (the capture of a band that is not sealed yet): an unmeasured FAST cell runs as a benchmark opt-in and
+    // TURBO decoder_replay=256 is judged (its promotion_reference is reported); nothing changes without the switch.
+    inputs.allow_pending = startup.allow_pending;
+    inputs.regime = {p::Phase::prefill, prompt_tokens, lanes, "gfx1151", execution};
+    inputs.regime.promotion_execution = promotion;
+    auto out = p::resolve(profile_engine(), inputs);
+    // A drafter seed rides on the bounded replay when the band sets one (its rows above the cut, seed <= R). Without a
+    // replay row the seed widens the exact cone by its rows in the captured last layers: D1 keeps its composition and
+    // the request keeps D1 (declining it ran the whole prompt on the exact route, served FAST = EXACT at 32K).
+    // A seed wider than the band's R cannot ride on the bounded replay (the run refuses draft_rows > R): only the
+    // replay lever declines, to the no-replay-row composition above (D1 alone, its own qualified ladder rows), and the
+    // receipt states it; declining the whole profile ran the prompt on the exact route.
+    if (const auto* d1 = out.find("d1_prefill"); o.draft_rows != 0U && d1 != nullptr && d1->value == "1") {
+        const auto bound = resolved_replay_rows(out);
+        if (bound != 0U && o.draft_rows > bound)
+            for (auto& entry : out.entries)
+                if (entry.lever != nullptr && entry.lever->name == std::string_view("decoder_replay")) {
+                    if (entry.requested.empty()) entry.requested = entry.value;
+                    entry.value = "0";
+                    // the route line is the decline's reason; the R cell's references are not claimed by this run
+                    entry.ladder = "drafter seed of " + std::to_string(o.draft_rows) + " rows exceeds R = " +
+                                   std::to_string(bound) + ": D1 keeps the seed in its exact cone";
+                    entry.ladder_lowered = true;
+                    entry.ladder_reference.clear();
+                    entry.promotion_reference.clear();
+                }
+    }
+    return out;
+}
+
+std::uint32_t replay_rows_from_value(std::string_view value) {
+    if (value.empty() || value == "0") return 0U;
+    std::uint32_t rows = 0;
+    const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), rows);
+    // The run's own rule (hip_deepseek41_prefill.hip): a multiple of the 128-row attention window, at least the
+    // smallest qualified bound. A value the run cannot execute is a table defect, never a silent "off".
+    if (ec != std::errc{} || end != value.data() + value.size() || rows % 128U != 0U ||
+        rows < ::strix::ds41::bounded_replay_min_rows)
+        throw std::invalid_argument("ds41-decoder-replay-bounded-v1: decoder_replay = '" + std::string(value) +
+                                    "' is not a bound the run executes (0, or a multiple of 128 of at least " +
+                                    std::to_string(::strix::ds41::bounded_replay_min_rows) + ")");
+    return rows;
+}
+
+std::uint32_t resolved_replay_rows(const strix::profile::Resolution& resolution) {
+    const auto* replay = resolution.find("decoder_replay");
+    return replay == nullptr ? 0U : replay_rows_from_value(replay->value);
 }
 
 const std::vector<std::pair<std::string, std::string>>& baseline_off_items() {
@@ -250,7 +428,8 @@ strix::profile::ExecutionReceipt host_receipt(App app, const Resolved& resolved,
     return out;
 }
 
-Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_env, const Probe& probe, const Build& build) {
+Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_env, const Probe& probe, const Build& build,
+                 const ::strix::session::kv_precision::Request& kv_request) {
     Resolved r;
     std::vector<std::string> user;
     for (const auto& a : in) {
@@ -259,22 +438,34 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
     }
     // Product profile first: its switches are environment for everything below (an explicit one wins).
     strix::profile::Inputs profile_inputs;
-    // Resolve the bundle before admission, reporting and rank agreement. An explicit
-    // component OFF wins. Canonical strings are also exported for execution/cache readers.
-    // Shared bundle rules (strix/fast_profile.hpp); the dense row threshold is DS41's own auxiliary row.
+    // Startup resolves explicit switches. D1 waits for the actual prompt and effective execution.
+    profile_inputs.regime = strix::profile::startup_prefill_regime();
+    // Only the explicit legacy switch expands at startup. D1 is resolved atomically on the actual prompt.
     namespace fp = strix::fast_profile;
-    auto fast_env = fp::expand(strix::ds41::fast_profile::kBundle, raw_env);
+    const auto& bundle = strix::ds41::fast_profile::kBundle;
+    strix::profile::take_options(profile_engine(), user, profile_inputs);
+    auto fast_env = fp::expand(bundle, raw_env);
     if (const char* value = raw_env("STRIX_DS41_FAST_DENSE_MIN_ROWS");
-        fp::set(value) || fp::switch_on(raw_env("STRIX_DS41_FAST_PREFILL")) || fp::switch_on(raw_env("STRIX_DS41_FAST_DENSE")))
+        fp::set(value) || fp::switch_on(raw_env(bundle.env)) || fp::switch_on(raw_env("STRIX_DS41_FAST_DENSE")))
         fast_env.emplace("STRIX_DS41_FAST_DENSE_MIN_ROWS", std::to_string(
             strix::ds41::fast_profile::dense_min_rows_value(value)));
     // The explicit Engram lever (not a bundle member): canonical value exported when set, like the members.
     if (const auto& e = strix::ds41::fast_profile::kEngram; fp::set(raw_env(e.env))) fast_env.emplace(e.env, fp::canonical(e, raw_env(e.env)));
     if (const auto& e = strix::ds41::fast_profile::kShared; fp::set(raw_env(e.env))) fast_env.emplace(e.env, fp::canonical(e, raw_env(e.env)));
     if (const auto& e = strix::ds41::fast_profile::kMoeF16; fp::set(raw_env(e.env))) fast_env.emplace(e.env, fp::canonical(e, raw_env(e.env)));
+    // Canonicalize the relaxed-MoE companion OFF for explicit IU4. An explicit FAST_MOE or bundle switch still wins
+    // and is subject to the prefix namespace's incompatibility check.
+    if (const auto* i4 = raw_env("STRIX_DS41_FAST_I4"); i4 && std::string_view(i4) == "1" &&
+        !fp::set(raw_env(bundle.env)) && !fp::set(raw_env("STRIX_DS41_FAST_MOE")))
+        fast_env.insert_or_assign("STRIX_DS41_FAST_MOE", "0");
     profile_inputs.env = fp::lookup(fast_env, raw_env);
-    strix::profile::take_options(profile_engine(), user, profile_inputs);
     r.profile = strix::profile::resolve(profile_engine(), profile_inputs);
+    const auto& prompt_f16 = r.profile->find("prompt_q8_f16")->value;
+    if (prompt_f16 != "0" && prompt_f16 != "1")
+        throw std::invalid_argument("STRIX_DS41_PROMPT_Q8_F16 expects 0 or 1");
+    if (prompt_f16 == "1" && r.profile->profile != strix::profile::Name::fast && !r.profile->is_turbo())
+        throw std::invalid_argument("STRIX_DS41_PROMPT_Q8_F16 requires --profile fast or turbo");
+    r.kv = strix::session::kv_precision::resolve(r.profile->profile, kv_request, kKvCaps);
     const auto profile_env = strix::profile::exports(*r.profile, fast_env);
     r.set_env = profile_env;
     if (auto extra = strix::profile::profile_args(*r.profile); !extra.empty())
@@ -293,6 +484,28 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
     };
     const auto notice = [&](const std::string& s) { r.notices.push_back(std::string("deepseek41 defaults: ") + s); };
     const bool baseline = set(env("STRIX_DS41_BASELINE")) && !zero(env("STRIX_DS41_BASELINE"));
+    bool automatic_cohort = false;
+    if (app == App::serve) {
+        const auto route = last_value(user, "--serve-route");
+        const bool cache_special = last_value(user, "--cache-profile") == "agent" ||
+            has(user, "--prefix-cache-dir") || has(user, "--prefix-cache-disk-mb") ||
+            has(user, "--prefix-before-tail") || has(user, "--prefix-inrun-snapshots") ||
+            has(user, "--prefix-session-snapshots");
+        const auto pool = last_value(user, "--pool-positions");
+        const auto frames = last_value(user, "--import-frames");
+        const bool native_features = last_value(user, "--prefill-path") == "rows" ||
+            has(user, "--vision") || has(user, "--hetero-listen") ||
+            has(user, "--prompt-rows") || has(user, "--import-parked") || has(user, "--import-timeout-ms") ||
+            (!frames.empty() && frames != "0") || (!pool.empty() && pool != "0") ||
+            cache_special || serve_sessions_requested(user, env("STRIX_SESSION_CACHE"));
+        automatic_cohort = !has(user, "--serve-route") && !baseline && !native_features;
+        // Keep space for anchors and draft rows in one physical pass even when
+        // DSpark is off. An explicit width still selects the A/B control.
+        const bool cohort = route == serve::decode_route_name(serve::DecodeRoute::cohort) ||
+            route == serve::decode_route_name(serve::DecodeRoute::automatic) || automatic_cohort;
+        if (cohort) put("STRIX_DS41_BATCH_ROWS16", "1");
+        r.serve_prefill_group = serve_prefill_group_policy(cohort, env).describe();
+    }
     {
         // The engine reads the variable after the app applied set_env: STRIX_DS41_BASELINE=1 puts the communicator there.
         const char* value = env(strix::ds41::decode_xport_lever.env.data());
@@ -301,10 +514,9 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
                          (baseline && !set(value) ? "baseline" : strix::lever::origin_name(xport.origin)) + ")";
     }
     if (baseline) {
-        for (const auto& row : default_items()) {
-            const auto value = strix::profile::resolve_default(row, true, env);
+        strix::profile::for_each_default(default_items(), true, env, [&](const auto& row, const auto& value) {
             if (value.source == strix::profile::DefaultSource::baseline) put(row.env, value.value);
-        }
+        });
         r.args = std::move(user);
         resolve_sessions(app, r, env, probe, true);
         return r;
@@ -371,15 +583,50 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
         if (two_ranks && !has(user, "--no-tp-attention")) def.emplace_back("--tp-attention");
         if (!has(user, "--engram-mapped")) def.emplace_back("--engram-direct");
     }
+    // One DSpark asset discovery for every entry point that drafts (the server; the batch tool's --mode spec): the first
+    // *DRAFTER_SUFFIX next to the model, else in the first pack root, and the pruned vocabulary from the packs.
+    const auto drafter_suffix = std::string(strix::model_data::deepseek_v4_1_flash::drafter::file_suffix);
+    const auto find_draft = [&] {
+        std::string draft;
+        for (const auto& root : std::vector<std::string>{parent_dir(model), roots.empty() ? std::string() : roots.front()}) {
+            if (root.empty() || !draft.empty()) continue;
+            auto names = probe.list(root);
+            std::sort(names.begin(), names.end());
+            for (const auto& n : names)
+                if (n.ends_with(drafter_suffix)) {
+                    draft = root + "/" + n;
+                    break;
+                }
+        }
+        return draft;
+    };
+    const auto find_draft_vocab = [&] {
+        const auto vocab = find("vocab", true);
+        return !vocab.empty() && probe.file(vocab + "/core48k.bin") && probe.file(vocab + "/core32k.bin") ? vocab : std::string();
+    };
+    if (app == App::batch && last_value(user, "--mode") == "spec" && !has(user, "--draft") && !model.empty()) {
+        if (::strix::envcfg::parse_flag(env("STRIX_DS41_SPEC_ARBITER"), false)) {  // the batch tool's own reading
+            // copy windows only (the arbiter's own mode): no drafter is added
+        } else if (strix::session::speculation_environment_off(env(strix::session::speculation_environment))) {
+            notice("batch DSpark off (STRIX_MTP=0)");
+        } else if (const auto draft = find_draft(); draft.empty()) {
+            notice("batch DSpark off (no *" + drafter_suffix + " next to the model)");
+        } else {
+            def.insert(def.end(), {"--draft", draft});
+            if (!has(user, "--vocab")) {
+                if (const auto vocab = find_draft_vocab(); !vocab.empty()) def.insert(def.end(), {"--vocab", "auto:" + vocab});
+                else notice("batch DSpark vocabulary full (no vocab/core48k.bin + core32k.bin in the packs)");
+            }
+        }
+    }
     if (app == App::serve) {
         def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", "device", "--slots", "8", "--prefill-rows", "auto"});
-        const char* rows16 = env("STRIX_DS41_BATCH_ROWS16");
+        if (automatic_cohort)
+            def.insert(def.end(), {"--serve-route", std::string(serve::decode_route_name(serve::DecodeRoute::automatic))});
         if (has(user, "--no-dspark") || has(user, strix::session::speculation_opt_out_flag.data()) || has(user, "--dspark") ||
             model.empty()) {
         } else if (strix::session::speculation_environment_off(env(strix::session::speculation_environment))) {
             notice("serve DSpark off (STRIX_MTP=0)");
-        } else if (rows16 != nullptr && rows16[0] == '1') {
-            notice("serve DSpark off (not qualified with STRIX_DS41_BATCH_ROWS16=1)");
         } else if ([&] {
             ServeCachePolicy cache;
             for (std::size_t i = 0; i < user.size(); ++i) {
@@ -395,22 +642,13 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
         }()) {
             notice("serve DSpark off (--prefix-session-snapshots is not exact with --dspark)");
         } else {
-            std::string draft;
-            for (const auto& root : std::vector<std::string>{parent_dir(model), roots.empty() ? std::string() : roots.front()}) {
-                if (root.empty() || !draft.empty()) continue;
-                auto names = probe.list(root);
-                std::sort(names.begin(), names.end());
-                for (const auto& n : names)
-                    if (n.ends_with("-DSpark-MXFP4.gguf")) { draft = root + "/" + n; break; }
-            }
+            const auto draft = find_draft();
             if (draft.empty()) {
-                notice("serve DSpark off (no *-DSpark-MXFP4.gguf next to the model)");
+                notice("serve DSpark off (no *" + drafter_suffix + " next to the model)");
             } else {
                 def.insert(def.end(), {"--dspark", draft});
-                const auto vocab = find("vocab", true);
                 if (!has(user, "--dspark-vocab")) {
-                    if (!vocab.empty() && probe.file(vocab + "/core48k.bin") && probe.file(vocab + "/core32k.bin"))
-                        def.insert(def.end(), {"--dspark-vocab", "auto:" + vocab});
+                    if (const auto vocab = find_draft_vocab(); !vocab.empty()) def.insert(def.end(), {"--dspark-vocab", "auto:" + vocab});
                     else notice("serve DSpark vocabulary full (no vocab/core48k.bin + core32k.bin in the packs)");
                 }
             }
@@ -438,6 +676,7 @@ std::string describe(App app, const Resolved& r) {
     for (const auto& k : r.unset_env) o << "unset " << k << '\n';
     for (const auto& a : r.args) o << "arg " << a << '\n';
     o << "decode_xport " << r.decode_xport << '\n';
+    o << r.serve_prefill_group;
     o << "session cache " << (r.session.enabled ? "on" : "off") << "\n"
       << "session ram_bytes " << r.session.ram_bytes << "\n"
       << "session max_parked " << r.session.max_parked << "\n"
@@ -458,6 +697,8 @@ DsparkSettings resolve_dspark_settings() {
 }
 
 Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
+    namespace kvp = ::strix::session::kv_precision;
+    const auto kv_request = kvp::extract(argc, argv);
     std::vector<std::string> in(argv + 1, argv + argc);
     Probe probe;
     probe.available_memory = []() -> std::uint64_t {
@@ -466,15 +707,12 @@ Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
         status.dwLength = sizeof(status);
         return GlobalMemoryStatusEx(&status) ? status.ullAvailPhys : 0;
 #else
-        std::ifstream meminfo("/proc/meminfo");
-        for (std::string key, unit; meminfo >> key;) {
-            std::uint64_t kb = 0;
-            meminfo >> kb; std::getline(meminfo, unit);
-            if (key == "MemAvailable:") return kb * 1024U;
-        }
-        return 0;
+        return ::strix::host_memory::read_meminfo().available;
 #endif
     };
+#ifndef _WIN32
+    probe.usable_memory = [] { return ::strix::host_memory::usable_above_floor(::strix::host_memory::read_meminfo()); };
+#endif
     probe.writable_space = [](const std::string& p) -> std::uint64_t {
         std::error_code ec;
         std::filesystem::create_directories(p, ec);
@@ -500,7 +738,8 @@ Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
         for (std::filesystem::directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) out.push_back(it->path().filename().string());
         return out;
     };
-    auto r = resolve(app, in, [](const char* n) { return static_cast<const char*>(std::getenv(n)); }, probe, build);
+    auto r = resolve(app, in, [](const char* n) { return static_cast<const char*>(std::getenv(n)); }, probe, build, kv_request);
+    kvp::emit_receipt(r.kv);
     if (!r.print_only && r.profile) r.profile->weights.require_honoured();
     for (const auto& [k, v] : r.set_env) {
 #ifdef _WIN32

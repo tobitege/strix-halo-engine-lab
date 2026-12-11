@@ -198,6 +198,30 @@ void starvation_tests() {
     }
 }
 
+void longest_prompt_tests() {
+    StepPlanner planner;
+    StepLimits limits;
+    limits.co_forward = true;
+    limits.rows_per_forward = 7U;
+    limits.prompt_order = PromptOrder::longest;
+    limits.short_first_rows = 0U;  // the short-class threshold has no effect on explicit LPT
+    std::vector<StepLane> lanes{
+        {0U, false, 0U, 0U}, {1U, true, 10U, 1U, 0U, 3U},
+        {2U, true, 40U, 2U, 0U, 3U}, {3U, true, 40U, 3U, 0U, 3U},
+        {4U, true, 80U, 4U, 0U, 3U}};
+    auto plan = planner.plan(lanes, limits);
+    check(plan.decode_lanes == std::vector<std::uint32_t>{0U}, "LPT keeps the decode row");
+    check(plan.prompt.size() == 2U && plan.prompt[0].lane == 4U && plan.prompt[1].lane == 2U &&
+          plan.prompt[0].rows == 3U && plan.prompt[1].rows == 3U, "LPT orders all grants with arrival ties");
+    check(plan.overtaken.size() == 2U, "LPT counts each omitted older prompt once");
+    lanes[1].overtakes = kMaxQueueOvertakes;
+    plan = planner.plan(lanes, limits);
+    check(plan.prompt.size() == 2U && plan.prompt[0].lane == 1U && plan.prompt[1].lane == 4U,
+          "LPT first serves the aged lane");
+    lanes[1].eligible = false;
+    check(planner.plan(lanes, limits).prompt.empty(), "LPT leaves the decode row when the aged lane is blocked");
+}
+
 // ---- Policy 3: row fill of one forward (decode rows first, prompt rows in the rows left) ----------------------
 struct FillSequence {
     std::uint32_t position;
@@ -275,6 +299,78 @@ void co_forward_equivalence_tests() {
     const auto plan = planner.plan(lanes, limits);
     check(plan.decode_lanes.size() == 1 && plan.prompt.size() == 1 && plan.prompt[0].lane == 1 && plan.prompt[0].rows == 7,
           "co-forward: no unit fills the forward");
+
+    const std::array<StepLane, 3> fixed{{{0U, false},
+        {.lane = 1U, .prompt = true, .prompt_remaining = 64U, .fixed_prompt_rows = 64U},
+        {.lane = 2U, .prompt = true, .prompt_remaining = 128U, .fixed_prompt_rows = 32U}}};
+    limits.rows_per_forward = 129U;
+    limits.terminal_prompts = 0U;
+    const auto without_score = planner.plan(fixed, limits);
+    check(without_score.prompt.size() == 1U && without_score.prompt.front().lane == 2U &&
+          without_score.prompt.front().rows == 32U, "a fixed terminal piece waits for its entire score reservation");
+    limits.terminal_prompts = 1U;
+    limits.rows_per_forward = 64U;
+    const auto without_rows = planner.plan(fixed, limits);
+    check(without_rows.prompt.size() == 1U && without_rows.prompt.front().lane == 2U &&
+          without_rows.prompt.front().rows == 32U, "a fixed chunk waits for the full piece budget");
+}
+
+void adaptive_mixed_prefill_tests() {
+    StepPlanner planner;
+    const std::array<StepLane, 3> lanes{{{0, false}, {1, true, 200, 1, 0, 3}, {2, true, 200, 2}}};
+    StepLimits limits;
+    limits.co_forward = true;
+    limits.rows_per_forward = 64U;
+    limits.prompt_row_budget = 32U;
+    limits.adaptive_prefill = true;
+    auto plan = planner.plan(lanes, limits);
+    check(plan.decode_lanes.size() == 1 && plan.prompt.size() == 2 &&
+          plan.prompt[0].lane == 1 && plan.prompt[0].rows == 3 && plan.prompt[1].rows == 29,
+          "adaptive: light decode preserves the cap and the oldest lane's certified limit");
+
+    limits.decode_rows = 48U;
+    plan = planner.plan(lanes, limits);
+    check(plan.prompt.size() == 2 && plan.prompt[0].rows == 3 && plan.prompt[1].rows == 1,
+          "adaptive: purchased verify rows reduce the prompt add-on");
+    limits.decode_rows = 63U;
+    plan = planner.plan(lanes, limits);
+    check(plan.prompt.size() == 1 && plan.prompt.front().rows == 1,
+          "adaptive: round up to one row under heavy verify pressure");
+    limits.decode_rows = 64U;
+    check(planner.plan(lanes, limits).prompt.empty(), "adaptive: full decode budget leaves no prompt rows");
+
+    limits.decode_rows = 0U;
+    plan = planner.plan(std::span(lanes).subspan(1), limits);
+    check(plan.prompt.size() == 2 && plan.prompt[1].rows == 29,
+          "adaptive: prefill-only uses the full prompt budget");
+    limits.decode_rows = 48U;
+    limits.adaptive_prefill = false;
+    plan = planner.plan(lanes, limits);
+    check(plan.prompt.size() == 2 && plan.prompt[1].rows == 13,
+          "adaptive off: all remaining rows remain available");
+}
+
+void certified_phase_budget() {
+    std::array<StepLane, 2> lanes{{{0, false, 0, 0}, {1, true, 200, 1}}};
+    lanes[1].fixed_prompt_rows = 128U;
+    StepLimits limits;
+    limits.co_forward = true;
+    limits.rows_per_forward = 128U;
+    limits.decode_rows = 40U;
+    StepPlanner planner;
+    const auto fixed = planner.plan(lanes, limits);
+    check(fixed.decode_lanes == std::vector<std::uint32_t>{0U} && fixed.prompt.empty(), "indivisible piece defers");
+    lanes[1].prompt_chunk_remaining = 200U;
+    lanes[1].prompt_cut = {16U, 16U};
+    const auto mixed = planner.plan(lanes, limits);
+    check(mixed.decode_lanes == fixed.decode_lanes && mixed.prompt.size() == 1U &&
+              mixed.prompt.front().lane == 1U && mixed.prompt.front().rows == 64U,
+          "certified prefill uses the largest aligned piece after verify");
+    limits.decode_rows = 97U;
+    check(planner.plan(lanes, limits).prompt.empty(), "insufficient space for a legal cut");
+    limits.rows_per_forward = 168U;
+    limits.decode_rows = 40U;
+    check(planner.plan(lanes, limits).prompt.front().rows == 128U, "preferred plan remains when it fits");
 }
 
 // ---- Bounded prompt slices ----------------------------------------------------------------------------------
@@ -421,7 +517,8 @@ void debt_tests() {
 
 int main() {
     time_slice_equivalence_tests(); short_first_equivalence_tests(); starvation_tests(); co_forward_equivalence_tests();
-    decode_gap_tests(); gap_simulation_tests(); debt_tests();
+    longest_prompt_tests();
+    adaptive_mixed_prefill_tests(); certified_phase_budget(); decode_gap_tests(); gap_simulation_tests(); debt_tests();
     std::cout << "step planner failures: " << failures << '\n';
     return failures ? 1 : 0;
 }

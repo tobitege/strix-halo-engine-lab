@@ -25,6 +25,7 @@
 #include "strix/cuda/qwen_cohort.hpp"
 #include "strix/cuda/qwen_prefill.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/levers.hpp"
 
 #include <cuda_profiler_api.h>
 
@@ -116,9 +117,10 @@ int main(int argc, char** argv) {
     }
     const std::string mode = argc > 7 ? argv[7] : "gate";
     qp::Config c;
-    c.model_gguf = std::getenv("STRIX_QWEN_GGUF") ? std::getenv("STRIX_QWEN_GGUF") : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
-    if (const char* s = std::getenv("STRIX_QWEN_MTP")) c.mtp_sidecar_gguf = s;
-    if (const char* v = std::getenv("STRIX_QWEN_DRAFT_VOCAB")) c.draft_vocab = v;
+    c.moe_real_rows = strix::lever::select(qp::moe_real_rows_lever, {}).on;  // STRIX_QRTX_MOE_REAL_ROWS (process arms)
+    c.model_gguf = ::strix::levers::raw("STRIX_QWEN_GGUF") ? ::strix::levers::raw("STRIX_QWEN_GGUF") : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
+    if (const char* s = ::strix::levers::raw("STRIX_QWEN_MTP")) c.mtp_sidecar_gguf = s;
+    if (const char* v = ::strix::levers::raw("STRIX_QWEN_DRAFT_VOCAB")) c.draft_vocab = v;
     c.tables_dir = argv[1];
     c.rope_table = argv[2];
     c.max_positions = static_cast<std::uint32_t>(std::atoi(argv[3]));
@@ -131,9 +133,9 @@ int main(int argc, char** argv) {
     std::vector<std::vector<std::uint32_t>> sources;
     for (const auto& f : files) sources.push_back(tokens_of(f));
     const bool mtp = !c.mtp_sidecar_gguf.empty();
-    const float min_p = std::getenv("STRIX_QWEN_MIN_P") ? static_cast<float>(std::atof(std::getenv("STRIX_QWEN_MIN_P"))) : 0.7F;
-    const auto depth = std::getenv("STRIX_COHORT_DEPTH") ? static_cast<std::uint32_t>(std::atoi(std::getenv("STRIX_COHORT_DEPTH"))) : 7U;
-    const auto policy = qc::depth_policy_of(std::getenv("STRIX_COHORT_POLICY") ? std::getenv("STRIX_COHORT_POLICY") : "fair");
+    const float min_p = ::strix::levers::raw("STRIX_QWEN_MIN_P") ? static_cast<float>(std::atof(::strix::levers::raw("STRIX_QWEN_MIN_P"))) : 0.7F;
+    const auto depth = ::strix::levers::raw("STRIX_COHORT_DEPTH") ? static_cast<std::uint32_t>(std::atoi(::strix::levers::raw("STRIX_COHORT_DEPTH"))) : 7U;
+    const auto policy = qc::depth_policy_of(::strix::levers::raw("STRIX_COHORT_POLICY") ? ::strix::levers::raw("STRIX_COHORT_POLICY") : "fair");
     std::uint32_t max_sessions = 0;
     const auto s_list = list_env("STRIX_COHORT_S", "2,3,4,8");
     const auto c_list = list_env("STRIX_COHORT_C", "1,2,3,4,8");
@@ -160,7 +162,7 @@ int main(int argc, char** argv) {
         sp.label = "short " + std::to_string(sp.n);
         short_prompt = static_cast<std::uint32_t>(prompts.size());
         prompts.push_back(sp);
-        if (const char* lf = std::getenv("STRIX_COHORT_LONG")) {
+        if (const char* lf = ::strix::levers::raw("STRIX_COHORT_LONG")) {
             Prompt lp;
             lp.tokens = tokens_of(lf);
             lp.n = lp.tokens.size();
@@ -187,10 +189,63 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
     int bad = 0;
 
+    if (mode != "bench" && sid.size() >= 2U && p.prefill_group_rows() >= 16U)
+    for (const auto width : {8U, 64U}) {
+        const auto end_a = std::min<std::uint64_t>(width, prompts[0].n - 1U);
+        const auto end_b = std::min<std::uint64_t>(width - 1U, prompts[1].n - 1U);
+        if (width > 16U && (end_a <= 17U || end_b <= 17U ||
+            end_a + end_b - 2U > p.prefill_group_rows(static_cast<std::uint32_t>(end_a - 1U)))) continue;
+        const auto a = std::span<const std::uint32_t>(prompts[0].tokens);
+        const auto b = std::span<const std::uint32_t>(prompts[1].tokens);
+        const auto reference = [&](std::uint64_t end, const Prompt& pr, qp::CanonicalState& state) {
+            (void)p.prefill_chunk(0, pr.tokens, end, 0, 1U);
+            if (end > 1U) (void)p.prefill_chunk(0, pr.tokens, end, 1, width);
+            if (!mtp) state = p.capture_canonical(0);
+            auto run = p.verify_cohort({{0, pr.tokens.data() + end, 1U, end}}, true);
+            p.commit_cohort({0});
+            return run.front().logits;
+        };
+        qp::CanonicalState state_a, state_b;
+        const auto ref_a = reference(end_a, prompts[0], state_a), ref_b = reference(end_b, prompts[1], state_b);
+        const std::array<qp::PrefillMember, 2> first{{
+            {sid[0], a, end_a, 0, 1U}, {sid[1], b, end_b, 0, 1U},
+        }};
+        p.prefill_group(first);
+        if (end_a > 1U && end_b > 1U) {
+            const std::array<qp::PrefillMember, 2> rest{{
+                {sid[0], a, end_a, 1, static_cast<std::uint32_t>(end_a - 1U)},
+                {sid[1], b, end_b, 1, static_cast<std::uint32_t>(end_b - 1U)},
+            }};
+            p.prefill_group(rest);
+        } else if (end_a > 1U || end_b > 1U) {
+            const auto i = end_a > 1U ? 0U : 1U;
+            (void)p.prefill_chunk(sid[i], prompts[i].tokens, i == 0U ? end_a : end_b, 1, width);
+        }
+        if (!mtp) {
+            const auto same_state = [](const qp::CanonicalState& lhs, const qp::CanonicalState& rhs) {
+                return lhs.length == rhs.length && lhs.rows == rhs.rows && lhs.fixed == rhs.fixed && lhs.held == rhs.held;
+            };
+            const bool equal = same_state(state_a, p.capture_canonical(sid[0])) &&
+                               same_state(state_b, p.capture_canonical(sid[1]));
+            std::printf("grouped prefill width %u state %s\n", width, equal ? "EQUAL" : "MISMATCH");
+            if (!equal) ++bad;
+        }
+        const auto run = p.verify_cohort({{sid[0], a.data() + end_a, 1U, end_a},
+                                          {sid[1], b.data() + end_b, 1U, end_b}}, true);
+        p.commit_cohort({0, 0});
+        const auto same_rows = [](const auto& lhs, const auto& rhs) {
+            return !lhs.empty() && lhs.size() == rhs.size() &&
+                   std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(float)) == 0;
+        };
+        const bool equal = same_rows(ref_a, run[0].logits) && same_rows(ref_b, run[1].logits);
+        std::printf("grouped prefill width %u logits %s\n", width, equal ? "EQUAL" : "MISMATCH");
+        if (!equal) ++bad;
+    }
+
     if (mode == "bench") {
         std::vector<int> mtp_arms;
         if (mtp) mtp_arms.push_back(1);
-        if (!mtp || (std::getenv("STRIX_COHORT_BENCH_NOMTP") && std::getenv("STRIX_COHORT_BENCH_NOMTP")[0] == '1')) mtp_arms.push_back(0);
+        if (!mtp || (::strix::levers::raw("STRIX_COHORT_BENCH_NOMTP") && ::strix::levers::raw("STRIX_COHORT_BENCH_NOMTP")[0] == '1')) mtp_arms.push_back(0);
         for (const int arm_mtp : mtp_arms) {
             for (const auto cn : c_list) {
                 std::vector<qc::Stream> streams;
@@ -218,7 +273,7 @@ int main(int argc, char** argv) {
                 qc::StepTiming tm;
                 std::uint64_t steps = 0;
                 // STRIX_COHORT_PROFILE_RANGE=1: nsys --capture-range=cudaProfilerApi sees only the timed decode
-                static const bool profile_range = [] { const char* v = std::getenv("STRIX_COHORT_PROFILE_RANGE"); return v && v[0] == '1'; }();
+                static const bool profile_range = [] { const char* v = ::strix::levers::raw("STRIX_COHORT_PROFILE_RANGE"); return v && v[0] == '1'; }();
                 if (profile_range) cudaProfilerStart();
                 const auto t0 = Clock::now();
                 while (!live.empty()) {
@@ -255,6 +310,7 @@ int main(int argc, char** argv) {
             }
         }
         std::printf("graph %s\n", p.graph_stats().c_str());
+    std::printf("moe_rows %s\n", p.moe_rows_receipt_json().c_str());
         return 0;
     }
 
@@ -515,7 +571,7 @@ int main(int argc, char** argv) {
 
     std::vector<int> graph_arms;
     {
-        const char* v = std::getenv("STRIX_COHORT_GRAPHS");
+        const char* v = ::strix::levers::raw("STRIX_COHORT_GRAPHS");
         const std::string gm = v ? v : "both";
         if (gm != "off") graph_arms.push_back(1);
         if (gm != "on") graph_arms.push_back(0);
@@ -805,6 +861,7 @@ int main(int argc, char** argv) {
     };
     if (max_sessions >= 8) admit_mtp("admit-overlap mtp(chunk 48)", {{sid[0], 0, 0}, {sid[2], 2, 0}}, Member{sid[3], 3, 48}, sid[7]);
     std::printf("graph %s\n", p.graph_stats().c_str());
+    std::printf("moe_rows %s\n", p.moe_rows_receipt_json().c_str());
     std::printf("%s\n", bad == 0 ? "COHORT GATE PASS" : "COHORT GATE FAIL");
     return bad == 0 ? 0 : 3;
 }

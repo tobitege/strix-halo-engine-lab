@@ -107,7 +107,7 @@ void finite_family(std::uint32_t n) {
     require(output.scratch_bytes() == 16ULL * ((static_cast<std::uint64_t>(n) + 255ULL) / 256ULL) + 64ULL,
             "retained pool payload must include device and pinned host replies");
     require(before.completed == 8 && before.pool_allocations == 3 && before.reduction_kernel_submissions == 16 &&
-            before.result_d2h_bytes == 256 && before.poison_h2d_bytes == 256 && before.stream_completions == 8,
+            before.result_d2h_bytes == 256 && before.poison_h2d_bytes == 32 && before.stream_completions == 8,
             "actual output counters mismatch");
     rejected([&] { static_cast<void>(output.select(fixture.view, n, 42, epoch)); });
     rejected([&] { static_cast<void>(output.select(fixture.view, n, 42, 0)); });
@@ -189,7 +189,8 @@ void host_fault_boundaries() {
     }
     for (const auto fault : {Fault::after_poison, Fault::after_partials, Fault::after_finish,
             Fault::after_readback, Fault::after_completion, Fault::corrupt_epoch,
-            Fault::corrupt_position, Fault::corrupt_identity, Fault::corrupt_status, Fault::corrupt_token}) {
+            Fault::corrupt_position, Fault::corrupt_identity, Fault::corrupt_status, Fault::corrupt_token,
+            Fault::skip_finish, Fault::skip_readback}) {
         Fixture fixture(513);
         fixture.upload(std::vector<float>(513, -3.0F));
         strix::HipGreedyOutput output(513, fixture.scratch, fixture.allocation, fixture.guard);
@@ -201,6 +202,22 @@ void host_fault_boundaries() {
                 "fault boundary published a result or left owner reusable");
         rejected([&] { static_cast<void>(output.select(fixture.view, 513, 44, 3)); });
         require(output.stats().calls == stats.calls, "faulted owner submitted more work");
+        fixture.guard->require_original();
+        fixture.readonly_and_guards();
+    }
+}
+// Freshness without a per-call device poison: a stage omitted on the FIRST call of a new owner
+// leaves the allocation poison (never-admitted epoch) in the reply slot and must not publish.
+void first_call_stale_reply() {
+    using Fault = strix::HipGreedyOutputDiagnosticFault;
+    for (const auto fault : {Fault::skip_finish, Fault::skip_readback}) {
+        Fixture fixture(513);
+        fixture.upload(std::vector<float>(513, -3.0F));
+        strix::HipGreedyOutput output(513, fixture.scratch, fixture.allocation, fixture.guard);
+        strix::arm_hip_greedy_output_diagnostic_fault(fault);
+        boundary_failure([&] { static_cast<void>(output.select(fixture.view, 513, 0, 1)); });
+        require(output.failed() && output.stats().completed == 0 && output.stats().poison_h2d_bytes == 32,
+                "first-call omitted stage published a result");
         fixture.guard->require_original();
         fixture.readonly_and_guards();
     }
@@ -224,6 +241,38 @@ void all_nan_and_retained_owner() {
     }
     require(weak.expired(), "greedy owner leaked source allocation");
 }
+void indexed_candidates() {
+    constexpr std::uint32_t n = 256;
+    Fixture fixture(n);
+    Allocation ids(fixture.guard, n * sizeof(std::uint32_t));
+    Allocation picks(fixture.guard, sizeof(strix::HipGreedyRowsReply));
+    const auto* device_scores = reinterpret_cast<const float*>(fixture.view.address);
+    const auto* device_ids = static_cast<const std::uint32_t*>(ids.pointer);
+    auto* device_pick = static_cast<strix::HipGreedyRowsReply*>(picks.pointer);
+    std::vector<float> scores(n, -2.0F);
+    scores[1] = -0.0F;
+    scores[n - 1U] = 0.0F;
+    std::array<std::uint32_t, n> candidates{};
+    for (std::uint32_t i = 0; i < n; ++i) candidates[i] = 1000U + n - i;
+    fixture.upload(scores);
+    check(hipMemcpy(ids.pointer, candidates.data(), sizeof(candidates), hipMemcpyHostToDevice), "upload candidate ids");
+    const auto pick = [&](std::uint32_t count) {
+        strix::enqueue_hip_indexed_greedy(device_scores, device_ids, count, device_pick, nullptr);
+        strix::HipGreedyRowsReply actual{};
+        check(hipMemcpy(&actual, device_pick, sizeof(actual), hipMemcpyDeviceToHost), "read candidate pick");
+        return actual;
+    };
+    const auto first = pick(n);
+    require(first.status == 0U && first.token == candidates[n - 1U], "indexed greedy must break ties by vocabulary id");
+    const auto single = pick(1U);
+    require(single.status == 0U && single.token == candidates[0], "indexed greedy must honor the candidate count");
+    scores[0] = std::numeric_limits<float>::quiet_NaN();
+    fixture.upload(scores);
+    require(pick(n).status != 0U, "indexed greedy must flag non-finite scores");
+    rejected([&] { (void)pick(n + 1U); });
+    fixture.readonly_and_guards();
+}
+
 void queued_rows() {
     constexpr std::uint32_t n=513;
     Fixture first(n),second(n);
@@ -260,7 +309,7 @@ int main() try {
         rejected([&] { strix::HipGreedyOutput invalid(1, fixture.scratch, {}, fixture.guard); });
         rejected([&] { strix::HipGreedyOutput invalid(1, fixture.scratch, fixture.allocation, {}); });
     }
-    repeats(); nonfinite(); host_fault_boundaries(); all_nan_and_retained_owner();queued_rows();
+    repeats(); nonfinite(); host_fault_boundaries(); first_call_stale_reply(); all_nan_and_retained_owner(); queued_rows(); indexed_candidates();
     std::cout << "GPU greedy exact first-max/finite/owners/repeats fixtures passed\n";
     return 0;
 } catch (const std::exception& e) {

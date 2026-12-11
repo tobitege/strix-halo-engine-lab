@@ -1,6 +1,6 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/model_manifest.hpp"
-#include "strix/mtp_draft_tensor_audit.hpp"
+#include "strix/spec/mtp/mtp_draft_tensor_audit.hpp"
 
 #include <iostream>
 #include <stdexcept>

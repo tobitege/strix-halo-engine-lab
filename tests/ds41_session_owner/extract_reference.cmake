@@ -8,9 +8,11 @@ endif()
 execute_process(COMMAND "${PYTHON}" -c [=[
 import pathlib,sys,hashlib,json
 s=pathlib.Path(sys.argv[1]).read_bytes(); o=pathlib.Path(sys.argv[2]);o.mkdir(parents=True,exist_ok=True)
+control_binding=b'namespace ds_control = strix::deepseek41::serve_control;'
+control_start=control_binding if control_binding in s else b'enum class Command :'
 anchors={
  'args':(b'struct Args :',b'// Fill only compatible'),
- 'control':(b'enum class Command :',b'// The drafter\'s device bytes'),
+ 'control':(control_start,b'// The drafter\'s device bytes'),
  'outcome':(b'struct PrefillOutcome {',b'// The row-split prefill'),
  'transfer':(b'void send_prompt(',b'bool serve_warm_on()'),
  'session':(b'std::optional<SessionCheckpoint> session_operation(',b'// The device prefill of a rank, created'),

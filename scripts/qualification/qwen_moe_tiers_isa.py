@@ -59,7 +59,7 @@ def audit(args):
     names = sorted(set(old) | set(new) | {r["name"] for r in rows})
     demangled = subprocess.check_output([args.cxxfilt], input="\n".join(names) + "\n", text=True).splitlines()
     names = dict(zip(names, demangled))
-    legacy = re.compile(r"::(?:project_prefill_f16x_da16(?:_mg)?|down_prefill_f16x_da16(?:_certificate(?:_bf16)?)?)<")
+    legacy = re.compile(r"::(?:project_quantized_prefill_f16x_da16(?:_mg)?|down_prefill_f16x_da16(?:_certificate(?:_bf16)?)?)<")
     existing = [s for s in old if legacy.search(names[s])]
     if len(existing) != 30:
         raise ValueError(f"expected exactly 30 incumbent DA16 bodies, got {len(existing)}")
@@ -68,7 +68,7 @@ def audit(args):
         raise ValueError("incumbent DA16 body without a 64-byte kernel descriptor")
     changed = [names[s] for s in existing if s not in new or old[s] != new[s]]
     changed += [names[s] + " (descriptor)" for s in existing if old_kd[s] != new_kd.get(s)]
-    added = [r for r in rows if "::project_prefill_da16_tier<" in names[r["name"]]
+    added = [r for r in rows if "::project_quantized_prefill_da16_tier<" in names[r["name"]]
              or "::down_prefill_da16_tier<" in names[r["name"]]
              or "::build_prefill_tiers(" in names[r["name"]]]
     if len(added) != 49:

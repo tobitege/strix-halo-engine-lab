@@ -9,8 +9,9 @@
 // receiving stream trapping before anything consumes the data, so each failure case runs in a child process:
 // ranks that disagree on a size (terminal check), on a tag (in-band identity), a silent peer (deadline).
 
-#include "strix/dist/communicator.hpp"
+#include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/gpu_direct.hpp"
+#include "strix/levers.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -206,10 +207,11 @@ std::array<std::uint8_t, 16> uuid(std::uint8_t v) { std::array<std::uint8_t, 16>
 
 // Two ranks over `streams` fake streams; returns each rank's GPU-direct exchange.
 // `rank1_order`: rank 1's links in this order of the physical wires (a crossed cabling), as a real rank would
-// list them before its bootstrap.
+// list them before its bootstrap. `weights`: GpuDirectLink::weight of each physical wire (both ranks), none: equal parts.
 std::pair<std::unique_ptr<strix::dist::GpuDirectLinks>, std::unique_ptr<strix::dist::GpuDirectLinks>>
 make_pair(std::vector<std::unique_ptr<FakeWire>>& wires, Rank& r0, Rank& r1, std::size_t streams, std::chrono::milliseconds timeout,
-          std::vector<FakeSide*>* rank1_sides = nullptr, const std::vector<std::size_t>* rank1_order = nullptr) {
+          std::vector<FakeSide*>* rank1_sides = nullptr, const std::vector<std::size_t>* rank1_order = nullptr,
+          const std::vector<std::uint32_t>* weights = nullptr) {
     std::vector<strix::dist::GpuDirectLink> links[2];
     Rank* ranks[2] = {&r0, &r1};
     for (std::size_t k = 0; k < streams; ++k) {
@@ -231,6 +233,7 @@ make_pair(std::vector<std::unique_ptr<FakeWire>>& wires, Rank& r0, Rank& r1, std
             if (r == 1 && rank1_sides) rank1_sides->push_back(side.get());
             strix::dist::GpuDirectLink link;
             link.name = "fake" + std::to_string(k);
+            if (weights) link.weight = weights->at(k);
             FakeSide* raw = side.get();
             link.io.lifetime = std::make_shared<int>(0);
             link.io.ioctl_call = [raw](unsigned long c, void* a) { return raw->ioctl(c, a); };
@@ -265,6 +268,7 @@ make_pair(std::vector<std::unique_ptr<FakeWire>>& wires, Rank& r0, Rank& r1, std
     }
     strix::dist::GpuDirectOptions o;
     o.epoch = 7; o.pool_identity = 9; o.timeout = timeout;
+    o.weighted = weights != nullptr;  // the opt-in cut (STRIX_DIST_GPU_WEIGHTED=1 in usb4_gpu_direct)
     return {strix::dist::gpu_direct_exchange(std::move(links[0]), o), strix::dist::gpu_direct_exchange(std::move(links[1]), o)};
 }
 
@@ -274,11 +278,15 @@ std::vector<std::byte> pattern(std::size_t n, unsigned seed) {
     return v;
 }
 
-// Both ranks run the same exchanges (sizes in the same order) through a Communicator each.
-void test_exchanges(bool chunk_overlap) {
+// Both ranks run the same exchanges (sizes in the same order) through a Communicator each. `weights`: the links'
+// cable weights (a faster pair of rings beside a slower one: unequal parts, the slot edges included).
+void test_exchanges(bool chunk_overlap, const std::vector<std::uint32_t>* weights = nullptr) {
     std::vector<std::unique_ptr<FakeWire>> wires;
     Rank r0, r1;
-    auto [d0, d1] = make_pair(wires, r0, r1, 4, std::chrono::milliseconds(20000));
+    auto [d0, d1] = make_pair(wires, r0, r1, 4, std::chrono::milliseconds(20000), nullptr, nullptr, weights);
+    if (weights)
+        expect(d0->parameters().find("split weighted-64B-floor") != std::string::npos && d0->parameters() == d1->parameters(),
+               "weighted parts named in the session parameters: " + d0->parameters());
     const std::size_t cap = d0->capacity();
     std::cout << "pair ready: capacity " << cap << " B" << std::endl;
     auto [t0, t1] = strix::dist::memory_pair();
@@ -353,7 +361,7 @@ void test_exchanges(bool chunk_overlap) {
     expect(bad == 0U, "GPU-direct exchanges byte-exact (" + std::to_string(bad.load()) + " of " + std::to_string(checked.load()) + " differ)");
     {
         const auto st = c0.device_exchange()->stats();
-        const char* pp = std::getenv("STRIX_DIST_GPU_PREPOST");
+        const char* pp = ::strix::levers::raw("STRIX_DIST_GPU_PREPOST");
         if (!(pp && pp[0] == '0'))
             expect(st.preposted > 0U && st.prepost_misses > 0U, "early receives used (" + std::to_string(st.preposted) + ") and wrong guesses recovered (" +
                                                                      std::to_string(st.prepost_misses) + ")");
@@ -511,9 +519,23 @@ void test_router() {
         ::unsetenv("STRIX_DIST_ROUTE");
         strix::dist::Communicator a({0, 2, 1, 1}, std::move(m0), std::move(x0), 4U << 20U), b({1, 2, 1, 1}, std::move(m1), std::move(x1), 4U << 20U);
         ::setenv("STRIX_DIST_ROUTE", "gpu", 1);
-        expect(a.route_text() == "65536:host,1048576:gpu:2,inf:mix:4:35" && a.route_text() == b.route_text(),
+        // Above 1 MB the host path up to the host capacity (large messages overlap compute; the rings' DMA loses under
+        // GPU load), the mixed route only beyond it.
+        expect(a.route_text() == "65536:host,1048576:gpu:2,4194304:host,inf:mix:4:35" && a.route_text() == b.route_text(),
                "default route table with host streams (" + a.route_text() + ")");
-        std::cout << "router default (host streams available): " << a.route_text() << std::endl;
+        bad = 0;
+        std::exception_ptr e_default;
+        std::thread t([&] { try { run(b, 1); } catch (...) { e_default = std::current_exception(); } });
+        run(a, 0);
+        t.join();
+        if (e_default) std::rethrow_exception(e_default);
+        expect(bad == 0U, "default-route exchanges byte-exact (" + std::to_string(bad.load()) + " differ)");
+        // The host tail follows the host capacity.
+        a.resize_bytes(8U << 20U);
+        b.resize_bytes(8U << 20U);
+        expect(a.route_text() == "65536:host,1048576:gpu:2,8388608:host,inf:mix:4:35" && a.route_text() == b.route_text(),
+               "default host tail follows resize_bytes (" + a.route_text() + ")");
+        std::cout << "router default (host streams available): " << a.route_text() << "; exchanges of 3 B .. 3 MB byte-exact" << std::endl;
     }
     // Mixed route: large messages split between the host path (head) and two rings (tail), at the same time.
     {
@@ -738,6 +760,10 @@ int main(int argc, char** argv) try {
     test_flag_wait();
     test_exchanges(false);
     test_exchanges(true);
+    {
+        const std::vector<std::uint32_t> gen3_gen2{40000U, 20000U, 40000U, 20000U};
+        test_exchanges(false, &gen3_gen2);
+    }
     test_bootstrap();
     test_router();
     test_stall_bound();

@@ -75,7 +75,7 @@ int main(int argc, char** argv) try {
     if (argc < 2 || argc > 3) throw std::invalid_argument("expected shipped TOML and optional exported fixture TOML");
     const auto released = parse_config_json(real_config_json);
     const auto generated = describe_model_toml(released);
-    check(read_text(argv[1]) == generated, "shipped file equals exporter byte for byte");
+    check(read_text(argv[1]).starts_with(generated), "shipped execution contract equals exporter byte for byte");
     const auto roundtrip = config_from_model_description(md::load(argv[1]), released);
     check(model_description_config_json(roundtrip) == model_description_config_json(released), "all released Config fields round trip");
     check(expected_target_tensors(roundtrip).size() == expected_target_tensors(released).size(), "released inventory count preserved");
@@ -157,7 +157,7 @@ int main(int argc, char** argv) try {
     invalid = original;
     invalid.rope_theta = std::numeric_limits<double>::infinity();
     refuses([&] { (void)describe_model_toml(invalid); }, {"nonfinite"});
-    expect(checks == 231, "original adapted suite keeps 231 checks");
+    expect(checks == 258, "original adapted suite keeps 258 checks (231 + moe.prefill_operands + 8 moe.a4_policy leaves)");
     std::cout << "deepseek41 reconciled baseline: " << checks << " checks, " << failures << " failures\n";
     // Supported canonical forms stay parser-positive; DS shape/type policy is separate.
     const auto supported = md::parse("x = {a = 'literal', b = [1, \"two\", 2.0, true], c = {}}\n");

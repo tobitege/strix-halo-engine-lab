@@ -12,6 +12,12 @@
 #include <string>
 #include <vector>
 
+// GCC 13 -O2 reports a false -Warray-bounds / -Wstringop-overflow on the inlined copy of a one-token request vector.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Warray-bounds"
+#pragma GCC diagnostic ignored "-Wstringop-overflow"
+#endif
+
 namespace {
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
@@ -31,6 +37,13 @@ void model_identity() {
     HipGdnLauncherConfig config;
     ExecutionBindingRequest request;
     for (const auto type : {RecurrentStateType::f32, RecurrentStateType::f16, RecurrentStateType::bf16}) {
+        for (const auto tier : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+            bool refused = false;
+            try { require_recurrent_state_tier(type,tier,false); }
+            catch (const std::invalid_argument&) { refused = true; }
+            require(refused == (type != RecurrentStateType::f32 && tier == profile::Name::standard),
+                "typed storage is opt-in in FAST and TURBO and refused in EXACT");
+        }
         auto model = ModelContract::qwen38_flash_next();
         model.recurrent_state = type;
         config.model = model;

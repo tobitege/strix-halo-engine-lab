@@ -37,13 +37,47 @@ head_dim = 128
 pool = 4
 top_k = 2048
 pools = 512
+# Exact same-slot score launch policy, in closed pools and target rows.
+score_rk1_max_pools = 2048
+score_rk2_min_pools = 8192
+score_rk2_max_rows = 4
 
 [moe]
+# Qualification candidates. Defaults require a matching sealed FAST promotion.
+prefill_operands = [
+  { id = "glm-sm120-nvfp4-2049-8192", device = "sm_120", operand = "nvfp4", first = 2049, last = 8192 },
+  { id = "glm-gfx1151-iu4-2049-8192", device = "gfx1151", operand = "iu4", first = 2049, last = 8192 },
+]
 experts = 288
 top_k = 8
 intermediate = 2048
 first_layer = 3
 shared = 1
+
+# W4A4 expert activation recipe (strix/lowprec/a4_policy.hpp, contract moe-a4-policy-v1): [gate_up, down] pairs.
+# A FAST candidate until its gate v2 receipt (wave4 TICKET); EXACT never reads it. a8_layers keep the A8 class.
+# EXL3 weights already sit in the had128 basis: rotation 128 costs the weight side nothing.
+[moe.a4_policy]
+rotation = [128, 128]
+group = [32, 32]
+weight = "mse_clip"
+smooth_gate_up = "off"
+smooth_down = "off"
+smooth_alpha = 0.5
+a8_layers = ["3:all", "44:all"]
+evidence = "tools/a4_quality/README.md"
+
+[moe.route]
+# Router (include/strix/moe/route_policy.hpp RoutePolicy; words = its enumerator names). The engine binds
+# its policy from these keys: score transform, selection bias, selection key, output order, renormalisation.
+score = "sigmoid"
+selection_bias = true
+key = "ordered_bits"
+order = "ascending_id"
+renormalize = true
+renorm_single = true
+renorm_eps = 1e-20
+scale = 2.5
 
 [extras.hyper_connections]
 rank = 4
@@ -66,3 +100,97 @@ route_den_eps = 1e-20
 inv_sqrt128 = 0.088388347648318
 inv_sqrt32 = 0.17677669529663687
 mla_scale = 0.0625
+
+[weights.role]
+dense = "exl3"
+experts = "exl3"
+
+[drafter]
+kind = "model"
+
+[drafter.policy.hip]
+mtp = true
+lookup = true
+max_lookup_drafts = 7
+
+[drafter.policy.rtx]
+mtp = true
+lookup = true
+max_lookup_drafts = 3
+
+# Launchers project these columns into the engine's native, gated registry.
+[presets]
+default = "fast"
+native_kv = "bf16 MLA latent"
+
+[presets.exact]
+levers = "exact"
+
+[presets.fast]
+levers = "fast"
+
+[presets.turbo]
+levers = "turbo"
+
+# The CUDA producer has a separate profile table with no TURBO column.
+[presets.turbo.cuda]
+levers = "fast"
+
+# Explicit experimental placement exposed for inspection pending the native adapter.
+[multi_device]
+version = 1
+
+[multi_device.forms.hybrid_ep_tp]
+ranks = 2
+components = ["moe"]
+expert_partition = "expert_ids"
+expert_schedule = "route-balanced"
+wire = "reference"
+
+# Engine-read switches of this model that a [multi_device] key is planned to replace (listed in the effective
+# config when set; they still act inside the engine).
+[multi_device.legacy_env]
+STRIX_GLM_PF_PIPELINE = "forms.layers"
+STRIX_GLM_PF_STAGED = "forms.layers"
+
+# GLM-5.3 pair: 34 KDA layers split 32 + 32 heads (per rank), 11 DSA + 1 MTP layer shared on both ranks; pool = one FP32
+# 128-vector per closed 4-row block.
+# Prompt-state hand-off declaration (include/strix/pair/state_owners.hpp Family / Piece; words = the Owner and Extent
+# enumerator names). Per layer: `bytes` per stored row (rows) or per layer (fixed), per destination slice for per_rank
+# pieces; stored rows = floor((P - rows_less) / row_div). Consumer file:line in `source`.
+[pair]
+family = "glm-5.3"
+rows_of = "P = N - 1"
+world = 2
+block_rows = 64
+prefix_rows_invariant = false
+shared_once_default = true
+shared_once_source = "glm v1/v2 rank payload equal bits (host relay fixture)"
+state = [
+    { name = "kda_s", kind = 0, owner = "per_rank", extent = "fixed", bytes = 2097152, layers = 34, layer0 = 0, layer_stride = 1, row_div = 1, rows_less = 0, source = "src/glm/kernels/glm_tier_a.hip:153-190" },
+    { name = "kda_conv", kind = 1, owner = "per_rank", extent = "fixed", bytes = 147456, layers = 34, layer0 = 0, layer_stride = 1, row_div = 1, rows_less = 0, source = "src/glm/kernels/glm_tier_a.hip:153-190" },
+    { name = "dsa_latent", kind = 2, owner = "shared", extent = "rows", bytes = 1024, layers = 12, layer0 = 0, layer_stride = 1, row_div = 1, rows_less = 0, source = "src/glm/kernels/glm_dsa.hip:54-87" },
+    { name = "dsa_ikey", kind = 3, owner = "shared", extent = "rows", bytes = 256, layers = 12, layer0 = 0, layer_stride = 1, row_div = 1, rows_less = 0, source = "src/glm/kernels/glm_dsa.hip:120-153" },
+    { name = "dsa_igate", kind = 4, owner = "shared", extent = "rows", bytes = 256, layers = 12, layer0 = 0, layer_stride = 1, row_div = 1, rows_less = 0, source = "src/glm/kernels/glm_dsa.hip:120-153" },
+    { name = "dsa_pool", kind = 5, owner = "shared", extent = "rows", bytes = 512, layers = 12, layer0 = 0, layer_stride = 1, row_div = 4, rows_less = 0, source = "src/glm/kernels/glm_dsa.hip:167-180" },
+]
+
+# Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
+[catalogue]
+engines = ["glm", "glm-5.3-flash"]
+
+[multi_device.partition]
+# Weight byte counts are derived from the selected tensor table.
+layers = 45
+width = 4096
+mixer_units = 64
+dense_units = 1
+experts = 288
+top_k = 8
+vocab_units = 154880
+join_bytes_per_row = 16384
+seam_bytes_per_row = 8192
+join = "reduce"
+expert_join = "reduce"
+reduce_reference_world = 2
+drafter = true

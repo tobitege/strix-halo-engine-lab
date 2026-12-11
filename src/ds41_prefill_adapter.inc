@@ -9,7 +9,7 @@ struct RouteAdapter {
     // next() yields one tile per CTA (iteration 0 only).
     static constexpr bool kSingleTile = true;
     using Tile = IntegerTile;
-    PrefillRoutesView routes;
+    PrefillExpertAssignmentsView routes;
     const signed char* codes;
     const float* deltas;
     unsigned width;
@@ -106,13 +106,13 @@ struct DownAdapter : RouteAdapter {
     template<bool = false> __device__ __forceinline__ void finish_rows(const Tile&, const float*, const unsigned*, int, int) const {}
 };
 bool fast_i4_down() {
-    const char* scope = std::getenv("STRIX_DS41_FAST_I4_SCOPE");
-    if (!scope || std::strcmp(scope, "all") == 0) return true;
-    if (std::strcmp(scope, "gu") == 0) return false;
-    throw std::invalid_argument("STRIX_DS41_FAST_I4_SCOPE must be all or gu");
+    const auto scope = fast_profile::moe_i4_scope();
+    if (scope == fast_profile::MoeI4Scope::invalid)
+        throw std::invalid_argument("STRIX_DS41_FAST_I4_SCOPE must be all or gu");
+    return scope == fast_profile::MoeI4Scope::all;
 }
 unsigned integer_prefill_band() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_MOE_BAND");
+    const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_BAND");
     return v && *v ? unsigned(std::strtoul(v, nullptr, 10)) : 4U;
 }
 template<WeightFormat F>

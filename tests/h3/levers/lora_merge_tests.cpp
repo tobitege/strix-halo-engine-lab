@@ -16,6 +16,7 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 
 #include "h3/levers/lora/merge_ref.hpp"
 
@@ -99,7 +100,7 @@ int main(int argc, char** argv) {
         for (float v : e) { const float x = g.rand_f32(); CHECK(x == v, "generator seed 42: %.9g vs %.9g", static_cast<double>(x), static_cast<double>(v)); }
         CHECK(string_to_seed("diffusion_model.blocks.0.mlp.fc2.weight") == 3068176245U, "CRC32 key seed");
     }
-    const char* env = std::getenv("STRIX_H3_TURBO_FX");
+    const char* env = ::strix::levers::raw("STRIX_H3_TURBO_FX");
     const char* dir = argc > 1 ? argv[1] : env;
     if (dir && std::filesystem::is_directory(dir)) {
         for (const auto& e : std::filesystem::directory_iterator(dir))

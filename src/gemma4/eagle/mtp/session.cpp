@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "strix/serve/cohort_decode.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -19,10 +20,24 @@ std::pair<std::uint32_t, std::uint32_t> shared_kv_layers(const ModelConfig& t) {
 }
 
 Session::Session(std::unique_ptr<Drafter> drafter, std::pair<std::uint32_t, std::uint32_t> kv_layers, Release release)
-    : drafter_(std::move(drafter)), layers_(kv_layers), release_(std::move(release)) {
+    : drafter_(std::move(drafter)), config_(drafter_ ? drafter_->config() : Config{}),
+      layers_(kv_layers), release_(std::move(release)) {
     require(bool(drafter_), "missing drafter");
 }
+Session::Session(Config config, std::pair<std::uint32_t, std::uint32_t> kv_layers, Acquire acquire, Release release)
+    : config_(std::move(config)), acquire_(std::move(acquire)), layers_(kv_layers), release_(std::move(release)) {
+    require(bool(acquire_), "missing drafter factory");
+}
+Drafter& Session::acquire_drafter() {
+    if (!drafter_) {
+        drafter_ = acquire_();
+        require(bool(drafter_), "missing drafter");
+        acquire_ = {};
+    }
+    return *drafter_;
+}
 Session::~Session() {
+    discard();
     if (release_ && drafter_) release_(std::move(drafter_));
 }
 std::array<std::uint32_t, 7> Session::propose(std::uint32_t anchor, std::uint64_t position) {
@@ -42,10 +57,25 @@ std::array<std::uint32_t, 7> Session::propose_window(std::uint32_t anchor, std::
     // Exact verification makes any proposal safe; without the previous row's hidden or the KV views, propose zeros.
     Inputs in;
     if (!k || !inputs(anchor, position, in)) return out;
-    drafter_->set_statistics(0); // ids only: nothing consumes prob/margin here
-    last_ = drafter_->draft(in, k);
+    auto& drafter = acquire_drafter();
+    drafter.set_statistics(0); // ids only: nothing consumes prob/margin here
+    last_ = drafter.draft(in, k);
     for (std::uint32_t i = 0; i < k; ++i) out[i] = last_.tokens[i];
     return out;
+}
+bool Session::enqueue_proposal(const strix::serve::CohortProposal& lane) {
+    Inputs in;
+    if (lane.output != strix::serve::CohortOutput::greedy || lane.room == 0U ||
+        !inputs(lane.pending, lane.position, in))
+        return false;
+    auto& drafter = acquire_drafter();
+    drafter.set_statistics(0);
+    return drafter.enqueue_draft(in, std::min(lane.room, max_depth));
+}
+engine::DraftSession::RoundProposal Session::finish_proposal() {
+    auto& drafter = acquire_drafter();
+    last_ = drafter.finish_draft();
+    return {{last_.tokens, last_.depth, last_.depth, false}, drafter.timings().draft_ms};
 }
 #if defined(STRIX_G4_DRAFT_CONFIDENCE_API)
 engine::DraftSession::Confident Session::propose_confident(std::uint32_t anchor, std::uint64_t position, std::uint32_t kmax,
@@ -58,11 +88,12 @@ engine::DraftSession::Confident Session::propose_confident(std::uint32_t anchor,
     // Numerics are draft(in, d) for the final d whether reached at once or by extension (Drafter::extend contract);
     // the window only selects how many of these tokens the greedy verification sees.
     auto depth = config.next_depth({}, kmax);
-    drafter_->set_statistics(statistic_probability); // the window reads prob only
-    last_ = drafter_->draft(in, depth);
+    auto& drafter = acquire_drafter();
+    drafter.set_statistics(statistic_probability); // the window reads prob only
+    last_ = drafter.draft(in, depth);
     for (auto next = config.next_depth({last_.prob.data(), depth}, kmax); next > depth;
          next = config.next_depth({last_.prob.data(), depth}, kmax)) {
-        last_ = drafter_->extend(next);
+        last_ = drafter.extend(next);
         depth = next;
     }
     out.drafted = depth;
@@ -75,9 +106,12 @@ void Session::stage_rows(std::span<const float>, std::span<const float> hidden, 
                          std::span<const std::uint64_t> positions) {
     require(!staged_, "previous stage not published/discarded");
     if (positions.empty()) return;
-    const auto B = drafter_->config().backbone;
-    require(hidden.size() == positions.size() * B && next_tokens.size() == positions.size(),
-            "final hidden rows required (RowPlan::export_hidden) with one next token per row");
+    const auto B = config_.backbone;
+    require(next_tokens.size() == positions.size(), "one next token per staged row");
+    // HiddenDemand::last_committed: a group without the last committed row carries no hidden and stages nothing here.
+    if (hidden.empty()) return;
+    require(hidden.size() == B || hidden.size() == positions.size() * B,
+            "final hidden of positions.back() (one row, or one row per position) required (RowPlan::export_hidden)");
     pending_hidden_.assign(hidden.end() - std::ptrdiff_t(B), hidden.end());
     pending_position_ = positions.back();
     pending_next_ = next_tokens.back();
@@ -91,7 +125,7 @@ void Session::stage(std::span<const float>, std::span<const std::uint64_t> posit
     throw std::runtime_error("mtp session: legacy stage has no hidden rows; requires the staged-rows draft API (stage_rows)");
 }
 bool Session::seed(std::span<const std::uint32_t> tokens, std::span<const float> hidden) {
-    if (staged_ || tokens.size() < 2 || hidden.size() != drafter_->config().backbone) return false;
+    if (staged_ || tokens.size() < 2 || hidden.size() != config_.backbone) return false;
     hidden_.assign(hidden.begin(), hidden.end());
     position_ = tokens.size() - 2;
     next_ = tokens.back();
@@ -106,7 +140,10 @@ void Session::publish() {
     have_ = true;
     staged_ = false;
 }
-void Session::discard() noexcept { staged_ = false; }
+void Session::discard() noexcept {
+    if (drafter_) drafter_->discard_draft();
+    staged_ = false;
+}
 
 #if defined(STRIX_G4_DRAFT_KV_API)
 void Session::attach(engine::StreamState& state) {

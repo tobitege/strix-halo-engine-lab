@@ -1,8 +1,12 @@
-#include "strix/mtp_depth_window_controller.hpp"
+#include "strix/spec/mtp/mtp_depth_window_controller.hpp"
+#include "strix/serial_request.hpp"
+#include "strix/spec/mtp/mtp_decode_policy.hpp"
+#include "strix/spec/mtp/mtp_confidence_depth.hpp"
 #include <array>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -42,6 +46,135 @@ struct Env {
 }
 int main() {
     const std::array<std::uint8_t,3> all{1,1,1};
+    {
+        // Greedy window rows: unset is automatic (multi-row head -> greedy rows, other heads -> per-row selectors, never
+        // a refusal); "0" keeps per-row selectors; an explicit other value requires the multi-row head.
+        using strix::spec::MtpGreedyRows;
+        using strix::spec::mtp_greedy_rows_attach;
+        using strix::spec::mtp_greedy_rows_mode;
+        using strix::spec::mtp_greedy_rows_refused;
+        const char* unset=nullptr;
+        expect(mtp_greedy_rows_mode(unset)==MtpGreedyRows::automatic && mtp_greedy_rows_mode("0")==MtpGreedyRows::off &&
+            mtp_greedy_rows_mode("1")==MtpGreedyRows::required,"greedy rows modes parse");
+        expect(mtp_greedy_rows_attach(MtpGreedyRows::automatic,true) && !mtp_greedy_rows_attach(MtpGreedyRows::automatic,false) &&
+            !mtp_greedy_rows_refused(MtpGreedyRows::automatic,false),"automatic greedy rows follow the head, never refuse");
+        expect(!mtp_greedy_rows_attach(MtpGreedyRows::off,true) && !mtp_greedy_rows_refused(MtpGreedyRows::off,false),
+            "greedy rows off keeps per-row selectors");
+        expect(mtp_greedy_rows_attach(MtpGreedyRows::required,true) && mtp_greedy_rows_refused(MtpGreedyRows::required,false),
+            "explicit greedy rows refuse a head without the multi-row form");
+    }
+    {
+        using strix::profile::Name;
+        using strix::spec::MtpConfidenceDepth;
+        const auto disabled=MtpConfidenceDepth::resolve(Name::standard,{});
+        expect(!disabled.enabled() && disabled.limit(8U)==8U && disabled.accepts(0.1F),
+            "disabled policy preserves incumbent proposal depth and acceptance");
+        for(const auto tier:{Name::fast,Name::turbo}) {
+            const auto cut=MtpConfidenceDepth::resolve(tier,0.9);
+            expect(cut.enabled() && cut.limit(8U)==7U && cut.limit(3U)==3U && cut.limit(0U)==0U,
+                "confidence depth honors remaining room and caps at seven");
+            expect(cut.accepts(0.9F) && !cut.accepts(std::nextafter(0.9F,0.0F)) &&
+                !cut.accepts(std::numeric_limits<float>::quiet_NaN()),
+                "the first probability below threshold ends the proposal");
+        }
+        bool rejected=false;
+        try { static_cast<void>(MtpConfidenceDepth::resolve(Name::standard,0.9)); }
+        catch(const std::invalid_argument&) { rejected=true; }
+        expect(rejected,"EXACT refuses an explicit experimental confidence cut");
+        rejected=false;
+        try { static_cast<void>(MtpConfidenceDepth::resolve(Name::fast,1.01)); }
+        catch(const std::invalid_argument&) { rejected=true; }
+        expect(rejected,"the confidence threshold must be a probability");
+    }
+    {
+        C c({2,4,8},.7F);
+        const std::array copy{.75};
+        const std::array p{.75F,.95F,.92F};
+        c.set_external_rows(0,copy);
+        expect(c.choose(p,p.size(),all)==1U,"the predictor can fill the window after a short context prefix");
+        c.calibrate(p,0U,p.size());
+        expect(c.depth_acceptance(1).tested==0,"a rejected copy censors the predictor suffix");
+        c.calibrate(p,2U,p.size());
+        expect(c.depth_acceptance(0).tested==0 && c.depth_acceptance(1).accepted==1 &&
+            c.depth_acceptance(2).tested==1 && c.depth_acceptance(2).accepted==0,
+            "calibration credits only predictor rows reached beyond the copy");
+    }
+    {
+        using strix::spec::mtp_decode_declaration;
+        using strix::spec::mtp_decode_policy;
+        const auto flash = mtp_decode_declaration("qwen3.8-flash-next");
+        const auto qwen4 = mtp_decode_declaration("qwen4-35b-a3b");
+        expect(!qwen4.empty() && qwen4 != flash && mtp_decode_declaration("qwen3.8-27b").empty(),
+            "declarations are selected by model name and unknown models have no candidate");
+        const auto solo = mtp_decode_policy(flash, "gfx1151:xnack-", 1U, true, true);
+        const auto shared = mtp_decode_policy(flash, "gfx1150", 4U, true, true);
+        expect(solo.confidence_cut == .8F && !solo.group_by_depth && solo.require_width_identity,
+            "solo gfx115x resolves the declared 0.8 cut and its identity requirement");
+        expect(!shared.confidence_cut && shared.group_by_depth && shared.proposal_vocabulary_rows == 32768U,
+            "shared gfx115x groups by depth with a capped proposal vocabulary");
+        const auto qwen4_solo = mtp_decode_policy(qwen4, "gfx1151", 1U, true, true);
+        const auto qwen4_shared = mtp_decode_policy(qwen4, "gfx1151", 4U, true, true);
+        expect(qwen4_solo.confidence_cut == .75F && qwen4_solo.group_by_depth && qwen4_solo.proposal_q4_0 &&
+            qwen4_solo.proposal_vocabulary_rows == 32768U && qwen4_solo.require_width_identity &&
+            qwen4_shared.confidence_cut == .8F && qwen4_shared.group_by_depth && qwen4_shared.proposal_q4_0 &&
+            qwen4_shared.proposal_vocabulary_rows == 32768U && qwen4_shared.require_width_identity,
+            "Qwen4 binds its own solo and shared decode rows");
+        expect(!mtp_decode_policy(flash, "gfx11510", 1U, true, true).confidence_cut &&
+            !mtp_decode_policy(qwen4, "gfx1201", 4U, true, true).group_by_depth &&
+            !mtp_decode_policy(qwen4, "gfx1151", 4U, false, true).group_by_depth &&
+            !mtp_decode_policy(qwen4, "gfx1151", 4U, true, false).group_by_depth &&
+            !mtp_decode_policy({}, "gfx1151", 4U, true, true).group_by_depth,
+            "wrong devices, sampled lanes and the off switch keep the baseline policy");
+
+        C c({2,4,8}, solo.confidence_cut.value());
+        const std::array probabilities{.82F,.97F,.99F,.95F,.99F,.99F,.99F};
+        c.calibrate(probabilities, 3U, 7U);
+        for (int n = 0; n < 8; ++n) c.calibrate(probabilities, 0U, 7U);
+        expect(c.depth_acceptance(0).tested == 9 && c.depth_acceptance(0).accepted == 1,
+            "eight position-zero rejections count as eight tests and zero accepts");
+        expect(c.depth_acceptance(1).tested == 1 && c.depth_acceptance(1).accepted == 1 &&
+            c.depth_acceptance(3).tested == 1 && c.depth_acceptance(3).accepted == 0 &&
+            c.depth_acceptance(4).tested == 0,
+            "later proposals after a position-zero rejection receive no labels");
+        const std::array below_cut{.79F,.98F,.98F};
+        const std::array at_cut{.80F,.98F,.98F};
+        expect(c.choose(below_cut, below_cut.size(), all) == 0U &&
+            c.choose(at_cut, at_cut.size(), all) == 1U,
+            "the declared confidence cut limits the fitting owner without relabeling proposals");
+
+        const std::array<std::uint32_t,6> ranked{4U,1U,4U,9U,3U,2U};
+        const auto ids = strix::spec::mtp_proposal_vocabulary(ranked, 5U, 3U);
+        expect(ids == std::vector<std::uint32_t>({4U,1U,3U}), "shortlist preserves rank and valid original IDs");
+        const std::array logits{.1F,.5F,9.0F,.3F,.4F};
+        const auto target_before = strix::select_greedy_token(logits, logits.size());
+        std::vector<float> compact;
+        for (const auto id : ids) compact.push_back(logits[id]);
+        if (ids.size() == 3U) {
+            const auto proposal = ids[strix::select_greedy_token(compact, compact.size())];
+            expect(proposal == 1U && target_before == 2U &&
+                strix::select_greedy_token(logits, logits.size()) == target_before,
+                "the full-vocabulary target rejects a different pick from the short head");
+        }
+
+        using strix::spec::mtp_verify_width_admitted;
+        const strix::spec::MtpVerifyWidthProof r4_only{"width4-plan-a", {}};
+        expect(mtp_verify_width_admitted(2U, {}, r4_only) &&
+            mtp_verify_width_admitted(4U, "width4-plan-a", r4_only) &&
+            !mtp_verify_width_admitted(4U, "width4-plan-b", r4_only) &&
+            !mtp_verify_width_admitted(8U, "width4-plan-a", r4_only),
+            "width identity cannot be reused across plans or physical widths");
+    }
+    {
+        C c({2,4,8},.7F);
+        const std::array p{.9F,.8F,.7F};
+        c.calibrate(p,1,3);
+        c.calibrate(p,2,2);
+        expect(c.depth_acceptance(0).tested==2 && c.depth_acceptance(0).accepted==2,
+               "first depth records both verified hits");
+        expect(c.depth_acceptance(1).tested==2 && c.depth_acceptance(1).accepted==1,
+               "first mismatch is the last comparable proposal in its window");
+        expect(c.depth_acceptance(2).tested==0, "unreached or unverified positions provide no labels");
+    }
     {
         C c({2,4,8},.7F);
         teach(c,0,1,1,10);teach(c,1,3,3,12);
@@ -122,6 +255,21 @@ int main() {
             try{static_cast<void>(strix::mtp_depth_domain_prior());}catch(const std::invalid_argument&){rejected=true;}
             expect(rejected,"incomplete depth prior is rejected");
         }
+    }
+    {
+        Env controller("STRIX_MTP_CONTROLLER", "depth"), domain("STRIX_MTP_DOMAIN", "math"),
+            code("STRIX_MTP_DEPTH_PRIOR_CODE", ".1,.1,.1,.1,.1,.1,.1"),
+            code_min("STRIX_MTP_MINP_CODE", ".9"), no_math("STRIX_MTP_DEPTH_PRIOR_MATH", nullptr),
+            no_math_min("STRIX_MTP_MINP_MATH", nullptr);
+        expect(strix::mtp_depth_domain_prior() == C::Prior{.5,.5,.5,.5,.5,.5,.5},
+               "math without calibration keeps the neutral prior");
+        expect(strix::mtp_depth_domain_min_probability(.7F) == .7F, "math inherits the caller threshold");
+        Env prior("STRIX_MTP_DEPTH_PRIOR_MATH", ".95,.9,.85,.8,.75,.7,.65"),
+            minp("STRIX_MTP_MINP_MATH", ".8");
+        expect(strix::mtp_depth_domain_prior()[4] == .75, "math uses its own fifth-position prior");
+        expect(strix::mtp_depth_domain_min_probability(.7F) == .8F, "math uses its own threshold");
+        expect(strix::mtp_depth_state_line(.7F).find("domain=math") != std::string::npos,
+               "math is named in the controller receipt");
     }
     if(failures)return 1;
     std::cout<<"depth controller prototype PASS\n";

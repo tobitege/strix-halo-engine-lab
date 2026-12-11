@@ -14,8 +14,13 @@ logits completos y estado final iguales a la ejecución en un nodo a 32K, 128K y
 32,771 tokens. Prefill 32K **12.1-12.3 s (~2,660-2,710 tok/s)** frente a 19.2 s en un nodo; 128K
 **46.5-46.9 s (~2,800 tok/s)** frente a 79.8 s.
 
-El resolvedor ejecuta las peticiones cortas íntegramente en el rango 0, sin conexión
-ni traspaso. En otro caso, canaliza un prefijo legal, restaura la ejecución del
+El resolvedor ejecuta las peticiones cortas íntegramente en el rango 0, sin costura
+ni traspaso. Antes, ambos rangos abren el enlace e intercambian un registro de admisión
+con el prefijo, el protocolo y un estado (`pair_rank_startup`); un rechazo en
+cualquiera de los dos detiene ambos rangos con el motivo. El traspaso MTP del prompt recorta esa
+ruta a su plan en mosaicos y vota una vez más en el mismo enlace admitido (`pair_handoff_vote`): ambos
+rangos toman el mismo prefijo final (un 0 acordado significa ambos en solitario) o ambos fallan con el
+motivo del rango que rechaza, antes de cualquier hilo de canal o saludo de mosaico fijo. En otro caso, canaliza un prefijo legal, restaura la ejecución del
 modelo completo en el rango 0 y consume el sufijo antes de la generación. Los
 prefijos simples requieren mosaicos completos o una cola de al menos 16 filas que
 sea múltiplo de ocho. MTP respeta además su escalera real de propietarios; su
@@ -54,15 +59,20 @@ de host de los mismos bytes, bit a bit; el flujo de control (CRC por pieza, CRC 
 completa, ACK de consumo) no cambia; la igualdad nativa de logits sigue pendiente. Las piezas de 64 KiB o menos y
 el transporte solo de host conservan el camino de host.
 
-Las rutas de host o mixtas rechazan `transfer()` y usan el intercambio simétrico alternativo,
-con tráfico de relleno en sentido inverso. Con flujos de host disponibles, la tabla
-predeterminada selecciona una ruta mixta por encima de 1 MiB: una pieza completa de 16 MiB
-usa esa alternativa, con preparación en host para la parte mixta. Seleccionar `usb4gpu`
-no demuestra una transferencia sin copias ni en un solo sentido; hay que consultar la tabla
-de rutas y los contadores reales de transferencias en un sentido y de bytes.
+`transfer()` va en un solo sentido en todas las rutas del comunicador: en una ruta de host el
+emisor envía y el receptor recibe y comprueba el trailer; en una ruta mixta (la elección de la
+tabla predeterminada por encima de 1 MiB, es decir, cada pieza completa de 16 MiB) la cabeza
+por host y la cola por dispositivo van cada una en un solo sentido a la vez. No viaja carga de
+relleno en el sentido no usado ni se publica una recepción anticipada. Solo un motor de
+dispositivo sin forma en un sentido la rechaza, y la pieza usa entonces el intercambio
+simétrico alternativo. Seleccionar `usb4gpu` no demuestra una transferencia sin copias (la
+parte mixta se prepara en host); hay que consultar la tabla de rutas y los contadores reales
+de transferencias en un sentido y de bytes.
 
 `STRIX_PAIR_LINK_ONE_WAY=0` recupera el intercambio simétrico (una carga de relleno de tamaño
-completo en el sentido no usado); ambos rangos deben fijarlo igual. `STRIX_PAIR_LINK_DEVICE_CRC=0`
+completo en el sentido no usado). Los rangos acuerdan el modo antes de cualquier pieza
+(`agree_wire_mode`, o `agree_link` en una sesión sin descriptor de protocolo): unidireccional
+solo cuando ambos lo permiten, así que un `=0` en un solo rango hace simétricos a los dos. `STRIX_PAIR_LINK_DEVICE_CRC=0`
 recupera el CRC de host con sus copias en el rango que lo fija (el protocolo no cambia, así
 que los rangos pueden diferir). La ejecución imprime una línea
 `qwen-pair link:` con las piezas y los bytes de dispositivo enviados y recibidos por el rango.
@@ -138,6 +148,20 @@ archivo de costes (`STRIX_QWEN_PF_PIPE_COSTS`) puede añadir un objeto `attentio
 de costes ofrece también cortes de media capa. El tipo de corte y el equilibrio de media capa
 son código compartido (`strix/pair/pipe.hpp`, `strix/pair/balance.hpp`) para cualquier motor
 cuyas capas tengan dos subbloques residuales.
+
+Un archivo de costes también pone precio al mapa intercalado (v > 1) por defecto: las filas por capa
+del bucket, la cabeza sobre una ventana y el salto de trama medido (`fixed_ms`,
+`transfer_ms_per_row`) alimentan `pair::stage_cost_from_layers` (compartido). El ejecutor de etapas
+intercaladas ejecuta etapas de capas enteras y rechaza un medio corte (`stage maps run whole-layer
+cuts`, también con un `STRIX_PAIR_STAGE_MAP` explícito como `0,6,12,19.5,26,33,40`), así que el mapa
+por defecto no ofrece medios cortes (`pair::stage_maps_run_half_cuts` es falso y la línea muestra
+`half-cuts=off`). La búsqueda de media capa `pair::balance_map_wall_halves` tiene pruebas de host
+para el ejecutor que los ejecute; sin medio corte legal devuelve exactamente el mapa de capas
+enteras. Antes, un archivo de costes desactivaba el intercalado. La línea `qwen-pair stage-map-balance=` indica `costs=measured-bucket|compiled` y
+`half-cuts=on|off`. Para calibrar un modelo de otra profundidad, usa
+`tools/qualification/qwen_pair_costs.py --layers N` (40 para Qwen4 35B-A3B). El mapa solo
+reordena ventanas, así que los bits no cambian. El efecto en velocidad es una predicción hasta que haya un
+recibo del par con el archivo calibrado.
 
 El empaquetado (rango 0) y la dispersión (rango 1) de la costura movían las filas de cada
 fragmento con 3 x 4,096 copias pequeñas de dispositivo (~27 ms por fragmento en cada rango).

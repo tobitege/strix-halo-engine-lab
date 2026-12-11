@@ -1,6 +1,8 @@
 # Host-only DFlash arithmetic reference and diagnostic probe.
 add_library(strix_gemma4_dflash STATIC
-    src/gemma4/dflash/host.cpp
+    src/spec/dflash/f32_host.cpp
+    src/gemma4/dflash/assets.cpp
+    src/gemma4/dflash/target_cycle.cpp
     src/gguf_reader.cpp)
 target_include_directories(strix_gemma4_dflash PUBLIC src include)
 target_compile_features(strix_gemma4_dflash PUBLIC cxx_std_20)
@@ -12,14 +14,14 @@ else()
 endif()
 
 if(TARGET strix_gemma4_device)
-    add_library(strix_gemma4_dflash_device STATIC src/gemma4/dflash/device.hip src/gemma4/dflash/controller.cpp)
+    add_library(strix_gemma4_dflash_device STATIC src/gemma4/dflash/device.hip src/gemma4/dflash/device_cycle.cpp)
     target_link_libraries(strix_gemma4_dflash_device PUBLIC strix_gemma4_dflash strix_gemma4_device)
     set_target_properties(strix_gemma4_dflash_device PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_compile_options(strix_gemma4_dflash_device PRIVATE
-        $<$<COMPILE_LANGUAGE:HIP>:-mno-wavefrontsize64;-fno-fast-math;-ffp-contract=off;-fhip-fp32-correctly-rounded-divide-sqrt;-fdenormal-fp-math=ieee;-fno-gpu-flush-denormals-to-zero>)
+        $<$<COMPILE_LANGUAGE:HIP>:${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fhip-fp32-correctly-rounded-divide-sqrt;-fdenormal-fp-math=ieee;-fno-gpu-flush-denormals-to-zero>)
     set_property(SOURCE src/gemma4/dflash/device.hip APPEND PROPERTY COMPILE_OPTIONS -fno-rounding-math)
     strix_target_warnings(strix_gemma4_dflash_device)
-    add_executable(strix-gemma4-dflash-device-probe src/gemma4/dflash/device_probe_main.cpp)
+    add_executable(strix-gemma4-dflash-device-probe tests/gemma4_dflash/device_probe_main.cpp)
     target_link_libraries(strix-gemma4-dflash-device-probe PRIVATE strix_gemma4_dflash_device)
     strix_target_warnings(strix-gemma4-dflash-device-probe)
     if(BUILD_TESTING)
@@ -37,18 +39,18 @@ if(TARGET strix_gemma4_device)
     endif()
 elseif(TARGET strix_gemma4_ref)
     add_library(strix_gemma4_dflash_device_host_compile OBJECT EXCLUDE_FROM_ALL
-        src/gemma4/dflash/controller.cpp src/gemma4/dflash/device_probe_main.cpp
+        src/gemma4/dflash/device_cycle.cpp tests/gemma4_dflash/device_probe_main.cpp
         tests/gemma4_dflash/device_tests.cpp tests/gemma4_dflash/device_cycle_tests.cpp)
     target_link_libraries(strix_gemma4_dflash_device_host_compile PRIVATE strix_gemma4_dflash strix_gemma4_ref)
     strix_target_warnings(strix_gemma4_dflash_device_host_compile)
 endif()
 strix_target_warnings(strix_gemma4_dflash)
-add_executable(strix-gemma4-dflash-probe src/gemma4/dflash/dflash_probe_main.cpp)
+add_executable(strix-gemma4-dflash-probe tests/gemma4_dflash/dflash_probe_main.cpp)
 target_link_libraries(strix-gemma4-dflash-probe PRIVATE strix_gemma4_dflash)
 strix_target_warnings(strix-gemma4-dflash-probe)
 
 if(TARGET strix_gemma4_ref)
-    add_executable(strix-gemma4-dflash-reference src/gemma4/dflash/dflash_reference_main.cpp)
+    add_executable(strix-gemma4-dflash-reference tests/gemma4_dflash/dflash_reference_main.cpp)
     target_link_libraries(strix-gemma4-dflash-reference PRIVATE strix_gemma4_dflash strix_gemma4_ref)
     strix_target_warnings(strix-gemma4-dflash-reference)
 endif()

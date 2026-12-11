@@ -1,4 +1,4 @@
-#include "strix/speculation_cycle.hpp"
+#include "strix/spec/verify/speculation_cycle.hpp"
 
 #include <iostream>
 #include <stdexcept>

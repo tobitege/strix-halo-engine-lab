@@ -38,6 +38,19 @@ change model arithmetic. Automatic kernel-profile selection remains intact;
 the explicit output route has its own receipt identity and is not qualified by
 the historical automatic profile's evidence.
 
+The known-prefix greedy continuation (`--known-prefix-window` without MTP,
+sampling, scoring, logprobs, serving, prompt lookup, sessions, RAW/reference or
+final-state evidence, and without a runtime full-logit consumer such as
+`STRIX_PREFILL_LOGITS_DIGEST`, bitcalc or the MTP step-logit ledger) binds the
+same owner by default: after the terminal prompt row, each generated step is
+selected on the device through the scalar seam instead of downloading the full
+row and selecting on the CPU. A continuation with an emission hook keeps the
+full-logits path. Prompt-tail state rows keep their complete head on this route
+(no prefix output dispatcher is bound). Its
+`known_prefix_serial_tail_and_generation_elapsed_ms_*` fields now cover the whole
+step on both paths: producer, and either device selection or full-row D2H,
+finite check and host selection.
+
 For this mode, `generation_step_elapsed_ms_total` and `_per_step` include producer
 completion and selection/readback for full-output steps only. Nonfinal prefix
 timings are separate `prefix_state_only_elapsed_ms_*` fields and are not averaged

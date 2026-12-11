@@ -39,6 +39,8 @@ struct HipMoeOverlapStats {
     // committed_layers counts actual fork/join layers, not serial traversals.
     std::uint64_t committed_tokens = 0, committed_layers = 0, aborted_tokens = 0;
     std::uint64_t serial_tokens = 0, fork_join_tokens = 0;
+    // In-graph tokens (allow_graph_capture): fork/join pairs recorded as graph dependencies, nothing submitted.
+    std::uint64_t captured_tokens = 0, captured_layers = 0;
 };
 enum class HipMoeWorkState { idle, prepared, submitted, gpu_completed, validated, committed, recyclable, failed_drained };
 // Observation only, never an admission permit. Host callback return is not GPU
@@ -55,6 +57,10 @@ struct HipMoeWorkTicket {
     // hook must still validate its main-only logical record before real commit.
     bool gpu_completed = false, validated = false, committed = false;
     bool completion_queried = false;
+    // The token was captured into its owner's graph; completion belongs to each launch of that graph. Such a
+    // ticket goes prepared -> validated -> recyclable: it never reads `submitted` (nothing was submitted),
+    // `validated` then means only that every fork has its join in the graph, and gpu_completed stays false.
+    bool in_graph = false;
     hipError_t main_completion = hipSuccess, side_completion = hipSuccess;
 };
 // Low-level persistent event owner, also exercised directly by the native event
@@ -77,7 +83,20 @@ public:
     // Drains main, whose joins cover side; independently queries side success.
     void verify_before_commit();
     void mark_committed(std::uint64_t next_position, std::uint64_t committed_tokens);
-    void abort() noexcept; // Device-wide original-device drain or fail-stop.
+    // In-graph fork/join. Default off: a capturing main is rejected before any enqueue. When allowed, a
+    // fork_join token begun while main is capturing (side idle) records the same hipEventRecord /
+    // hipStreamWaitEvent pairs as graph dependencies: side joins the capture at the fork and is merged back at
+    // the join, and verify_before_commit synchronizes no stream. Order (enforced): mark_captured() releases
+    // the token while main is still capturing, then the owner ends the capture and owns completion of each
+    // launch. Kernels and their order per stream are unchanged.
+    // abort() of an in-graph token drains nothing (nothing was submitted) and breaks this object; side may
+    // then be inside main's capture, unjoined. The owner of the capture ends it on main (the capture then
+    // yields no usable graph) BEFORE it destroys or reuses this object. An object destroyed while main or
+    // side is still inside a capture skips its drain, keeps its stream and event handles allocated and
+    // reports that on stderr; it does not stop the process.
+    void allow_graph_capture(bool allow);
+    void mark_captured();
+    void abort() noexcept; // Eager token: device-wide original-device drain or fail-stop. In-graph token: see above.
     [[nodiscard]] hipStream_t main_stream() const noexcept;
     [[nodiscard]] hipStream_t side_stream() const noexcept;
     [[nodiscard]] HipMoeOverlapStats stats() const noexcept;
@@ -115,6 +134,7 @@ public:
     void begin_token(const SerialSessionContext&, MoeTokenSchedule = MoeTokenSchedule::fork_join);
     void dispatch_kernel(const ExecutionDispatchContext&) override;
     void dispatch_runtime_step(const ExecutionDispatchContext&) override;
+    bool dispatch_kernel_pair(const ExecutionDispatchContext&, const ExecutionDispatchContext&) override;
     // Explicit composition with state-only prefix output: only the single final
     // stateless kernel LM head may be absent; never counts as GPU submission.
     void verify_before_commit(bool terminal_head_omitted = false);

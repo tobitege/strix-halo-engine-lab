@@ -7,8 +7,10 @@
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/cuda/ds41_weights.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/ds41_layer.hpp"
+#include "strix/head_argmax.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -23,7 +25,7 @@ namespace c = strix::ds41::cuda;
 namespace d = strix::ds41;
 
 int main(int argc, char** argv) try {
-    const char* path = std::getenv("STRIX_DS41_FIXTURE_GGUF");
+    const char* path = ::strix::levers::raw("STRIX_DS41_FIXTURE_GGUF");
     if (!path) throw std::runtime_error("set STRIX_DS41_FIXTURE_GGUF");
     const std::uint32_t R = argc > 1 ? static_cast<std::uint32_t>(std::atoi(argv[1])) : 1U;
     const std::uint32_t layer = argc > 2 ? static_cast<std::uint32_t>(std::atoi(argv[2])) : 1U;
@@ -79,6 +81,7 @@ int main(int argc, char** argv) try {
     void* ew = ws.take_bytes(c::engram_workspace_bytes(R, 24, H));
     float* logits = ws.take<float>(std::size_t{R} * V);
     auto* cand = ws.take<d::ArgmaxCandidate>(R);
+    void* argmax_partial = ws.take_bytes(strix::head_argmax::workspace_bytes(R));
     std::printf("device %s; layer %u, %u rows, %d iterations (shared GPU: numbers under whatever else runs)\n", devinfo.name.c_str(), layer,
                 R, iters);
 
@@ -274,7 +277,7 @@ int main(int argc, char** argv) try {
                 v.a8 = xa;
                 c::enqueue_norm(v, s);
                 q8("output.weight", V, H, xa, logits);
-                c::enqueue_argmax({logits, R, V, 0, 0, cand}, s);
+                c::enqueue_argmax({logits, R, V, 0, 0, cand, argmax_partial}, s);
             }};
     // load every weight once (first run), then warm up
     for (auto& op : ops) op.run();

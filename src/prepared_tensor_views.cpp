@@ -24,6 +24,7 @@ bool same_manifest(const ModelManifest& a, const ModelManifest& b) noexcept {
     for (std::size_t i = 0; i < a.tensors.size(); ++i) {
         const auto& x = a.tensors[i]; const auto& y = b.tensors[i];
         if (x.name != y.name || x.dimensions != y.dimensions || x.ggml_type != y.ggml_type ||
+            x.source_q8_layout != y.source_q8_layout ||
             x.byte_size != y.byte_size || x.absolute_offset != y.absolute_offset || x.role != y.role ||
             x.residency != y.residency || x.placement.kind != y.placement.kind ||
             x.placement.node != y.placement.node || x.layer != y.layer) return false;
@@ -37,7 +38,7 @@ bool same_weights(const ModelRuntimeBinding& a, const ModelRuntimeBinding& b) no
         const auto& x = a.tensors[i]; const auto& y = b.tensors[i];
         if (x.tensor_index != y.tensor_index || x.storage != y.storage || x.address != y.address ||
             x.bytes != y.bytes || x.allocation_generation != y.allocation_generation ||
-            x.owner_node != y.owner_node) return false;
+            x.owner_node != y.owner_node || x.q8_planes4_address != y.q8_planes4_address) return false;
     }
     return true;
 }

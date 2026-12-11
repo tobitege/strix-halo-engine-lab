@@ -137,7 +137,7 @@ void adoption_checks() {
         const auto other_hash=state_hash(other.state(z,32,other.lookup(z).key));
         for(int arm=0;arm<5;++arm) {
             fail_after=arm;
-            try { (void)c.insert(a32,32); check(false,"allocation failure required"); } catch(const std::bad_alloc&) {}
+            check(!c.insert(a32,32),"allocation failure refuses cleanly");
             fail_after=-1;
             check(owner->inspect(1).empty() && c.stats().bytes==0 && owner->counters().reserved_bytes==0,"failed capture rollback");
             check(owner->counters().service_bytes==other.stats().bytes,"partial allocation credits released");
@@ -178,8 +178,7 @@ void adoption_checks() {
     const auto base_charge=owner->counters().service_bytes;
     check(rollback.insert(a8,1),"rollback ancestor admitted");
     fail_after=1;
-    try { (void)rollback.insert(delta(a32,8),2,8); check(false,"pinned delta allocation failure required"); }
-    catch(const std::bad_alloc&) {}
+    check(!rollback.insert(delta(a32,8),2,8),"pinned delta allocation failure refuses cleanly");
     fail_after=-1;
     check(rollback.stats().bytes==0 && rollback.stats().evicted_snapshots==1 && rollback.stats().evicted_blocks==1,
         "failed pinned capture releases ancestor after selected snapshot eviction");

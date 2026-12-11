@@ -19,12 +19,24 @@ struct OutTensor {
     std::uint64_t offset = 0;  // relative to the data section; filled by the writer
 };
 
+// A key/value entry the pack adds after the copied source section: a uint32 when `is_u32`, else a string.
+struct ExtraKv {
+    std::string key;
+    bool is_u32 = false;
+    std::uint32_t u32 = 0;
+    std::string str;
+};
+
 class PackWriter {
 public:
     // `source` is the parsed header of `source_path` (its key/value bytes are copied). `tensors` is the output table, in data order.
-    PackWriter(const std::string& out_path, const std::string& source_path, const FileInfo& source, std::vector<OutTensor> tensors)
+    // `extra` entries are appended after the copied section (the source must not already hold one of their keys).
+    PackWriter(const std::string& out_path, const std::string& source_path, const FileInfo& source, std::vector<OutTensor> tensors,
+               const std::vector<ExtraKv>& extra = {})
         : out_(out_path, std::ios::binary | std::ios::trunc), tensors_(std::move(tensors)), align_(source.alignment) {
         if (!out_) throw std::runtime_error("cannot create " + out_path);
+        for (const auto& e : extra)
+            if (source.find_metadata(e.key)) throw std::runtime_error("pack writer: source already holds key " + e.key);
         std::ifstream src(source_path, std::ios::binary);
         if (!src) throw std::runtime_error("cannot open " + source_path);
         std::vector<char> kv(static_cast<std::size_t>(source.metadata_end - 24));
@@ -40,8 +52,23 @@ public:
         put(&kMagic, 4);
         u32(3);
         u64(tensors_.size());
-        u64(source.metadata_count);
+        u64(source.metadata_count + extra.size());
         out_.write(kv.data(), static_cast<std::streamsize>(kv.size()));
+        std::uint64_t extra_bytes = 0;
+        for (const auto& e : extra) {
+            u64(e.key.size());
+            put(e.key.data(), e.key.size());
+            if (e.is_u32) {
+                u32(static_cast<std::uint32_t>(ValueType::uint32));
+                u32(e.u32);
+                extra_bytes += 8 + e.key.size() + 4 + 4;
+            } else {
+                u32(static_cast<std::uint32_t>(ValueType::string));
+                u64(e.str.size());
+                put(e.str.data(), e.str.size());
+                extra_bytes += 8 + e.key.size() + 4 + 8 + e.str.size();
+            }
+        }
         for (const auto& t : tensors_) {
             u64(t.name.size());
             out_.write(t.name.data(), static_cast<std::streamsize>(t.name.size()));
@@ -50,7 +77,7 @@ public:
             u32(t.ggml_type);
             u64(t.offset);
         }
-        pos_ = 24 + kv.size();
+        pos_ = 24 + kv.size() + extra_bytes;
         for (const auto& t : tensors_) pos_ += 8 + t.name.size() + 4 + 8 * t.dimensions.size() + 4 + 8;
         pad_to(align_up(pos_));
         data_start_ = pos_;

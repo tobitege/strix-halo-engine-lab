@@ -2,8 +2,12 @@
 #include "strix/serve/json.hpp"
 #include "strix/pair/balance.hpp"
 #include "strix/pair/pipe.hpp"
+#include "strix/pair/prefill_frame_plan.hpp"
 #include "strix/pair/regime.hpp"
+#include "strix/pair/stage_map.hpp"
+#include "strix/qwen_prefill_pipeline.hpp"
 #include "strix/lever.hpp"
+#include "strix/env_flags.hpp"
 #include <array>
 #include <algorithm>
 #include <vector>
@@ -11,15 +15,20 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace strix::qwen_pp {
-using LegalCuts = std::array<bool, 49>;
-inline std::uint32_t validate_cut(std::uint32_t cut, const LegalCuts& legal) {
-    if (cut == 0U || cut >= 48U || !legal[cut])
+// Interior cut layers of the model; a cut at or past the model's last layer is never legal (legal_cuts scans only
+// the model's own layers).
+using LegalCuts = std::array<bool, max_pair_layers + 1U>;
+inline std::uint32_t validate_cut(std::uint32_t cut, const LegalCuts& legal,
+                                  std::uint32_t layers = PairGeometry::flash_next().layers) {
+    if (cut == 0U || cut >= layers || cut >= max_pair_layers || !legal[cut])
         throw std::invalid_argument("pair prefill cut requires an interior folded attention-HC boundary of the reference kind");
     return cut;
 }
@@ -31,33 +40,50 @@ inline std::uint32_t validate_cut(std::uint32_t cut, const LegalCuts& legal) {
 // 11.82-11.85 s against 11.61-11.69 s at 23, so 23 stays. Since then (length chunk policy, faster QSA) the
 // half cut 23.5 wins below 64K context and loses at 128K: qwen.pair_half_cut (below) picks it per prompt.
 inline constexpr std::uint32_t measured_default_cut = 23U;
-inline std::uint32_t parse_cut(const char* value, const LegalCuts& legal) {
-    std::uint32_t cut = legal[measured_default_cut] ? measured_default_cut : 24U;
+// Default cut of a geometry. Flash Next (48 x 2560 x 4): the measured cut 23 (24 when 23 is not legal), unchanged.
+// Any other depth: the legal cut nearest round(23 L / 48) (ties to the lower layer), the measured balance point
+// scaled to the depth (same layer pattern; a prediction until that model's pair receipt; the cost model overrides).
+inline bool default_cut_is_measured(const PairGeometry& geometry) { return geometry == PairGeometry::flash_next(); }
+inline std::uint32_t default_cut(const LegalCuts& legal, const PairGeometry& geometry = PairGeometry::flash_next()) {
+    if (default_cut_is_measured(geometry)) return legal[measured_default_cut] ? measured_default_cut : 24U;
+    const auto target = (2U * measured_default_cut * geometry.layers + 48U) / 96U;
+    for (std::uint32_t distance = 0; distance < geometry.layers; ++distance) {
+        if (distance < target && legal[target - distance]) return target - distance;
+        if (target + distance < geometry.layers && legal[target + distance]) return target + distance;
+    }
+    throw std::invalid_argument("pair prefill model has no legal folded attention-HC cut");
+}
+inline std::uint32_t parse_cut(const char* value, const LegalCuts& legal,
+                               const PairGeometry& geometry = PairGeometry::flash_next()) {
+    std::uint32_t cut = value ? 0U : default_cut(legal, geometry);
     if (value) {
         const std::string_view text(value);
         const auto parsed = std::from_chars(text.data(), text.data() + text.size(), cut);
         if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size())
             throw std::invalid_argument("STRIX_QWEN_PF_PIPE_CUT requires a layer number");
     }
-    return validate_cut(cut, legal);
+    return validate_cut(cut, legal, geometry.layers);
 }
 // STRIX_QWEN_PF_PIPE_CUT=N.5 cuts inside layer N, after its attention sub-block (stage A runs the attention of
 // layer N, stage B its expert half). `legal_half[N]` marks layers whose feed-forward mix can carry the seam.
-inline pair::StageCut parse_stage_cut(const char* value, const LegalCuts& legal, const LegalCuts& legal_half) {
-    if (!value || std::string_view(value).find('.') == std::string_view::npos) return parse_cut(value, legal);
+inline pair::StageCut parse_stage_cut(const char* value, const LegalCuts& legal, const LegalCuts& legal_half,
+                                      const PairGeometry& geometry = PairGeometry::flash_next()) {
+    if (!value || std::string_view(value).find('.') == std::string_view::npos) return parse_cut(value, legal, geometry);
     pair::StageCut cut;
     try { cut = pair::StageCut::parse(value); }
     catch (const std::invalid_argument&) {
         throw std::invalid_argument("STRIX_QWEN_PF_PIPE_CUT requires a layer number or a half layer (N.5)");
     }
-    if (cut.layer == 0U || cut.layer >= 48U || !legal_half[cut.layer])
+    if (cut.layer == 0U || cut.layer >= geometry.layers || !legal_half[cut.layer])
         throw std::invalid_argument("pair prefill half-layer cut requires an interior feed-forward HC boundary");
     return cut;
 }
 // Whole cuts (first = true): the layer opens with `mix` and has `inject`. Half cuts: it has both, in that order.
-template<class Steps, class Op> LegalCuts legal_cuts(const Steps& steps, Op mix, Op inject, bool first) {
+template<class Steps, class Op> LegalCuts legal_cuts(const Steps& steps, Op mix, Op inject, bool first,
+                                                    std::uint32_t layers = PairGeometry::flash_next().layers) {
+    if (layers > max_pair_layers) throw std::invalid_argument("pair prefill model is deeper than the pair cut table");
     LegalCuts legal{};
-    for (std::uint32_t layer = 1; layer < 48U; ++layer) {
+    for (std::uint32_t layer = 1; layer < layers; ++layer) {
         bool opened = false, mixed = false, injected = false, valid = true;
         for (const auto& step : steps) {
             if (step.layer != layer) continue;
@@ -70,10 +96,10 @@ template<class Steps, class Op> LegalCuts legal_cuts(const Steps& steps, Op mix,
     return legal;
 }
 struct LayerCosts {
-    std::array<double, 48> layers{};
+    std::vector<double> layers = std::vector<double>(48U);    // one entry per decoder layer (default: Flash Next depth)
     // Optional "attention": per-layer cost of the attention sub-block (part of `layers`); enables half-layer cuts
     // in the cost-model choice. Without it an explicit half cut is predicted as half of its layer.
-    std::array<double, 48> attention{};
+    std::vector<double> attention = std::vector<double>(48U); // one entry per decoder layer when has_attention
     bool has_attention = false;
     double lm_head = 0;
     std::uint64_t context = 0;
@@ -81,6 +107,8 @@ struct LayerCosts {
     double transfer_ms_per_row = 0;
     double fixed_ms = 0;
     bool has_transfer = false;
+    // Optional increment to the balanced length model, in ms per causal query/key pair.
+    double causal_ms_per_pair = 0.0;
 };
 inline const serve::Json& cost_field(const serve::Json& object, std::string_view key) {
     const auto* value = object.find(key);
@@ -95,7 +123,9 @@ inline double cost_number(const serve::Json& value) {
 }
 // Schema: {"buckets":[{"context":32768,"layers":{"0":ms_per_row,...,"47":ms_per_row},"lm_head":ms_per_row}]}.
 // Use the smallest covering context bucket, or the largest bucket beyond calibration.
-inline LayerCosts parse_costs(std::string_view text, std::uint64_t context) {
+inline LayerCosts parse_costs(std::string_view text, std::uint64_t context,
+                              std::uint32_t model_layers = PairGeometry::flash_next().layers) {
+    const auto layer_count = static_cast<std::size_t>(model_layers);
     const auto root = serve::parse_json(text);
     const auto& buckets = cost_field(root, "buckets").as_array();
     if (buckets.empty()) throw std::invalid_argument("pair prefill costs require at least one context bucket");
@@ -106,7 +136,11 @@ inline LayerCosts parse_costs(std::string_view text, std::uint64_t context) {
         const auto bucket_context = cost_field(bucket, "context").as_int();
         if (bucket_context <= 0) throw std::invalid_argument("pair prefill cost context must be positive");
         LayerCosts candidate;
+        candidate.layers.assign(layer_count, 0.0);
+        candidate.attention.assign(layer_count, 0.0);
         candidate.context = static_cast<std::uint64_t>(bucket_context);
+        if (const auto* causal = bucket.find("causal_ms_per_pair"))
+            candidate.causal_ms_per_pair = cost_number(*causal);
         const auto* transfer = bucket.find("transfer_ms_per_row");
         const auto* fixed = bucket.find("fixed_ms");
         if ((transfer == nullptr) != (fixed == nullptr))
@@ -121,7 +155,8 @@ inline LayerCosts parse_costs(std::string_view text, std::uint64_t context) {
         seen.push_back(candidate.context);
         const auto& layers = cost_field(bucket, "layers");
         if (!layers.is_object() || layers.as_object().size() != candidate.layers.size())
-            throw std::invalid_argument("pair prefill costs require exactly 48 layer costs");
+            throw std::invalid_argument("pair prefill costs require exactly " + std::to_string(layer_count) +
+                " layer costs (one per model layer)");
         double total = 0;
         for (std::size_t layer = 0; layer < candidate.layers.size(); ++layer) {
             candidate.layers[layer] = cost_number(cost_field(layers, std::to_string(layer)));
@@ -129,7 +164,8 @@ inline LayerCosts parse_costs(std::string_view text, std::uint64_t context) {
         }
         if (const auto* attention = bucket.find("attention")) {
             if (!attention->is_object() || attention->as_object().size() != candidate.attention.size())
-                throw std::invalid_argument("pair prefill costs require exactly 48 attention costs");
+                throw std::invalid_argument("pair prefill costs require exactly " + std::to_string(layer_count) +
+                    " attention costs (one per model layer)");
             for (std::size_t layer = 0; layer < candidate.attention.size(); ++layer) {
                 candidate.attention[layer] = cost_number(cost_field(*attention, std::to_string(layer)));
                 if (candidate.attention[layer] > candidate.layers[layer])
@@ -147,17 +183,18 @@ inline LayerCosts parse_costs(std::string_view text, std::uint64_t context) {
     }
     return selected;
 }
-inline LayerCosts load_costs(const char* path, std::uint64_t context) {
+inline LayerCosts load_costs(const char* path, std::uint64_t context,
+                             std::uint32_t model_layers = PairGeometry::flash_next().layers) {
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::invalid_argument("cannot open STRIX_QWEN_PF_PIPE_COSTS file");
     const std::string text{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-    return parse_costs(text, context);
+    return parse_costs(text, context, model_layers);
 }
 struct CutPrediction {
     std::uint32_t cut = 24; double a = 0; double b = 0; bool half = false;
     pair::StageCut stage() const noexcept { return {cut, half}; }
 };
-inline std::array<double, 48> attention_costs(const LayerCosts& costs) {
+inline std::vector<double> attention_costs(const LayerCosts& costs) {
     if (costs.has_attention) return costs.attention;
     auto front = costs.layers;
     for (auto& value : front) value *= 0.5;
@@ -167,9 +204,27 @@ inline CutPrediction predict_cut(const LayerCosts& costs, pair::StageCut cut) {
     const auto split = pair::predict_split(costs.layers, attention_costs(costs), costs.lm_head, cut.layer, cut.half);
     return {split.cut, split.a, split.b, split.half};
 }
-// Half-layer cuts compete only when the costs carry the attention sub-block times.
-inline CutPrediction choose_cut(const LayerCosts& costs, const LegalCuts& legal, const LegalCuts& legal_half = {}) {
+// Half-layer cuts compete only when the costs carry the attention sub-block times. `rank_scale` (pair route: two
+// entries, pair/chain_topology.hpp stage_cost_scale of the declared topology) multiplies the costs of the rank running
+// each stage; empty or all 1.0 (equal or undeclared nodes) is the equal-rank balance, bit for bit.
+inline CutPrediction choose_cut(const LayerCosts& costs, const LegalCuts& legal, const LegalCuts& legal_half = {},
+                                std::span<const double> rank_scale = {}) {
+    const bool scaled = std::any_of(rank_scale.begin(), rank_scale.end(), [](double v) { return v != 1.0; });
+    if (scaled && rank_scale.size() != 2U) throw std::invalid_argument("pair prefill cut needs one cost scale per rank (2)");
     try {
+        if (scaled) {
+            const auto front = attention_costs(costs);
+            std::array<std::vector<double>, 2> layer{costs.layers, costs.layers}, attention{front, front};
+            for (std::size_t r = 0; r < 2U; ++r)
+                for (std::size_t l = 0; l < costs.layers.size(); ++l) { layer[r][l] = costs.layers[l] * rank_scale[r]; attention[r][l] = front[l] * rank_scale[r]; }
+            const std::span<const double> stage[2] = {layer[0], layer[1]};
+            const std::span<const double> fronts[2] = {attention[0], attention[1]};
+            const auto chain = pair::balance_chain(std::span<const std::span<const double>>(stage),
+                std::span<const std::span<const double>>(fronts), costs.lm_head * rank_scale[1],
+                [&](std::uint32_t cut) { return legal[cut]; },
+                [&](std::uint32_t cut) { return costs.has_attention && legal_half[cut]; });
+            return {chain.cuts.at(0), chain.work.at(0), chain.work.at(1), chain.half.at(0)};
+        }
         const auto split = pair::balance_split(costs.layers, attention_costs(costs), costs.lm_head,
             [&](std::uint32_t cut) { return legal[cut]; },
             [&](std::uint32_t cut) { return costs.has_attention && legal_half[cut]; });
@@ -280,6 +335,11 @@ inline constexpr lever::Decl half_cut_lever{
     {lever::Axis::context, 65537U, true, false}, {},
     "pair receipts 17-nov (exact / FAST ms, 23 vs 23.5): 8K 3,320 / 3,051 vs 3,285 / 3,003; 32K 11,176 / 10,111 vs "
     "11,105 / 10,023 (5 / 4 pairs); 64K 21,604 / 19,634 vs 21,512 / 19,369; 128K 42,489 / 38,123 vs 42,714 / 38,404"};
+inline constexpr char force_pipeline_env[] = "STRIX_QWEN_PAIR_FORCE_PIPELINE";
+inline constexpr char native_tail_env[] = "STRIX_QWEN_PAIR_NATIVE_TAIL";
+[[nodiscard]] inline bool native_tail_requested() {
+    return envcfg::flag("STRIX_QWEN_PAIR_NATIVE_TAIL", false);
+}
 enum class PairExecution { handoff, prefill_only };
 struct PairPolicy {
     lever::Choice chunk_policy;
@@ -287,6 +347,8 @@ struct PairPolicy {
     PairExecution execution = PairExecution::handoff;
     bool baseline = false;
     lever::Choice half_cut;
+    bool force_pipeline = false;
+    bool native_tail = false;
 };
 // Select once before read-only inspection and retain these choices for execution.
 inline PairPolicy resolve_pair_policy(std::uint64_t prompt, PairExecution execution, bool baseline) {
@@ -296,14 +358,21 @@ inline PairPolicy resolve_pair_policy(std::uint64_t prompt, PairExecution execut
         if (baseline) { row.default_on = false; row.regime = {}; }
         return lever::select(row, inputs);
     };
-    return {select(chunk_policy_lever), select(single_tiles_lever), execution, baseline, select(half_cut_lever)};
+    const bool force = envcfg::flag(force_pipeline_env, false);
+    const bool native_tail = native_tail_requested();
+    if (native_tail && (!force || execution != PairExecution::handoff))
+        throw std::invalid_argument("STRIX_QWEN_PAIR_NATIVE_TAIL requires forced native-tile handoff");
+    return {select(chunk_policy_lever), select(single_tiles_lever), execution, baseline, select(half_cut_lever),
+        force, native_tail};
 }
 // The stage cut without a cost file: an explicit STRIX_QWEN_PF_PIPE_CUT wins, else the measured default 23, or
 // 23.5 where qwen.pair_half_cut is on and layer 23 can carry a feed-forward seam.
 inline pair::StageCut resolve_stage_cut(const char* value, const LegalCuts& legal, const LegalCuts& legal_half,
-                                        bool half_cut) {
-    const auto cut = parse_stage_cut(value, legal, legal_half);
-    if (value || !half_cut || cut.half || cut.layer != measured_default_cut || !legal_half[cut.layer]) return cut;
+                                        bool half_cut, const PairGeometry& geometry = PairGeometry::flash_next()) {
+    const auto cut = parse_stage_cut(value, legal, legal_half, geometry);
+    // The half cut is a Flash Next measurement: another geometry keeps its whole scaled default (never an unmeasured half).
+    if (value || !half_cut || cut.half || !default_cut_is_measured(geometry) || cut.layer != measured_default_cut ||
+        !legal_half[cut.layer]) return cut;
     return pair::StageCut(cut.layer, true);
 }
 inline std::string inspect_pair_policy(std::string_view config, const PairPolicy& policy) {
@@ -319,6 +388,8 @@ inline std::string inspect_pair_policy(std::string_view config, const PairPolicy
         {std::string(chunk_policy_lever.env), control(policy.chunk_policy)},
         {std::string(single_tiles_lever.env), control(policy.single_tiles)},
         {std::string(half_cut_lever.env), control(policy.half_cut)},
+        {force_pipeline_env, policy.force_pipeline},
+        {native_tail_env, policy.native_tail},
         {"execution", policy.execution == PairExecution::handoff ? "handoff" : "prefill-only"},
         {"route", "pending-device-admission"}, {"tile_rows", nullptr}});
     return out.dump();
@@ -336,11 +407,36 @@ struct PairRoute {
 // but use the calibrated length route when enabled. An explicit chunk is its only candidate.
 inline PairRoute resolve_pair_route(std::uint64_t prompt, std::uint32_t legacy, const char* chunk_value,
     const LayerCosts* costs, const CutPrediction& prediction, bool length_policy, bool single_tiles,
-    PairExecution execution = PairExecution::handoff) {
+    PairExecution execution = PairExecution::handoff, bool force_pipeline = false, bool native_tail = false) {
     PairRoute out;
+    if (native_tail && !force_pipeline)
+        throw std::invalid_argument("native pair tail requires forced native tiles");
+    if (force_pipeline) {
+        const auto prefix = native_tail ? pair::native_prefill_prefix(prompt, legacy) : prompt;
+        const auto geometry_rows = native_tail && prefix == 0U ? legacy : prefix;
+        if (execution != PairExecution::handoff || prompt == 0U || !valid_chunk(legacy, geometry_rows) ||
+            (chunk_value && std::string_view(chunk_value) == "auto"))
+            throw std::invalid_argument("forced pair prefill requires handoff and a fixed native tile");
+        out.chunk = choose_chunk(chunk_value ? chunk_value : "legacy", legacy, geometry_rows, costs, prediction);
+        if (out.chunk.rows != legacy)
+            throw std::invalid_argument("forced pair prefill chunk must match the one-node tile");
+        out.tile_rows = legacy;
+        if (native_tail && prefix == 0U) {
+            out.route = {0U, "single-native-short-prompt"};
+            out.policy = "native-tiles-serial-suffix";
+            return out;
+        }
+        out.chunks = pair::fixed_prefill_windows(prefix, legacy);
+        const bool suffix = prefix != prompt;
+        out.route = {prefix, suffix ? "pipeline-native-tiles-serial-suffix" : "pipeline-explicit-native-tiles"};
+        out.policy = suffix ? "native-tiles-serial-suffix" : "explicit-native-tiles";
+        return out;
+    }
     out.chunk = choose_chunk(chunk_value, legacy, prompt, costs, prediction);
     if (length_policy && !(costs && costs->has_transfer)) {
-        out.policy = "length";
+        auto model = pipeline_cost;
+        if (costs) model.causal_ms_per_pair = costs->causal_ms_per_pair;
+        out.policy = model.causal_ms_per_pair > 0.0 ? "length-causal" : "length";
         const std::array<std::uint32_t, 1> explicit_rows{out.chunk.rows};
         const bool fixed_rows = chunk_value != nullptr;
         const auto candidates = fixed_rows ? std::span<const std::uint32_t>(explicit_rows)
@@ -348,7 +444,7 @@ inline PairRoute resolve_pair_route(std::uint64_t prompt, std::uint32_t legacy, 
         // Prefill-only runs the entire prompt (below), so its candidates must hold for the full prompt;
         // trimming to a legal prefix is only sound when the suffix is handed off.
         const bool full_prompt = execution == PairExecution::prefill_only;
-        out.model = pair::choose_pipeline(prompt - prompt % 8U, pipeline_cost, candidates, [&](std::uint32_t rows) {
+        out.model = pair::choose_pipeline(prompt - prompt % 8U, model, candidates, [&](std::uint32_t rows) {
             if (full_prompt) return rows <= legacy && rows < prompt && valid_chunk(rows, prompt);
             const auto prefix = legal_prefix(prompt, rows);
             return rows <= legacy && rows < prefix && valid_chunk(rows, prefix);
@@ -369,5 +465,77 @@ inline PairRoute resolve_pair_route(std::uint64_t prompt, std::uint32_t legacy, 
     if (out.route.prefix && out.tile_rows)
         out.chunks = (out.route.prefix + out.tile_rows - 1U) / out.tile_rows;
     return out;
+}
+// The MTP pair hand-off runs the route resolve_pair_route chose (no second threshold), cut back to the rows the MTP
+// owner's tiled plan carries before its serial / window tail; a prefix of at most one tile runs on one node.
+inline PromptRoute handoff_route(PromptRoute resolved, std::uint64_t tiled_end, std::uint32_t tile_rows) {
+    resolved.prefix = std::min(resolved.prefix, tiled_end);
+    if (resolved.prefix <= tile_rows) resolved.prefix = 0U;
+    return resolved;
+}
+// Stage costs of the interleaved (v > 1) pair prefill, as data for the shared pair::balance_map_wall (Home: shared
+// mechanism pair/stage_map.hpp; only these numbers are Qwen's). Calibrated on Qwen4 UD TURBO 8K, 2048-row windows,
+// uniform v=3 map (k-pf2run t8 step lines: ~17.8 ms per layer step, ~11 ms hop for 20,496 B/row, ~22 ms head on the
+// last window) and the one-node TURBO growth 8K -> 32K (2,355 -> 9,950 ms) carried by the attention layers
+// ((layer + 1) % attention_interval == 0). The link term is the seam row at 4.58 GB/s plus 2 ms per frame. Scheduling
+// only: the map changes no bit (v=2 and v=3 maps are bitwise equal to one node), and both ranks compute the same map.
+// The scope those numbers were measured in: the seam row of the calibrated geometry (20,496 B), attention every
+// fourth layer, 2048-row windows, the tiers the v=3 map was measured on (exact and turbo; k-pf2run), and a USB4 link.
+// Outside it the default keeps the incumbent v = 1 cut (an explicit STRIX_PAIR_STAGE_MAP still selects any map); the
+// reason is printed. Empty: inside the calibration scope.
+inline std::string stage_cost_model_scope_refusal(const PairGeometry& geometry, std::uint32_t attention_interval,
+                                                  std::string_view transport, std::uint32_t window_rows, std::string_view tier) {
+    constexpr std::uint64_t calibrated_seam_row_bytes = 20496U;
+    constexpr std::uint32_t calibrated_attention_interval = 4U;
+    constexpr std::uint32_t calibrated_window_rows = 2048U;
+    if (geometry.seam.row_bytes() != calibrated_seam_row_bytes)
+        return "seam row " + std::to_string(geometry.seam.row_bytes()) + " B outside the calibrated geometry";
+    if (attention_interval != calibrated_attention_interval) return "attention interval outside the calibrated geometry";
+    if (window_rows != calibrated_window_rows)
+        return "window of " + std::to_string(window_rows) + " rows outside the calibrated 2048-row windows";
+    if (tier != "exact" && tier != "turbo") return "tier " + std::string(tier) + " outside the measured exact and turbo tiers";
+    if (!transport.starts_with("usb4")) return "transport " + std::string(transport) + " outside the calibrated USB4 link";
+    return {};
+}
+inline pair::StageCostModel stage_cost_model(const PairGeometry& geometry, std::uint32_t attention_interval) {
+    constexpr double layer_ms_per_row = 0.0087;      // 17.8 ms / 2048 rows per layer step
+    constexpr double attention_ms_per_pair = 1.66e-7;
+    constexpr double link_bytes_per_ms = 4.58e6;     // 4.58 GB/s
+    pair::StageCostModel model;
+    model.layers.resize(geometry.layers);
+    for (std::uint32_t layer = 0; layer < geometry.layers; ++layer) {
+        model.layers[layer].ms_per_row = layer_ms_per_row;
+        if (attention_interval != 0U && (layer + 1U) % attention_interval == 0U) model.layers[layer].ms_per_pair = attention_ms_per_pair;
+    }
+    model.tail_ms = 22.0;
+    model.step_fixed_ms = 2.0;
+    model.hop_latency_ms = 2.0;
+    model.hop_ms_per_row = static_cast<double>(geometry.seam.row_bytes()) / link_bytes_per_ms;
+    return model;
+}
+// Stage costs of the interleaved pair prefill from a measured cost bucket (STRIX_QWEN_PF_PIPE_COSTS, written by
+// tools/qualification/qwen_pair_costs.py from this pair's own profile): per-layer ms per row, the attention sub-block
+// where the bucket carries it (then half-layer cuts are priced from it; see stage_map_half_cuts), the terminal head
+// over one window, and the measured frame hop when the bucket has transfer data (else the hop of the compiled model).
+// The bucket rows already average the attention work of its context, so no causal-pair term is added.
+inline pair::StageCostModel stage_cost_model(const LayerCosts& costs, const PairGeometry& geometry,
+                                             std::uint32_t attention_interval, std::uint32_t window_rows) {
+    if (costs.layers.size() != geometry.layers)
+        throw std::invalid_argument("pair stage costs: the cost bucket and the model differ in layers");
+    const auto compiled = stage_cost_model(geometry, attention_interval);
+    const auto first = costs.has_attention ? std::span<const double>(costs.attention) : std::span<const double>{};
+    auto model = pair::stage_cost_from_layers(costs.layers, first, {}, costs.lm_head * static_cast<double>(window_rows),
+        costs.has_transfer ? costs.fixed_ms : compiled.hop_latency_ms,
+        costs.has_transfer ? costs.transfer_ms_per_row : compiled.hop_ms_per_row);
+    // The step's seam copies are inside the measured transfer; without transfer data keep the compiled step cost.
+    model.step_fixed_ms = costs.has_transfer ? 0.0 : compiled.step_fixed_ms;
+    return model;
+}
+// Half-layer cuts enter the interleaved map only with a measured attention sub-block (an unmeasured split would price a
+// half cut as half of its layer), only inside layers whose feed-forward mix can carry the seam, and only once the shared
+// stage executor runs half cuts (pair::stage_maps_run_half_cuts; today it refuses them, so this offers none).
+inline std::function<bool(std::uint32_t)> stage_map_half_cuts(const LayerCosts* costs, const LegalCuts& legal_half) {
+    if (!pair::stage_maps_run_half_cuts || !costs || !costs->has_attention) return {};
+    return [legal_half](std::uint32_t layer) { return layer < legal_half.size() && legal_half[layer]; };
 }
 } // namespace strix::qwen_pp

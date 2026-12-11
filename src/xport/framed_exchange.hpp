@@ -1,4 +1,5 @@
 #pragma once
+#include "wire.hpp"
 // Framing of one checked payload exchange between two ranks that already share its size (host only; the bytes are
 // moved by the caller's `wire(out, in)`, a symmetric transport exchange). The engine supplies its 64-byte identity
 // record (Header) and its per-chunk CRC lists; this file owns the order of the messages.
@@ -14,10 +15,12 @@
 //   for the CRC of the whole payload before sending it would cost more than the rendezvous): 2 exchanges. Without
 //   CRC: N exchanges. The record needs `tail_bytes()` of room behind the payload in the TX and RX slots.
 // Either way the caller compares identity and CRCs before it releases the payload to its consumer.
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -42,13 +45,15 @@ template<class Wire>
     FrameHello mine, peer;
     mine.forms = offered;
     mine.layout = layout;
-    wire(std::as_bytes(std::span(&mine, 1)), std::as_writable_bytes(std::span(&peer, 1)));
+    HostChannel::exchange_host(wire, mine, peer);
     if (peer.magic != kFrameHelloMagic || peer.reserved != 0U)
         throw std::runtime_error("framed exchange: the peer sent no frame hello (the ranks disagree on the framing switch)");
     if (peer.layout != layout)
         throw std::runtime_error("framed exchange: the ranks disagree on the frame layout (chunk size or CRC mode): mine " +
                                  std::to_string(layout) + " / peer " + std::to_string(peer.layout));
-    return offered & peer.forms;
+    const auto common = offered & peer.forms;
+    if (common == 0U) throw std::runtime_error("framed exchange: no common frame form");
+    return common;
 }
 
 template<class Header>
@@ -61,26 +66,71 @@ struct FrameResult {
 };
 
 template<class Header>
-class FramedExchange {
+class BulkChannel {
     static_assert(sizeof(Header) == 64);
 public:
-    explicit FramedExchange(std::size_t max_chunks)
-        : out_(sizeof(Header) + max_chunks * 4U), in_(out_.size()) {}
+    explicit BulkChannel(std::size_t max_chunks)
+        : max_chunks_(max_chunks), out_(tail_bytes(max_chunks)), in_(out_.size()) {}
     // Room the joined form needs behind the payload in every TX and RX slot.
-    [[nodiscard]] static constexpr std::size_t tail_bytes(std::size_t max_chunks) noexcept {
+    [[nodiscard]] static constexpr std::size_t tail_bytes(std::size_t max_chunks) {
+        if (max_chunks > (std::numeric_limits<std::size_t>::max() - sizeof(Header)) / 4U)
+            throw std::invalid_argument("bulk channel: CRC record size overflow");
         return sizeof(Header) + max_chunks * 4U;
     }
+
+    template<class Wire, class SameIdentity, class StartRx, class Landed, class TxCrcs, class RxCrcs>
+    [[nodiscard]] FrameResult<Header> exchange(Wire&& wire, std::uint32_t forms, const Header& mine,
+        std::uint64_t trailer_magic, std::span<std::byte> tx, std::span<std::byte> rx, std::size_t bytes,
+        std::size_t chunk, bool crc, SameIdentity&& same_identity, StartRx&& start_rx, Landed&& landed,
+        TxCrcs&& tx_crcs, RxCrcs&& rx_crcs) {
+        const auto count = chunk_count(bytes, chunk);
+        const bool joined_form = (forms & frame_joined) != 0U;
+        if (!joined_form && (forms & frame_rendezvous) == 0U)
+            throw std::invalid_argument("bulk channel: missing frame form");
+        const auto slot = std::min(tx.size(), rx.size());
+        const auto tail = joined_form ? tail_bytes(crc && count >= 2U ? count : 0U) : 0U;
+        if (bytes > slot || tail > slot - bytes)
+            throw std::invalid_argument("bulk channel: payload and record exceed slot capacity");
+        const auto check_first = [&](const Header& peer, std::uint64_t magic) {
+            if (peer.magic != magic || !same_identity(mine, peer))
+                throw std::runtime_error("bulk channel: peer header differs at sequence " + std::to_string(mine.sequence));
+        };
+        FrameResult<Header> peer;
+        if (joined_form) {
+            if (crc) start_rx();
+            peer = joined(wire, mine, trailer_magic, tx.data(), rx.data(), bytes, chunk, count, crc, landed, tx_crcs);
+            check_first(peer.first, peer.first_magic);
+        } else {
+            peer = rendezvous(wire, mine, trailer_magic, tx.data(), rx.data(), bytes, chunk, count, crc, [&](const Header& header) {
+                check_first(header, mine.magic);
+                if (crc) start_rx();
+            }, landed, tx_crcs);
+        }
+        if (crc) {
+            if (peer.trailer.magic != trailer_magic || !same_identity(mine, peer.trailer))
+                throw std::runtime_error("bulk channel: peer trailer differs at sequence " + std::to_string(mine.sequence));
+            const auto* local = rx_crcs();
+            if (std::memcmp(peer.crcs, local, count * 4U) != 0) {
+                std::size_t k = 0;
+                while (k < count && std::memcmp(peer.crcs + k * 4U, &local[k], 4U) == 0) ++k;
+                throw std::runtime_error("bulk channel: payload CRC mismatch at sequence " + std::to_string(mine.sequence) +
+                                         " chunk " + std::to_string(k) + " of " + std::to_string(count));
+            }
+        }
+        return peer;
+    }
+
+private:
     // wire(out, in): one symmetric exchange. agreed(peer): the peer's identity, before any payload moves.
     // landed(k): chunks [0, k) are in the RX slot. tx_crcs(): the N CRCs of the TX payload (may wait for them).
     template<class Wire, class Agreed, class Landed, class TxCrcs>
     [[nodiscard]] FrameResult<Header> rendezvous(Wire&& wire, const Header& mine, std::uint64_t trailer_magic,
-        const std::byte* tx, std::byte* rx, std::size_t bytes, std::size_t chunk, bool crc,
+        const std::byte* tx, std::byte* rx, std::size_t bytes, std::size_t chunk, std::size_t count, bool crc,
         Agreed&& agreed, Landed&& landed, TxCrcs&& tx_crcs) {
         FrameResult<Header> result;
         result.first_magic = mine.magic;
-        wire(std::as_bytes(std::span(&mine, 1)), std::as_writable_bytes(std::span(&result.first, 1)));
+        HostChannel::exchange_host(wire, mine, result.first);
         agreed(result.first);
-        const std::size_t count = (bytes + chunk - 1U) / chunk;
         for (std::size_t k = 0; k < count; ++k) {
             const std::size_t offset = k * chunk, n = bytes - offset < chunk ? bytes - offset : chunk;
             wire(std::span<const std::byte>(tx + offset, n), std::span<std::byte>(rx + offset, n));
@@ -93,9 +143,9 @@ public:
     // tx / rx: the slots, with tail_bytes() of room behind `bytes`. The record is written behind the TX payload.
     template<class Wire, class Landed, class TxCrcs>
     [[nodiscard]] FrameResult<Header> joined(Wire&& wire, const Header& mine, std::uint64_t trailer_magic,
-        std::byte* tx, std::byte* rx, std::size_t bytes, std::size_t chunk, bool crc, Landed&& landed, TxCrcs&& tx_crcs) {
+        std::byte* tx, std::byte* rx, std::size_t bytes, std::size_t chunk, std::size_t count, bool crc,
+        Landed&& landed, TxCrcs&& tx_crcs) {
         FrameResult<Header> result;
-        const std::size_t count = (bytes + chunk - 1U) / chunk;
         for (std::size_t k = 0; k + 1U < count; ++k) {
             const std::size_t offset = k * chunk;
             wire(std::span<const std::byte>(tx + offset, chunk), std::span<std::byte>(rx + offset, chunk));
@@ -111,7 +161,7 @@ public:
             std::memcpy(tx + bytes + sizeof(Header), tx_crcs(), count * 4U);
             extra += count * 4U;
         }
-        wire(std::span<const std::byte>(tx + offset, n + extra), std::span<std::byte>(rx + offset, n + extra));
+        exchange_payload_tail(wire, tx + offset, rx + offset, n, extra);
         landed(count);
         result.landed = std::chrono::steady_clock::now();
         std::memcpy(&result.first, rx + bytes, sizeof(Header));
@@ -124,8 +174,14 @@ public:
         }
         return result;
     }
-private:
+    std::size_t max_chunks_;
     std::vector<std::byte> out_, in_; // the identity' + CRC list record of the separate exchange, allocated once
+    [[nodiscard]] std::size_t chunk_count(std::size_t bytes, std::size_t chunk) const {
+        if (bytes == 0U || chunk == 0U) throw std::invalid_argument("bulk channel: empty payload or chunk");
+        const auto count = 1U + (bytes - 1U) / chunk;
+        if (count > max_chunks_) throw std::invalid_argument("bulk channel: payload exceeds reserved chunks");
+        return count;
+    }
     template<class Wire>
     void crc_list(Wire&& wire, Header identity, std::uint64_t trailer_magic, std::size_t count, const std::uint32_t* crcs,
         FrameResult<Header>& result) {

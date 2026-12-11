@@ -34,18 +34,34 @@ struct CacheBudgetPolicy {
 }
 
 // Callers have checked available >= reserve. The result is NOT aligned; engines align as before.
+// chain: bytes of ONE full-context conversation chain (per-position rows x context + the fixed state of the deepest
+// checkpoint and the one being captured), 0 = unknown. Either rule is raised to min(chain, A - R): below one chain the
+// deepest boundaries of a context-length prompt can never be resident, so a follow-up turn recomputes the excess
+// (at 256K about 117K rows with the 4 GiB rule). Retention only, never above A - R; a chain within the rule changes nothing.
 [[nodiscard]] constexpr std::uint64_t automatic_cache_budget(const CacheBudgetPolicy& p,
-    std::uint64_t available, std::uint64_t reserve) {
+    std::uint64_t available, std::uint64_t reserve, std::uint64_t chain = 0) {
     constexpr auto gib = std::uint64_t{1} << 30;
     if (available < reserve) return 0;
     const auto remainder = available - reserve;
+    const auto chain_floor = std::min(chain, remainder);
     const auto legacy = std::min({4 * gib, available / 16, remainder});
-    if (p.rule != CacheBudgetRule::share) return legacy;
+    if (p.rule != CacheBudgetRule::share) return std::max(legacy, chain_floor);
     const auto pct = std::clamp<std::uint64_t>(p.share_pct, 1, 100);
     // remainder/100*pct + (remainder%100)*pct/100: exact floor without overflow.
     auto share = remainder / 100 * pct + remainder % 100 * pct / 100;
     if (p.cap_bytes) share = std::min(share, p.cap_bytes);
-    return std::max(legacy, share);
+    return std::max({legacy, share, chain_floor});
+}
+
+// Upper bound of automatic_cache_budget over every reserve R (the reserve itself contains the metadata reserve E sized
+// from this bound, so the bound must not depend on R). E sized with it covers whatever budget the rule can select,
+// including the share component and the chain floor.
+[[nodiscard]] constexpr std::uint64_t automatic_cache_budget_bound(const CacheBudgetPolicy& p,
+    std::uint64_t available, std::uint64_t chain = 0) {
+    constexpr auto gib = std::uint64_t{1} << 30;
+    auto bound = std::max(std::min(4 * gib, available / 16), std::min(chain, available));
+    if (p.rule == CacheBudgetRule::share) bound = std::max(bound, p.cap_bytes ? std::min(p.cap_bytes, available) : available);
+    return bound;
 }
 
 // One resolution for CLI and server: STRIX_PREFIX_CACHE_BUDGET_SHARE (lever, "1" selects the share rule),

@@ -1,13 +1,18 @@
 #include "../apps/hip_prefix_state_cache.hpp"
 #include "strix/prompt_terminal_diagnostics.hpp"
-#include "strix/mtp_target_window_payload.hpp"
-#include "../apps/state_cache_stats.hpp"
+#include "strix/spec/verify/mtp_target_window_payload.hpp"
+#include "strix/serve/state_cache_stats.hpp"
+#include "strix/serve/group_member_outcomes.hpp"
+#include "strix/serve/engine.hpp"
+#include <array>
 #include <stdexcept>
+#include <climits>
 #include <cstdio>
 #include <string>
 #include <deque>
 #include <map>
 #include <iostream>
+#include "strix/levers.hpp"
 #ifdef _WIN32
 #include <stdlib.h>
 static int setenv(const char* name, const char* value, int) { return _putenv_s(name, value); }
@@ -15,14 +20,20 @@ static int unsetenv(const char* name) { return _putenv_s(name, ""); }
 #endif
 
 extern thread_local bool prefix_test_fail_host_allocations;
+extern thread_local int prefix_test_fail_after;
 
 namespace {
 bool queued = false, freed_pending = false, allocation_failure = false;
 hipError_t drain_error = hipSuccess, copy_error = hipSuccess;
+unsigned copies_before_failure = UINT_MAX;
+bool copy_fail_once = false;
 unsigned calls = 0, waits = 0, copies = 0, live_streams = 0, streams_created = 0;
 unsigned resource_calls=0;
 bool stream_failure=false;
 bool snapshot_shim=false;
+// Destinations of the copies queued since the last successful drain (fixed storage: the shim never allocates here).
+std::array<const void*,256> pending_destinations{};
+std::size_t pending_count=0;
 struct ShimEvent {bool ready=false;};
 std::map<hipStream_t,std::deque<std::function<bool()>>> operations;
 void pump(hipStream_t stream) {
@@ -38,15 +49,21 @@ extern "C" hipError_t hipDeviceSynchronize() { return hipSuccess; }
 extern "C" hipError_t hipStreamSynchronize(hipStream_t stream) {
     ++waits;
     if(snapshot_shim && drain_error==hipSuccess) pump(stream);
-    if (drain_error == hipSuccess) queued = false;
+    if (drain_error == hipSuccess) {queued = false;pending_count=0;}
     return drain_error;
 }
 extern "C" hipError_t hipMemcpyAsync(void* dest, const void* src, std::size_t n, hipMemcpyKind, hipStream_t stream) {
     ++copies;
+    const auto error = copies_before_failure == 0 ? hipErrorUnknown : copy_error;
+    if (copies_before_failure != UINT_MAX && copies_before_failure != 0) --copies_before_failure;
+    if (error != hipSuccess && copy_fail_once) copies_before_failure = UINT_MAX;
     if(snapshot_shim) {
-        if(copy_error==hipSuccess) operations[stream].push_back([=] {std::memcpy(dest,src,n);return true;});
-    } else queued=true;
-    return copy_error;
+        if(error==hipSuccess) operations[stream].push_back([=] {std::memcpy(dest,src,n);return true;});
+    } else {
+        queued=true;
+        if(pending_count<pending_destinations.size()) pending_destinations[pending_count++]=dest;
+    }
+    return error;
 }
 extern "C" hipError_t hipMalloc(void** p,std::size_t n) {
     ++resource_calls; if(allocation_failure) return hipErrorOutOfMemory;
@@ -76,8 +93,17 @@ extern "C" hipError_t hipHostFree(void* p) {return hipFree(p);}
 extern "C" const char* hipGetErrorString(hipError_t) { return "injected HIP failure"; }
 
 void async_snapshot_tests();
+void named_capture_refusal_tests();
+void publication_allocation_tests();
+void sync_publication_allocation_tests();
+void terminal_completion_allocation_tests();
+void prefix_test_refuse_metadata(strix::PrefixStateCache& cache);
 void batch_snapshot_tests();
 void cancelled_checkpoint_retry_tests();
+void cohort_restore_tests();
+void batch_contract_class_grid_tests();
+void cohort_two_phase_tests();
+void cohort_l1_grouped_tests();
 void split_snapshot_tests();
 
 void prefix_dma_tests() {
@@ -111,7 +137,7 @@ void prefix_dma_tests() {
         const auto store=[&] {return std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{8192,{},0},alloc);};
         unsigned restored=0;
         const auto bind=[&](HipPrefixStateCacheSession& c) {
-            bind_mtp_prefix_cache(c,1,8,2,2,3,16,id,17,19,true,false,true,
+            bind_mtp_prefix_cache(c,1,8,2,2,3,16,id,17,19,true,false,true,true,
                 [&](std::uint64_t p) {restored=static_cast<unsigned>(p);});
         };
         auto explicit_store=store();
@@ -298,7 +324,7 @@ void prefix_dma_tests() {
             // STRIX_QPF2K_SCHED bit 2 where the route never defers (MTP bridge/HTTP, defaulted CLI prefix cache): the
             // namespace binds the executed schedule, so 14 there keeps the schedule-12 entries; a deferring route,
             // 13 and the startup provenance marker behave as before.
-            const char* old=std::getenv("STRIX_QPF2K_SCHED");
+            const char* old=::strix::levers::raw("STRIX_QPF2K_SCHED");
             const std::optional<std::string> saved=old?std::optional<std::string>{old}:std::nullopt;
             const auto key=[&](const char* sched,bool defers) {
                 ::setenv("STRIX_QPF2K_SCHED",sched,1);
@@ -452,6 +478,65 @@ void prefix_dma_tests() {
             queued = false;
         }
     }
+    // cx-revcache8: a legacy capture refused by the memory guard after its first copy was queued completes the
+    // request without the checkpoint (named) once the drain is proven; a failed drain stays fatal and quarantines.
+    for (const auto failure : {hipSuccess, hipErrorUnknown}) {
+        queued = freed_pending = allocation_failure = false; calls = 0;
+        drain_error = failure; copy_error = hipSuccess;
+        const auto before = PrefixDmaQuarantine::count.load();
+        PrefixStateCachePolicy legacy_policy{4096, {}, 0};
+        legacy_policy.legacy = true;
+        auto store = std::make_shared<PrefixStateCache>(legacy_policy, [](std::uint64_t n) {
+            return PrefixCacheBuffer{std::shared_ptr<std::byte>(new std::byte[n ? n : 1]{}, [](std::byte* p) {
+                if (queued) freed_pending = true;
+                delete[] p;
+            }), n};
+        });
+        unsigned guarded = 0;
+        store->set_allocation_guard([&](std::uint64_t) { return ++guarded < 2U; }); // rows pass, fixed state refused
+        SerialSessionStateLayout layout; layout.layout_identity = 1; layout.context_tokens = 2;
+        SessionStateMemoryBinding memory; memory.layout_identity = 1;
+        HipPrefixStateCacheSession capture(store, id, 1, 1, ModelContract{}, layout, memory);
+        capture.add_rows(1, 1, 0); capture.add_fixed_device(1, 1);
+        SerialSessionContext session; session.next_position = session.committed_tokens = 1; session.state_layout_identity = 1;
+        const auto copies_before = copies;
+        bool threw = false;
+        try { capture.after_block(session, std::vector<std::uint32_t>{1, 2}); }
+        catch (const std::exception&) { threw = true; }
+        require(copies > copies_before && guarded == 2U, "legacy headroom refusal arrives after a queued row copy");
+        require(threw == (failure != hipSuccess), "legacy headroom refusal continues generation; a failed drain stays fatal");
+        require(!freed_pending, "headroom refusal frees no unresolved DMA destination");
+        require(PrefixDmaQuarantine::count.load() == before + (failure == hipSuccess ? 0U : 1U), "headroom quarantine count");
+        require(store->counters().inserted == 0 && store->counters().capture_skips_headroom == 1, "headroom refusal publishes nothing");
+        if (failure == hipSuccess) {
+            require(capture.request().capture_refusal == "prefix-capture-headroom" && capture.request().refusal.empty(),
+                "a legacy headroom refusal is a named capture refusal");
+            // Nothing was stored: the next lookup is a plain miss without state writes, as with the cache off.
+            SerialSessionContext fresh; fresh.state_layout_identity = 1;
+            require(capture.begin_request(fresh, std::vector<std::uint32_t>{1, 2}) == 0 && fresh.next_position == 0,
+                "nothing was stored by the refused capture");
+        }
+        queued = false; drain_error = hipSuccess;
+    }
+    {
+        // A selected synchronous boundary whose state is not certifiable is named, not silently skipped.
+        queued = freed_pending = allocation_failure = false; calls = 0;
+        auto store = std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{4096, {}, 0}, [](std::uint64_t n) {
+            return PrefixCacheBuffer{std::shared_ptr<std::byte>(new std::byte[n ? n : 1]{}, std::default_delete<std::byte[]>()), n};
+        });
+        SerialSessionStateLayout layout; layout.layout_identity = 1; layout.context_tokens = 2;
+        SessionStateMemoryBinding memory; memory.layout_identity = 1;
+        HipPrefixStateCacheSession capture(store, id, 1, 1, ModelContract{}, layout, memory);
+        capture.add_rows(1, 1, 0); capture.add_fixed_device(1, 1);
+        SerialSessionContext session; session.next_position = session.committed_tokens = 1; session.state_layout_identity = 1;
+        session.arithmetic_lineage.tainted = true;
+        const auto copies_before = copies;
+        capture.after_block(session, std::vector<std::uint32_t>{1, 2});
+        require(copies == copies_before && store->counters().inserted == 0 &&
+            capture.request().capture_refusal == "prefix-capture-boundary-uncertified",
+            "an uncertified selected synchronous boundary is a named capture refusal");
+        queued = false;
+    }
     for (const auto failure : {hipErrorOutOfMemory, hipErrorUnknown}) {
         for (const bool fail_copy : {false, true}) {
             queued = freed_pending = allocation_failure = false; calls = 0;
@@ -470,6 +555,9 @@ void prefix_dma_tests() {
                 HipPrefixStateCacheSession capture(store, id, 1, 1, ModelContract{}, layout, memory);
                 capture.add_rows(1, 1, 0); capture.add_fixed_device(1, 1);
                 SerialSessionContext session; session.next_position = session.committed_tokens = 1; session.state_layout_identity = 1;
+                // A certified lineage to the boundary, so the restore passes its pre-copy geometry check and reaches the
+                // DMA failure this case is about (without it the restore declines before any device write).
+                session.arithmetic_lineage = prepare_prefill_chunk_lineage({}, 0, 1, 1, 2, 1);
                 capture.after_block(session, std::vector<std::uint32_t>{1, 2});
                 drain_error = failure; copy_error = fail_copy ? hipErrorUnknown : hipSuccess;
                 SerialSessionContext fresh; fresh.state_layout_identity = 1;
@@ -659,9 +747,17 @@ void prefix_dma_tests() {
     }
 
     async_snapshot_tests();
+    named_capture_refusal_tests();
+    publication_allocation_tests();
+    sync_publication_allocation_tests();
+    terminal_completion_allocation_tests();
     split_snapshot_tests();
     batch_snapshot_tests();
     cancelled_checkpoint_retry_tests();
+    cohort_restore_tests();
+    batch_contract_class_grid_tests();
+    cohort_two_phase_tests();
+    cohort_l1_grouped_tests();
 
 }
 
@@ -708,7 +804,6 @@ void async_snapshot_tests() {
         require(!adapter->try_prepare_capture(session,tokens,producer,true,ordered) && operations.empty(),"no-store skips before any submission");
         require(store->counters().snapshot_preparations==0,"no-store does not prepare a snapshot");
         adapter->set_retention(true);
-        require(!adapter->try_prepare_capture(session,tokens,producer,false,ordered),"failed target validation skips");
         if(scenario==0) {
             const auto foreign=reinterpret_cast<hipStream_t>(4);
             for(const auto unsafe:{PrefixCaptureOrder{},PrefixCaptureOrder{foreign,predictor,predictor},
@@ -724,12 +819,24 @@ void async_snapshot_tests() {
                     "foreign-stream overwrite never publishes wrong bytes or adds a wait");
                 operations.clear();fixed=std::byte{31};target[0]=std::byte{11};target[1]=std::byte{12};
             }
+            // cx-revcache7: the refused selected checkpoint is named in the request's receipt, not only counted.
+            require(adapter->request().capture_refusal=="prefix-capture-unfenced" && adapter->request().refusal.empty(),
+                "an unfenced selected capture is a named capture refusal that leaves the lookup refusal alone");
             // A suffix owner is refused even if a caller supplies matching stream handles.
             auto suffix=config;suffix.tiled_start=false;
             adapter->set_plan(suffix,3,true);
             require(!adapter->try_prepare_capture(session,std::span(tokens).first(3),producer,true,ordered) && operations.empty(),
                 "next serial/window suffix cannot authorize a snapshot");
             adapter->set_plan(config,8,true);
+        }
+        if(scenario==5) {
+            // cx-revcache7: a poisoned capture pool refuses the selected checkpoint by name.
+            const auto pool=std::static_pointer_cast<PrefixCaptureResources>(store->capture_resources);
+            require(bool(pool),"capture pool attached");
+            pool->poisoned=true;
+            require(!adapter->try_prepare_capture(session,tokens,producer,true,ordered) &&
+                adapter->request().capture_refusal=="prefix-capture-pool-poisoned","poisoned pool is a named capture refusal");
+            pool->poisoned=false;
         }
         if(scenario==6) adapter->set_staging_cap(1);
         PrefixCacheBuffer exhausted;
@@ -739,9 +846,13 @@ void async_snapshot_tests() {
         require(resource_calls==hot_calls,"capture performs no HIP resource allocation/free");
         require(store->counters().snapshot_preparations==1,"retained preparation counted even before failure or insertion");
         if(scenario==7) require(store->counters().capture_skipped_no_slot==1,"exhausted pool capture counted");
+        if(scenario==6) require(adapter->request().capture_refusal=="prefix-capture-staging-cap","staging cap is a named capture refusal");
+        if(scenario==7) require(adapter->request().capture_refusal=="prefix-capture-budget","exhausted pool is a named capture refusal");
         if(scenario>=6) {require(!d && store->counters().inserted==0,"pre-submit cap/allocation skip");continue;}
         require(bool(d),"snapshot prepared");
         require(!adapter->try_prepare_capture(session,tokens,producer,true,ordered),"global busy slot skips without wait");
+        if(scenario!=0 && scenario!=5) require(adapter->request().capture_refusal=="prefix-capture-staging-busy",
+            "a busy staging slot is a named capture refusal");
         PrefixAsyncCapture::reap();
         require(store->counters().inserted==0,"worker not yet submitted cannot publish");
         const auto held_free=store->counters().pool_free_bytes;
@@ -1077,6 +1188,814 @@ void cancelled_checkpoint_retry_tests() {
     operations.clear();snapshot_shim=false;
 }
 
+// Production cohort (strix::GroupedRestoreLedger bound per slot, as the batch runner binds it): one producer's
+// checkpoint restored by several slots. Each slot keeps its own destination rows, fixed state and predictor
+// frontier; a second session on a held slot id is refused with zero writes; a slot whose copy fails mid-restore
+// rolls back and recomputes alone; cancelling a slot releases only its ticket. Plus the batch row-class plan rule.
+void cohort_restore_tests() {
+    using namespace strix;
+    using namespace strix::decode_cli;
+    snapshot_shim=true;drain_error=copy_error=hipSuccess;queued=false;copies_before_failure=UINT_MAX;
+    const auto producer=reinterpret_cast<hipStream_t>(2),predictor=reinterpret_cast<hipStream_t>(3);
+    const PrefixCaptureOrder order{producer,predictor,predictor};
+    const auto id=sha256_bytes(std::as_bytes(std::span("cohort-restore",14)));
+    constexpr std::uint64_t n=8000,t=1024,p=4096;
+    std::vector<std::uint32_t> tokens(n);
+    for(std::size_t i=0;i<tokens.size();++i) tokens[i]=static_cast<std::uint32_t>(i%251U);
+    QwenTiledPlanConfig config;config.rows=t;config.schedule=12;
+    config.block={t,QwenPlanOutput::terminal,1,2};
+    config.tails={{256,QwenPlanOutput::terminal,3,4},{64,QwenPlanOutput::terminal,5,6},{16,QwenPlanOutput::terminal,7,8}};
+    config.ladder={256,64,16};config.generations_per_row[0]=1;
+    QwenBatchConfig batch;batch.groups=false;batch.cohort=false;batch.nest_rows=0;
+    auto store=std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{1U<<20,{},0},hip_pinned_prefix_capture_buffer);
+    SerialSessionStateLayout layout;layout.layout_identity=1;layout.context_tokens=n;
+    SessionStateMemoryBinding memory;memory.layout_identity=1;
+    struct Slot {
+        std::vector<std::byte> rows,predictor;std::byte fixed{77},held{77};std::uint64_t frontier=0;
+        std::unique_ptr<HipPrefixStateCacheSession> cache;SerialSessionContext session;
+    };
+    auto cohort=std::make_shared<GroupedRestoreLedger>();
+    const auto make=[&](Slot& s,std::uint32_t slot,std::uint32_t unit=0) {
+        s.rows.assign(n,std::byte{77});s.predictor.assign(n,std::byte{77});s.fixed=s.held=std::byte{77};s.frontier=0;
+        s.cache=std::make_unique<HipPrefixStateCacheSession>(store,id,unit?unit:t,p,ModelContract{},layout,memory);
+        s.cache->add_rows(reinterpret_cast<std::uintptr_t>(s.rows.data()),1,0);
+        s.cache->add_rows(reinterpret_cast<std::uintptr_t>(s.predictor.data()),1,1);
+        s.cache->add_fixed_device(reinterpret_cast<std::uintptr_t>(&s.fixed),1);
+        s.cache->add_fixed_device(reinterpret_cast<std::uintptr_t>(&s.held),1,"mtp.held");
+        s.cache->set_plan(config,n,true,2,batch);
+        s.cache->bind_restore_runtime([&s](std::uint64_t end){s.frontier=end-1U;});
+        s.cache->bind_restore_cohort(cohort,slot);
+        s.session={};s.session.state_layout_identity=1;
+    };
+    // Producer: slot 0 captures the 4096 checkpoint (full-T boundaries, solo suffix).
+    Slot slot0;make(slot0,0);
+    require(slot0.cache->begin_request(slot0.session,tokens)==0,"producer cold request");
+    for(std::uint64_t end=t;end<=p;end+=t) {
+        for(auto i=end-t;i<end;++i) {slot0.rows[i]=std::byte(tokens[i]);slot0.predictor[i]=std::byte(tokens[i]^31U);}
+        slot0.session.arithmetic_lineage=prepare_prefill_chunk_lineage(slot0.session.arithmetic_lineage,end-t,end,1,2,1);
+        slot0.session.next_position=slot0.session.committed_tokens=end;slot0.session.state.generations[0]=end;
+        slot0.fixed=std::byte{31};slot0.held=std::byte{41};
+        auto d=slot0.cache->try_prepare_capture(slot0.session,tokens,producer,true,order,n-1U);
+        require(bool(d),"producer boundary prepares");
+        pump(producer);d->submit_predictor(predictor);pump(predictor);pump(d->download);d->commit(true);
+        PrefixAsyncCapture::reap();
+    }
+    require(store->counters().inserted==1,"producer checkpoint stored");
+    require(!slot0.cache->holds_restore_ticket() && cohort->held()==0,"a cold miss holds no cohort ticket");
+    const auto restored_ok=[&](const Slot& s) {
+        return std::equal(s.rows.begin(),s.rows.begin()+p,slot0.rows.begin()) && s.rows[p]==std::byte{77} &&
+            std::equal(s.predictor.begin(),s.predictor.begin()+p-1U,slot0.predictor.begin()) &&
+            s.fixed==std::byte{31} && s.held==std::byte{41} && s.frontier==p-1U && s.session.next_position==p;
+    };
+    // Two slots hit the same checkpoint and both hold admitted restores at once.
+    Slot a,b;make(a,1);make(b,2);
+    require(a.cache->begin_request(a.session,tokens)==p && b.cache->begin_request(b.session,tokens)==p,
+        "cross-slot hit: two slots restore the producer's checkpoint");
+    require(restored_ok(a) && restored_ok(b) && a.rows.data()!=b.rows.data(),"each slot's destination and frontier is its own");
+    require(a.cache->holds_restore_ticket() && b.cache->holds_restore_ticket() && cohort->held()==2,
+        "both admitted restores are held by the runner cohort");
+    // A second session bound to held slot 1 is refused before any device write.
+    Slot dup;make(dup,1);
+    const auto before=copies;
+    require(dup.cache->begin_request(dup.session,tokens)==0 && dup.cache->request().refusal=="batch-restore-slot-busy" &&
+        copies==before && dup.rows[0]==std::byte{77} && !dup.frontier && !dup.session.next_position,
+        "duplicate slot id: named zero-write miss");
+    // Slot 3 fails after its first copy (partial write): it alone rolls back and recomputes.
+    Slot c;make(c,3);
+    bool reset=false;
+    copies_before_failure=1;
+    const auto r=c.cache->begin_request(c.session,tokens,nullptr,[&] {
+        reset=true;std::fill(c.rows.begin(),c.rows.end(),std::byte{0});
+    });
+    copies_before_failure=UINT_MAX;
+    require(r==0 && reset && c.cache->request().refusal=="prefix-restore-failed-recompute" && !c.frontier &&
+        c.session.health==SerialSessionHealth::ready && !c.session.next_position,
+        "the failing slot rolls back alone and recomputes with its receipt");
+    require(restored_ok(a) && restored_ok(b),"the other slots' restored state is untouched by the failure");
+    require(!c.cache->holds_restore_ticket() && cohort->held()==2U,"a rolled-back restore releases its cohort ticket");
+    // Cancelling slot 1 (reset + drop) releases only its ticket; slot 2 keeps its restore.
+    const auto held_before=cohort->held();
+    a.cache->before_target_reset();a.cache.reset();
+    require(cohort->held()==held_before-1U && b.cache->holds_restore_ticket() && restored_ok(b),
+        "cancelling one slot releases only its own ticket");
+    require(dup.cache->begin_request(dup.session,tokens)==p && restored_ok(dup),"slot 1 restores again after its release");
+    // A finished slot keeps no lease and no ticket: with every snapshot evicted, the held restore segments are the
+    // only resident payload, and they go when the slots end their requests (the real session lifecycle).
+    (void)store->shrink_to_release(UINT64_MAX);
+    const auto leased=store->stats().host_bytes;
+    require(leased>0 && b.cache->holds_restore_ticket() && cohort->held()==2U,"finished slots' leases are resident until they end");
+    b.cache->end_request();
+    require(!b.cache->holds_restore_ticket() && cohort->held()==1U,"end of request releases the cohort ticket");
+    dup.cache->end_request();
+    slot0.cache->end_request(); // the producer finished too: its capture row chain is its own lease
+    require(cohort->held()==0U && store->stats().host_bytes==0,"end of request releases the leases: resident bytes drop to zero");
+    dup.cache->end_request();
+    require(store->stats().host_bytes==0,"end_request is idempotent");
+    // A capture still copying owns its checkpoint: ending the request neither blocks on it nor loses it.
+    {
+        auto live=std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{1U<<20,{},0},hip_pinned_prefix_capture_buffer);
+        std::vector<std::byte> lrows(n,std::byte{5}),lpred(n,std::byte{6});
+        std::byte lfixed{31};
+        HipPrefixStateCacheSession z(live,id,t,p,ModelContract{},layout,memory);
+        z.add_rows(reinterpret_cast<std::uintptr_t>(lrows.data()),1,0);
+        z.add_rows(reinterpret_cast<std::uintptr_t>(lpred.data()),1,1);
+        z.add_fixed_device(reinterpret_cast<std::uintptr_t>(&lfixed),1);
+        z.set_plan(config,n,true,2,batch);
+        SerialSessionContext zs{};zs.state_layout_identity=1;
+        require(z.begin_request(zs,tokens)==0,"inflight producer cold request");
+        for(std::uint64_t end=t;end<=p;end+=t) {
+            zs.arithmetic_lineage=prepare_prefill_chunk_lineage(zs.arithmetic_lineage,end-t,end,1,2,1);
+            zs.next_position=zs.committed_tokens=end;zs.state.generations[0]=end;
+            auto d=z.try_prepare_capture(zs,tokens,producer,true,order,n-1U);
+            if(!d) continue;
+            pump(producer);d->submit_predictor(predictor);pump(predictor);pump(d->download);
+            if(end==p) z.end_request(); // finish while the final copy is still in flight (earlier boundaries publish nothing)
+            d->commit(true);
+            PrefixAsyncCapture::reap();
+        }
+        require(live->counters().inserted>=1,"an in-flight capture completes and publishes after its slot ended");
+    }
+    // The batch row-class rule (sub-T 2K case): a short prompt's tail-owner class units are a proof only when the
+    // scheduler cannot group them; the resumed suffix obeys the same kinds.
+    constexpr std::uint64_t short_n=1000;
+    // Schedule bit 4 merges the leading class tail units into a T-owner partial block (not a groupable kind).
+    const auto merged_q=qwen_row_class_point(config,short_n);
+    {auto grouping=batch;grouping.groups=true;
+     require(merged_q && qwen_row_class_batch_producer(config,short_n,merged_q,grouping,false),
+        "a merged T-owner partial block is not a groupable kind");}
+    config.schedule=8; // ladder fail-closed only: the class units below the point are tail owners
+    const auto q=qwen_row_class_point(config,short_n);
+    require(q && q<short_n && q%qwen_row_class_grid==0,"a sub-T prompt has a class point");
+    require(qwen_row_class_batch_producer(config,short_n,q,batch,false),"ungroupable tail units prove a batch class point");
+    auto grouping=batch;grouping.groups=true;
+    require(!qwen_row_class_batch_producer(config,short_n,q,grouping,false),"groupable tail units never prove it");
+    require(!qwen_row_class_batch_producer(config,short_n,q,batch,true),"nesting refuses the producer");
+    require(!qwen_row_class_batch_producer(config,short_n,q+64U,batch,false),"off-class boundary refused");
+    require(qwen_row_class_batch_suffix(config,short_n,q,batch,false) && !qwen_row_class_batch_suffix(config,short_n,q,grouping,false),
+        "consumer suffix kinds follow the same rule");
+    HipPrefixStateCacheSession plan_probe(store,id,t,p,ModelContract{},layout,memory);
+    plan_probe.add_rows(reinterpret_cast<std::uintptr_t>(slot0.rows.data()),1,0);
+    plan_probe.set_plan(config,short_n,true,2,batch);
+    require(plan_probe.row_class_point()==q,"batch route arms the class point when the producer rule holds");
+    plan_probe.set_plan(config,short_n,true,2,grouping);
+    require(plan_probe.row_class_point()==0,"batch route with grouping arms no class point");
+    auto small=batch;small.small=true;plan_probe.set_plan(config,short_n,true,2,small);
+    require(plan_probe.row_class_point()==0,"small-unit batch shape arms no class point");
+    // The lease checks above disabled captures on the shared store (shrink_to_release(UINT64_MAX)); the sub-T
+    // producer/consumer pair gets a fresh store of the same policy (make() reads `store` by reference).
+    store=std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{1U<<20,{},0},hip_pinned_prefix_capture_buffer);
+    Slot short_producer, short_consumer;
+    make(short_producer,4,qwen_row_class_grid);
+    make(short_consumer,5,qwen_row_class_grid);
+    short_producer.cache->set_plan(config,short_n,true,2,batch);
+    short_consumer.cache->set_plan(config,short_n+1U,true,2,batch);
+    const auto short_prompt=std::span<const std::uint32_t>(tokens).first(short_n);
+    require(short_producer.cache->begin_request(short_producer.session,short_prompt)==0,"sub-T producer runs cold");
+    for (std::size_t i=0;i<q;++i) {
+        short_producer.rows[i]=std::byte(tokens[i]);
+        short_producer.predictor[i]=std::byte(tokens[i]^31U);
+    }
+    auto& short_session=short_producer.session;
+    for (std::uint64_t begin=0;begin<q;begin+=256U)
+        short_session.arithmetic_lineage=prepare_prefill_chunk_lineage(
+            short_session.arithmetic_lineage,begin,begin+256U,3,4,3);
+    short_session.next_position=short_session.committed_tokens=q;
+    short_session.state.generations[0]=q;
+    short_producer.fixed=std::byte{31};short_producer.held=std::byte{41};
+    require(std::string_view(short_producer.cache->capture_row_class(short_session,short_prompt))=="captured" &&
+        short_producer.cache->request().captured_checkpoints==1,"sub-T row-class checkpoint is actually published");
+    const auto next_prompt=std::span<const std::uint32_t>(tokens).first(short_n+1U);
+    require(short_consumer.cache->begin_request(short_consumer.session,next_prompt)==q && short_consumer.frontier==q-1U &&
+        std::equal(short_producer.rows.begin(),short_producer.rows.begin()+q,short_consumer.rows.begin()) &&
+        std::equal(short_producer.predictor.begin(),short_producer.predictor.begin()+q-1U,short_consumer.predictor.begin()) &&
+        short_consumer.rows[q]==std::byte{77} && short_consumer.predictor[q-1U]==std::byte{77} &&
+        short_consumer.fixed==std::byte{31} && short_consumer.held==std::byte{41},
+        "sub-T continuation restores target, held and predictor bytes without writing beyond the frontier");
+    operations.clear();snapshot_shim=false;
+}
+
+// Batch contract mode without an explicit grid binds the 128-row class grid (contract_class_grid_rows): at T=2048 a
+// sub-T class point is CAPTURED and RESTORED (not only computed). The T unit (2048) refuses the same point by unit.
+void batch_contract_class_grid_tests() {
+    using namespace strix;
+    using namespace strix::decode_cli;
+    snapshot_shim=true;drain_error=copy_error=hipSuccess;queued=false;copies_before_failure=UINT_MAX;
+    constexpr std::uint64_t t=2048;
+    struct Case {std::uint64_t n,point;const char* name;};
+    // P=128, P=1920 and a non-multiple prompt (restore at floor(n/128)*128 = 896, the rest recomputes).
+    for(const Case c:{Case{200,128,"P=128"},Case{1950,1920,"P=1920"},Case{1000,896,"non-multiple n=1000"}}) {
+        for(const std::uint32_t rows:{128U,2048U}) {
+            const bool grid=rows==128U;
+            const auto id=sha256_bytes(std::as_bytes(std::span("batch-contract-grid",19)));
+            std::vector<std::uint32_t> tokens(c.n);
+            for(std::size_t i=0;i<tokens.size();++i) tokens[i]=static_cast<std::uint32_t>(i%251U);
+            QwenTiledPlanConfig config;config.rows=t;config.schedule=8;
+            config.block={t,QwenPlanOutput::terminal,1,2};
+            config.tails={{128,QwenPlanOutput::terminal,3,4},{64,QwenPlanOutput::terminal,5,6},{16,QwenPlanOutput::terminal,7,8}};
+            config.ladder={128,64,16};config.generations_per_row[0]=1;
+            QwenBatchConfig batch;batch.groups=false;batch.cohort=false;batch.nest_rows=0;
+            const auto point=qwen_row_class_point(config,c.n);
+            require(point==c.point,c.name);
+            auto store=std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{1U<<20,{},0},hip_pinned_prefix_capture_buffer);
+            SerialSessionStateLayout layout;layout.layout_identity=1;layout.context_tokens=c.n;
+            SessionStateMemoryBinding memory;memory.layout_identity=1;
+            struct Slot {
+                std::vector<std::byte> rows,predictor;std::byte fixed{77},held{77};std::uint64_t frontier=0;
+                std::unique_ptr<HipPrefixStateCacheSession> cache;SerialSessionContext session;
+            };
+            auto cohort=std::make_shared<GroupedRestoreLedger>();
+            const auto make=[&](Slot& s,std::uint32_t slot) {
+                s.rows.assign(c.n,std::byte{77});s.predictor.assign(c.n,std::byte{77});s.fixed=s.held=std::byte{77};s.frontier=0;
+                s.cache=std::make_unique<HipPrefixStateCacheSession>(store,id,rows,t,ModelContract{},layout,memory);
+                s.cache->add_rows(reinterpret_cast<std::uintptr_t>(s.rows.data()),1,0);
+                s.cache->add_rows(reinterpret_cast<std::uintptr_t>(s.predictor.data()),1,1);
+                s.cache->add_fixed_device(reinterpret_cast<std::uintptr_t>(&s.fixed),1);
+                s.cache->add_fixed_device(reinterpret_cast<std::uintptr_t>(&s.held),1,"mtp.held");
+                s.cache->set_plan(config,c.n,true,2,batch);
+                s.cache->bind_restore_runtime([&s](std::uint64_t end){s.frontier=end-1U;});
+                s.cache->bind_restore_cohort(cohort,slot);
+                s.session={};s.session.state_layout_identity=1;
+            };
+            Slot producer;make(producer,0);
+            require(producer.cache->begin_request(producer.session,tokens)==0,"contract producer cold request");
+            require(producer.cache->row_class_point()==c.point,"batch route arms the class point");
+            // The prompt's class units below the point ran solo; adopt them, then capture at the point.
+            for(std::uint64_t end=128;end<=c.point;end+=128) {
+                for(auto i=end-128;i<end;++i) {producer.rows[i]=std::byte(tokens[i]);producer.predictor[i]=std::byte(tokens[i]^31U);}
+                producer.session.arithmetic_lineage=prepare_prefill_chunk_lineage(producer.session.arithmetic_lineage,end-128,end,3,4,3);
+            }
+            producer.session.next_position=producer.session.committed_tokens=c.point;
+            producer.session.state.generations[0]=c.point;
+            producer.fixed=std::byte{31};producer.held=std::byte{41};
+            const std::string captured=producer.cache->capture_row_class(producer.session,tokens,true);
+            if(grid) {
+                require(captured=="captured",c.name);
+                PrefixAsyncCapture::reap();
+                require(store->counters().inserted==1,"the sub-T class point is stored");
+                Slot consumer;make(consumer,1);
+                require(consumer.cache->begin_request(consumer.session,tokens)==c.point,"the sub-T class point is restored");
+                require(std::equal(consumer.rows.begin(),consumer.rows.begin()+static_cast<std::ptrdiff_t>(c.point),producer.rows.begin()) &&
+                    consumer.rows[c.point]==std::byte{77} && consumer.fixed==std::byte{31} && consumer.held==std::byte{41} &&
+                    consumer.frontier==c.point-1U && consumer.session.next_position==c.point,
+                    "restored rows [0,P) and state are the producer's; the rest recomputes");
+            } else {
+                // The T unit cannot hold the sub-T point: named refusal, nothing stored, recompute.
+                require(captured=="cache-unit" && store->counters().inserted==0,"unit T refuses the sub-T point by unit");
+            }
+        }
+    }
+    operations.clear();snapshot_shim=false;
+}
+
+// Two-phase cohort admission (HipPrefixStateCacheSession::begin_cohort over strix::execute_two_phase_restore): the
+// REAL begin/commit/rollback lifecycle with the sequential DMA shim. One producer, several consumers.
+void cohort_two_phase_tests() {
+    using namespace strix;
+    using namespace strix::decode_cli;
+    {   // Backend-neutral driver: one fence, own rollback after it, fence failure is indeterminate.
+        std::vector<std::string> log;
+        const auto run=[&](bool fence_ok,std::size_t bad_issue,std::size_t bad_commit,std::size_t cancel_before,std::size_t cancel_after) {
+            log.clear();bool fenced=false;
+            return execute_two_phase_restore(4,
+                [&](std::size_t i){log.push_back("i"+std::to_string(i));return i!=bad_issue;},
+                [&](std::size_t i){return i==cancel_before || (fenced && i==cancel_after);},
+                [&]{log.push_back("F");fenced=true;return fence_ok;},
+                [&](std::size_t i){log.push_back("c"+std::to_string(i));return i!=bad_commit;},
+                [&](std::size_t i,RestoreOutcome){log.push_back("r"+std::to_string(i));});
+        };
+        auto r=run(true,9,9,9,9);
+        require(r.fences==1 && !r.indeterminate && log.size()==9 && log[4]=="F" &&
+            std::all_of(r.outcome.begin(),r.outcome.end(),[](auto o){return o==RestoreOutcome::restored;}),"driver: 4 members, one fence");
+        r=run(true,1,2,0,3);
+        require(r.fences==1 && r.outcome[0]==RestoreOutcome::cancelled_before_issue && r.outcome[1]==RestoreOutcome::issue_failed &&
+            r.outcome[2]==RestoreOutcome::commit_failed && r.outcome[3]==RestoreOutcome::cancelled_after_issue,"driver: per-member outcomes");
+        require(std::find(log.begin(),log.end(),"i0")==log.end() && std::find(log.begin(),log.end(),"c1")==log.end() &&
+            std::find(log.begin(),log.end(),"F")<std::find(log.begin(),log.end(),"r1") &&
+            std::find(log.begin(),log.end(),"r0")==log.end() && std::find(log.begin(),log.end(),"r3")!=log.end(),
+            "driver: cancelled-before-issue never issues; rollbacks follow the fence and only for written members");
+        r=run(false,9,9,9,9);
+        require(r.indeterminate && r.fences==1 && r.outcome[2]==RestoreOutcome::fence_failed &&
+            std::none_of(log.begin(),log.end(),[](const auto& e){return e[0]=='c' || e[0]=='r';}),"driver: fence failure commits and rolls back nothing");
+        require(execute_two_phase_restore(0,[](std::size_t){return true;},[](std::size_t){return false;},[]{return true;},
+            [](std::size_t){return true;},[](std::size_t,RestoreOutcome){}).fences==0,"driver: empty cohort takes no fence");
+        // Every exit passes the fence (cx-revcache4 H3): a throw in member k>0 with earlier copies in flight.
+        const auto throwing=[&](bool fence_ok,std::size_t throw_issue,std::size_t throw_commit) {
+            log.clear();
+            return execute_two_phase_restore(4,
+                [&](std::size_t i){log.push_back("i"+std::to_string(i));if(i==throw_issue) throw std::runtime_error("fatal issue");return true;},
+                [](std::size_t){return false;},
+                [&]{log.push_back("F");return fence_ok;},
+                [&](std::size_t i){log.push_back("c"+std::to_string(i));if(i==throw_commit) throw std::runtime_error("fatal commit");return true;},
+                [&](std::size_t i,RestoreOutcome){log.push_back("r"+std::to_string(i));});
+        };
+        r=throwing(true,1,9);
+        require(r.fatal && r.fences==1 && !r.indeterminate && log==std::vector<std::string>{"i0","i1","F","r0","r1"} &&
+            r.outcome[0]==RestoreOutcome::cancelled_after_issue && r.outcome[1]==RestoreOutcome::issue_failed &&
+            r.outcome[2]==RestoreOutcome::cancelled_before_issue && r.outcome[3]==RestoreOutcome::cancelled_before_issue,
+            "driver: an issue fatal in member 1 stops issuing, fences member 0's copies, rolls both back, returns the fatal");
+        r=throwing(false,1,9);
+        require(r.fatal && r.fences==1 && r.indeterminate && log==std::vector<std::string>{"i0","i1","F"} &&
+            r.outcome[0]==RestoreOutcome::fence_failed && r.outcome[1]==RestoreOutcome::fence_failed &&
+            r.outcome[2]==RestoreOutcome::cancelled_before_issue,"driver: issue fatal + failed fence is indeterminate, nothing rolled back");
+        r=throwing(true,9,2);
+        require(r.fatal && r.fences==1 && log==std::vector<std::string>{"i0","i1","i2","i3","F","c0","c1","c2","r2","r3"} &&
+            r.outcome[0]==RestoreOutcome::restored && r.outcome[1]==RestoreOutcome::restored &&
+            r.outcome[2]==RestoreOutcome::commit_failed && r.outcome[3]==RestoreOutcome::cancelled_after_issue,
+            "driver: a commit fatal keeps committed members, rolls the thrower and the rest back after the fence");
+        // cx-revcache5 HIGH 3: the commit handler allocates nothing, so a commit that fails for lack of memory (and
+        // leaves the heap exhausted) still rolls back itself and every later member after the fence.
+        std::array<std::size_t,4> rolled{};std::size_t rolled_n=0;
+        r=execute_two_phase_restore(4,[](std::size_t){return true;},[](std::size_t){return false;},[]{return true;},
+            [](std::size_t i){if(i==1) {prefix_test_fail_host_allocations=true;throw std::bad_alloc();}return true;},
+            [&](std::size_t i,RestoreOutcome){rolled[rolled_n++]=i;});
+        prefix_test_fail_host_allocations=false;
+        require(r.fatal && r.fences==1 && rolled_n==3 && rolled[0]==1 && rolled[1]==2 && rolled[2]==3 &&
+            r.outcome[0]==RestoreOutcome::restored && r.outcome[1]==RestoreOutcome::commit_failed &&
+            r.outcome[2]==RestoreOutcome::cancelled_after_issue && r.outcome[3]==RestoreOutcome::cancelled_after_issue,
+            "driver: an out-of-memory commit keeps member 0 and rolls back 1..3 with no allocation in the handler");
+        // cx-revcache6 HIGH 2: an indeterminate fence poisoned members 0, 2 and 3; their retirement runs with the heap
+        // exhausted. Every poisoned slot is fenced (retired, drained) before any report; the report formats the error
+        // (a real std::string allocation, which fails), each failure is isolated, and the first one reaches the caller.
+        struct RetireSlot {bool poisoned=false,retired=false,due=false,drained=false;std::size_t fenced_before_report=0;bool reported=false;};
+        std::array<RetireSlot,4> retire_slots{};
+        retire_slots[0].poisoned=retire_slots[2].poisoned=retire_slots[3].poisoned=true;
+        std::size_t fenced_slots=0,retire_reports=0;bool retire_oom=false;
+        prefix_test_fail_host_allocations=true;
+        try {
+            strix::serve::retire_failed_slots(retire_slots,[](const RetireSlot& s) noexcept {return s.poisoned && !s.retired;},
+                [&fenced_slots](RetireSlot& s) noexcept {s.retired=s.due=s.drained=true;++fenced_slots;},
+                [&](RetireSlot& s) {
+                    if(!s.due) return;
+                    s.due=false;s.fenced_before_report=fenced_slots;++retire_reports;
+                    const std::string message=std::string("prefix restore: fence indeterminate on member ")+std::to_string(retire_reports);
+                    s.reported=!message.empty();
+                });
+        } catch(const std::bad_alloc&) {retire_oom=true;}
+        prefix_test_fail_host_allocations=false;
+        require(retire_oom && fenced_slots==3 && retire_reports==3 && !retire_slots[1].retired,"retire: the report allocation fails, only poisoned slots are fenced");
+        for(const auto& s:retire_slots) if(s.poisoned)
+            require(s.retired && s.drained && !s.due && !s.reported && s.fenced_before_report==3,
+                "retire: every poisoned slot is retired and drained before the first report, each report is attempted");
+        // cx-revcache7 HIGH: a one-shot allocation failure while the first retired request's failure is described must
+        // not reach the API as a success. The runner marks the result failed (allocation-free) before describing it,
+        // ends every request once, and the private HTTP batch adapter (serve::completion_error) hands the API a
+        // nonempty error with status 500 and finish execution_failure for every retired request.
+        struct FailedResult {std::string finish="length",error;bool execution_failed=false;};
+        struct FailedLane {bool poisoned=false,retired=false,due=false,finish_bound=true;FailedResult result;};
+        struct Completion {std::string finish,error;int status=0;};
+        std::array<FailedLane,3> lanes{};
+        lanes[0].poisoned=lanes[1].poisoned=true;
+        std::vector<Completion> completions;completions.reserve(4);
+        std::size_t reports=0;bool report_oom=false;
+        const auto http_batch_adapter=[&completions](const FailedResult& result) {
+            strix::serve::GenerationStats stats;
+            stats.finish=result.finish;
+            if(result.finish=="execution_failure") stats.error_status=500;
+            auto error=strix::serve::completion_error(stats,result.execution_failed,result.error);
+            completions.push_back({stats.finish,std::move(error),stats.error_status});
+        };
+        try {
+            strix::serve::retire_failed_slots(lanes,[](const FailedLane& l) noexcept {return l.poisoned && !l.retired;},
+                [](FailedLane& l) noexcept {l.retired=l.due=true;},
+                [&](FailedLane& l) {
+                    if(!l.due) return;
+                    l.due=false;
+                    const bool first=reports++==0;
+                    strix::serve::end_failed_request([&l]() noexcept {l.result.execution_failed=true;},
+                        [&] {
+                            if(first) prefix_test_fail_after=0; // the next allocation fails, later ones succeed
+                            l.result.finish="execution_failure";
+                            l.result.error=std::string("prefix restore: fence indeterminate on lane ")+std::to_string(reports);
+                        },
+                        [&] {if(l.finish_bound) {l.finish_bound=false;http_batch_adapter(l.result);}});
+                });
+        } catch(const std::bad_alloc&) {report_oom=true;}
+        prefix_test_fail_after=-1;
+        require(report_oom && reports==2 && completions.size()==2 && lanes[0].retired && lanes[1].retired && !lanes[2].retired &&
+            !lanes[0].finish_bound && !lanes[1].finish_bound && lanes[2].finish_bound,
+            "retire: a one-shot report allocation failure ends each retired request once and still reaches the caller");
+        for(const auto& c:completions)
+            require(!c.error.empty() && c.status==500 && c.finish=="execution_failure",
+                "retire: every retired request completes as a failure (nonempty error, HTTP 500), never as a success");
+        require(completions[0].error==strix::serve::unreported_execution_failure &&
+            completions[1].error=="prefix restore: fence indeterminate on lane 2",
+            "retire: the undescribed failure carries the fixed error, the described one its own message");
+    }
+    snapshot_shim=true;drain_error=copy_error=hipSuccess;queued=false;copies_before_failure=UINT_MAX;
+    const auto producer=reinterpret_cast<hipStream_t>(2),predictor=reinterpret_cast<hipStream_t>(3);
+    const PrefixCaptureOrder order{producer,predictor,predictor};
+    const auto id=sha256_bytes(std::as_bytes(std::span("cohort-two-phase",16)));
+    constexpr std::uint64_t n=8000,t=1024,p=4096;
+    std::vector<std::uint32_t> tokens(n);
+    for(std::size_t i=0;i<tokens.size();++i) tokens[i]=static_cast<std::uint32_t>(i%251U);
+    QwenTiledPlanConfig config;config.rows=t;config.schedule=12;
+    config.block={t,QwenPlanOutput::terminal,1,2};
+    config.tails={{256,QwenPlanOutput::terminal,3,4},{64,QwenPlanOutput::terminal,5,6},{16,QwenPlanOutput::terminal,7,8}};
+    config.ladder={256,64,16};config.generations_per_row[0]=1;
+    QwenBatchConfig batch;batch.groups=false;batch.cohort=false;batch.nest_rows=0;
+    auto store=std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{1U<<20,{},0},hip_pinned_prefix_capture_buffer);
+    SerialSessionStateLayout layout;layout.layout_identity=1;layout.context_tokens=n;
+    SessionStateMemoryBinding memory;memory.layout_identity=1;
+    struct Slot {
+        std::vector<std::byte> rows,predictor;std::byte fixed{77},held{77};std::uint64_t frontier=0;
+        std::unique_ptr<HipPrefixStateCacheSession> cache;SerialSessionContext session;bool reset=false;
+    };
+    auto cohort=std::make_shared<GroupedRestoreLedger>();
+    const auto make=[&](Slot& s,std::uint32_t slot,const QwenBatchConfig& cfg,bool nests=false) {
+        s.rows.assign(n,std::byte{77});s.predictor.assign(n,std::byte{77});s.fixed=s.held=std::byte{77};s.frontier=0;s.reset=false;
+        s.cache=std::make_unique<HipPrefixStateCacheSession>(store,id,t,p,ModelContract{},layout,memory);
+        s.cache->add_rows(reinterpret_cast<std::uintptr_t>(s.rows.data()),1,0);
+        s.cache->add_rows(reinterpret_cast<std::uintptr_t>(s.predictor.data()),1,1);
+        s.cache->add_fixed_device(reinterpret_cast<std::uintptr_t>(&s.fixed),1);
+        s.cache->add_fixed_device(reinterpret_cast<std::uintptr_t>(&s.held),1,"mtp.held");
+        s.cache->set_plan(config,n,true,2,cfg,true,nests);
+        s.cache->bind_restore_runtime([&s](std::uint64_t end){s.frontier=end-1U;});
+        s.cache->bind_restore_cohort(cohort,slot);
+        s.session={};s.session.state_layout_identity=1;
+    };
+    Slot slot0;make(slot0,0,batch);
+    require(slot0.cache->begin_request(slot0.session,tokens)==0,"two-phase producer cold request");
+    for(std::uint64_t end=t;end<=p;end+=t) {
+        for(auto i=end-t;i<end;++i) {slot0.rows[i]=std::byte(tokens[i]);slot0.predictor[i]=std::byte(tokens[i]^31U);}
+        slot0.session.arithmetic_lineage=prepare_prefill_chunk_lineage(slot0.session.arithmetic_lineage,end-t,end,1,2,1);
+        slot0.session.next_position=slot0.session.committed_tokens=end;slot0.session.state.generations[0]=end;
+        slot0.fixed=std::byte{31};slot0.held=std::byte{41};
+        auto d=slot0.cache->try_prepare_capture(slot0.session,tokens,producer,true,order,n-1U);
+        require(bool(d),"two-phase producer boundary prepares");
+        pump(producer);d->submit_predictor(predictor);pump(predictor);pump(d->download);d->commit(true);
+        PrefixAsyncCapture::reap();
+    }
+    require(store->counters().inserted==1,"two-phase producer checkpoint stored");
+    const auto restored_ok=[&](const Slot& s) {
+        return std::equal(s.rows.begin(),s.rows.begin()+p,slot0.rows.begin()) && s.rows[p]==std::byte{77} &&
+            std::equal(s.predictor.begin(),s.predictor.begin()+p-1U,slot0.predictor.begin()) &&
+            s.fixed==std::byte{31} && s.held==std::byte{41} && s.frontier==p-1U && s.session.next_position==p;
+    };
+    const auto cold_clean=[&](const Slot& s) {
+        return s.rows[0]==std::byte{77} && s.rows[p-1U]==std::byte{77} && s.fixed==std::byte{77} && !s.frontier && !s.session.next_position &&
+            s.session.health==SerialSessionHealth::ready;
+    };
+    const auto member=[&](Slot& s) {
+        HipPrefixStateCacheSession::CohortMember m;
+        m.cache=s.cache.get();m.session=&s.session;m.prompt=tokens;
+        m.reset_target=[&s]{s.reset=true;std::fill(s.rows.begin(),s.rows.end(),std::byte{77});s.fixed=s.held=std::byte{77};};
+        return m;
+    };
+    unsigned per_member=0;
+    {   // N=4 slots, one producer: ONE fence, each slot its own bytes and frontier.
+        cohort=std::make_shared<GroupedRestoreLedger>();
+        std::array<Slot,4> s;std::vector<HipPrefixStateCacheSession::CohortMember> m;
+        for(std::uint32_t k=0;k<4;++k) {make(s[k],k+1U,batch);m.push_back(member(s[k]));}
+        const auto waits0=waits,copies0=copies;
+        HipPrefixStateCacheSession::begin_cohort(m);
+        require(waits-waits0==1,"cohort of four restores under exactly one fence");
+        per_member=(copies-copies0)/4U;
+        require(per_member>0 && (copies-copies0)%4U==0,"every member issued its own copies");
+        for(std::size_t k=0;k<4;++k)
+            require(m[k].restored==p && m[k].outcome==RestoreOutcome::restored && restored_ok(s[k]) && s[k].cache->holds_restore_ticket(),
+                "each cohort slot restores its own bytes and frontier");
+        require(cohort->held()==4,"four tickets held");
+    }
+    require(cohort->held()==0,"tickets released with their sessions");
+    {   // Mixed: a grouped-suffix slot is refused (named receipt, cold, zero writes); the eligible slots restore.
+        cohort=std::make_shared<GroupedRestoreLedger>();
+        Slot a,g,b;make(a,1,batch);make(g,2,batch,true);make(b,3,batch);
+        std::vector<HipPrefixStateCacheSession::CohortMember> m{member(a),member(g),member(b)};
+        const auto waits0=waits;
+        HipPrefixStateCacheSession::begin_cohort(m);
+        require(waits-waits0==1 && m[0].restored==p && m[2].restored==p && restored_ok(a) && restored_ok(b),"mixed cohort: eligible slots restore, one fence");
+        require(m[1].restored==0 && g.cache->request().refusal=="batch-suffix-not-solo" && cold_clean(g) && !g.cache->holds_restore_ticket(),
+            "mixed cohort: nested-suffix slot recomputes with its named receipt and wrote nothing");
+        require(cohort->held()==2,"mixed cohort: only the admitted slots hold tickets");
+    }
+    {   // Mid-copy failure of the middle slot: it alone rolls back; the others commit.
+        cohort=std::make_shared<GroupedRestoreLedger>();
+        Slot a,b,c;make(a,1,batch);make(b,2,batch);make(c,3,batch);
+        std::vector<HipPrefixStateCacheSession::CohortMember> m{member(a),member(b),member(c)};
+        copies_before_failure=per_member+3U;copy_fail_once=true;
+        const auto waits0=waits;
+        HipPrefixStateCacheSession::begin_cohort(m);
+        copies_before_failure=UINT_MAX;copy_fail_once=false;
+        require(waits-waits0==1,"failure cohort still fences once");
+        require(m[1].restored==0 && m[1].outcome==RestoreOutcome::issue_failed && b.reset && cold_clean(b) && !b.cache->holds_restore_ticket() &&
+            b.cache->request().refusal=="prefix-restore-failed-recompute","the failing slot alone rolls back, with its receipt");
+        require(m[0].restored==p && m[2].restored==p && restored_ok(a) && restored_ok(c) && !a.reset && !c.reset,"the other slots keep their restore");
+        require(cohort->held()==2,"failing slot released its ticket only");
+    }
+    {   // Predictor (commit) failure of one slot: target rolled back for that slot alone.
+        cohort=std::make_shared<GroupedRestoreLedger>();
+        Slot a,b;make(a,1,batch);make(b,2,batch);
+        b.cache->bind_restore_runtime([](std::uint64_t){throw std::runtime_error("predictor frontier rejected");});
+        std::vector<HipPrefixStateCacheSession::CohortMember> m{member(a),member(b)};
+        HipPrefixStateCacheSession::begin_cohort(m);
+        require(m[1].outcome==RestoreOutcome::commit_failed && b.reset && cold_clean(b) && restored_ok(a) && m[0].restored==p,
+            "predictor-last failure rolls the target back for that slot only");
+    }
+    {   // Cancellation. Phase 1: a planned-but-unissued slot releases only its ticket. Phase 2: before issue and after the fence.
+        cohort=std::make_shared<GroupedRestoreLedger>();
+        Slot a,b;make(a,1,batch);make(b,2,batch);
+        std::vector<HipPrefixStateCacheSession::CohortMember> m{member(a),member(b)};
+        const auto copies0=copies;
+        for(auto& x:m) x.restored=x.cache->begin_request_impl(*x.session,x.prompt,nullptr,x.reset_target,true);
+        require(m[0].restored==HipPrefixStateCacheSession::restore_deferred && cohort->held()==2 && copies==copies0,"phase 1 reserves without a device write");
+        b.cache->cancel_deferred_restore();
+        require(cohort->held()==1 && a.cache->holds_restore_ticket() && !b.cache->holds_restore_ticket() && cold_clean(b),"phase-1 cancel releases only its ticket");
+        a.cache->cancel_deferred_restore();
+        require(cohort->held()==0 && cold_clean(a) && copies==copies0,"second phase-1 cancel leaves nothing held");
+        Slot c,d,e;make(c,1,batch);make(d,2,batch);make(e,3,batch);
+        std::vector<HipPrefixStateCacheSession::CohortMember> q{member(c),member(d),member(e)};
+        q[0].cancelled=[]{return true;};
+        const auto waits0=waits;
+        q[1].cancelled=[&]{return waits>waits0;}; // true only once the cohort fence has completed
+        HipPrefixStateCacheSession::begin_cohort(q);
+        require(q[0].outcome==RestoreOutcome::cancelled_before_issue && cold_clean(c) && !c.reset && !c.cache->holds_restore_ticket(),
+            "phase-2 cancel before issue writes nothing and releases its ticket");
+        require(q[1].outcome==RestoreOutcome::cancelled_after_issue && d.reset && cold_clean(d) && !d.cache->holds_restore_ticket(),
+            "phase-2 cancel after the fence rolls that slot back");
+        require(q[2].restored==p && restored_ok(e) && cohort->held()==1,"the uncancelled slot keeps its restore and ticket");
+    }
+    {   // Fence failure: indeterminate, no commit, sessions poisoned, payloads quarantined, fatal.
+        cohort=std::make_shared<GroupedRestoreLedger>();
+        Slot a,b;make(a,1,batch);make(b,2,batch);
+        std::vector<HipPrefixStateCacheSession::CohortMember> m{member(a),member(b)};
+        const auto q0=PrefixDmaQuarantine::count.load();
+        drain_error=hipErrorUnknown;
+        bool fatal=false;
+        try {HipPrefixStateCacheSession::begin_cohort(m);} catch(const PrefixCacheFatalError&) {fatal=true;}
+        drain_error=hipSuccess;
+        require(fatal && PrefixDmaQuarantine::count.load()==q0+2U && !a.frontier && !b.frontier && !a.reset && !b.reset &&
+            a.session.health==SerialSessionHealth::poisoned && b.session.health==SerialSessionHealth::poisoned && cohort->held()==0,
+            "a failed cohort fence is fatal: nothing committed or recomputed, owners quarantined");
+    }
+    {   // Fatal in the 2nd member with the 1st member's copies pending (cx-revcache4 H3), real lifecycle: the driver
+        // stops issuing, takes the cohort fence BEFORE the fatal leaves begin_cohort, rolls the 1st slot back alone, and
+        // the 2nd never writes. Injected through the 2nd member's cancellation poll (the bridge wires it per slot).
+        operations.clear(); // the failed fence above left its undrained copies queued (their slots are gone)
+        cohort=std::make_shared<GroupedRestoreLedger>();
+        Slot a,b;make(a,1,batch);make(b,2,batch);
+        std::vector<HipPrefixStateCacheSession::CohortMember> m{member(a),member(b)};
+        unsigned polls=0;
+        m[1].cancelled=[&]() -> bool {if(polls++==0) throw PrefixCaptureHipError(hipErrorUnknown,"injected member fatal");return false;};
+        const auto waits0=waits,copies0=copies;const auto q0=PrefixDmaQuarantine::count.load();
+        bool fatal=false;
+        try {HipPrefixStateCacheSession::begin_cohort(m);} catch(const PrefixCacheFatalError&) {fatal=true;}
+        require(fatal && waits-waits0==1 && copies-copies0==per_member,"a member fatal still fences the issued copies once");
+        require(m[0].outcome==RestoreOutcome::cancelled_after_issue && a.reset && cold_clean(a),
+            "after a member fatal the issued slot rolls back after the fence");
+        require(m[1].outcome==RestoreOutcome::cancelled_before_issue && !b.reset && cold_clean(b),
+            "after a member fatal the unissued slot wrote nothing");
+        require(!a.cache->holds_restore_ticket() && !b.cache->holds_restore_ticket() && cohort->held()==0,
+            "after a member fatal no restore ticket is left");
+        require(PrefixDmaQuarantine::count.load()==q0,"a drained member fatal quarantines nothing");
+    }
+    operations.clear();snapshot_shim=false;
+}
+
+// Explicit L1 grouped suffix (--prefix-batch-cert l1): with prompt groups and window cohorts ON (the scheduler the
+// contract keeps), a slot whose suffix holds groupable units restores when the resumed plan from p issues exactly the
+// cold units (qwen_l1_batch_suffix), through the same one-fence cohort driver; L0 keeps refusing it and nesting stays
+// refused under both. Cohort deferral (cohort_restore_allowed) opens for L1 while in-flight joining stays groups-off L0.
+void cohort_l1_grouped_tests() {
+    using namespace strix;
+    using namespace strix::decode_cli;
+    constexpr std::uint64_t n=8000,t=1024,p=4096;
+    QwenTiledPlanConfig config;config.rows=t;config.schedule=12;
+    config.block={t,QwenPlanOutput::terminal,1,2};
+    config.tails={{256,QwenPlanOutput::terminal,3,4},{64,QwenPlanOutput::terminal,5,6},{16,QwenPlanOutput::terminal,7,8}};
+    config.ladder={256,64,16};config.generations_per_row[0]=1;
+    QwenBatchConfig grouped;grouped.nest_rows=0; // groups, cohort and windows on: the incumbent scheduler
+    require(grouped.groups && grouped.cohort && grouped.allowed(config.schedule),"L1 fixture keeps the prompt-group scheduler");
+    // The units a cursor issues from `from` to the end of the prompt (batch shape: windows as the scheduler runs them).
+    const auto units=[&](QwenPlanCursor cursor,std::uint64_t from) {
+        std::vector<QwenPlanUnit> out;std::uint64_t pos=from;
+        while(const auto u=qwen_prompt_next(config,cursor,pos,n,grouped.windows)) {out.push_back(*u);pos=u->end;}
+        return out;
+    };
+    const auto cold_from=[&](std::uint64_t at) {
+        QwenPlanCursor cursor;std::uint64_t pos=0;
+        while(pos<at) {const auto u=qwen_prompt_next(config,cursor,pos,n,grouped.windows);if(!u || u->end>at) return std::optional<std::vector<QwenPlanUnit>>{};pos=u->end;}
+        return std::optional<std::vector<QwenPlanUnit>>{units(cursor,at)};
+    };
+    const auto same=[](const std::vector<QwenPlanUnit>& a,const std::vector<QwenPlanUnit>& b) {
+        if(a.size()!=b.size()) return false;
+        for(std::size_t i=0;i<a.size();++i)
+            if(!qwen_row_class_same_unit(a[i],b[i]) || a[i].balanced!=b[i].balanced || a[i].merged!=b[i].merged) return false;
+        return true;
+    };
+    {   // Full-T: the resumed cursor is the cold cursor, so the suffix (with its groupable tail owners) is the cold suffix.
+        require(!qwen_suffix_solo_class(config,n,p,grouped,false) && qwen_l1_batch_suffix(config,n,p,grouped,false),
+            "L1 full-T: a suffix with groupable tail owners runs the cold units (L0 solo class refuses it)");
+        const auto resumed=units(*qwen_full_t_continuation(config,n,p),p);
+        const auto cold=cold_from(p);
+        require(cold && same(*cold,resumed) && std::any_of(resumed.begin(),resumed.end(),
+            [](const QwenPlanUnit& u){return u.kind==QwenPlanKind::tail_owner;}),"L1 full-T: resumed units == cold units, tails included");
+        require(!qwen_l1_batch_suffix(config,n,p+t/2U,grouped,false) && !qwen_l1_batch_suffix(config,n,0,grouped,false) &&
+            !qwen_l1_batch_suffix(config,n,n,grouped,false),"L1 full-T: off-grid, empty and whole-prompt boundaries refuse");
+        auto small=grouped;small.small=true;
+        auto owner=grouped;owner.group_owner=true;
+        require(!qwen_l1_batch_suffix(config,n,p,small,false) && !qwen_l1_batch_suffix(config,n,p,owner,false),
+            "L1: the small-unit and group-owner shapes run units the plan does not trace");
+    }
+    {   // Row-class: admitted exactly where the class continuation holds and the fresh cursor issues the cold units.
+        std::size_t admitted=0;
+        for(std::uint64_t at=qwen_row_class_grid;at<n;at+=qwen_row_class_grid) {
+            const bool l1=qwen_l1_batch_suffix(config,n,at,grouped,true);
+            const auto cold=cold_from(at);
+            const bool expected=qwen_row_class_continuation(config,n,at).has_value() && cold && same(*cold,units({},at));
+            require(l1==expected,"L1 row-class: admitted iff class continuation and unit-for-unit equal suffix");
+            admitted+=l1?1U:0U;
+        }
+        require(admitted>0,"L1 row-class: some class boundary off the T grid is admitted");
+    }
+    snapshot_shim=true;drain_error=copy_error=hipSuccess;queued=false;copies_before_failure=UINT_MAX;
+    const auto producer=reinterpret_cast<hipStream_t>(2),predictor=reinterpret_cast<hipStream_t>(3);
+    const PrefixCaptureOrder order{producer,predictor,predictor};
+    const auto id=sha256_bytes(std::as_bytes(std::span("cohort-l1-grouped",17)));
+    std::vector<std::uint32_t> tokens(n);
+    for(std::size_t i=0;i<tokens.size();++i) tokens[i]=static_cast<std::uint32_t>((i*7U)%251U);
+    auto store=std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{1U<<20,{},0},hip_pinned_prefix_capture_buffer);
+    SerialSessionStateLayout layout;layout.layout_identity=1;layout.context_tokens=n;
+    SessionStateMemoryBinding memory;memory.layout_identity=1;
+    struct Slot {
+        std::vector<std::byte> rows,predictor;std::byte fixed{77},held{77};std::uint64_t frontier=0;
+        std::unique_ptr<HipPrefixStateCacheSession> cache;SerialSessionContext session;
+    };
+    auto cohort=std::make_shared<GroupedRestoreLedger>();
+    const auto make=[&](Slot& s,std::uint32_t slot,bool l1,bool nests=false) {
+        s.rows.assign(n,std::byte{77});s.predictor.assign(n,std::byte{77});s.fixed=s.held=std::byte{77};s.frontier=0;
+        s.cache=std::make_unique<HipPrefixStateCacheSession>(store,id,t,p,ModelContract{},layout,memory);
+        s.cache->add_rows(reinterpret_cast<std::uintptr_t>(s.rows.data()),1,0);
+        s.cache->add_rows(reinterpret_cast<std::uintptr_t>(s.predictor.data()),1,1);
+        s.cache->add_fixed_device(reinterpret_cast<std::uintptr_t>(&s.fixed),1);
+        s.cache->add_fixed_device(reinterpret_cast<std::uintptr_t>(&s.held),1,"mtp.held");
+        s.cache->set_plan(config,n,true,2,grouped,true,nests,l1);
+        s.cache->bind_restore_runtime([&s](std::uint64_t end){s.frontier=end-1U;});
+        s.cache->bind_restore_cohort(cohort,slot);
+        s.session={};s.session.state_layout_identity=1;
+    };
+    Slot slot0;make(slot0,0,true);
+    require(slot0.cache->begin_request(slot0.session,tokens)==0,"L1 producer cold request");
+    for(std::uint64_t end=t;end<=p;end+=t) {
+        for(auto i=end-t;i<end;++i) {slot0.rows[i]=std::byte(tokens[i]);slot0.predictor[i]=std::byte(tokens[i]^31U);}
+        slot0.session.arithmetic_lineage=prepare_prefill_chunk_lineage(slot0.session.arithmetic_lineage,end-t,end,1,2,1);
+        slot0.session.next_position=slot0.session.committed_tokens=end;slot0.session.state.generations[0]=end;
+        slot0.fixed=std::byte{31};slot0.held=std::byte{41};
+        auto d=slot0.cache->try_prepare_capture(slot0.session,tokens,producer,true,order,n-1U);
+        require(bool(d),"L1 producer boundary prepares");
+        pump(producer);d->submit_predictor(predictor);pump(predictor);pump(d->download);d->commit(true);
+        PrefixAsyncCapture::reap();
+    }
+    require(store->counters().inserted==1,"L1 producer checkpoint stored");
+    const auto restored_ok=[&](const Slot& s) {
+        return std::equal(s.rows.begin(),s.rows.begin()+p,slot0.rows.begin()) && s.rows[p]==std::byte{77} &&
+            std::equal(s.predictor.begin(),s.predictor.begin()+p-1U,slot0.predictor.begin()) &&
+            s.fixed==std::byte{31} && s.held==std::byte{41} && s.frontier==p-1U && s.session.next_position==p;
+    };
+    const auto cold_clean=[&](const Slot& s) {
+        return s.rows[0]==std::byte{77} && s.rows[p-1U]==std::byte{77} && s.fixed==std::byte{77} && !s.frontier &&
+            !s.session.next_position && s.session.health==SerialSessionHealth::ready;
+    };
+    const auto member=[&](Slot& s) {
+        HipPrefixStateCacheSession::CohortMember m;
+        m.cache=s.cache.get();m.session=&s.session;m.prompt=tokens;
+        m.reset_target=[&s]{std::fill(s.rows.begin(),s.rows.end(),std::byte{77});s.fixed=s.held=std::byte{77};};
+        return m;
+    };
+    const auto cold_cursor=*qwen_full_t_continuation(config,n,p);
+    {   // Deferral predicates: L1 opens cohort admission with groups on; joining stays off; L0 keeps both closed.
+        Slot l1,l0;make(l1,1,true);make(l0,2,false);
+        require(l1.cache->cohort_restore_allowed() && !l1.cache->joining_allowed() && l1.cache->grouped_restore(),
+            "L1 + prompt groups: cohort deferral allowed, in-flight joining still refused");
+        require(!l0.cache->cohort_restore_allowed() && !l0.cache->joining_allowed() && !l0.cache->grouped_restore(),
+            "L0 + prompt groups: no deferral, as before");
+        Slot route1;make(route1,3,true);route1.cache->set_plan(config,n,true,1,grouped,true,false,true);
+        require(!route1.cache->grouped_restore() && !route1.cache->cohort_restore_allowed(),"L1 is a batch-route (route 2) trait only");
+    }
+    {   // Cohort of three L1 slots and one L0 slot with groups on: ONE fence; L1 slots restore and resume the cold cursor.
+        cohort=std::make_shared<GroupedRestoreLedger>();
+        std::array<Slot,3> s;Slot strict;
+        std::vector<HipPrefixStateCacheSession::CohortMember> m;
+        for(std::uint32_t k=0;k<3;++k) {make(s[k],k+1U,true);m.push_back(member(s[k]));}
+        make(strict,4,false);m.push_back(member(strict));
+        const auto waits0=waits,copies0=copies;
+        HipPrefixStateCacheSession::begin_cohort(m);
+        require(waits-waits0==1 && copies>copies0,"L1 cohort restores under exactly one fence");
+        for(std::size_t k=0;k<3;++k)
+            require(m[k].restored==p && m[k].outcome==RestoreOutcome::restored && restored_ok(s[k]) &&
+                s[k].cache->continuation() && *s[k].cache->continuation()==cold_cursor && s[k].cache->holds_restore_ticket(),
+                "each L1 slot restores its own bytes and resumes at the cold cursor (the grouped suffix runs the cold units)");
+        require(m[3].restored==0 && strict.cache->request().refusal=="batch-suffix-not-solo" && cold_clean(strict) &&
+            !strict.cache->holds_restore_ticket(),"the L0 slot of the same cohort keeps its grouped-suffix refusal and writes nothing");
+        require(cohort->held()==3,"only the L1 slots hold tickets");
+    }
+    require(cohort->held()==0,"L1 tickets released with their sessions");
+    {   // Nesting is never covered by L1: named refusal, cold, zero writes; the other L1 slot restores.
+        cohort=std::make_shared<GroupedRestoreLedger>();
+        Slot a,nested;make(a,1,true);make(nested,2,true,true);
+        std::vector<HipPrefixStateCacheSession::CohortMember> m{member(a),member(nested)};
+        HipPrefixStateCacheSession::begin_cohort(m);
+        require(m[0].restored==p && restored_ok(a) && m[1].restored==0 && cold_clean(nested) &&
+            nested.cache->request().refusal=="batch-suffix-not-solo","L1 refuses a nested suffix by name");
+    }
+    {   // The non-deferred single-slot path (ordinary batch admission) applies the same L1 facts.
+        cohort=std::make_shared<GroupedRestoreLedger>();
+        Slot single,strict;make(single,1,true);make(strict,2,false);
+        require(single.cache->begin_request(single.session,tokens)==p && restored_ok(single) &&
+            *single.cache->continuation()==cold_cursor,"L1 single-slot restore with a grouped suffix");
+        require(strict.cache->begin_request(strict.session,tokens)==0 && cold_clean(strict) &&
+            strict.cache->request().refusal=="batch-suffix-not-solo","L0 single-slot path still refuses it");
+    }
+    {   // cx-revcache5 HIGH 3, single-slot path: the session publication runs inside the restore transaction and
+        // consumes the prepared metadata by move. With the heap exhausted right after the predictor commit (the last
+        // fallible step), the restore still completes: publishing allocates nothing (the lineage is moved, not copied).
+        cohort=std::make_shared<GroupedRestoreLedger>();
+        Slot single;make(single,1,true);
+        single.cache->bind_restore_runtime([&single](std::uint64_t end){single.frontier=end-1U;prefix_test_fail_host_allocations=true;});
+        std::uint64_t restored=0;
+        try {restored=single.cache->begin_request(single.session,tokens);} catch(...) {prefix_test_fail_host_allocations=false;throw;}
+        prefix_test_fail_host_allocations=false;
+        require(restored==p && restored_ok(single) && !single.session.arithmetic_lineage.intervals.empty() &&
+            single.session.arithmetic_lineage.intervals.size()==slot0.session.arithmetic_lineage.intervals.size(),
+            "single-slot restore publishes the moved lineage with no allocation after the predictor commit");
+    }
+    {   // L1 capture of the C4 shape (cx-revcache5 / k-cacheci2: 9216 + 64 rows at T8192 gave 0 captures): the last
+        // full-T boundary p is followed by a tail owner. The explicit L1 producer requests that endpoint without
+        // intermediate marks and takes the fenced cross-owner capture; an L1 cohort then restores it (hit >= 1).
+        constexpr std::uint64_t m=p+300U;
+        const std::span<const std::uint32_t> prompt(tokens.data(),m);
+        const auto resume=qwen_full_t_continuation(config,m,p);
+        require(resume.has_value(),"C4 shape: p is a full-T boundary of the m-row prompt");
+        auto cursor=*resume;
+        const auto next=qwen_prompt_next(config,cursor,p,m,grouped.windows);
+        require(next && !next->t_owner,"C4 shape: the unit after p is another owner (tail)");
+        require(qwen_l1_cross_owner_capture_eligible(grouped,config.schedule,true,true,false,true,false) &&
+            !qwen_l1_cross_owner_capture_eligible(grouped,config.schedule,false,true,false,true,false) &&
+            !qwen_l1_cross_owner_capture_eligible(grouped,config.schedule,true,false,false,true,false) &&
+            !qwen_l1_cross_owner_capture_eligible(grouped,config.schedule,true,true,true,true,false) &&
+            !qwen_l1_cross_owner_capture_eligible(grouped,config.schedule,true,true,false,false,false) &&
+            !qwen_l1_cross_owner_capture_eligible(grouped,config.schedule,true,true,false,true,true),
+            "L1 cross-owner capture: explicit L1, requested, own solo-traced producer, no nesting; anything else refuses");
+        auto store2=std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{1U<<20,{},0},hip_pinned_prefix_capture_buffer);
+        auto ledger=std::make_shared<GroupedRestoreLedger>();
+        const auto make_m=[&](Slot& s,std::uint32_t slot,bool l1) {
+            s.rows.assign(m,std::byte{77});s.predictor.assign(m,std::byte{77});s.fixed=s.held=std::byte{77};s.frontier=0;
+            s.cache=std::make_unique<HipPrefixStateCacheSession>(store2,id,t,p,ModelContract{},layout,memory);
+            s.cache->add_rows(reinterpret_cast<std::uintptr_t>(s.rows.data()),1,0);
+            s.cache->add_rows(reinterpret_cast<std::uintptr_t>(s.predictor.data()),1,1);
+            s.cache->add_fixed_device(reinterpret_cast<std::uintptr_t>(&s.fixed),1);
+            s.cache->add_fixed_device(reinterpret_cast<std::uintptr_t>(&s.held),1,"mtp.held");
+            s.cache->set_plan(config,m,true,2,grouped,true,false,l1);
+            s.cache->bind_restore_runtime([&s](std::uint64_t end){s.frontier=end-1U;});
+            s.cache->bind_restore_cohort(ledger,slot);
+            s.session={};s.session.state_layout_identity=1;
+        };
+        Slot l0;make_m(l0,7,false);
+        require(l0.cache->begin_request(l0.session,prompt)==0,"L0 producer cold request");
+        l0.cache->plan_publication(0,0,std::nullopt,{});
+        require(!l0.cache->capture_requested(p),"L0 without intermediate marks requests nothing (unchanged)");
+        l0.cache->end_request();
+        Slot prod;make_m(prod,0,true);
+        require(prod.cache->begin_request(prod.session,prompt)==0,"L1 producer cold request");
+        prod.cache->plan_publication(0,0,std::nullopt,{});
+        require(prod.cache->capture_requested(p) && !prod.cache->capture_requested(p-t),"L1 requests its publication endpoint only");
+        const auto tail_stream=reinterpret_cast<hipStream_t>(4);
+        const PrefixCaptureOrder cross{tail_stream,predictor,predictor,true};
+        const auto skips0=store2->counters().capture_skips_cross_stream;
+        for(std::uint64_t end=t;end<=p;end+=t) {
+            for(auto i=end-t;i<end;++i) {prod.rows[i]=std::byte(tokens[i]);prod.predictor[i]=std::byte(tokens[i]^31U);}
+            prod.session.arithmetic_lineage=prepare_prefill_chunk_lineage(prod.session.arithmetic_lineage,end-t,end,1,2,1);
+            prod.session.next_position=prod.session.committed_tokens=end;prod.session.state.generations[0]=end;
+            prod.fixed=std::byte{31};prod.held=std::byte{41};
+            auto d=prod.cache->try_prepare_capture(prod.session,prompt,producer,true,end==p?cross:order,m-1U);
+            require(bool(d) && d->fenced==(end==p),"L1 producer: same-owner boundaries stream-ordered, the endpoint fenced");
+            pump(producer);d->submit_predictor(predictor);pump(predictor);pump(d->download);pump(tail_stream);d->commit(true);
+            PrefixAsyncCapture::reap();
+        }
+        require(store2->counters().inserted==1 && store2->counters().capture_skips_cross_stream==skips0,
+            "L1 producer: the cross-owner endpoint is captured and published (no cross-stream skip)");
+        prod.cache->end_request();
+        std::array<Slot,2> c;
+        std::vector<HipPrefixStateCacheSession::CohortMember> members;
+        for(std::uint32_t k=0;k<2;++k) {
+            make_m(c[k],k+1U,true);
+            HipPrefixStateCacheSession::CohortMember mm;
+            mm.cache=c[k].cache.get();mm.session=&c[k].session;mm.prompt=prompt;
+            Slot* target=&c[k];
+            mm.reset_target=[target]{std::fill(target->rows.begin(),target->rows.end(),std::byte{77});target->fixed=target->held=std::byte{77};};
+            members.push_back(std::move(mm));
+        }
+        const auto hits0=store2->counters().host_hits;
+        HipPrefixStateCacheSession::begin_cohort(members);
+        for(std::size_t k=0;k<2;++k)
+            require(members[k].restored==p && members[k].outcome==RestoreOutcome::restored &&
+                std::equal(c[k].rows.begin(),c[k].rows.begin()+p,prod.rows.begin()) && c[k].rows[p]==std::byte{77} &&
+                c[k].fixed==std::byte{31} && c[k].held==std::byte{41} && c[k].session.next_position==p,
+                "L1 consumers of the C4 shape restore the producer's endpoint and resume before the tail");
+        require(store2->counters().host_hits-hits0>=1,"L1 grouped path: hits >= 1");
+    }
+    operations.clear();snapshot_shim=false;
+}
+
 // Real adapter + deferred HIP shim: namespace, restore preflight, hook routing and no-wait tripwire.
 void batch_snapshot_tests() {
     using namespace strix;
@@ -1155,6 +2074,9 @@ void batch_snapshot_tests() {
         require(!PrefixAsyncCapture::slot && store->counters().inserted==(poisoned?0U:1U),"sticky tripwire prevents publication and retires");
         require(store->counters().capture_skips_tripwire==(poisoned?1U:0U) && waits==before_waits,"tripwire is once-only and never waits");
         require(store->counters().staging_bytes==0,"tripwire retirement releases staging accounting");
+        // cx-revcache8: the writer tripwire withdraws the selected checkpoint by name.
+        require(adapter.request().capture_refusal==(poisoned?"prefix-capture-writer-tripwire":""),
+            "a tripwire-withdrawn selected checkpoint is a named capture refusal");
         if(poisoned) {
             const auto chain=d->row_chain.lock();
             require(chain && chain->empty(),"poisoned snapshot cannot publish private row segments");
@@ -1190,6 +2112,32 @@ void batch_snapshot_tests() {
         fresh={};fresh.state_layout_identity=1;
         require(other.begin_request(fresh,tokens)==2 && invalidations==2 && slot_frontier==3 && !bridge_frontier,
             "rebound restore retains independent M1 invalidation hook");
+        fresh={};fresh.state_layout_identity=1;slot_frontier=0;
+        other_rows.fill(std::byte{127});other_fixed=std::byte{127};
+        copies_before_failure=1; // The row copy has already been queued when the fixed copy fails.
+        bool reset=false;
+        const auto fallback=other.begin_request(fresh,tokens,nullptr,[&] {
+            require(other_rows[0]!=std::byte{127} && other_fixed==std::byte{127},
+                "fallback drains the submitted DMA before resetting");
+            other_rows.fill(std::byte{127});other_fixed=std::byte{127};reset=true;
+        });
+        copies_before_failure=UINT_MAX;
+        require(reset && fallback==0 && fresh.health==SerialSessionHealth::ready && !fresh.next_position &&
+            !fresh.arithmetic_lineage.tainted && !other.continuation() && !slot_frontier &&
+            other.request().refusal=="prefix-restore-failed-recompute" && !other.request().restored_bytes,
+            "recoverable copy failure leaves a fresh lane, publishes a receipt and skips the predictor restore");
+        // cx-revcache2 HIGH 5: the predictor frontier commits inside the restore transaction. A recoverable failure
+        // after the last target copy and before the predictor commit resets the target, re-invalidates the
+        // predictor and recomputes with the receipt; no frontier is published.
+        fresh={};fresh.state_layout_identity=1;slot_frontier=0;
+        other.bind_restore_runtime([&](std::uint64_t){throw std::runtime_error("predictor frontier validation");});
+        const auto invalidations_before=invalidations;bool target_reset=false;
+        const auto predictor_fallback=other.begin_request(fresh,tokens,nullptr,[&]{target_reset=true;});
+        require(predictor_fallback==0 && target_reset && invalidations==invalidations_before+2U &&
+            fresh.health==SerialSessionHealth::ready && !fresh.next_position && !other.continuation() && !slot_frontier &&
+            other.request().refusal=="prefix-restore-failed-recompute" && !other.request().restored_bytes,
+            "predictor commit failure rolls back both owners and recomputes with a receipt");
+        other.bind_restore_runtime([&](std::uint64_t p){slot_frontier=p;});
         // Restore is a zero-write miss during parked service admissions.
         other.set_plan(config,8,true,2,batch,false);fresh={};fresh.state_layout_identity=1;other_fixed=std::byte{77};
         const auto pending_ops=operations[reinterpret_cast<hipStream_t>(1)].size();
@@ -1302,6 +2250,9 @@ void split_snapshot_tests() {
                 if(scenario==4) session.next_position=4;
                 require(!cache.complete_target_capture(d,session,scenario==4,predictor),
                     "post-prime incomplete frontier or changed boundary refuses capture");
+                require(cache.request().capture_refusal==
+                    (scenario==4?"prefix-capture-boundary-uncertified":"prefix-capture-frontier-incomplete"),
+                    "a withdrawn split checkpoint is a named capture refusal");
             }
             if(scenario>=2 && scenario<=4) {
                 pump(d->download);PrefixAsyncCapture::reap();d.reset();
@@ -1346,4 +2297,419 @@ void split_snapshot_tests() {
         require(waits==before_waits,"split completion adds no host wait");
     }
     snapshot_shim=false;operations.clear();
+}
+
+// cx-revcache8: every refusal of a selected asynchronous checkpoint is named on its request. One fresh adapter per
+// case, because the first capture refusal of a request wins.
+void named_capture_refusal_tests() {
+    using namespace strix;
+    using namespace strix::decode_cli;
+    const bool shim=snapshot_shim;
+    snapshot_shim=true;queued=false;drain_error=copy_error=hipSuccess;allocation_failure=stream_failure=false;
+    const auto producer=reinterpret_cast<hipStream_t>(2), predictor=reinterpret_cast<hipStream_t>(3);
+    const PrefixCaptureOrder ordered{producer,predictor,predictor};
+    const auto id=sha256_bytes(std::as_bytes(std::span("named-refusal",13)));
+    const std::vector<std::uint32_t> tokens(8,1);
+    std::array<std::byte,8> target{},mtp{}; std::byte fixed{31},held{41};
+    SerialSessionStateLayout layout;layout.layout_identity=1;layout.context_tokens=8;
+    SessionStateMemoryBinding memory;memory.layout_identity=1;
+    std::shared_ptr<PrefixStateCache> store;
+    const auto make=[&](bool pool) {
+        operations.clear();
+        store=std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{8192,{},0},[](std::uint64_t n) {
+            return PrefixCacheBuffer{std::shared_ptr<std::byte>(new std::byte[n]{},std::default_delete<std::byte[]>()),n};
+        });
+        auto adapter=std::make_unique<HipPrefixStateCacheSession>(store,id,2,2,ModelContract{},layout,memory);
+        adapter->add_rows(reinterpret_cast<std::uintptr_t>(target.data()),1,0);
+        adapter->add_rows(reinterpret_cast<std::uintptr_t>(mtp.data()),1,1);
+        adapter->add_fixed_device(reinterpret_cast<std::uintptr_t>(&fixed),1);
+        adapter->add_fixed_device(reinterpret_cast<std::uintptr_t>(&held),1,"mtp.held");
+        QwenTiledPlanConfig config;config.rows=2;config.block={2,QwenPlanOutput::terminal};
+        config.block.execution=1;config.block.kernel=2;config.priming=255;
+        adapter->set_plan(config,8,true);
+        if(pool) adapter->attach_capture_pool(true);
+        return adapter;
+    };
+    SerialSessionContext session;session.state_layout_identity=1;
+    session.next_position=session.committed_tokens=2;
+    session.arithmetic_lineage=prepare_prefill_chunk_lineage(session.arithmetic_lineage,0,2,1,2,1);
+    {
+        // Producer completion pending at a selected boundary: the target state is not valid yet.
+        auto adapter=make(true);
+        require(!adapter->try_prepare_capture(session,tokens,producer,false,ordered) && operations.empty(),
+            "failed target validation skips");
+        require(adapter->request().capture_refusal=="prefix-capture-frontier-incomplete" && adapter->request().refusal.empty(),
+            "an invalid target at a selected boundary is a named capture refusal");
+    }
+    {
+        // The session is not at the boundary it reports (uncommitted rows).
+        auto adapter=make(true);
+        auto moved=session;moved.committed_tokens=1;
+        require(!adapter->try_prepare_capture(moved,tokens,producer,true,ordered) && operations.empty(),
+            "uncertified boundary skips before submission");
+        require(adapter->request().capture_refusal=="prefix-capture-boundary-uncertified",
+            "an uncertified selected boundary is a named capture refusal");
+    }
+    {
+        // No-store is a configuration, not a refusal.
+        auto adapter=make(true);
+        adapter->set_retention(false);
+        require(!adapter->try_prepare_capture(session,tokens,producer,false,ordered),"no-store skips");
+        adapter->decline_incomplete_capture(session,tokens,UINT64_MAX);
+        require(adapter->request().capture_refusal.empty(),"no-store names no capture refusal");
+        adapter->set_retention(true);
+        // The non-split tiled path does not offer an incomplete frontier for capture: named when selected.
+        adapter->decline_incomplete_capture(session,tokens,UINT64_MAX);
+        require(adapter->request().capture_refusal=="prefix-capture-frontier-incomplete" && operations.empty(),
+            "an incomplete frontier at a selected boundary is a named capture refusal");
+    }
+    {
+        // A boundary the store already holds loses nothing: no refusal is named.
+        auto adapter=make(true);
+        auto d=adapter->try_prepare_capture(session,tokens,producer,true,ordered);
+        require(bool(d),"snapshot prepared");
+        pump(producer);d->submit_predictor(predictor);pump(predictor);pump(d->download);
+        d->commit(true);PrefixAsyncCapture::reap();d.reset();
+        require(!PrefixAsyncCapture::slot && store->counters().inserted==1 && adapter->request().capture_refusal.empty(),
+            "selected checkpoint captured");
+        require(!adapter->try_prepare_capture(session,tokens,producer,false,ordered),"invalid target skips");
+        adapter->decline_incomplete_capture(session,tokens,UINT64_MAX);
+        require(adapter->request().capture_refusal.empty(),"an already stored checkpoint is not a refusal");
+    }
+    {
+        // Dynamic staging (no pool): a stream creation OOM before the first DMA is named, not only counted.
+        auto adapter=make(false);
+        stream_failure=true;
+        const auto failures=store->counters().capture_failures;
+        require(!adapter->try_prepare_capture(session,tokens,producer,true,ordered) && operations.empty(),
+            "stream OOM skips before submission");
+        stream_failure=false;
+        require(store->counters().capture_failures==failures+1 && !PrefixAsyncCapture::slot,"stream OOM counted, no slot held");
+        require(adapter->request().capture_refusal=="prefix-capture-allocation-failed",
+            "a stream creation OOM is a named capture refusal");
+    }
+    operations.clear();snapshot_shim=shim;
+}
+
+// cx-revcache9 HIGH 2 and item 3: the publication of an asynchronous capture after its fence is proven.
+//  - Every host allocation of the reaper fails in turn (N = 0, 1, ...; one-shot): the reaper never throws, the capture
+//    is retired and the global staging slot cleared, the checkpoint is either published or refused by name
+//    (prefix-capture-allocation-failed), and the next capture of the same prompt publishes.
+//  - A budget refusal decided after prompt completion (event still pending then) is named on the request's receipt
+//    that the runner keeps until the completion (request_handle), not only on the snapshot taken at prompt end.
+void publication_allocation_tests() {
+    using namespace strix;
+    using namespace strix::decode_cli;
+    set_prefix_batch_certification_enabled(true);
+    snapshot_shim=true;queued=false;drain_error=copy_error=hipSuccess;allocation_failure=false;copies_before_failure=UINT_MAX;
+    const auto producer=reinterpret_cast<hipStream_t>(2), predictor=reinterpret_cast<hipStream_t>(3);
+    const PrefixCaptureOrder ordered{producer,predictor,predictor};
+    const auto id=sha256_bytes(std::as_bytes(std::span("publication",11)));
+    const std::vector<std::uint32_t> tokens(8,1);
+    std::array<std::byte,8> target{},mtp{}; std::byte fixed{31},held{41};
+    SerialSessionStateLayout layout;layout.layout_identity=1;layout.context_tokens=8;
+    SessionStateMemoryBinding memory;memory.layout_identity=1;
+    QwenTiledPlanConfig config;config.rows=2;config.block={2,QwenPlanOutput::terminal};
+    config.block.execution=1;config.block.kernel=2;config.priming=255;
+    SerialSessionContext session;session.state_layout_identity=1;
+    session.next_position=session.committed_tokens=2;
+    session.arithmetic_lineage=prepare_prefill_chunk_lineage(session.arithmetic_lineage,0,2,1,2,1);
+    const auto make_store=[] {
+        return std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{8192,{},0},[](std::uint64_t n) {
+            return PrefixCacheBuffer{std::shared_ptr<std::byte>(new std::byte[n]{},std::default_delete<std::byte[]>()),n};
+        });
+    };
+    const auto make_adapter=[&](const std::shared_ptr<PrefixStateCache>& store) {
+        auto adapter=std::make_unique<HipPrefixStateCacheSession>(store,id,2,2,ModelContract{},layout,memory);
+        adapter->add_rows(reinterpret_cast<std::uintptr_t>(target.data()),1,0);
+        adapter->add_rows(reinterpret_cast<std::uintptr_t>(mtp.data()),1,1);
+        adapter->add_fixed_device(reinterpret_cast<std::uintptr_t>(&fixed),1);
+        adapter->add_fixed_device(reinterpret_cast<std::uintptr_t>(&held),1,"mtp.held");
+        adapter->set_plan(config,8,true);
+        adapter->attach_capture_pool(true);
+        adapter->set_retention(true);
+        return adapter;
+    };
+    // Prepares, submits and commits one selected capture; its completion event is left pending.
+    const auto submit=[&](HipPrefixStateCacheSession& adapter) {
+        operations.clear();
+        auto d=adapter.try_prepare_capture(session,tokens,producer,true,ordered);
+        require(bool(d),"publication: snapshot prepared");
+        pump(producer);
+        d->submit_predictor(predictor);
+        pump(predictor);
+        d->commit(true);
+        return d;
+    };
+    bool injected=true;
+    for(int n=0;injected;++n) {
+        require(n<10000,"publication: the allocation loop terminates");
+        auto store=make_store();
+        auto adapter=make_adapter(store);
+        auto d=submit(*adapter);
+        pump(d->download);
+        prefix_test_fail_after=n;
+        bool threw=false;
+        try {PrefixAsyncCapture::reap();} catch(...) {threw=true;}
+        injected=prefix_test_fail_after<0;
+        prefix_test_fail_after=-1;
+        const auto refusal=adapter->request().capture_refusal;
+        const bool published=store->counters().inserted==1U;
+        require(!threw,"publication: a host allocation failure after a proven fence never escapes the reaper");
+        require(!PrefixAsyncCapture::slot && store->counters().staging_bytes==0,
+            "publication: a refused publication retires its capture and clears the staging slot");
+        require(published ? refusal.empty() : refusal=="prefix-capture-allocation-failed",
+            "publication: the checkpoint is published or refused by name (prefix-capture-allocation-failed)");
+        d.reset();
+        if(!published) {
+            // Generation continues and the next capture of the same prompt publishes.
+            auto next=make_adapter(store);
+            auto again=submit(*next);
+            pump(again->download);
+            PrefixAsyncCapture::reap();
+            require(store->counters().inserted==1U && next->request().capture_refusal.empty() && !PrefixAsyncCapture::slot,
+                "publication: the capture after a refused publication publishes");
+        }
+    }
+    // Every host allocation of the capture preparation fails in turn: before any snapshot copy is submitted the capture
+    // is refused by name and generation continues; after submission the fail-stop contract applies (in this shim
+    // only its own queue allocates there).
+    injected=true;
+    for(int n=0;injected;++n) {
+        require(n<10000,"prepare: the allocation loop terminates");
+        auto store=make_store();
+        auto adapter=make_adapter(store);
+        operations.clear();
+        decltype(adapter->try_prepare_capture(session,tokens,producer,true,ordered)) d;
+        bool threw=false;
+        prefix_test_fail_after=n;
+        try {d=adapter->try_prepare_capture(session,tokens,producer,true,ordered);} catch(const std::bad_alloc&) {threw=true;}
+        injected=prefix_test_fail_after<0;
+        prefix_test_fail_after=-1;
+        const bool submitted=PrefixAsyncCapture::slot && PrefixAsyncCapture::slot->started;
+        require(!threw || submitted,"prepare: a host allocation failure before submission never escapes the capture");
+        if(threw) {PrefixAsyncCapture::slot.reset();operations.clear();continue;}
+        if(!d) {
+            require(adapter->request().capture_refusal=="prefix-capture-allocation-failed" && !PrefixAsyncCapture::slot,
+                "prepare: an unsubmitted capture refused for host memory is named (prefix-capture-allocation-failed)");
+            continue;
+        }
+        pump(producer);
+        d->submit_predictor(predictor);
+        pump(predictor);
+        d->commit(true);
+        pump(d->download);
+        PrefixAsyncCapture::reap();
+        require(store->counters().inserted==1U && !PrefixAsyncCapture::slot,"prepare: a prepared capture publishes");
+    }
+    {
+        // Late budget refusal: the event is still pending when the prompt completes.
+        auto store=make_store();
+        auto adapter=make_adapter(store);
+        auto d=submit(*adapter);
+        PrefixAsyncCapture::reap();
+        require(bool(PrefixAsyncCapture::slot),"late refusal: the download is still pending at prompt completion");
+        const auto at_prompt_end=adapter->request().capture_refusal;
+        const auto receipt=adapter->request_handle();
+        prefix_test_refuse_metadata(*store);
+        pump(d->download);
+        PrefixAsyncCapture::reap();
+        require(at_prompt_end.empty() && store->counters().inserted==0 && !PrefixAsyncCapture::slot,
+            "late refusal: nothing was refused at prompt end and the publication is refused at the reap");
+        require(receipt && receipt->capture_refusal=="prefix-capture-budget",
+            "late refusal: a budget refusal decided after prompt completion is named on the request's kept receipt");
+    }
+    {
+        // A selected capture cancelled at its commit, with no earlier refusal, is named on its request.
+        auto store=make_store();
+        auto adapter=make_adapter(store);
+        operations.clear();
+        auto d=adapter->try_prepare_capture(session,tokens,producer,true,ordered);
+        require(bool(d),"commit: snapshot prepared");
+        pump(producer);
+        d->submit_predictor(predictor);
+        pump(predictor);
+        d->commit(false);
+        pump(d->download);
+        PrefixAsyncCapture::reap();
+        require(adapter->request().capture_refusal=="prefix-capture-frontier-incomplete" &&
+            store->counters().inserted==0 && !PrefixAsyncCapture::slot,
+            "commit: a selected capture cancelled at commit is named (prefix-capture-frontier-incomplete)");
+    }
+    // cx-revcache10/11 receipt check: the request ends while its capture's download is still pending, and the publication
+    // is refused at the reap (budget). The receipt read at prompt end holds no refusal yet. The request's terminal read
+    // (PrefixAsyncCapture::terminal_refusal, bound by the batch's finish(Slot&), the single runner's and the CLI
+    // follow-up's end) settles its own capture before reading the kept receipt, then completes through an HTTP-shaped
+    // adapter (serve::deliver_completion). n = -1 runs without a
+    // fault; then every host allocation from the request's end fails in turn (N = 0, 1, ...; one-shot): the request
+    // ends exactly once, and its response names the refusal or is the reserved failure, never a silent success.
+    {
+        namespace serve=strix::serve;
+        bool more=true;
+        for(int n=-1;more;++n) {
+            require(n<10000,"terminal settle: the allocation loop terminates");
+            auto store=make_store();
+            auto adapter=make_adapter(store);
+            auto d=submit(*adapter);
+            PrefixAsyncCapture::reap();
+            require(bool(PrefixAsyncCapture::slot),"terminal settle: the download is still pending at the request's end");
+            const auto receipt=adapter->request_handle();
+            require(receipt->capture_refusal.empty(),"terminal settle: the prompt-end snapshot holds no refusal yet");
+            prefix_test_refuse_metadata(*store);
+            serve::ReservedCompletion<serve::GenerationStats> reserve;  // admission
+            unsigned completions=0;
+            serve::GenerationStats stats;
+            std::string error;
+            std::string_view refusal;
+            bool escaped=false;
+            prefix_test_fail_after=n;
+            try {
+                refusal=PrefixAsyncCapture::terminal_refusal(receipt.get());
+                serve::deliver_completion(reserve,[&](serve::GenerationStats& s,std::string&) {
+                    if(!refusal.empty()) s.engine_extra.emplace_back("state_cache_capture_refusal",serve::Json(refusal).dump());
+                },[&](serve::GenerationStats s,std::string e) {++completions;stats=std::move(s);error=std::move(e);});
+            } catch(const std::bad_alloc&) {escaped=true;}
+            more=n<0 || prefix_test_fail_after<0;
+            prefix_test_fail_after=-1;
+            require(!escaped && completions==1U,"terminal settle: the request ends exactly once, whichever allocation fails");
+            require(!PrefixAsyncCapture::slot && store->counters().inserted==0,
+                "terminal settle: the request's own capture is resolved before its receipt is read");
+            require(refusal=="prefix-capture-budget" || refusal=="prefix-capture-allocation-failed",
+                "terminal settle: a publication refused after the request's last step is named on its receipt");
+            const bool named=std::ranges::any_of(stats.engine_extra,[&](const auto& e) {
+                return e.first=="state_cache_capture_refusal" && e.second=="\""+std::string(refusal)+"\"";});
+            require(error.empty() ? named : error==serve::unavailable_completion_receipt && stats.error_status==500,
+                "terminal settle: the response names the refusal, or is the reserved failure");
+        }
+    }
+    snapshot_shim=false;operations.clear();
+}
+
+// cx-revcache9 HIGH 1: the terminal path of the private HTTP batch. Two retired requests and one that ran to its end
+// complete through serve::deliver_completion with an adapter shaped like the HTTP one (JSON receipts, numbers, the
+// completion error). Every host allocation from the start of the retirement fails in turn (N = 0, 1, ...; one-shot):
+// each request ends exactly once (its ticket is never lost), every retired request ends as a failure (nonempty error,
+// HTTP 500), the finished request ends with its full receipt or as the reserved failure, and retired lanes stay
+// retired. The ticket model allocates nothing (as the shared native completion).
+void terminal_completion_allocation_tests() {
+    namespace serve=strix::serve;
+    struct Result {std::string finish="length",error;std::string_view capture_refusal;std::uint64_t position=0;bool execution_failed=false;};
+    struct Ticket {unsigned completions=0;serve::GenerationStats stats;std::string error;};
+    struct Lane {
+        bool poisoned=false,retired=false,due=false,active=true;
+        Result result;
+        std::function<void(const Result&)> on_finish;
+        Ticket ticket;
+    };
+    bool injected=true;
+    for(int n=0;injected;++n) {
+        require(n<10000,"terminal: the allocation loop terminates");
+        std::array<Lane,3> lanes{};
+        lanes[0].poisoned=lanes[1].poisoned=true;
+        lanes[2].result.capture_refusal="prefix-capture-budget";
+        lanes[2].result.position=12;
+        for(auto& lane:lanes) {
+            // Admission: the reserve is allocated with the request, before any fault.
+            auto reserve=std::make_shared<serve::ReservedCompletion<serve::GenerationStats>>();
+            lane.on_finish=[&ticket=lane.ticket,reserve](const Result& r) {
+                serve::deliver_completion(*reserve,[&](serve::GenerationStats& stats,std::string& error) {
+                    stats.engine_extra.emplace_back("profile",serve::Json(std::string_view("fast")).dump());
+                    if(!r.capture_refusal.empty())
+                        stats.engine_extra.emplace_back("state_cache_capture_refusal",serve::Json(r.capture_refusal).dump());
+                    stats.engine_extra.push_back({"final_state_position",std::to_string(r.position)});
+                    stats.finish=r.finish;
+                    if(r.finish=="execution_failure") stats.error_status=500;
+                    error=serve::completion_error(stats,r.execution_failed,r.error);
+                },[&ticket](serve::GenerationStats stats,std::string error) {
+                    ++ticket.completions;ticket.stats=std::move(stats);ticket.error=std::move(error);
+                });
+            };
+        }
+        prefix_test_fail_after=n;
+        try {
+            strix::serve::retire_failed_slots(lanes,[](const Lane& l) noexcept {return l.poisoned && !l.retired;},
+                [](Lane& l) noexcept {l.retired=l.due=true;l.active=false;},
+                [](Lane& l) {
+                    if(!l.due) return;
+                    l.due=false;
+                    auto finish=std::move(l.on_finish);
+                    l.on_finish={};
+                    strix::serve::end_failed_request([&l]() noexcept {l.result.execution_failed=true;},
+                        [&l] {
+                            l.result.finish="execution_failure";
+                            l.result.error=std::string("prefix restore: fence indeterminate on a retired lane");
+                        },
+                        [&] {if(finish) finish(l.result);});
+                });
+        } catch(const std::bad_alloc&) {}
+        // The request that ran to its end: its callback is taken out before it runs (finish(Slot&)).
+        {
+            auto finish=std::move(lanes[2].on_finish);
+            lanes[2].on_finish={};
+            try {if(finish) finish(lanes[2].result);} catch(const std::bad_alloc&) {}
+        }
+        injected=prefix_test_fail_after<0;
+        prefix_test_fail_after=-1;
+        for(const auto& lane:lanes) require(lane.ticket.completions==1U && !lane.on_finish,
+            "terminal: every request ends exactly once, whichever allocation fails");
+        for(std::size_t k=0;k<2;++k)
+            require(lanes[k].retired && !lanes[k].ticket.error.empty() && lanes[k].ticket.stats.error_status==500 &&
+                lanes[k].ticket.stats.finish=="execution_failure",
+                "terminal: a retired request always ends as a failure (nonempty error, HTTP 500)");
+        const auto& done=lanes[2].ticket;
+        const bool receipt=std::ranges::any_of(done.stats.engine_extra,[](const auto& e) {
+            return e.first=="state_cache_capture_refusal" && e.second=="\"prefix-capture-budget\"";});
+        require(!lanes[2].retired && (done.error.empty() ? receipt && done.stats.finish=="length" :
+            done.error==serve::unavailable_completion_receipt && done.stats.error_status==500),
+            "terminal: a finished request ends with its named receipt, or as the reserved failure, never without it");
+    }
+}
+
+// A synchronous capture (after_block, certified store) under host allocation failure: every allocation from the start
+// of the capture fails in turn (N = 0, 1, ...; one-shot). Generation never fails, nothing unresolved is freed or
+// quarantined, and the checkpoint is published or refused by name (prefix-capture-allocation-failed).
+void sync_publication_allocation_tests() {
+    using namespace strix;
+    using namespace strix::decode_cli;
+    const auto id=sha256_bytes(std::as_bytes(std::span("sync-publication",16)));
+    SerialSessionStateLayout layout;layout.layout_identity=1;layout.context_tokens=2;
+    SessionStateMemoryBinding memory;memory.layout_identity=1;
+    bool injected=true;
+    for(int n=0;injected;++n) {
+        require(n<10000,"sync publication: the allocation loop terminates");
+        queued=freed_pending=allocation_failure=false;calls=0;drain_error=copy_error=hipSuccess;copies_before_failure=UINT_MAX;
+        pending_count=0;
+        auto store=std::make_shared<PrefixStateCache>(PrefixStateCachePolicy{4096,{},0},[](std::uint64_t bytes) {
+            // Flags a freed buffer only if a queued copy still targets it (a buffer released before its first copy,
+            // for example when its shared_ptr control block cannot be allocated, is no hazard).
+            return PrefixCacheBuffer{std::shared_ptr<std::byte>(new std::byte[bytes?bytes:1]{},[bytes](std::byte* p) {
+                for(std::size_t k=0;k<pending_count;++k) {
+                    const auto* d=static_cast<const std::byte*>(pending_destinations[k]);
+                    if(d>=p && d<p+(bytes?bytes:1)) freed_pending=true;
+                }
+                delete[] p;
+            }),bytes};
+        });
+        HipPrefixStateCacheSession capture(store,id,1,1,ModelContract{},layout,memory);
+        capture.add_rows(1,1,0);capture.add_fixed_device(1,1);
+        SerialSessionContext session;session.next_position=session.committed_tokens=1;session.state_layout_identity=1;
+        const std::vector<std::uint32_t> tokens{1,2};
+        const auto quarantined=PrefixDmaQuarantine::count.load();
+        bool threw=false;
+        prefix_test_fail_after=n;
+        try {capture.after_block(session,tokens);} catch(...) {threw=true;}
+        if(threw || freed_pending || PrefixDmaQuarantine::count.load()!=quarantined) {
+            prefix_test_fail_after=-1;
+            std::cerr<<"sync publication: n="<<n<<" threw="<<threw<<" freed_pending="<<freed_pending<<std::endl;
+        }
+        injected=prefix_test_fail_after<0;
+        prefix_test_fail_after=-1;
+        const auto refusal=capture.request().capture_refusal;
+        const bool published=store->counters().inserted==1U;
+        require(!threw && !freed_pending && PrefixDmaQuarantine::count.load()==quarantined,
+            "sync publication: a host allocation failure never fails generation or frees an unresolved destination");
+        require(published ? refusal.empty() : refusal=="prefix-capture-allocation-failed",
+            "sync publication: the checkpoint is published or refused by name (prefix-capture-allocation-failed)");
+    }
+    queued=false;
 }

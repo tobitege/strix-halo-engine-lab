@@ -20,8 +20,8 @@ def mapped_fixture(elapsed: float) -> dict:
         "model_content_identity": "cd" * 32,
         "execution_identity": 123,
         "context_tokens": 128,
-        "ple_lookup": "mapped",
-        "ple_lookup_identity": 10,
+        "ple_embedding_lookup": "mapped",
+        "ple_embedding_lookup_identity": 10,
         "tokens": [
             {"input_token": 1, "argmax_token": 9, "elapsed_ms": elapsed},
             {"input_token": 2, "argmax_token": 8, "elapsed_ms": elapsed},

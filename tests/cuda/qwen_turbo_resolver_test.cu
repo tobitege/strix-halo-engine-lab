@@ -54,10 +54,16 @@ int main() {
     strix::cuda::qwen_prefill::Config c;
     qt::apply(def, c);
     CHECK(!c.turbo_onfly_nvfp4 && c.turbo_namespace.empty() && def.cache_namespace.empty(), "default untouched");
-    // Refusals: onfly outside turbo, 3-bit, converted (owner's OK), HIP lever options.
+    // Refusals: onfly outside turbo, 3-bit, converted without its pack, HIP lever options.
     CHECK(throws({"--turbo-weights", "onfly"}), "onfly needs --profile turbo");
     CHECK(throws({"--profile", "turbo", "--turbo-weights", "onfly", "--turbo-weight-bits", "3"}), "3-bit refused");
-    CHECK(throws({"--profile", "turbo", "--turbo-weights", "converted", "--turbo-weights-pack", "x.gguf"}), "converted refused");
+    CHECK(throws({"--profile", "turbo", "--turbo-weights", "converted"}), "converted without a pack refused");
+    {
+        const auto conv = qt::resolve(parse({"--profile", "turbo", "--turbo-weights", "converted", "--turbo-weights-pack", "x.gguf"}));
+        strix::cuda::qwen_prefill::Config cc;
+        qt::apply(conv, cc);
+        CHECK(cc.turbo_onfly_nvfp4 && cc.turbo_pack == "x.gguf", "converted binds the nvfp4-a8 pack");
+    }
     for (const auto& row : strix::qwen::profile::levers()) {
         if (row.native_option || row.option.empty()) continue;
         bool refused = false;

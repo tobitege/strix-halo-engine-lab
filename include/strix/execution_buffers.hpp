@@ -16,13 +16,24 @@ struct ExecutionBufferRequest {
     bool parallel_moe_router = false;
     bool q4k_a8g32_gate_up = false;
     bool grouped_exact_q51_down = false;
+    // moe-wave-rows (STRIX_QWEN_LEVER_EXT): top_k x 2I FP32 slot workspace after the routed block, 16-byte aligned.
+    bool moe_wave_rows = false;
     bool q51_slot_parallel_down = false;
     bool qsa_hierarchical_selection = false;
     std::uint32_t qsa_gqa_heads_per_block = 1;
+    // Head-grouped QSA split-K (FAST/TURBO opt-in): each row workspace also holds the split-K partial extent.
+    bool qsa_split_partials = false;
     bool a8_down_q51 = false;
     bool a8_down_q80 = false;
     bool q5k_a8g32_gate_up = false;
     bool dense_a8 = false;
+    bool shared_router_gate = false;
+    // HipResidualPrecision (kept last: positional initializers of the fields above stay valid): element bytes of the
+    // HC streams (0 = activation_element_bytes) and the FP32 router-input slot (hidden slot 3; every hidden slot is
+    // then sized for FP32 elements).
+    std::uint32_t stream_element_bytes = 0;
+    bool fp32_router_input = false;
+    bool moe_route_validation = false;
 };
 
 struct ExecutionBufferPlan {

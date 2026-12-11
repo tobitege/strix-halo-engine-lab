@@ -11,6 +11,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'scripts' / 'pair' / 'ds41-pair'
@@ -122,6 +123,7 @@ class PairSetupTests(unittest.TestCase):
             self.m.main(['init', '--rank', '0', '--model-dir', str(Path(self.tmp.name) / 'models')])
         put(self.root, '/sys/module/thunderbolt_stream/srcversion', 'ABC\n')
         put(self.root, '/sys/kernel/config/thunderbolt/stream/0-2.0/data0/rx_repost_batch', '0\n')
+        put(self.root, '/sys/kernel/config/thunderbolt/stream/0-2.0/data0/gpu_direct', '0\n')
         put(self.root, '/proc/cmdline', 'ro quiet kho=off\n')
         put(self.root, '/sys/module/ttm/parameters/pages_limit', '30720000\n')
         buf = io.StringIO()
@@ -140,6 +142,73 @@ class PairSetupTests(unittest.TestCase):
         self.assertIn('/etc/modprobe.d/ttm.conf', text)
         self.assertIn('options ttm pages_limit=30720000', next(Path(os.environ['XDG_DATA_HOME']).rglob('ttm.conf')).read_text())
         self.assertIn('kho=off', text)
+
+    def test_driver_reuses_stock_stream_module(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.m.main(['init', '--rank', '0', '--model-dir', str(Path(self.tmp.name) / 'models')])
+        put(self.root, '/sys/module/thunderbolt_stream/srcversion', 'STOCK\n')
+        put(self.root, '/sys/kernel/config/thunderbolt/stream/0-2.0/data0/rx_repost_batch', '0\n')
+        buf = io.StringIO()
+        with (contextlib.redirect_stdout(buf), mock.patch.object(self.m, 'git_checkout', return_value=Path('driver')),
+              mock.patch.object(self.m, 'out', return_value='render'),
+              mock.patch.object(self.m, 'linux_tree') as linux, mock.patch.object(self.m.subprocess, 'run') as command):
+            self.assertEqual(self.m.main(['driver', '--dry-run', '--yes-root']), 0)
+        linux.assert_not_called()
+        command.assert_not_called()
+        self.assertIn('using the installed thunderbolt_stream', buf.getvalue())
+        self.assertIn('systemctl enable usb4stream-pair.service', buf.getvalue())
+
+    def test_doctor_checks_gpu_direct_without_writing_configfs(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.m.main(['init', '--rank', '0', '--model-dir', str(Path(self.tmp.name) / 'models')])
+        root = '/sys/kernel/config/thunderbolt/stream/0-2.0'
+        put(self.root, f'{root}/data0/index', '0\n')
+        put(self.root, f'{root}/data1/index', '1\n')
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.m.main(['doctor', '--no-peer'])
+        self.assertRegex(buf.getvalue(), r'WARN\s+gpu_direct\s+attribute absent .*USB4 host transport')
+        self.assertFalse((self.root / root.lstrip('/') / 'data0/gpu_direct').exists())
+        self.assertNotIn('gpu_direct', self.m.FAILS)
+        attr0 = put(self.root, f'{root}/data0/gpu_direct', '0\n')
+        attr1 = put(self.root, f'{root}/data1/gpu_direct', '1\n')
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.m.main(['check', '--no-peer'])
+        self.assertRegex(buf.getvalue(), r'PASS\s+gpu_direct\s+attribute on 2/2 configfs channels, 1 enabled')
+        self.assertEqual([attr0.read_text(), attr1.read_text()], ['0\n', '1\n'])
+
+    def test_dkms_dry_run_and_source_staging(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.m.main(['init', '--rank', '0', '--model-dir', str(Path(self.tmp.name) / 'models')])
+        put(self.root, '/lib/modules/7.2.15/build/Module.symvers', 'symbols\n')
+        buf = io.StringIO()
+        with (contextlib.redirect_stdout(buf), mock.patch.object(self.m.platform, 'release', return_value='7.2.15'),
+              mock.patch.object(self.m, 'git_checkout', return_value=Path('driver')),
+              mock.patch.object(self.m.shutil, 'which', return_value='/usr/bin/dkms'),
+              mock.patch.object(self.m, 'out', return_value=None),
+              mock.patch.object(self.m, 'linux_tree') as linux, mock.patch.object(self.m.subprocess, 'run') as command):
+            self.assertEqual(self.m.main(['driver', '--dkms', '--dry-run', '--yes-root']), 0)
+        linux.assert_not_called()
+        command.assert_not_called()
+        self.assertIn('sudo dkms install -k 7.2.15', buf.getvalue())
+
+        tree = Path(self.tmp.name) / 'kernel'
+        paths = ('include/linux/thunderbolt.h', 'include/uapi/linux/strix_gpu_stream.h', 'COPYING',
+                 'LICENSES/preferred/GPL-2.0', 'LICENSES/exceptions/Linux-syscall-note',
+                 'drivers/thunderbolt/Makefile', 'drivers/net/thunderbolt/Makefile',
+                 'drivers/thunderbolt/stream.c', 'drivers/net/thunderbolt/main.c')
+        for path in paths:
+            put(tree, path, path)
+        put(tree, 'drivers/thunderbolt/thunderbolt.mod.c', 'previous build')
+        put(tree, 'drivers/thunderbolt/thunderbolt.ko', 'previous build')
+        source = Path(self.tmp.name) / 'dkms'
+        self.m.stage_dkms_source(tree, source)
+        for path in paths:
+            self.assertEqual((source / path).read_text(), path)
+        self.assertTrue((source / 'dkms.conf').is_file())
+        self.assertFalse((source / 'drivers/thunderbolt/thunderbolt.mod.c').exists())
+        self.assertFalse((source / 'drivers/thunderbolt/thunderbolt.ko').exists())
 
     def test_manifest_rejects_unsafe_paths(self):
         cache = Path(self.tmp.name) / 'cache'
@@ -192,6 +261,42 @@ class PairSetupTests(unittest.TestCase):
         self.assertTrue(0 < len(ref['token_ids']) <= ref['max_tokens'])
         digest = hashlib.sha256(json.dumps(ref['token_ids']).encode()).hexdigest()[:16]
         self.assertEqual(digest, ref['token_ids_sha256_16'])
+
+
+class StreamSetupTests(unittest.TestCase):
+    def test_stock_and_patched_channels_publish_layout(self):
+        loader = importlib.machinery.SourceFileLoader('stream_setup', str(SCRIPT.with_name('setup-usb4stream-lab')))
+        spec = importlib.util.spec_from_loader('stream_setup', loader)
+        setup = importlib.util.module_from_spec(spec)
+        loader.exec_module(setup)
+        for supported in (False, True):
+            with self.subTest(gpu_direct=supported), tempfile.TemporaryDirectory() as tmp:
+                setup.ROOT = Path(tmp) / 'configfs'
+                setup.LAYOUT = Path(tmp) / 'usb4stream-layout.json'
+                channels = [f'{service}/{name}' for name in setup.STREAMS for service in setup.SERVICES]
+                for index, key in enumerate(channels):
+                    put(setup.ROOT, f'{key}/index', str(index))
+                    put(setup.ROOT, f'{key}/in_hopid', '9\n')
+                    put(setup.ROOT, f'{key}/out_hopid', '-1\n')
+                    if supported:
+                        put(setup.ROOT, f'{key}/gpu_direct', '1\n')
+                warning = io.StringIO()
+                with (mock.patch.object(setup.subprocess, 'run') as modprobe,
+                      mock.patch.object(setup, 'find_describe', return_value=None),
+                      contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(warning)):
+                    self.assertEqual(setup.main(), 0)
+                modprobe.assert_called_once_with(['modprobe', 'thunderbolt-stream'], check=True)
+                layout = json.loads(setup.LAYOUT.read_text())
+                for index, key in enumerate(channels):
+                    self.assertEqual(layout[key]['device'], f'/dev/tbstream{index}')
+                    self.assertEqual(layout[key]['configfs'], str(setup.ROOT / key))
+                    self.assertEqual((setup.ROOT / key / 'in_hopid').read_text(), '9\n')
+                    attr = setup.ROOT / key / 'gpu_direct'
+                    if supported:
+                        self.assertEqual(attr.read_text(), '0\n')
+                    else:
+                        self.assertFalse(attr.exists())
+                self.assertEqual('using host USB4 streams' in warning.getvalue(), not supported)
 
 
 if __name__ == '__main__':

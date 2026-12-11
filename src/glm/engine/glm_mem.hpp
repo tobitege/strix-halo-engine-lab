@@ -159,7 +159,7 @@ AllocModel infer_alloc_model(std::uint64_t size, double measured);
 // the caller repeats once, then uses this function's conservative answer (the worse of max and the 2 MiB granule).
 AllocModel model_from_batches(std::uint64_t size, const std::vector<double>& per_batch, bool& consistent);
 
-// Size of the single allocation strix_weights_prepare_parts makes for one linear (strix-trellis prepare_regions:
+// Size of the single allocation strix_stage_resident_weights_parts makes for one linear (strix-trellis prepare_regions:
 // trellis, suh, svh, bias regions, each start aligned to STRIX_TRELLIS_WORKSPACE_ALIGNMENT = 256).
 std::uint64_t prepared_bytes(std::uint64_t tr, std::uint64_t suh, std::uint64_t svh, std::uint64_t bias = 0, std::uint64_t align = 256);
 

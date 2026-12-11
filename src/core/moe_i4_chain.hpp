@@ -2,8 +2,10 @@
 // Candidate FAST_I4 chain. Bindings name model geometry, row maps and nonlinear arithmetic;
 // all gather/transform/quantise, paired mainloops and output accumulation live on this core.
 #include "tiled_core.hpp"
+#include "strix/levers.hpp"
 #include "activation_quant.hpp"
 #include "linear_plan.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "moe_i4_arithmetic.hpp"
 #include "moe_i4_chain_plan.hpp"
 #include <cstdlib>
@@ -19,7 +21,7 @@ namespace strix::core::moe_i4 {
 inline constexpr unsigned kPlan2Rows = 64;
 // STRIX_MOE_I4_CHAIN=0|1 overrides the engine's default (def).
 inline bool enabled(bool def = false) {
-    const char* p = std::getenv("STRIX_MOE_I4_CHAIN");
+    const char* p = ::strix::levers::raw("STRIX_MOE_I4_CHAIN");
     if (!p || !*p) return def;
     if (std::strcmp(p, "0") == 0) return false;
     if (std::strcmp(p, "1") == 0) return true;
@@ -27,7 +29,7 @@ inline bool enabled(bool def = false) {
 }
 // STRIX_MOE_I4_CHAIN_GSAVE=0|1: paired gate kept in global FP32 scratch (1) or registers (0).
 inline bool gsave_enabled(bool def = true) {
-    const char* p = std::getenv("STRIX_MOE_I4_CHAIN_GSAVE");
+    const char* p = ::strix::levers::raw("STRIX_MOE_I4_CHAIN_GSAVE");
     if (!p || !*p) return def;
     if (std::strcmp(p, "0") == 0) return false;
     if (std::strcmp(p, "1") == 0) return true;
@@ -183,10 +185,22 @@ template<class Binding> __global__ void fp16_activation_rows(Binding b,const flo
 // Fp16 (paired only): the SwiGLU epilogue stores the down input as FP16 rows (at16[pair*I + col], the
 // values reference_store / fp16_activation_rows write) instead of the A4 image, for a routed down that
 // keeps FP16 activations (gate/up-only INT4 layers). Same activation arithmetic, no quantiser.
+// Optional binding trait kDirect (default false = the EXL3-basis chain above, unchanged). A direct binding stores plain
+// group-scaled weights (no suh / svh, no FP16 boundaries):
+//   - gate and up read ONE A4 row per assignment (the token's row, input_map()[pos]); the down reads row pair(pos);
+//   - the epilogues take the raw FP32 totals (tiled_core kPlainOut): no output hadamard128, no column scale;
+//   - the down input is activation(pair, gate, up), rotated by hadamard128 when Binding::kRotate (the binding's weights
+//     are then stored rotated along K, so the product is preserved), then the same iu4_quant128;
+//   - Binding::kDownImage == false: no down image; the paired epilogue hands the activation values to
+//     store_activation(pair, col, values) (a layer whose down runs another kernel).
+template<class B,class=void> struct binding_direct : std::false_type {};
+template<class B> struct binding_direct<B,std::void_t<decltype(B::kDirect)>> : std::bool_constant<B::kDirect> {};
 template<class Binding,bool Pair,bool GSave=false,bool Fp16=false> struct Chain {
     static constexpr bool kActive = true;
+    static constexpr bool kDirect = binding_direct<Binding>::value;
+    static constexpr bool kPlainOut = kDirect;
     static constexpr int kPasses = Pair ? 2 : 1;
-    static constexpr uint32_t kPassRow = Pair ? 1 : 0;
+    static constexpr uint32_t kPassRow = Pair && !kDirect ? 1 : 0;
     static constexpr bool kSaveRegs = Pair && !GSave;
     Binding b; Weights w;
     uint8_t* aq; float* as;
@@ -199,7 +213,8 @@ template<class Binding,bool Pair,bool GSave=false,bool Fp16=false> struct Chain 
         // would copy the whole kernel argument to scratch.
         auto pick=[&](const auto (&v)[3]) { if constexpr (Pair) return pass==0 ? v[0] : v[1]; else return v[2]; };
         q=reinterpret_cast<const uint32_t*>(pick(w.q)+size_t(e)*pick(w.q_stride));
-        s=pick(w.s)+size_t(e)*pick(w.s_stride); svh=pick(w.svh)[e];
+        s=pick(w.s)+size_t(e)*pick(w.s_stride);
+        if constexpr (!kDirect) svh=pick(w.svh)[e];
     }
     __device__ __forceinline__ void store(unsigned pos,unsigned col,int pass,int slot,float (&v)[4],float* saved) const {
         const unsigned pair=b.pair(pos);
@@ -213,14 +228,20 @@ template<class Binding,bool Pair,bool GSave=false,bool Fp16=false> struct Chain 
                 float g[4],a[4];
                 #pragma unroll
                 for (unsigned j=0;j<4;++j) { if constexpr (GSave) g[j]=gp[32*j]; else g[j]=saved[unsigned(slot)*4+j]; }
-                EpiloguePolicy<Binding>{b}.activation(expert,col,g,v,a);
+                if constexpr (kDirect) {
+                    #pragma unroll
+                    for (unsigned j=0;j<4;++j) a[j]=b.activation(pair,g[j],v[j]);
+                    if constexpr (!Binding::kDownImage) { b.store_activation(pair,col,a); return; }
+                    if constexpr (Binding::kRotate) hadamard128(a);
+                } else EpiloguePolicy<Binding>{b}.activation(expert,col,g,v,a);
                 if constexpr (Fp16) {
                     _Float16* row=at16+size_t(pair)*Binding::I+col+(threadIdx.x&31U);
                     #pragma unroll
                     for (unsigned j=0;j<4;++j) row[32*j]=_Float16(a[j]);
                 } else iu4_quant128(a,aq+size_t(pair)*(Binding::I/2),as+size_t(pair)*(Binding::I/64),col,threadIdx.x&31U);
             }
-        } else EpiloguePolicy<Binding>{b}.contribution(pair,col,v);
+        } else if constexpr (kDirect) b.contribution(pair,col,v);
+        else EpiloguePolicy<Binding>{b}.contribution(pair,col,v);
     }
 };
 template<int Plan,bool Pair,bool GSave,class Binding,bool Fp16=false> hipError_t launch(const Binding& b,const Weights& w,
@@ -234,6 +255,8 @@ template<int Plan,bool Pair,bool GSave,class Binding,bool Fp16=false> hipError_t
     // Paired: A is the pre-quantised gate/up image gq/gs, row 2*pair+pass (pass offset via kPassRow).
     // Down: A is the down image aq/as written by the paired epilogue, row = pair.
     gp.a_mul=Pair ? 2U : 1U;
+    // Direct binding: gate and up share the token's A4 row (input_map()[pos], no pass offset).
+    if constexpr (C::kDirect) { if constexpr (Pair) { gp.map=b.input_map(); gp.a_mul=1U; } }
     const unsigned K=Pair ? Binding::H : Binding::I, N=Pair ? Binding::I : Binding::H;
     const auto kernel=wmma_tiled::tiled_core<TiledContract<PackedIU4>,c.bm,c.bn,c.wm,c.wn,true,0,false,false,64,true,wmma_tiled::NoAdapter,C>;
     // Reject spills/insufficient residency before launching. No token/route readback.
@@ -242,8 +265,8 @@ template<int Plan,bool Pair,bool GSave,class Binding,bool Fp16=false> hipError_t
     int blocks=0; status=hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,kernel,G::threads,0);
     if (status!=hipSuccess) return status;
     if (attr.localSizeBytes || blocks*G::waves<4) return hipErrorNotSupported;
-    kernel<<<dim3(max_tiles*(N/c.bn)),G::threads,0,stream>>>(reinterpret_cast<const uint32_t*>(w.q[0]),nullptr,nullptr,
-        K,N,0,1,nullptr,nullptr,nullptr,1.f,0.f,1,Pair ? gq : aq,Pair ? gs : as,w.s[0],nullptr,gp,{},C{b,w,aq,as,gsave,at16});
+    STRIX_HIP_LAUNCH(Rdna3Layout, kernel<<<dim3(max_tiles*(N/c.bn)),G::threads,0,stream>>>(reinterpret_cast<const uint32_t*>(w.q[0]),nullptr,nullptr,
+        K,N,0,1,nullptr,nullptr,nullptr,1.f,0.f,1,Pair ? gq : aq,Pair ? gs : as,w.s[0],nullptr,gp,{},C{b,w,aq,as,gsave,at16}));
     return hipGetLastError();
 }
 // gsave != nullptr (paired only): pass-0 gate values go to global scratch (pairs*I floats),

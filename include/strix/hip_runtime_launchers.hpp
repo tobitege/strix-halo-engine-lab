@@ -2,9 +2,11 @@
 
 #include "strix/execution_binding.hpp"
 #include "strix/launch_dispatch.hpp"
+#include "strix/core/mtp_launchers.hpp"
 
 #include <cstdint>
 #include <span>
+#include <optional>
 #include <string>
 
 namespace strix {
@@ -14,11 +16,33 @@ enum class HipActivationStorage : std::uint32_t {
     fp32 = 4,
 };
 
+// Residual / router-input precision of an MoE decode (shared stream/router contract). The canonical layout stores the
+// residual streams and the router input in the activation format; the FP32 layout keeps the residual (HC) streams in
+// FP32 and gives the router an FP32 copy of its input row (the normed hidden before the activation rounding), while the
+// attention, expert and shared-expert inputs keep the activation format. Default = canonical (bytes unchanged).
+struct HipResidualPrecision {
+    HipActivationStorage streams = HipActivationStorage::bf16;
+    bool fp32_router_input = false;
+    [[nodiscard]] constexpr bool canonical(HipActivationStorage activation) const noexcept {
+        return streams == activation && !fp32_router_input;
+    }
+    friend constexpr bool operator==(const HipResidualPrecision&, const HipResidualPrecision&) = default;
+};
+
+// Storage of the residual streams of a launcher whose optional stream field is unset: the activation format.
+[[nodiscard]] constexpr HipActivationStorage hip_stream_storage(
+    HipActivationStorage activation, const std::optional<HipActivationStorage>& streams) noexcept {
+    return streams.value_or(activation);
+}
+
 struct HipElementwiseLauncherConfig {
     std::uint32_t hidden_size = 0;
     std::uint32_t hc_count = 0;
     HipActivationStorage activation =
         HipActivationStorage::bf16;
+    // HC stream storage of expand (output) and inject (input and output streams) when it differs from `activation`
+    // (HipResidualPrecision::streams). Unset = `activation`. Combine has no streams and ignores it.
+    std::optional<HipActivationStorage> stream_activation;
 };
 
 void register_hip_elementwise_kernel_variants(
@@ -69,6 +93,19 @@ struct ElementwiseRowsViews {
 };
 ElementwiseRowsViews inject_known_window_rows_views(std::span<const ExecutionDispatchContext> rows,
     const HipElementwiseLauncherConfig& config);
+// The buffers of one inject step as its one-step launcher admits them (user_data is that launcher's
+// configuration), for a pair consumer that runs the inject arithmetic inside its own kernel. False (nothing
+// resolved) for distinct residual stream storage.
+struct HipInjectStepView {
+    const HipElementwiseLauncherConfig* config = nullptr;
+    const void* hyper = nullptr;
+    const void* hidden = nullptr;
+    const float* weights = nullptr;
+    const void* output = nullptr;
+};
+bool hip_inject_step_view(const ExecutionDispatchContext& context, void* user_data, HipInjectStepView& view);
+// The one-step inject launcher function, the key of its pair launchers (strix/step_fold.hpp).
+ExecutionLaunchFunction hip_inject_launch_function() noexcept;
 ElementwiseRowsViews moe_combine_known_window_rows_views(std::span<const ExecutionDispatchContext> rows,
     const HipElementwiseLauncherConfig& config);
 // Prefill (STRIX_QPF2K_HC): the views of an admitted full-T inject / MoE-combine rows call (the prefill launch's
@@ -89,7 +126,8 @@ bool moe_combine_known_prefill_rows_views(std::span<const ExecutionDispatchConte
 void moe_combine_known_window_rows_preflight(std::span<const ExecutionDispatchContext> rows,
     const HipElementwiseLauncherConfig& config);
 // The inject rows of several sessions' windows (segments of 2/4/8 rows, each admitted as its window; up to
-// 32 rows) in one launch: every row's elements exactly as its own window's launch.
+// 128 rows, kCohortOperatorMaxRows) in one pass of launches of at most 32 rows: every row's elements exactly as its
+// own window's launch.
 void inject_known_window_cohort_rows_launch(std::span<const std::span<const ExecutionDispatchContext>> segments,
     const HipElementwiseLauncherConfig& config);
 // The same for the MoE-combine rows (shared + routed per row).
@@ -138,16 +176,5 @@ private:
     HipElementwiseLauncherConfig config_;
 };
 
-// Source-only native MTP entry points; qualification is separate.
-struct MtpNativeContext;
-enum class MtpInjectRole : unsigned { attention, mlp };
-void preflight_hip_mtp_inject(const MtpNativeContext&,MtpInjectRole);
-void launch_hip_mtp_inject(const MtpNativeContext&,MtpInjectRole,void* stream);
-// Multi-session draft batch (at most 8 contexts, on `stream`): every context's inject, and every context's
-// publish_next_state copy (wide_next -> wide_current); each row equals its own one-token launch/copy.
-void launch_hip_mtp_inject_rows(std::span<const MtpNativeContext> contexts,MtpInjectRole,void* stream);
-void launch_hip_mtp_publish_next_rows(std::span<const MtpNativeContext> contexts,void* stream);
-void preflight_hip_mtp_moe_combine(const MtpNativeContext&);
-void launch_hip_mtp_moe_combine(const MtpNativeContext&,void* stream);
-
+// Native MTP entry points: declared by the speculation layer (strix/core/mtp_launchers.hpp).
 }  // namespace strix

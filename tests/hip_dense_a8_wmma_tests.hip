@@ -1,6 +1,10 @@
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "../src/hip_q8_rows_gemv.hpp"
+#include "../src/hip_q8_rows_sites.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -86,7 +90,7 @@ __global__ __launch_bounds__(256) void dense_a8_quantize_kernel(const Input* inp
     if (lane == 0U) deltas[static_cast<std::uint64_t>(b) * stride + r] = delta;
 }
 
-__device__ __forceinline__ int dot4(int a, int b, int acc) { return __builtin_amdgcn_sudot4(true, a, true, b, acc, false); }
+__device__ __forceinline__ int dot4(int a, int b, int acc) { return STRIX_HIP_SUDOT4(true, a, true, b, acc, false); }
 template <unsigned D> __device__ __forceinline__ int lane_xor_int(int v) {
     return __builtin_amdgcn_mov_dpp(v, 0x160 | static_cast<int>(D), 0xf, 0xf, false);
 }
@@ -203,8 +207,8 @@ __global__ __launch_bounds__(128) void dense_a8_wmma_kernel(const std::int8_t* c
             for (unsigned t = 0; t < TM; ++t)
 #pragma unroll
                 for (unsigned u = 0; u < TN; ++u) {
-                    v8i c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, ab[s][t][0], true, wb[s][u][0], zero, false);
-                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, ab[s][t][1], true, wb[s][u][1], c, false);
+                    v8i c = STRIX_HIP_WMMA_IU8(true, ab[s][t][0], true, wb[s][u][0], zero, false);
+                    c = STRIX_HIP_WMMA_IU8(true, ab[s][t][1], true, wb[s][u][1], c, false);
 #pragma unroll
                     for (unsigned e = 0; e < 8U; ++e) {
                         const float scale = dw[s][u] * da[t][e];
@@ -229,7 +233,7 @@ __global__ __launch_bounds__(128) void dense_a8_wmma_kernel(const std::int8_t* c
 // Current FP32 path (the GDN sites' coefficient/FMA/tree) for the baseline timings.
 __device__ __forceinline__ float baseline_coefficient(unsigned scale, std::int8_t code) {
     float result;
-    asm("v_fma_mix_f32 %0, %1, %2, neg(0) op_sel_hi:[1,0,0]" : "=v"(result) : "v"(scale), "v"(static_cast<float>(code)));
+    STRIX_HIP_RDNA3_ASM(asm("v_fma_mix_f32 %0, %1, %2, neg(0) op_sel_hi:[1,0,0]" : "=v"(result) : "v"(scale), "v"(static_cast<float>(code))));
     return result;
 }
 template <class In, unsigned Rows> struct BaselineSite {
@@ -398,9 +402,9 @@ struct Activations {
     }
     void quantize(hipStream_t stream) const {
         const std::uint32_t items = rows * (width / 32U), grid = (items + 7U) / 8U;
-        if (bf) hipLaunchKernelGGL(dense_a8_quantize_kernel<std::uint16_t>, dim3(grid), dim3(256), 0, stream,
+        if (bf) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, dense_a8_quantize_kernel<std::uint16_t>, dim3(grid), dim3(256), 0, stream,
             input.as<std::uint16_t>(), rows, width, codes.as<std::int8_t>(), deltas.as<float>(), stride);
-        else hipLaunchKernelGGL(dense_a8_quantize_kernel<float>, dim3(grid), dim3(256), 0, stream,
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, dense_a8_quantize_kernel<float>, dim3(grid), dim3(256), 0, stream,
             input.as<float>(), rows, width, codes.as<std::int8_t>(), deltas.as<float>(), stride);
         check(hipGetLastError(), "quantize launch");
     }
@@ -409,7 +413,7 @@ struct Activations {
 template <unsigned Rows, unsigned G>
 void launch_dot4(const Activations& a, const Buffer& w, Buffer& out, std::uint32_t row0, std::uint32_t outputs, hipStream_t stream) {
     constexpr unsigned PerBlock = 8U * (32U / G);
-    hipLaunchKernelGGL((dense_a8_dot4_kernel<Rows, G>), dim3((outputs + PerBlock - 1U) / PerBlock), dim3(256), 0, stream,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (dense_a8_dot4_kernel<Rows, G>), dim3((outputs + PerBlock - 1U) / PerBlock), dim3(256), 0, stream,
         a.codes.as<std::int8_t>(), a.deltas.as<float>(), a.stride, w.as<unsigned char>(), out.as<float>(), row0, a.width, outputs);
 }
 template <unsigned G>
@@ -430,7 +434,7 @@ void launch_dot4_rows(unsigned rows, const Activations& a, const Buffer& w, Buff
 template <unsigned TM, unsigned TN>
 void launch_wmma(const Activations& a, const Buffer& w, Buffer& out, std::uint32_t outputs, hipStream_t stream) {
     const std::uint32_t row_tiles = (a.rows + 16U * TM - 1U) / (16U * TM), groups = (outputs + 16U * TN - 1U) / (16U * TN);
-    hipLaunchKernelGGL((dense_a8_wmma_kernel<TM, TN>), dim3(row_tiles * ((groups + 3U) / 4U)), dim3(128), 0, stream,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (dense_a8_wmma_kernel<TM, TN>), dim3(row_tiles * ((groups + 3U) / 4U)), dim3(128), 0, stream,
         a.codes.as<std::int8_t>(), a.deltas.as<float>(), a.stride, w.as<unsigned char>(), out.as<float>(), a.rows, a.width, outputs);
     check(hipGetLastError(), "wmma launch");
 }
@@ -532,6 +536,11 @@ void exact_case(hipStream_t stream, const Shape& shape, std::uint32_t rows, unsi
 // Engine forms (q8_rows::launch_dense_a8: quantizer + dot4 rows <= 8 / WMMA 16, 32, 64) through a
 // two-segment site, against the serial reference. Rows of one launch are rows base..base+R-1 of
 // the fixture; every R must give each row the reference bits.
+// The shape table defaults to never (no a8_row_tile_rows member): the EngineSite has none.
+struct TraitlessSite {};
+struct WideInputTraitSite { static constexpr unsigned a8_row_tile_rows = 0U; };
+static_assert(q8_rows::a8_row_tile_mask<TraitlessSite>() == 0U && q8_rows::a8_row_tile_mask<WideInputTraitSite>() == 0U);
+static_assert(!q8_rows::a8_row_tile_mask_has(q8_rows::a8_row_tile_mask<WideInputTraitSite>(), 8U));
 template <class In, unsigned Rows> struct EngineSite {
     using Input = In;
     static constexpr unsigned rows = Rows, a8_family = 3U;
@@ -544,7 +553,9 @@ template <class In, unsigned Rows> struct EngineSite {
     __device__ static float add(float lower, float upper) { return lower + upper; }
     __device__ void store(std::uint32_t out, unsigned r, float value) const { output[static_cast<std::uint64_t>(r) * outputs + out] = value; }
 };
-template <class In, unsigned Rows>
+// Tile = true: quantizer into the family slot, then the 16-row tile kernel with a partial tile
+// (2..15 rows), whatever the shape table and STRIX_DENSE_A8_ROW_TILE say.
+template <class In, unsigned Rows, bool Tile = false>
 void launch_engine(const Activations& a, std::uint32_t base, const Buffer& weights, std::uint32_t outputs, Buffer& out,
     hipStream_t stream) {
     EngineSite<In, Rows> site{};
@@ -555,7 +566,12 @@ void launch_engine(const Activations& a, std::uint32_t base, const Buffer& weigh
         site.input[r] = a.input.as<unsigned char>() + static_cast<std::uint64_t>(base + r) * a.width * sizeof(In);
     site.width = a.width; site.outputs = outputs; site.output = out.as<float>();
     // Over 64 rows only the dense A8 form exists (the prompt sites call it directly).
-    if constexpr (Rows > 64U) q8_rows::launch_dense_a8(site, stream, false);
+    if constexpr (Tile) {
+        const auto slot = q8_rows::dense_a8_slot(q8_rows::a8_family_of<decltype(site)>());
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, q8_rows::dense_a8_quantize_kernel<decltype(site)>, dim3((Rows * (a.width / 8U) + 255U) / 256U),
+            dim3(256), 0, stream, site, slot.codes, slot.deltas);
+        q8_rows::launch_dense_a8_projection(site, slot, stream);
+    } else if constexpr (Rows > 64U) q8_rows::launch_dense_a8(site, stream, false);
     else q8_rows::launch(site, true, stream);
     check(hipGetLastError(), "engine dense A8 launch");
 }
@@ -604,7 +620,7 @@ void engine_case(hipStream_t stream, const Shape& shape, unsigned flavor, std::u
                 site.input[r] = a.input.as<unsigned char>() + static_cast<std::uint64_t>(r) * shape.width * (shape.bf16 ? 2U : 4U);
             site.width = shape.width;
             const std::uint32_t items = total * (shape.width / 8U);
-            hipLaunchKernelGGL(q8_rows::dense_a8_quantize_kernel<decltype(site)>, dim3((items + 255U) / 256U), dim3(256), 0, stream,
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, q8_rows::dense_a8_quantize_kernel<decltype(site)>, dim3((items + 255U) / 256U), dim3(256), 0, stream,
                 site, codes.as<std::int8_t>(), deltas.as<float>());
             check(hipGetLastError(), "engine quantizer launch");
         };
@@ -638,6 +654,32 @@ void engine_case(hipStream_t stream, const Shape& shape, unsigned flavor, std::u
                         describe(std::bit_cast<std::uint32_t>(g)));
             }
         ++cases;
+    }
+    if constexpr (Total == 64U) {
+        // Partial tile (2..8 real rows, unused tile rows repeat the last real row): the dot4 bits per real row.
+        const auto tile = [&](unsigned rows, std::uint32_t base) {
+            switch (rows) {
+#define STRIX_TILE_CASE(R) case R: if (a.bf) launch_engine<std::uint16_t, R, true>(a, base, weights, outputs, out, stream);                 else launch_engine<float, R, true>(a, base, weights, outputs, out, stream); break;
+            STRIX_TILE_CASE(2U) STRIX_TILE_CASE(3U) STRIX_TILE_CASE(4U) STRIX_TILE_CASE(5U) STRIX_TILE_CASE(6U) STRIX_TILE_CASE(7U) STRIX_TILE_CASE(8U)
+#undef STRIX_TILE_CASE
+            default: break;
+            }
+        };
+        for (unsigned rows = 2U; rows <= 8U; ++rows) {
+            const std::uint32_t base = (rows * 5U) % (total - rows + 1U);
+            out.poison(stream);
+            tile(rows, base);
+            check(hipGetLastError(), "engine partial tile launch");
+            check(hipStreamSynchronize(stream), "engine partial tile");
+            const auto got = out.download<float>();
+            for (std::uint32_t r = 0; r < rows; ++r)
+                for (std::uint32_t n = (base + r) % step_n; n < outputs; n += step_n)
+                    if (std::bit_cast<std::uint32_t>(reference[static_cast<std::size_t>(base + r) * outputs + n]) !=
+                        std::bit_cast<std::uint32_t>(got[static_cast<std::size_t>(r) * outputs + n]))
+                        throw std::runtime_error(tag + " partial tile rows=" + std::to_string(rows) + ": row " + std::to_string(base + r) +
+                            " output " + std::to_string(n) + " differs from the dot4 form");
+            ++cases;
+        }
     }
 }
 
@@ -762,7 +804,7 @@ void prompt_bench(hipStream_t stream) {
             const auto slot = q8_rows::dense_a8_wide_slot(q8_rows::a8_family_of<decltype(site)>());
             const std::uint32_t items = 256U * (shape.width / 8U);
             const float quant = median_us([&] {
-                hipLaunchKernelGGL(q8_rows::dense_a8_quantize_kernel<decltype(site)>, dim3((items + 255U) / 256U), dim3(256), 0, stream,
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, q8_rows::dense_a8_quantize_kernel<decltype(site)>, dim3((items + 255U) / 256U), dim3(256), 0, stream,
                     site, slot.codes, slot.deltas);
             }, stream);
             const float project = median_us([&] { q8_rows::launch_dense_a8_projection(site, slot, stream); }, stream);
@@ -779,7 +821,7 @@ void prompt_bench(hipStream_t stream) {
             site.width = a.width; site.outputs = shape.outputs; site.output = out.as<float>();
             const auto slot = q8_rows::dense_a8_slot(q8_rows::a8_family_of<decltype(site)>());
             const std::uint32_t items = 64U * (shape.width / 8U);
-            hipLaunchKernelGGL(q8_rows::dense_a8_quantize_kernel<decltype(site)>, dim3((items + 255U) / 256U), dim3(256), 0, stream,
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, q8_rows::dense_a8_quantize_kernel<decltype(site)>, dim3((items + 255U) / 256U), dim3(256), 0, stream,
                 site, slot.codes, slot.deltas);
             const float project = median_us([&] { q8_rows::launch_dense_a8_projection(site, slot, stream); }, stream);
             std::cout << "prompt " << shape.name << " T=64: projection " << project << " us (" << ops / 4.0 / (project * 1e6) << " TOPS)\n";
@@ -813,7 +855,7 @@ void schedule_shape(const Shape& shape, hipStream_t stream, unsigned flavor) {
     Buffer halves(static_cast<std::size_t>(Rows) * shape.width * 2U);
     using Site = decltype(site_for(f16_out));
     const auto items = Rows * (shape.width / 8U);
-    hipLaunchKernelGGL(q8_rows::dense_f16_convert_kernel<Site>, dim3((items + 255U) / 256U), dim3(256), 0,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, q8_rows::dense_f16_convert_kernel<Site>, dim3((items + 255U) / 256U), dim3(256), 0,
         stream, s16, halves.as<_Float16>(), q8_rows::dense_f16_overflow_counter());
     std::vector<unsigned char> baseline(n * 4U), tuned(n * 4U);
     const auto fp16 = [&]<unsigned BM,unsigned BN,unsigned WM,unsigned WN,unsigned Tune>() {
@@ -826,15 +868,15 @@ void schedule_shape(const Shape& shape, hipStream_t stream, unsigned flavor) {
         check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,kernel,256,0),"FP16 occupancy");
         std::cout << "FP16 resource tune=" << Tune << " vgpr=" << attr.numRegs << " lds=" << attr.sharedSizeBytes
                   << " local=" << attr.localSizeBytes << " resident_blocks_per_mp=" << blocks << '\n';
-        hipLaunchKernelGGL(kernel, dim3(Rows / BM * ((shape.outputs + BN-1U) / BN)), dim3(256), 0, stream, s16, halves.as<_Float16>());
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(Rows / BM * ((shape.outputs + BN-1U) / BN)), dim3(256), 0, stream, s16, halves.as<_Float16>());
         check(hipStreamSynchronize(stream), "FP16 schedule gate");
         check(hipMemcpy(tuned.data(), f16_out.p, n * 4U, hipMemcpyDeviceToHost), "FP16 schedule bytes");
         if constexpr (Tune == 0U) baseline = tuned;
         else require(tuned == baseline, "dense FP16 schedule changed bytes");
         // STRIX_INTPREFILL_SCHED_BENCH=1: kernel time of this tile and tune (median of 30, warm L2/MALL).
-        if (std::getenv("STRIX_INTPREFILL_SCHED_BENCH") && flavor == 0U) {
+        if (::strix::levers::raw("STRIX_INTPREFILL_SCHED_BENCH") && flavor == 0U) {
             const float us = median_us([&] {
-                hipLaunchKernelGGL(kernel, dim3(Rows / BM * ((shape.outputs + BN-1U) / BN)), dim3(256), 0, stream, s16, halves.as<_Float16>());
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(Rows / BM * ((shape.outputs + BN-1U) / BN)), dim3(256), 0, stream, s16, halves.as<_Float16>());
             }, stream);
             std::cout << "FP16 bench " << shape.name << " T=" << Rows << " tile " << BM << "x" << BN << " tune=" << Tune << ": "
                       << us << " us " << 2.0 * Rows * shape.width * shape.outputs / (us * 1e6) << " TFLOPS\n";
@@ -857,7 +899,7 @@ void schedule_shape(const Shape& shape, hipStream_t stream, unsigned flavor) {
     schedule_tiles.template operator()<64U,64U,32U,16U>();
     schedule_tiles.template operator()<64U,128U,32U,32U>();
     if constexpr (Rows >= 64U) {
-    hipLaunchKernelGGL(q8_rows::dense_a8_quantize_kernel<Site>, dim3((items + 255U) / 256U), dim3(256), 0,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, q8_rows::dense_a8_quantize_kernel<Site>, dim3((items + 255U) / 256U), dim3(256), 0,
         stream, s16, a.codes.as<std::int8_t>(), a.deltas.as<float>());
     const auto iu8 = [&]<unsigned Waves,bool Single>() {
         hipFuncAttributes attr{};int blocks=0;
@@ -866,7 +908,7 @@ void schedule_shape(const Shape& shape, hipStream_t stream, unsigned flavor) {
         check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,kernel,32U*Waves,0),"IU8 occupancy");
         std::cout << "IU8 resource single=" << Single << " vgpr=" << attr.numRegs << " lds=" << attr.sharedSizeBytes
                   << " local=" << attr.localSizeBytes << " resident_blocks_per_mp=" << blocks << '\n';
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_rows::project_rows_dense_a8_wmma_lds2_kernel<Site, Waves, Single>),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_rows::project_rows_dense_a8_wmma_lds2_kernel<Site, Waves, Single>),
             dim3(Rows / 64U * ((shape.outputs + 32U*Waves-1U) / (32U*Waves))), dim3(32U*Waves), 0, stream,
             s16, a.codes.as<std::int8_t>(), a.deltas.as<float>());
         check(hipStreamSynchronize(stream), "IU8 LDS gate");
@@ -1048,7 +1090,7 @@ void rows_bench_shape(const Shape& shape, hipStream_t stream, Buffer& flush) {
     site.segments = q8_rows::segments({{weights.p, shape.outputs}});
     site.width = shape.width; site.outputs = shape.outputs; site.output = out.as<float>();
     const auto items = Rows * (shape.width / 8U);
-    hipLaunchKernelGGL(q8_rows::dense_f16_convert_kernel<Site>, dim3((items + 255U) / 256U), dim3(256), 0, stream, site,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, q8_rows::dense_f16_convert_kernel<Site>, dim3((items + 255U) / 256U), dim3(256), 0, stream, site,
         halves.as<_Float16>(), q8_rows::dense_f16_overflow_counter());
     const auto tile = [&]<unsigned BM, unsigned BN, unsigned WM, unsigned WN, unsigned Tune>() {
     const auto kernel = [] {
@@ -1062,13 +1104,13 @@ void rows_bench_shape(const Shape& shape, hipStream_t stream, Buffer& flush) {
     for (unsigned it = 0; it < 13U; ++it) {
         check(hipMemsetAsync(flush.p, static_cast<int>(it), flush.bytes, stream), "flush");
         check(hipEventRecord(start, stream), "record");
-        hipLaunchKernelGGL(kernel, grid, dim3(256), 0, stream, site, halves.as<_Float16>());
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, grid, dim3(256), 0, stream, site, halves.as<_Float16>());
         check(hipEventRecord(stop, stream), "record");
         check(hipEventSynchronize(stop), "sync");
         float ms = 0; check(hipEventElapsedTime(&ms, start, stop), "elapsed");
         if (it >= 3U) cold.push_back(ms * 1000.0F);
     }
-    const float hot = median_us([&] { hipLaunchKernelGGL(kernel, grid, dim3(256), 0, stream, site, halves.as<_Float16>()); }, stream, 10U);
+    const float hot = median_us([&] { STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, grid, dim3(256), 0, stream, site, halves.as<_Float16>()); }, stream, 10U);
     check(hipEventDestroy(start), "event"); check(hipEventDestroy(stop), "event");
     std::sort(cold.begin(), cold.end());
     const float us = cold[cold.size() / 2U];
@@ -1125,7 +1167,7 @@ void small_quantized_case(hipStream_t stream, unsigned width, unsigned outputs, 
     };
     out.poison(stream);
     constexpr unsigned Outs = q8_rows::dense_a8_outs_of<EngineSite<float, Rows>>();
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_rows::project_rows_dense_a8_kernel<EngineSite<float, Rows>, Outs, false, false>),
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_rows::project_rows_dense_a8_kernel<EngineSite<float, Rows>, Outs, false, false>),
         dim3((outputs + Outs * q8_rows::kWaves - 1U) / (Outs * q8_rows::kWaves)), dim3(q8_rows::kThreads),
         0, stream, site, slot.codes, slot.deltas);
     verify("small quantized dot4 control");
@@ -1134,9 +1176,124 @@ void small_quantized_case(hipStream_t stream, unsigned width, unsigned outputs, 
     verify("small quantized WMMA dispatch");
 }
 
+// No-model narrow-rows group bench (STRIX_Q8_ROWS_GROUP_BENCH="K:N1,N2,...;K:N,..."). For every group of decode
+// projections that read the same FP32 row: (a) each N alone, (b) the N's as back-to-back separate launches, (c) one launch
+// with the N's as segments, (d) dense A8 (incl. quantizer) per N back-to-back. A 64 MiB memset before every timed
+// iteration evicts the weights from L2 / MALL, so every arm reads DRAM. Grouped outputs must equal separate ones bitwise.
+float flushed_median_us(const std::function<void()>& enqueue, const Buffer& flush, hipStream_t stream, unsigned timed = 20U) {
+    hipEvent_t start, stop;
+    check(hipEventCreate(&start), "event"); check(hipEventCreate(&stop), "event");
+    std::vector<float> samples;
+    for (unsigned it = 0; it < timed + 2U; ++it) {
+        check(hipMemsetAsync(flush.p, static_cast<int>(it & 0x7fU), flush.bytes, stream), "flush");
+        check(hipEventRecord(start, stream), "record"); enqueue(); check(hipEventRecord(stop, stream), "record");
+        check(hipEventSynchronize(stop), "sync");
+        float ms = 0; check(hipEventElapsedTime(&ms, start, stop), "elapsed");
+        if (it >= 2U) samples.push_back(ms * 1000.0F);
+    }
+    check(hipEventDestroy(start), "event"); check(hipEventDestroy(stop), "event");
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size() / 2U];
+}
+void group_bench(const std::string& spec, hipStream_t stream) {
+    std::cout.setf(std::ios::fixed); std::cout.precision(1);
+    const Buffer flush(std::size_t{64} << 20U);
+    std::size_t at = 0;
+    while (at < spec.size()) {
+        const auto end = std::min(spec.find(';', at), spec.size());
+        const auto group = spec.substr(at, end - at);
+        at = end + 1U;
+        const auto colon = group.find(':');
+        require(colon != std::string::npos, "group bench: expected K:N1,N2,...");
+        const auto width = static_cast<std::uint32_t>(std::stoul(group.substr(0, colon)));
+        std::vector<std::uint32_t> outs;
+        for (std::size_t p = colon + 1U; p <= group.size();) {
+            const auto comma = std::min(group.find(',', p), group.size());
+            outs.push_back(static_cast<std::uint32_t>(std::stoul(group.substr(p, comma - p))));
+            p = comma + 1U;
+        }
+        require(width % 256U == 0U && !outs.empty() && outs.size() < q8_rows::kMaxSegments, "group bench: shape");
+        std::mt19937 rng(11U);
+        std::vector<std::unique_ptr<Buffer>> weights;
+        q8_rows::Segments segs{};
+        std::uint32_t total = 0;
+        double mb = 0;
+        for (const auto n : outs) {
+            require(n % 32U == 0U, "group bench: outputs must be a multiple of 32");
+            const auto host = make_weights(width, n, 0U, rng);
+            weights.push_back(std::make_unique<Buffer>(host.size()));
+            weights.back()->upload(host);
+            mb += static_cast<double>(host.size()) / 1e6;
+            segs.weights[segs.count] = weights.back()->as<unsigned char>();
+            segs.first[segs.count + 1U] = segs.first[segs.count] + n;
+            ++segs.count;
+            total += n;
+        }
+        Activations a(64U, width, false);  // the engine bench's activation buffer; row 0 is the decode row
+        a.upload(make_inputs(64U, width, false, 0U, rng));
+        Buffer separate_out(static_cast<std::size_t>(total) * 4U), grouped_out(static_cast<std::size_t>(total) * 4U),
+            a8_out(static_cast<std::size_t>(total) * 4U);
+        // The engine's sites with its bf16 store epilogue: segment m alone as LinearF32 (written at its offset), and the
+        // whole group as one LinearGroupF32 launch.
+        const auto site_for = [&](std::size_t m, const Buffer& out) {
+            q8_rows::LinearF32 site{};
+            site.input[0] = a.input.p;
+            site.width = width;
+            site.segments = q8_rows::segments({{weights[m]->p, outs[m]}});
+            site.outputs = outs[m]; site.out = out.as<float>() + segs.first[m]; site.round = true;
+            return site;
+        };
+        q8_rows::LinearGroupF32 group_site{};
+        group_site.input[0] = a.input.p;
+        group_site.width = width;
+        group_site.segments = segs; group_site.outputs = total;
+        for (std::size_t m = 0; m < outs.size(); ++m) {
+            group_site.out[m] = grouped_out.as<float>() + segs.first[m]; group_site.bias[m] = nullptr; group_site.round[m] = true;
+        }
+        const auto separate = [&] { for (std::size_t m = 0; m < outs.size(); ++m) q8_rows::launch(site_for(m, separate_out), false, stream); };
+        const auto grouped = [&] { q8_rows::launch(group_site, false, stream); };
+        const auto a8 = [&] { for (std::size_t m = 0; m < outs.size(); ++m) launch_engine_any(1U, a, 0U, *weights[m], outs[m], a8_out, stream); };
+        separate_out.poison(stream); grouped_out.poison(stream);
+        separate(); grouped();
+        check(hipStreamSynchronize(stream), "sync");
+        require(separate_out.download<std::uint32_t>() == grouped_out.download<std::uint32_t>(),
+                "group bench: grouped outputs differ from separate launches");
+        std::cout << "group K=" << width << " N=";
+        for (std::size_t m = 0; m < outs.size(); ++m) std::cout << (m ? "," : "") << outs[m];
+        std::cout << " (" << mb << " MB): grouped == separate bitwise\n";
+        float alone_sum = 0;
+        for (std::size_t m = 0; m < outs.size(); ++m) {
+            const float us = flushed_median_us([&] { q8_rows::launch(site_for(m, separate_out), false, stream); }, flush, stream);
+            alone_sum += us;
+            std::cout << "    alone N=" << outs[m] << "  " << us << " us\n";
+        }
+        // Interleaved: each round times separate, grouped and dense A8 once (DRAM-cold each), so node load drifts hit all arms.
+        // The dense A8 arm only runs where that form admits the width (a positive multiple of 64, at most 8192).
+        const bool a8_ok = width % 64U == 0U && width <= 8192U;
+        std::vector<float> sep_us, grp_us, a8_us{-1.0F};
+        for (unsigned round = 0; round < 15U; ++round) {
+            sep_us.push_back(flushed_median_us(separate, flush, stream, 3U));
+            grp_us.push_back(flushed_median_us(grouped, flush, stream, 3U));
+            if (a8_ok) a8_us.push_back(flushed_median_us(a8, flush, stream, 3U));
+        }
+        if (a8_ok) a8_us.erase(a8_us.begin());
+        const auto median = [](std::vector<float> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2U]; };
+        const float sep = median(sep_us), grp = median(grp_us), dense = median(a8_us);
+        std::cout << "    sum-alone " << alone_sum << "  separate " << sep << "  grouped " << grp << " (" << mb * 1e3 / grp
+                  << " GB/s)  dense-A8 " << dense << " us (-1 = width not admitted)  saved " << sep - grp << " us  grouped-faster rounds "
+                  << std::count_if(sep_us.begin(), sep_us.end(), [&, i = 0U](float s) mutable { return grp_us[i++] < s; })
+                  << "/" << sep_us.size() << "\n";
+    }
+}
+
 int main() try {
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
+    if (const char* groups = ::strix::levers::raw("STRIX_Q8_ROWS_GROUP_BENCH")) {
+        group_bench(groups, stream);
+        check(hipStreamDestroy(stream), "destroy stream");
+        return 0;
+    }
     if (q8_rows::dense_a8_small_enabled()) {
         for (unsigned width : {64U, 8192U}) for (unsigned outputs : {17U, 65U}) for (unsigned flavor = 0; flavor < 3U; ++flavor) {
             small_quantized_case<2U>(stream, width, outputs, flavor);
@@ -1149,8 +1306,8 @@ int main() try {
         }
         std::cout << "small quantized WMMA == dot4 == serial reference; canaries intact: 84 cases\n";
     }
-    if (std::getenv("STRIX_DENSE_F16_ROWS_BENCH")) { rows_bench(stream); return 0; }
-    if (std::getenv("STRIX_INTPREFILL_GATES")) {
+    if (::strix::levers::raw("STRIX_DENSE_F16_ROWS_BENCH")) { rows_bench(stream); return 0; }
+    if (::strix::levers::raw("STRIX_INTPREFILL_GATES")) {
         for (const auto& shape : shapes) {
             const auto run = [&]<class In>() {
                 schedule_shape<In,32U>(shape,stream,0U);
@@ -1165,7 +1322,7 @@ int main() try {
         check(hipStreamDestroy(stream), "destroy schedule stream");
         return 0;
     }
-    if (!std::getenv("STRIX_DENSE_A8_BENCH_ONLY")) {
+    if (!::strix::levers::raw("STRIX_DENSE_A8_BENCH_ONLY")) {
         std::uint32_t engine_cases = 0;
         for (const auto& shape : shapes) {
             for (unsigned flavor = 0; flavor < 3U; ++flavor) engine_case(stream, shape, flavor, shape.outputs, engine_cases);
@@ -1176,7 +1333,7 @@ int main() try {
         }
         std::cout << "dense A8 engine forms (rows 1..8, 16, 32, 64, 128, 256) == serial reference: " << engine_cases << " cases\n";
     }
-    if (!std::getenv("STRIX_DENSE_A8_BENCH_ONLY") && !std::getenv("STRIX_DENSE_A8_ENGINE_ONLY")) {
+    if (!::strix::levers::raw("STRIX_DENSE_A8_BENCH_ONLY") && !::strix::levers::raw("STRIX_DENSE_A8_ENGINE_ONLY")) {
         std::uint32_t cases = 0;
         for (const auto& shape : shapes) {
             for (const std::uint32_t rows : {64U, 128U, 256U})
@@ -1190,11 +1347,11 @@ int main() try {
         }
         std::cout << "dense A8: quantizer == reference, WMMA == dot4 == serial reference bitwise: " << cases << " cases\n";
     }
-    if (std::getenv("STRIX_DENSE_F16")) f16_bench(stream, std::getenv("STRIX_DENSE_F16")[0] == '2');
-    if (std::getenv("STRIX_DENSE_A8_PROMPT_BENCH")) prompt_bench(stream);
-    if (std::getenv("STRIX_DENSE_A8_EXACT_BENCH")) exact_bench(stream);
-    if (std::getenv("STRIX_DENSE_A8_BENCH")) engine_bench(stream);
-    if (std::getenv("STRIX_DENSE_A8_BENCH") && !std::getenv("STRIX_DENSE_A8_ENGINE_ONLY")) bench(stream);
+    if (::strix::levers::raw("STRIX_DENSE_F16")) f16_bench(stream, ::strix::levers::raw("STRIX_DENSE_F16")[0] == '2');
+    if (::strix::levers::raw("STRIX_DENSE_A8_PROMPT_BENCH")) prompt_bench(stream);
+    if (::strix::levers::raw("STRIX_DENSE_A8_EXACT_BENCH")) exact_bench(stream);
+    if (::strix::levers::raw("STRIX_DENSE_A8_BENCH")) engine_bench(stream);
+    if (::strix::levers::raw("STRIX_DENSE_A8_BENCH") && !::strix::levers::raw("STRIX_DENSE_A8_ENGINE_ONLY")) bench(stream);
     check(hipStreamDestroy(stream), "destroy stream");
     return 0;
 } catch (const std::exception& error) {

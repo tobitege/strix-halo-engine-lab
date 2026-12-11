@@ -4,6 +4,7 @@
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/launch_dispatch.hpp"
 
+#include <functional>
 #include <cstdint>
 #include <atomic>
 #include <memory>
@@ -12,10 +13,23 @@
 #include <string_view>
 #include <vector>
 
+// The HIP stream handle type (hipStream_t is ihipStream_t*), declared so host-only includers need no HIP header.
+struct ihipStream_t;
+
 namespace strix {
 
-// Process scratch: reserve the largest compiled T on the owning device before launches.
-void reserve_hyper_mix_prefill_pools(std::uint32_t rows);
+// Process scratch: reserve the largest compiled T on the owning device before launches. q8_injection: also the FP32
+// expansion of a Q8_0 HC injection (taken only by a prompt-only WMMA geometry's rows; 160 KiB at the largest geometry).
+// hc_up_copy: also the HC up-weight copy scratch (one image of the largest prompt HC geometry's up weights, about
+// 3.5 MB at the largest), taken by owners of at least 256 rows; without it the first such prompt allocates it.
+void reserve_hyper_mix_prefill_pools(std::uint32_t rows, bool q8_injection = true, bool hc_up_copy = false);
+
+// Cold-start probe of the HC up-weight copy scratch (process totals): bytes reserved at setup, first-use allocations
+// and their host time, and calls that declined the copy for lack of scratch.
+struct HyperMixUpCopyScratchCounters {
+    std::uint64_t setup_bytes = 0, first_use_allocations = 0, first_use_us = 0, declines = 0;
+};
+[[nodiscard]] HyperMixUpCopyScratchCounters hyper_mix_up_copy_scratch_counters();
 
 inline constexpr std::string_view hc_projection_next_tile_suffix = ".prefetch-next-tile-v1";
 
@@ -33,6 +47,9 @@ struct HipHyperMixArithmeticStats {
     std::atomic<std::uint64_t> materialized_norm_submissions{0};
 };
 
+class HipHcDownBank;
+class HipHcPrefillWeightBank;
+
 struct HipHyperMixLauncherConfig {
     std::uint32_t hidden_size = 0;
     std::uint32_t hc_count = 0;
@@ -45,6 +62,11 @@ struct HipHyperMixLauncherConfig {
     bool prefetch_rows = false;
     bool prefetch_q8_output = false;
     bool lane_chain_output = false;
+    // STRIX_QWEN_LEVER_EXT (default all; 0 = off), both bitwise the generic staged path: q8_injection admits a Q8_0 injection
+    // tensor in the typed projections (typed_projection_weight<8>, the down decode); lane_chain_projection runs each
+    // projection output as one ascending lane chain (lane_chain_hyper_projection_kernel, typed only).
+    bool q8_injection = false;
+    bool lane_chain_projection = false;
     // Experimental integration, selected only by a diagnostic host driver.
     bool splitk_projection = false;
     bool splitk_projection_fp64 = false;
@@ -53,10 +75,35 @@ struct HipHyperMixLauncherConfig {
     bool prefetch_hc_projection_next_tile = false;
     // fast-prefill-f16wmma-v1: the wide prefill rows run the FP16 WMMA projection/output kernels (prefill only).
     bool fast_prefill_wmma = false;
+    // The run's resolved product tier is FAST or TURBO (HipLauncherCatalogConfig::product_tier_fast): required, beside
+    // fast_prefill_wmma and STRIX_HC_COHORT_WMMA=1, before a decode cohort takes the bit-changing prompt WMMA forms.
+    bool cohort_wmma_tier = false;
+    bool prefill_q8_bf16 = false;
+    std::shared_ptr<const HipHcDownBank> prefill_down_i8;
+    std::shared_ptr<const HipHcPrefillWeightBank> prefill_weight_bank;
     HipActivationStorage activation =
         HipActivationStorage::bf16;
+    // Storage of the HC streams read by this mixer when it differs from `activation` (the stored output row):
+    // HipResidualPrecision::streams. Unset = `activation` (canonical kernels and bytes).
+    std::optional<HipActivationStorage> stream_activation;
+    // HipResidualPrecision::fp32_router_input on the MLP mixer: every output element is also stored as the FP32 value
+    // it had before the `activation` rounding, into the op's router-input write (third write). Requires bf16 activation.
+    bool fp32_router_copy = false;
     std::shared_ptr<HipHyperMixArithmeticStats> arithmetic_stats;
+    bool prefill_hc_recompute_default = false;
 };
+
+// Called on the eager prefill owner's setup stream. Tail owners share the model's bank.
+std::shared_ptr<const HipHcDownBank> prepare_hyper_mix_down_i8(const ExecutionRuntimeResources& resources,
+    const HipHyperMixLauncherConfig& config, std::uint32_t rows);
+
+// Packs HC down weights and caches HC up weights once per model residency on the eager
+// prefill setup stream, within the byte budget STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES declares (unset
+// or 0: no cache, the per-call pack/copy runs). STRIX_QPF2K_HC_WEIGHT_CACHE=0, the baseline and
+// STRIX_QPF2K_DEFAULTS=0 also restore the per-call pack/copy.
+std::shared_ptr<const HipHcPrefillWeightBank> prepare_hyper_mix_prefill_weights(
+    const ExecutionRuntimeResources& resources,
+    const HipHyperMixLauncherConfig& config, std::uint32_t rows);
 
 void register_hip_hyper_mix_kernel_variant(
     const ModelContract& model,
@@ -73,7 +120,7 @@ make_hip_hyper_mix_launcher(
 
 // Validates every compiled mixer before the first typed launch or capture.
 void preflight_typed_hyper_projection_model(const CompiledSerialExecution& compiled,
-    const ExecutionRuntimeResources& resources);
+    const ExecutionRuntimeResources& resources, bool q8_injection = false);
 
 void preflight_q8_hyper_output_model(const CompiledSerialExecution& compiled,
     const ExecutionRuntimeResources& resources, const HipHyperMixLauncherConfig& config);
@@ -107,6 +154,8 @@ bool hyper_mix_known_window_rows_launch_folded(const ElementwiseRowsViews* combi
     const HipElementwiseLauncherConfig& elementwise);
 // Number of folded window HC launches so far, for fixtures.
 std::uint64_t hip_hyper_mix_testing_folded_launches();
+// One-row inject + HC mix pairs taken (STRIX_HC_C1_INJECT_NORM, strix/step_fold.hpp).
+std::uint64_t hip_hyper_mix_testing_c1_pair_launches();
 // The owner-held HC workspace of the last folded launch ([8 rows][normalised row, low values] FP32), or null when it
 // worked in the arena's own workspace, for fixtures.
 const float* hip_hyper_mix_testing_folded_workspace();
@@ -115,17 +164,38 @@ void hyper_mix_known_prefill_rows_preflight(std::span<const ExecutionDispatchCon
     const HipHyperMixLauncherConfig& config);
 void hyper_mix_known_window_cohort_launch(std::span<const std::span<const ExecutionDispatchContext>> segments,
     const HipHyperMixLauncherConfig& config);
+// Owner-scoped workspace of the decode cohort HC WMMA step (STRIX_HC_COHORT_WMMA=1): the FP16 weight packs, the low
+// image, the overflow word, the FP32 injection expansion, the low-producer receipt and the uniform-pitch staging image
+// of one cohort, sized for the largest cohort round of the largest compiled WMMA geometry and allocated once at cohort
+// setup. The cohort owner (the stream its windows share) holds it and releases it, after draining that stream, before
+// the stream itself; HipLaunchContext::hc_cohort_wmma names it to the launcher. Prefill keeps its own process scratch,
+// so a cohort round and a prompt on another stream never share device scratch or host receipts. Defined in the HC
+// prefill translation unit.
+class HipHcCohortWmmaWorkspace;
+struct HipHcCohortWmmaWorkspaceRelease {
+    void operator()(HipHcCohortWmmaWorkspace* workspace) const noexcept;
+};
+using HipHcCohortWmmaWorkspaceOwner = std::unique_ptr<HipHcCohortWmmaWorkspace, HipHcCohortWmmaWorkspaceRelease>;
+// The lever (read once per process): cohort owners reserve the workspace only when it is requested.
+[[nodiscard]] bool hc_cohort_wmma_requested();
+// Device bytes of one workspace (the receipt the owner reports at setup).
+[[nodiscard]] std::uint64_t hc_cohort_wmma_workspace_bytes();
+// Allocates and initializes one workspace whose launches are ordered on `stream` (the cohort's shared stream).
+[[nodiscard]] HipHcCohortWmmaWorkspaceOwner make_hc_cohort_wmma_workspace(ihipStream_t* stream);
 void hyper_mix_known_prefill_rows_launch(std::span<const ExecutionDispatchContext> rows,
     const HipHyperMixLauncherConfig& config);
 // Prefill, STRIX_QPF2K_HC bits 1 / 2 (fast prefill profile): the full-T inject rows step that writes this HC step's input
 // streams (and, with combine_rows non-empty, the MoE-combine rows step whose output that inject reads) folded into the
-// HC normalisation (one kernel), then the HC projection and output kernels. Streams, combined rows and every HC output
-// are the bytes of the separate launches (STRIX_QPF2K_HC_CHECK=1 compares them). Returns false, with nothing enqueued,
-// when the views are not uniformly strided, do not chain or alias (the caller then launches the steps itself).
+// HC normalisation (one kernel), then the HC projection and output kernels. Streams and HC outputs match the separate
+// launches. The owner may keep the combined rows private to the epilogue after proving their only consumer is the folded
+// injection. The diagnostic (STRIX_QPF2K_HC_CHECK=1) materializes and compares every output. Returns false, with nothing enqueued,
+// when the views are not uniformly strided, do not chain or conflict. A capability owner supplies private scratch
+// when the arena's normalized workspace overlaps an input. An unavailable workspace declines the fold.
 bool hyper_mix_prefill_fold_enabled(bool combine);
 bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatchContext> combine_rows,
     std::span<const ExecutionDispatchContext> inject_rows, std::span<const ExecutionDispatchContext> rows,
-    const HipHyperMixLauncherConfig& config, const HipElementwiseLauncherConfig& elementwise);
+    const HipHyperMixLauncherConfig& config, const HipElementwiseLauncherConfig& elementwise,
+    const std::function<float*(std::uint64_t)>& reserve_workspace = {}, bool private_combined_row = false);
 std::uint64_t hip_hyper_mix_testing_prefill_folds();
 
 class HipHyperMixLauncherBundle {

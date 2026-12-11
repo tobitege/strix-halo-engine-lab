@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/weight/decoder_format.hpp"
 #include <cuda_runtime_api.h>
 
 #include <cstddef>
@@ -7,7 +8,7 @@
 
 namespace strix::cuda::core {
 
-enum class DenseWeightFormat { q8_0_tiled_16x32_a8 };
+using DenseWeightFormat = ::strix::weight::DecoderFormat;
 // Bitwise product_q8_0 group, lane-class and butterfly order; see docs/models/deepseek-v4.1/cuda-numeric-identity.md.
 enum class DenseNumericIdentity { product_q8_0_bitwise };
 enum class DenseMode { decode, prefill };  // decode: activation rows <= 8; prefill: more than 8

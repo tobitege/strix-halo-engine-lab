@@ -1,22 +1,14 @@
 #pragma once
-// MiniMax H3: minimal safetensors reader (host). Header = u64 LE length + JSON {name: {dtype, shape, data_offsets}},
-// tensor bytes follow the header; offsets are relative to the end of the header. Reads are positioned (seek + read)
-// under a mutex, so one reader can serve several threads.
+// Adapt shared safetensors indexes to H3 checkpoint names and shard lookups.
 #include "strix/weight/admission.hpp"
 #include <cstdint>
-#include <cstdio>
 #include <map>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include <filesystem>
 #include <memory>
-#if !defined(_WIN32)
-#include <sys/types.h>
-#endif
-
-#include "h3/common/fixture.hpp"  // JsonParser
+#include "h3/common/fixture.hpp"
 #include "h3/block/checkpoint_names.hpp"
 
 namespace strix::h3::block {
@@ -76,13 +68,10 @@ public:
             if (shards_.empty()) throw std::runtime_error("safetensors: no completed checkpoint shards");
             return;
         }
-        auto status = weight::open_source(path, source_);
-        weight::TensorIndex index;
-        if (status) status = weight::index_safetensors(source_, index);
+        const auto status = weight::load_safetensors(std::filesystem::path(path), index_);
         if (!status) throw std::runtime_error("safetensors: " + status.detail);
-        index_ = index;
-        for (const auto& [key,value] : index.metadata) metadata_[key] = value;
-        for (const auto& raw : index.tensors) {
+        for (const auto& [key,value] : index_.metadata) metadata_[key] = value;
+        for (const auto& raw : index_.tensors) {
             StTensor t; t.name = checkpoint_name(raw.name, names); t.dtype_name = raw.wire_dtype;
             t.dtype = parse_st_dtype(t.dtype_name);
             for (auto dim : raw.extents) t.shape.push_back(static_cast<std::int64_t>(dim));
@@ -93,9 +82,6 @@ public:
         }
     }
 
-    ~SafeTensors() {
-        if (f_) std::fclose(f_);
-    }
     SafeTensors(const SafeTensors&) = delete;
     SafeTensors& operator=(const SafeTensors&) = delete;
 
@@ -114,7 +100,8 @@ public:
     // Raw bytes of a tensor into dst (nbytes of the tensor).
     void read_raw(const StTensor& t, void* dst) const {
         if (!shards_.empty()) { owners_.at(t.name)->read_raw(t, dst); return; }
-        auto status = source_->read({t.begin,t.nbytes()}, {reinterpret_cast<weight::Byte*>(dst),static_cast<std::size_t>(t.nbytes())});
+        auto status = weight::read_slice({index_.owner, {t.begin, t.nbytes()}},
+                                         {reinterpret_cast<weight::Byte*>(dst), static_cast<std::size_t>(t.nbytes())});
         if (!status) throw std::runtime_error("safetensors: " + status.detail);
     }
 
@@ -131,13 +118,9 @@ private:
     std::vector<std::unique_ptr<SafeTensors>> shards_;
     std::map<std::string, SafeTensors*> owners_;
     std::string path_;
-    std::shared_ptr<const weight::Source> source_;
     weight::TensorIndex index_;
-    std::FILE* f_ = nullptr;
-    std::uint64_t data_base_ = 0;
     std::map<std::string, StTensor> tensors_;
     std::map<std::string, std::string> metadata_;
-    mutable std::mutex mu_;
 };
 
 }  // namespace strix::h3::block

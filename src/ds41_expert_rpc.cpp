@@ -1,5 +1,7 @@
 #include "strix/ds41_expert_rpc.hpp"
 
+#include "strix/dist/frame_checksum.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -7,24 +9,6 @@
 #include <sstream>
 #include <thread>
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#pragma comment(lib, "ws2_32.lib")
-#else
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/uio.h>
-#include <unistd.h>
-#endif
 
 namespace strix::ds41::xrpc {
 
@@ -102,12 +86,6 @@ private:
     std::size_t at_ = 0;
 };
 
-std::uint32_t fnv32(const std::uint8_t* p, std::size_t n) {
-    std::uint32_t h = 2166136261U;
-    for (std::size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 16777619U;
-    return h;
-}
-
 void put_geometry(Writer& w, const Geometry& g) {
     w.u32(g.layers); w.u32(g.hidden); w.u32(g.inter); w.u32(g.experts); w.u32(g.top_k); w.u32(g.split);
 }
@@ -139,72 +117,22 @@ void row_order(std::span<const std::uint32_t> ids, std::uint32_t r, std::uint32_
     }
 }
 
-#if defined(_WIN32)
-using sock_t = SOCKET;
-constexpr sock_t kBad = INVALID_SOCKET;
-int last_error() { return WSAGetLastError(); }
-bool would_block(int e) { return e == WSAEWOULDBLOCK; }
-bool interrupted(int e) { return e == WSAEINTR; }
-void close_socket(std::intptr_t fd) { ::closesocket(static_cast<sock_t>(fd)); }
-struct WinsockInit {
-    WinsockInit() {
-        WSADATA d;
-        if (WSAStartup(MAKEWORD(2, 2), &d) != 0) throw std::runtime_error("WSAStartup failed");
+dist::StreamTuning rpc_tuning() {
+    dist::StreamTuning t;
+    t.label = "ds41 expert rpc:";
+    t.busy = dist::StreamBusy::nonblocking;
+    t.large_buffers = true;
+    t.quickack_after_read = true;
+    t.strict_timeouts = false;
+    return t;
+}
+// the shared socket's errors are this wire's errors
+template<class F> decltype(auto) wire(F&& f) {
+    try {
+        return f();
+    } catch (const dist::StreamError& e) {
+        throw WireError(e.what());
     }
-};
-void ensure_init() { static WinsockInit init; }
-#else
-using sock_t = int;
-constexpr sock_t kBad = -1;
-int last_error() { return errno; }
-bool would_block(int e) { return e == EAGAIN || e == EWOULDBLOCK; }
-bool interrupted(int e) { return e == EINTR; }
-void close_socket(std::intptr_t fd) { ::close(static_cast<int>(fd)); }
-void ensure_init() {}
-#endif
-
-[[noreturn]] void sys_fail(const std::string& what) {
-    throw WireError("ds41 expert rpc: " + what + " failed (error " + std::to_string(last_error()) + ")");
-}
-
-void set_nonblocking(sock_t s, bool on) {
-#if defined(_WIN32)
-    u_long mode = on ? 1UL : 0UL;
-    if (::ioctlsocket(s, FIONBIO, &mode) != 0) sys_fail("FIONBIO");
-#else
-    const int flags = ::fcntl(s, F_GETFL, 0);
-    if (flags < 0 || ::fcntl(s, F_SETFL, on ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK)) != 0) sys_fail("O_NONBLOCK");
-#endif
-}
-
-void tune_socket(sock_t s, std::chrono::milliseconds timeout) {
-    int one = 1;
-    if (::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one)) != 0) sys_fail("TCP_NODELAY");
-    int buf = 4 << 20;
-    (void)::setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buf), sizeof(buf));
-    (void)::setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buf), sizeof(buf));
-    if (timeout.count() > 0) {
-#if defined(_WIN32)
-        DWORD ms = static_cast<DWORD>(timeout.count());
-        (void)::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
-        (void)::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
-#else
-        timeval tv{};
-        tv.tv_sec = static_cast<time_t>(timeout.count() / 1000);
-        tv.tv_usec = static_cast<suseconds_t>((timeout.count() % 1000) * 1000);
-        if (::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 || ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0)
-            sys_fail("socket timeouts");
-#endif
-    }
-}
-
-std::string peer_name(sock_t s) {
-    sockaddr_storage a{};
-    socklen_t n = sizeof(a);
-    if (::getpeername(s, reinterpret_cast<sockaddr*>(&a), &n) != 0) return "?";
-    char host[NI_MAXHOST] = {}, port[NI_MAXSERV] = {};
-    if (::getnameinfo(reinterpret_cast<sockaddr*>(&a), n, host, sizeof(host), port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV) != 0) return "?";
-    return std::string(host) + ":" + port;
 }
 
 }  // namespace
@@ -233,7 +161,7 @@ std::array<std::uint8_t, kHeaderBytes> encode_header(const Header& h) {
     std::memcpy(b.data() + 8, &h.request, 8);
     std::memcpy(b.data() + 16, &h.bytes, 8);
     std::memcpy(b.data() + 24, &h.flags, 4);
-    const auto check = fnv32(b.data(), 28);
+    const auto check = dist::frame_checksum({b.data(), 28});
     std::memcpy(b.data() + 28, &check, 4);
     return b;
 }
@@ -252,7 +180,7 @@ Header decode_header(std::span<const std::uint8_t> b, std::uint64_t max_bytes) {
     std::memcpy(&check, b.data() + 28, 4);
     if (h.magic != kMagic) throw WireError("ds41 expert rpc: bad magic (not a strix/ds41-expert-rpc peer)");
     if (h.version != kVersion) throw WireError("ds41 expert rpc: unsupported version " + std::to_string(h.version));
-    if (check != fnv32(b.data(), 28)) throw WireError("ds41 expert rpc: header check mismatch");
+    if (check != dist::frame_checksum({b.data(), 28})) throw WireError("ds41 expert rpc: header check mismatch");
     if (type < 1U || type > 9U) throw WireError("ds41 expert rpc: unknown message type " + std::to_string(type));
     if (h.bytes > max_bytes) throw WireError("ds41 expert rpc: message of " + std::to_string(h.bytes) + " bytes exceeds the limit");
     h.type = static_cast<MsgType>(type);
@@ -537,96 +465,14 @@ std::uint64_t fnv_floats(std::span<const float> v) noexcept {
 
 // ---- TCP ----
 
-Connection::Connection(std::intptr_t fd, std::chrono::milliseconds timeout) : fd_(fd), timeout_(timeout) {
-    tune_socket(static_cast<sock_t>(fd_), timeout);
-    peer_ = peer_name(static_cast<sock_t>(fd_));
-}
-void Connection::set_busy_poll(bool on) {
-    set_nonblocking(static_cast<sock_t>(fd_), on);
-    busy_poll_ = on;
-}
-Connection::~Connection() {
-    if (fd_ != -1) close_socket(fd_);
-}
+Connection::Connection(std::intptr_t fd, std::chrono::milliseconds timeout)
+    : sock_(wire([&] { return dist::StreamSocket(fd, timeout, rpc_tuning()); })) {}
+void Connection::set_busy_poll(bool on) { wire([&] { sock_.set_busy_poll(on); }); }
+Connection::~Connection() = default;
 
-void Connection::write_gather(std::span<const std::span<const std::uint8_t>> parts) {
-    // one system call per round over every remaining part (one segment for small messages with TCP_NODELAY)
-    std::vector<std::span<const std::uint8_t>> left;
-    for (const auto& p : parts)
-        if (!p.empty()) left.push_back(p);
-    const auto start = std::chrono::steady_clock::now();
-    std::size_t at = 0;
-    while (at < left.size()) {
-        const std::size_t count = std::min<std::size_t>(left.size() - at, 16U);
-#if defined(_WIN32)
-        WSABUF bufs[16];
-        for (std::size_t i = 0; i < count; ++i) {
-            bufs[i].buf = reinterpret_cast<CHAR*>(const_cast<std::uint8_t*>(left[at + i].data()));
-            bufs[i].len = static_cast<ULONG>(std::min<std::size_t>(left[at + i].size(), 1U << 30U));
-        }
-        DWORD sent = 0;
-        const int rc = ::WSASend(static_cast<sock_t>(fd_), bufs, static_cast<DWORD>(count), &sent, 0, nullptr, nullptr);
-        long long k = rc == 0 ? static_cast<long long>(sent) : -1;
-#else
-        iovec iov[16];
-        for (std::size_t i = 0; i < count; ++i) {
-            iov[i].iov_base = const_cast<std::uint8_t*>(left[at + i].data());
-            iov[i].iov_len = left[at + i].size();
-        }
-        msghdr mh{};
-        mh.msg_iov = iov;
-        mh.msg_iovlen = count;
-        const long long k = ::sendmsg(static_cast<sock_t>(fd_), &mh, MSG_NOSIGNAL);
-#endif
-        if (k > 0) {
-            auto n = static_cast<std::size_t>(k);
-            while (n != 0U) {
-                auto& p = left[at];
-                const auto take = std::min(n, p.size());
-                p = p.subspan(take);
-                n -= take;
-                if (p.empty()) ++at;
-            }
-            continue;
-        }
-        const int e = last_error();
-        if (k < 0 && interrupted(e)) continue;
-        if (k < 0 && would_block(e)) {
-            if (busy_poll_ && (timeout_.count() == 0 || std::chrono::steady_clock::now() - start < timeout_)) continue;
-            throw WireError("ds41 expert rpc: send timed out to " + peer_);
-        }
-        sys_fail("send to " + peer_);
-    }
-}
+void Connection::write_gather(std::span<const std::span<const std::uint8_t>> parts) { wire([&] { sock_.write_gather(parts); }); }
 
-void Connection::read_all(std::uint8_t* p, std::size_t n) {
-    const auto start = std::chrono::steady_clock::now();
-    while (n != 0U) {
-        const int chunk = static_cast<int>(std::min<std::size_t>(n, 1U << 30U));
-#if defined(_WIN32)
-        const int k = ::recv(static_cast<sock_t>(fd_), reinterpret_cast<char*>(p), chunk, 0);
-#else
-        const auto k = ::recv(static_cast<sock_t>(fd_), p, static_cast<std::size_t>(chunk), 0);
-#endif
-        if (k > 0) {
-            p += k;
-            n -= static_cast<std::size_t>(k);
-            continue;
-        }
-        if (k == 0) throw WireError("ds41 expert rpc: connection closed by " + peer_);
-        const int e = last_error();
-        if (interrupted(e)) continue;
-        if (would_block(e)) {
-            if (busy_poll_ && (timeout_.count() == 0 || std::chrono::steady_clock::now() - start < timeout_)) continue;
-            throw WireError("ds41 expert rpc: receive timed out from " + peer_);
-        }
-        sys_fail("receive from " + peer_);
-    }
-#if defined(__linux__)
-    int one = 1;  // answer promptly: no delayed ACK on a request/answer link
-    (void)::setsockopt(static_cast<sock_t>(fd_), IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
-#endif
-}
+void Connection::read_all(std::uint8_t* p, std::size_t n) { wire([&] { sock_.read_all(p, n); }); }
 
 void Connection::send(MsgType type, std::uint64_t request, std::span<const std::uint8_t> payload, std::uint32_t flags) {
     const std::span<const std::uint8_t> parts[1] = {payload};
@@ -688,93 +534,19 @@ Message Connection::receive(std::uint64_t max_bytes) {
     return m;
 }
 
-Listener::Listener(const std::string& host, std::uint16_t port) {
-    ensure_init();
-    addrinfo hints{}, *res = nullptr;
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_PASSIVE | AI_NUMERICSERV;
-    const auto service = std::to_string(port);
-    if (::getaddrinfo(host.empty() ? nullptr : host.c_str(), service.c_str(), &hints, &res) != 0 || res == nullptr)
-        throw WireError("ds41 expert rpc: cannot resolve the listen address " + host);
-    const sock_t s = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (s == kBad) {
-        ::freeaddrinfo(res);
-        sys_fail("socket");
-    }
-    fd_ = static_cast<std::intptr_t>(s);
-    int one = 1;
-    (void)::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
-    if (::bind(s, res->ai_addr, static_cast<socklen_t>(res->ai_addrlen)) != 0) {
-        ::freeaddrinfo(res);
-        sys_fail("bind " + host + ":" + service);
-    }
-    ::freeaddrinfo(res);
-    if (::listen(s, 4) != 0) sys_fail("listen");
-    sockaddr_storage a{};
-    socklen_t n = sizeof(a);
-    if (::getsockname(s, reinterpret_cast<sockaddr*>(&a), &n) != 0) sys_fail("getsockname");
-    port_ = a.ss_family == AF_INET6 ? ntohs(reinterpret_cast<sockaddr_in6*>(&a)->sin6_port) : ntohs(reinterpret_cast<sockaddr_in*>(&a)->sin_port);
-}
-Listener::~Listener() {
-    if (fd_ != -1) close_socket(fd_);
-}
+Listener::Listener(const std::string& host, std::uint16_t port)
+    : listener_(wire([&] { return dist::StreamListener(host, port, "ds41 expert rpc:"); })) {}
+Listener::~Listener() = default;
 
 std::unique_ptr<Connection> Listener::accept(std::chrono::milliseconds wait, std::chrono::milliseconds io_timeout) {
-    const auto s = static_cast<sock_t>(fd_);
-#if defined(_WIN32)
-    WSAPOLLFD p{};
-    p.fd = s;
-    p.events = POLLRDNORM;
-    const int r = ::WSAPoll(&p, 1, wait.count() > 0 ? static_cast<int>(wait.count()) : -1);
-#else
-    pollfd p{};
-    p.fd = s;
-    p.events = POLLIN;
-    int r;
-    do r = ::poll(&p, 1, wait.count() > 0 ? static_cast<int>(wait.count()) : -1);
-    while (r < 0 && errno == EINTR);
-#endif
-    if (r == 0) return nullptr;
-    if (r < 0) sys_fail("poll on the listener");
-    const sock_t c = ::accept(s, nullptr, nullptr);
-    if (c == kBad) sys_fail("accept");
-    return std::make_unique<Connection>(static_cast<std::intptr_t>(c), io_timeout);
-}
-
-std::pair<std::string, std::uint16_t> split_host_port(const std::string& s) {
-    const auto c = s.rfind(':');
-    if (c == std::string::npos || c == 0U || c + 1U == s.size()) throw std::invalid_argument("expected HOST:PORT, got " + s);
-    const auto port = std::stoul(s.substr(c + 1));
-    if (port > 65535U) throw std::invalid_argument("port out of range in " + s);
-    return {s.substr(0, c), static_cast<std::uint16_t>(port)};
+    const auto fd = wire([&] { return listener_.accept(wait); });
+    if (fd == -1) return nullptr;
+    return std::make_unique<Connection>(fd, io_timeout);
 }
 
 std::unique_ptr<Connection> connect(const std::string& host_port, std::chrono::milliseconds wait, std::chrono::milliseconds io_timeout) {
-    ensure_init();
-    const auto [host, port] = split_host_port(host_port);
-    const auto deadline = std::chrono::steady_clock::now() + wait;
-    for (;;) {
-        addrinfo hints{}, *res = nullptr;
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_flags = AI_NUMERICSERV;
-        const auto service = std::to_string(port);
-        if (::getaddrinfo(host.c_str(), service.c_str(), &hints, &res) == 0 && res != nullptr) {
-            for (auto* a = res; a != nullptr; a = a->ai_next) {
-                const sock_t s = ::socket(a->ai_family, a->ai_socktype, a->ai_protocol);
-                if (s == kBad) continue;
-                if (::connect(s, a->ai_addr, static_cast<socklen_t>(a->ai_addrlen)) == 0) {
-                    ::freeaddrinfo(res);
-                    return std::make_unique<Connection>(static_cast<std::intptr_t>(s), io_timeout);
-                }
-                close_socket(static_cast<std::intptr_t>(s));
-            }
-            ::freeaddrinfo(res);
-        }
-        if (std::chrono::steady_clock::now() >= deadline) throw WireError("ds41 expert rpc: cannot connect to " + host_port);
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    }
+    const auto fd = wire([&] { return dist::stream_connect(host_port, wait, "ds41 expert rpc:"); });
+    return std::make_unique<Connection>(fd, io_timeout);
 }
 
 // ---- client ----

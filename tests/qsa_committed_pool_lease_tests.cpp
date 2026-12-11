@@ -2,6 +2,7 @@
 // loader/device is needed: only allocation and stream/event primitives are replaced.
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/qsa_committed_pool.hpp"
+#include "strix/qsa_shape.hpp"
 #include "rotary_mock.hpp"
 #include <array>
 #include <atomic>

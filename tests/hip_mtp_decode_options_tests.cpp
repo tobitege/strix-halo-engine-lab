@@ -1,6 +1,10 @@
 #include "../apps/hip_decode_options.hpp"
+#include "../apps/qwen_tiled_prompt_plan.hpp"
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -32,6 +36,23 @@ void depth_policy_options_contract(){
     options.sample_temperature=1;
     bool rejected=false;try{(void)mtp_draft_min_probability(options);}catch(const std::invalid_argument&){rejected=true;}
     require(rejected,"unqualified sampled depth policy is rejected");
+}
+void draft_profile_min_p_contract(){
+    // The HIP caller resolves through the shared per-backend table: values unchanged (0.85 base, 0.7 distilled,
+    // 0.5 unprofiled), an explicit value (0 included) wins, no window set = single window (0).
+    using namespace strix::decode_cli;
+    Env mode("STRIX_MTP_CONTROLLER",nullptr),domain("STRIX_MTP_DOMAIN",nullptr);
+    MtpCliOptions options;options.window_rows_set={2,4,8};
+    options.sidecar_sha256=std::string(strix::find_mtp_draft_profile("base")->sidecar_sha256);
+    require(mtp_draft_min_probability(options)==.85F,"HIP base draft keeps 0.85");
+    options.sidecar_sha256=std::string(strix::find_mtp_draft_profile("distill-g")->sidecar_sha256);
+    require(mtp_draft_min_probability(options)==.7F,"HIP distilled draft keeps 0.7");
+    options.sidecar_sha256=std::string(64,'0');
+    require(mtp_draft_min_probability(options)==.5F,"HIP unprofiled draft keeps 0.5");
+    options.spec_min_p=0.0;
+    require(mtp_draft_min_probability(options)==0.0F,"explicit 0 min-p wins over the profile");
+    options.spec_min_p=-1.0;options.window_rows_set.clear();
+    require(mtp_draft_min_probability(options)==0.0F,"single target window does not stop early");
 }
 strix::decode_cli::Options parse(std::vector<std::string> args){
     std::vector<char*> argv;for(auto& value:args)argv.push_back(value.data());
@@ -243,7 +264,7 @@ void campaign_defaults_contract(){
     auto disagree=args;disagree.insert(disagree.end(),{"--mtp-sidecar-sha256",std::string(64,'1')});
     reject_as(disagree,"MTP draft profile disagrees with an explicit sidecar pin","a disagreeing pin is rejected");
     auto unknown=request();unknown.insert(unknown.end(),{"--mtp-draft-profile","other"});
-    reject_as(unknown,"unknown MTP draft profile (base, distill-d, distill-g)","an unknown profile is rejected");
+    reject_as(unknown,"unknown MTP draft profile (base, distill-d, distill-g, qwen4-1207)","an unknown profile is rejected");
 
     // --mtp-ngram-draft[=on|off|auto]: auto (the default) runs where admissible.
     MtpCliOptions n;
@@ -252,8 +273,62 @@ void campaign_defaults_contract(){
     require(mtp_ngram_draft_admissible(n) && mtp_ngram_draft_requested(n),"auto runs with the chain and prefix windows");
     n.ngram_off=true;require(!mtp_ngram_draft_requested(n),"off disables it");
     n.ngram_off=false;n.sample_options=true;require(!mtp_ngram_draft_requested(n),"auto stays off when sampling");
+    n.sampler_options.acceptance=strix::SampledAcceptance::rejection;
+    require(!mtp_ngram_draft_admissible(n),"sampled lookup remains explicit");
+    n.ngram_draft=true;
+    require(mtp_ngram_draft_admissible(n),"explicit lookup works with rejection sampling");
+    n.sample_speculation=false;
+    require(!mtp_ngram_draft_admissible(n),"lookup needs speculative sampling");
+    n.sample_speculation=true;
+    n.sampler_options.acceptance=strix::SampledAcceptance::coupled;
+    require(!mtp_ngram_draft_admissible(n),"sampled coupled lookup is outside this admission");
+    n.ngram_draft=false;
+    require(mtp_native_history_option("--mtp-ngram-draft=on","rejection") &&
+        mtp_native_history_option("--mtp-ngram-draft=ctx","rejection") &&
+        mtp_native_history_option("--mtp-ngram-draft=copy","rejection") &&
+        !mtp_native_history_option("--mtp-ngram-draft=ctx",nullptr),
+        "sampled history options can use the native MTP bundle without changing the prior greedy route");
     n.sample_options=false;n.cohort.push_back({});require(!mtp_ngram_draft_requested(n),"auto stays off with cohort requests");
     n.cohort.clear();n.golden_dump="g";require(!mtp_ngram_draft_requested(n),"auto stays off when dumping a golden");
+    n.golden_dump.clear();
+    // Previously STRIX_BATCH_NGRAM was the only engine-level batch switch (off by default). The fix must honor
+    // explicit --mtp-ngram-draft modes without silently enabling the single-request auto policy for HTTP batches.
+    require(!mtp_batch_lookup(n,nullptr).on && !mtp_batch_lookup(n,"").on && !mtp_batch_lookup(n,nullptr).default_context,
+        "batch route: auto preserves the historical off-by-default policy for an explicit configuration");
+    require(mtp_batch_lookup(n, nullptr, true).on && mtp_batch_lookup(n, nullptr, true).default_context,
+        "native bundle defaults to the context drafter in a batch");
+    require(!mtp_batch_lookup(n, "0", true).on, "batch lookup environment opt-out overrides the bundle");
+    const auto cohort_first=mtp_batch_lookup(n,"first",true);
+    require(cohort_first.on && cohort_first.default_context && cohort_first.cohort_first &&
+        !mtp_batch_lookup(n,nullptr,true).cohort_first && !mtp_batch_lookup(n,"ctx",true).cohort_first,
+        "only the explicit cohort first arm replaces the ordinary batched context policy");
+    n.ngram_mode_explicit = true;
+    require(!mtp_batch_lookup(n, nullptr, true).on, "explicit auto keeps its previous batch behavior");
+    n.ngram_mode_explicit = false;
+    n.ngram_draft=true;
+    require(mtp_batch_lookup(n,nullptr).on,"batch route: explicit --mtp-ngram-draft enables prompt lookup");
+    n.ngram_draft=false;
+    require(!mtp_batch_lookup(n,"0").on && !mtp_batch_lookup(n,"off").on,"batch route: STRIX_BATCH_NGRAM=0 is the off switch");
+    n.ngram_off=true;require(!mtp_batch_lookup(n,nullptr).on,"batch route: =off disables it");
+    require(mtp_batch_lookup(n,"1").on,"batch route: STRIX_BATCH_NGRAM=1 forces it");
+    n.ngram_off=false;n.draft_chain=false;
+    require(!mtp_batch_lookup(n,nullptr).on,"batch route: auto stays off where not admissible");
+    n.ngram_draft=n.ngram_context=n.ngram_copy_edit=true;
+    require(mtp_batch_lookup(n,nullptr).on && !mtp_batch_lookup(n,nullptr).default_context,
+        "batch route: an explicit =copy runs the engine's context drafter");
+    require(!mtp_batch_lookup(n,"ctx").default_context,"batch route: =ctx override keeps the engine's context configuration");
+    n.ngram_draft=n.ngram_context=n.ngram_copy_edit=false;n.draft_chain=true;
+    require(mtp_batch_lookup(n,"ctx").on && mtp_batch_lookup(n,"ctx").default_context,
+        "batch route: STRIX_BATCH_NGRAM=ctx builds the default context drafter over the extension mode");
+    for(const auto& [flag,ctx]:{std::pair<const char*,bool>{"--mtp-ngram-draft=copy",true},{"--mtp-ngram-draft=ctx",true},
+                                {"--mtp-ngram-draft=on",false}}) {
+        auto served=request();served.insert(served.end(),{"--mtp-draft-chain","--mtp-target-window-rows","8","--mtp-window-prefix",
+            "--mtp-window-capture-bytes","8192","--mtp-window-checkpoint-bytes","8192",
+            "--mtp-window-total-bytes","32768","--mtp-window-arena-bytes","8192","--mtp-window-history-intervals","32",flag});
+        set(served,"--mtp-candidate-depth","7");
+        const auto lookup=mtp_batch_lookup(parse(served).mtp,nullptr);
+        require(lookup.on && !lookup.default_context && parse(served).mtp.ngram_context==ctx,"batch route honours the parsed mode");
+    }
     auto mode=request();mode.push_back("--mtp-ngram-draft=off");
     require(parse(mode).mtp.ngram_off && !parse(mode).mtp.ngram_draft,"=off parses");
     mode=request();mode.push_back("--mtp-ngram-draft=auto");
@@ -279,8 +354,26 @@ void campaign_defaults_contract(){
     require(wide_only.ngram_draft && wide_only.ngram_context && wide_only.ngram_copy_edit && wide_only.ngram_wide_only,
         "wide parses as the extension plus an observing copy drafter");
     require(!copied.ngram_wide_only && !context.ngram_wide_only && !n.ngram_wide_only,"only =wide is observe-only");
+    mode.back()="--mtp-ngram-draft=first";
+    const auto first=parse(mode).mtp;
+    const auto batch_first=mtp_batch_lookup(first,nullptr,true);
+    require(first.ngram_lookup_first && first.ngram_context && !first.ngram_copy_edit && !first.ngram_wide_only &&
+        batch_first.on && !batch_first.default_context && !batch_first.cohort_first && !first.confidence_depth.enabled(),
+        "lookup-first is the explicit CLI and HTTP context source, independent of confidence depth");
+    auto depth=mode;
+    depth.push_back("--mtp-confidence-cut=0.9");
+    reject(depth,"confidence depth requires an explicit FAST or TURBO tier");
+    depth.insert(depth.end(),{"--profile","exact"});
+    reject_as(depth,"MTP confidence depth requires --profile fast or turbo","confidence depth refuses EXACT");
+    depth.back()="fast";
+    require(parse(depth).mtp.confidence_depth.enabled() && !parse(depth).mtp.confidence_depth.accepts(0.8F),
+        "FAST resolves the explicit confidence depth");
+    depth.back()="turbo";
+    require(parse(depth).mtp.confidence_depth.enabled(),"TURBO resolves the same explicit confidence depth");
+    depth.push_back("--mtp-confidence-cut=0.8");
+    reject(depth,"confidence depth cannot be specified twice");
     mode=request();mode.push_back("--mtp-ngram-draft=maybe");
-    reject_as(mode,"--mtp-ngram-draft is on, off, auto, ctx, copy or wide","an unknown n-gram mode is rejected");
+    reject_as(mode,"--mtp-ngram-draft is on, off, auto, ctx, copy, wide or first","an unknown n-gram mode is rejected");
     mode=request();mode.insert(mode.end(),{"--mtp-ngram-draft=off","--mtp-ngram-draft"});
     reject(mode,"duplicate n-gram option rejected");
     mode=request();mode.push_back("--mtp-ngram-draft");
@@ -366,17 +459,245 @@ void campaign_defaults_contract(){
             if(std::find(cli.known_prefix_wide_only_tail_rows.begin(),cli.known_prefix_wide_only_tail_rows.end(),rows)==
                cli.known_prefix_wide_only_tail_rows.end())
                 require(known_prefix_tail_tiles_prompts(cli,rows,true),"a requested tail size still tiles prompts");
+        {
+            // 32,500 rows at T4096 leave 52 rows after the last 64-row unit. Only an
+            // actual prompt owner may appear as the 32-row unit in the ladder.
+            auto fallback = cli;
+            fallback.known_prefix_prefill_rows = 4096U;
+            fallback.known_prefix_tail_rows = {1024U,256U,64U,32U,16U};
+            fallback.numerical_profile = strix::DecodeNumericalProfile::hc_splitk_f32_q51_q80_a8_down_q5k_a8_gateup_dense_a8_v1;
+            fallback.prefill_numerical_profile = strix::DecodeNumericalProfile::fast_prefill_f16wmma_v1;
+            settle_known_prefill_prompt_ladder(fallback);
+            QwenTiledPlanConfig plan;
+            plan.rows = fallback.known_prefix_prefill_rows;
+            plan.schedule = qwen_bridge_plan_schedule("14");
+            plan.ladder = fallback.known_prefix_ladder_tail_rows;
+            for (const auto rows : fallback.known_prefix_tail_rows)
+                if (known_prefix_tail_tiles_prompts(fallback, rows, numerical_profile_pair(fallback).split()))
+                    plan.tails.push_back({rows});
+            require(plan.ladder == std::vector<std::uint32_t>{1024U,256U,64U,16U},
+                "split T4096 prompt ladder excludes the verifier-only 32-row owner");
+            QwenPlanCursor cursor;
+            std::uint64_t pos = 0;
+            while (const auto unit = qwen_prompt_next(plan, cursor, pos, 32500U)) pos = unit->end;
+            require(pos == 32500U, "the split T4096 prompt reaches the terminal row");
+
+            fallback.prefill_numerical_profile.reset();
+            fallback.known_prefix_ladder_tail_rows.clear();
+            settle_known_prefill_prompt_ladder(fallback);
+            require(fallback.known_prefix_ladder_tail_rows == fallback.known_prefix_tail_rows,
+                "the unified arithmetic prompt can still use the 32-row owner");
+        }
+        {   // --mtp-copy-wide-rows auto: the shared rule over the measured table admits 32 and refuses 16 (all-or-nothing
+            // abandon: 16 rows break even only at 0.91 span acceptance); the CLI and the serve route resolve the same.
+            auto auto_args=cli_args;
+            for(std::size_t a=0;a+1U<auto_args.size();++a) if(auto_args[a]=="--mtp-copy-wide-rows") auto_args[a+1U]="auto";
+            const auto auto_cli=parse(auto_args);
+            require(auto_cli.mtp.copy_wide_auto && auto_cli.mtp.copy_wide_rows==std::vector<std::uint32_t>{32U} &&
+                mtp_wide_copy_rows_effective(auto_cli)==auto_cli.mtp.copy_wide_rows,"auto resolves the 32-row size only");
+            require(auto_cli.mtp.copy_wide_reason.find("32 rows 166.7 ms")!=std::string::npos &&
+                auto_cli.mtp.copy_wide_reason.find("16 rows 142.0 ms")!=std::string::npos &&
+                auto_cli.mtp.copy_wide_reason.find("-> on")!=std::string::npos,"auto states the rule's line per size");
+            auto auto_serve=auto_cli;auto_serve.http_serve=true;auto_serve.http_batch_explicit=true;auto_serve.http_batch_cap=4U;
+            auto_serve.mtp.window_prefix=true;auto_serve.mtp.draft_chain=true;auto_serve.mtp.window_rows_set={2U,4U,8U};
+            resolve_http_route(auto_serve);
+            require(mtp_wide_copy_rows_effective(auto_serve)==auto_cli.mtp.copy_wide_rows &&
+                mtp_wide_copy_rows_effective(auto_serve,false).empty(),"auto: the serve route resolves the CLI's sizes");
+        }
         {   // the real command line: --http-serve --http-batch with the wide flags parses (tails resolved with the prefill)
             auto line=cli_args;line.insert(line.end(),{"--mtp-target-window-rows-set","2,4,8","--http-serve","--http-batch","2"});
             const auto served=parse(line);
             require(served.http_batch==2U && mtp_wide_copy_rows_effective(served)==cli_rows,"--http-batch parses with the wide flags");
         }
         auto plain_serve=parse(wide);plain_serve.http_serve=true;
-        require(mtp_wide_copy_rows_effective(plain_serve).empty(),"without the flags the serve route stays off");
+        require(mtp_wide_copy_rows_effective(plain_serve).empty(),"an explicit =copy without wide sizes stays off on the serve route");
+        {   // The served default: --http-serve with neither --mtp-ngram-draft nor --mtp-copy-wide-rows takes the auto sizes
+            // with the observing copy drafter of =wide; the extension keeps its own default (ngram_draft false).
+            auto served=wide;served.erase(std::find(served.begin(),served.end(),std::string("--mtp-ngram-draft=copy")));
+            const auto cli_default=served;
+            served.insert(served.end(),{"--mtp-target-window-rows-set","2,4,8","--http-serve","--http-batch","2"});
+            const auto def=parse(served);
+            require(def.mtp.copy_wide_default && def.mtp.copy_wide_auto && def.mtp.copy_wide_rows==std::vector<std::uint32_t>{32U} &&
+                def.mtp.ngram_context && def.mtp.ngram_copy_edit && def.mtp.ngram_wide_only && !def.mtp.ngram_draft &&
+                !def.mtp.ngram_off,"the served default: the auto size, the observing copy drafter, the extension at its default");
+            require(mtp_wide_copy_rows_effective(def)==def.mtp.copy_wide_rows && mtp_wide_copy_rows_effective(def,false).empty(),
+                "the served default goes through the one resolver (STRIX_MTP_SERVE_WIDE=0 turns it off)");
+            require(std::find(def.known_prefix_tail_rows.begin(),def.known_prefix_tail_rows.end(),32U)!=def.known_prefix_tail_rows.end() &&
+                def.known_prefix_wide_only_tail_rows==std::vector<std::uint32_t>{32U},"the served default adds its wide-only tail block");
+            require(!mtp_batch_lookup(def.mtp,nullptr).on,"the batch route's lookup default stays off under the served default");
+            const auto cli_parsed=parse(cli_default);
+            require(!cli_parsed.mtp.copy_wide_default && cli_parsed.mtp.copy_wide_rows.empty() && !cli_parsed.mtp.ngram_context,
+                "explicit CLI configuration has no wide default");
+            for (const auto rows : {128U, 512U, 1024U, 2048U, 4096U, 4097U, 8192U}) {
+                auto native = cli_parsed;
+                native.mtp_native_bundle = true;
+                native.tokens.resize(rows);
+                native.residency = strix::HipModelResidencyMode::registered_file_mapping;
+                apply_mtp_copy_wide_default(native, true);
+                if (rows <= 4096U) {
+                    require(native.mtp.copy_wide_default && native.mtp.copy_wide_rows == def.mtp.copy_wide_rows &&
+                                ple_reclaim_inactive_reason(native, {}, false, true) == "mtp-copy-wide-rows",
+                            "short native CLI uses the wide verifier and skips rolling PLE");
+                } else {
+                    require(!native.mtp.copy_wide_default && native.mtp.copy_wide_rows.empty() &&
+                                ple_reclaim_route_supported(native, {}, false, true),
+                            "native CLI beyond 4096 rows keeps rolling PLE eligible");
+                }
+            }
+            auto zero=served;zero.insert(zero.end(),{"--mtp-copy-wide-rows","0"});
+            const auto zero_off=parse(zero);
+            require(!zero_off.mtp.copy_wide_default && zero_off.mtp.copy_wide_rows.empty() && !zero_off.mtp.ngram_context &&
+                zero_off.known_prefix_wide_only_tail_rows.empty(),"--mtp-copy-wide-rows 0 keeps the served route off");
+            for(const char* flag:{"--mtp-ngram-draft=on","--mtp-ngram-draft=off","--mtp-ngram-draft=auto","--mtp-ngram-draft=ctx"}) {
+                auto explicit_mode=served;explicit_mode.push_back(flag);
+                const auto x=parse(explicit_mode);
+                require(!x.mtp.copy_wide_default && x.mtp.copy_wide_rows.empty() && !x.mtp.ngram_wide_only,
+                    "an explicit n-gram mode keeps the served default out");
+            }
+            auto chosen=served;chosen.insert(chosen.end(),{"--mtp-ngram-draft=wide","--mtp-copy-wide-rows","auto"});
+            const auto opt=parse(chosen);
+            require(!opt.mtp.copy_wide_default && opt.mtp.copy_wide_rows==def.mtp.copy_wide_rows && opt.mtp.ngram_draft,
+                "the explicit =wide auto line keeps its own meaning (forced extension)");
+            // The resolved route withdraws the default (never an error): explicit tails without the wide size.
+            auto tails=served;tails.insert(tails.end(),{"--known-prefix-tail-rows","64,16"});
+            const auto withdrawn=parse(tails);
+            require(!withdrawn.mtp.copy_wide_default && withdrawn.mtp.copy_wide_rows.empty() && !withdrawn.mtp.ngram_context &&
+                !withdrawn.mtp.ngram_copy_edit && !withdrawn.mtp.ngram_wide_only && !withdrawn.mtp.copy_wide_auto &&
+                withdrawn.known_prefix_tail_rows==std::vector<std::uint32_t>{64U,16U} &&
+                withdrawn.mtp.copy_wide_reason.find("withdrawn")!=std::string::npos,"tails without the wide size withdraw the default");
+            {   // A server's first start dumps its calibration golden from a copy of its own options: the served wide default
+                // would make that dump invalid (copy-wide + golden dump), so the dump copy withdraws it and stays valid.
+                auto dump=def;dump.mtp.golden.clear();dump.mtp.golden_sha256.clear();dump.mtp.golden_dump="g.tmp";dump.tokens.assign(64U,1U);dump.generate_tokens=8U;
+                bool refused=false;
+                try{validate_resolved_mtp_cli(dump);}catch(const std::invalid_argument& e){refused=std::string(e.what()).find("no golden dump")!=std::string::npos;}
+                require(refused,"the served wide default is refused together with a golden dump");
+                withdraw_mtp_copy_wide(dump,"dump");
+                require(dump.mtp.copy_wide_rows.empty() && !dump.mtp.copy_wide_default && !dump.mtp.ngram_copy_edit,"withdraw clears the cycle");
+                // The withdrawn copy must validate as a whole, not merely lose the wide-copy refusal. The fixture lacks the
+                // server organization its target windows need (D1 + paired wave8 GDN, virtual Q8 LM head); a resolved
+                // server has it, so the copy gets it here and any remaining refusal fails the check.
+                dump.deferred_moe_status=dump.virtual_q8_gdn_input=dump.prefetch_q8_gdn_input=dump.virtual_q8_gdn_output=
+                    dump.wave8_q8_gdn_input=dump.wave8_q8_gdn_output=dump.virtual_q8_lm_head=true;
+                std::string dump_error;
+                try{validate_resolved_mtp_cli(dump);}catch(const std::invalid_argument& e){dump_error=e.what();}
+                if(!dump_error.empty())throw std::runtime_error("the golden dump copy validates after the withdrawal: "+dump_error);
+            }
+            auto baseline=def;baseline.baseline=true;settle_mtp_copy_wide_default(baseline);
+            require(!baseline.mtp.copy_wide_default && baseline.mtp.copy_wide_rows.empty(),"the baseline withdraws the default");
+            auto pending=def;pending.known_prefix_prefill_rows=0U;pending.known_prefix_prefill_explicit=false;
+            pending.known_prefix_rows_explicit=false;settle_mtp_copy_wide_default(pending);
+            require(pending.mtp.copy_wide_default,"a pending HTTP prefill does not decide the default yet");
+            auto switched=def;
+            switched.mtp.copy_wide_default=switched.mtp.copy_wide_auto=false;switched.mtp.copy_wide_rows.clear();
+            switched.mtp.ngram_context=switched.mtp.ngram_copy_edit=switched.mtp.ngram_wide_only=false;
+            apply_mtp_copy_wide_default(switched,false);
+            require(!switched.mtp.copy_wide_default && switched.mtp.copy_wide_rows.empty(),"STRIX_MTP_SERVE_WIDE=0: no served default");
+            apply_mtp_copy_wide_default(switched,true);
+            require(switched.mtp.copy_wide_default && switched.mtp.copy_wide_rows==def.mtp.copy_wide_rows,"the switch on: the same default");
+        }
     }
 }
 
+// Predictor proposal head per request (cx-revcache4 H4): CLI single, CLI then-prompt, HTTP and batch build it with
+// mtp_request_draft_head from the request's own sampler, so the same configuration and sampler give the same head on
+// every route; only a greedy request binds the ranked proposal policy.
+void request_draft_head_contract(){
+    using namespace strix::decode_cli;
+    MtpCliOptions m;m.draft_context_vocab=64;m.draft_q4=false;
+    m.decode_policy.proposal_vocabulary_rows=512;m.decode_policy.proposal_q4_0=true;
+    std::vector<std::uint32_t> prompt;
+    for(std::uint32_t i=0;i<300;++i) prompt.push_back((i*37U)%4096U);
+    const auto same=[](const strix::HipMtpDraftHeadConfig& a,const strix::HipMtpDraftHeadConfig& b){
+        return a.full==b.full && a.base_tokens==b.base_tokens && a.context_capacity==b.context_capacity && a.q4==b.q4 &&
+            a.runner_up==b.runner_up && a.source==b.source;
+    };
+    const auto sampled=mtp_request_draft_head(m,prompt,4096,{},true);
+    require(!sampled.full && sampled.base_tokens.empty() && sampled.context_capacity==64 && !sampled.q4,
+        "a sampled request keeps the configured head (no proposal policy)");
+    const auto greedy=mtp_request_draft_head(m,prompt,4096,{},false);
+    require(!greedy.full && !greedy.base_tokens.empty() && greedy.base_tokens.size()<=512U-greedy.context_capacity &&
+        greedy.context_capacity==64 && greedy.q4,"a greedy request binds the ranked proposal policy");
+    // The route is not an input: two routes with the same configuration and the same request sampler agree.
+    require(same(mtp_request_draft_head(m,prompt,4096,{},true),sampled) && same(mtp_request_draft_head(m,prompt,4096,{},false),greedy),
+        "the proposal head depends only on configuration, prompt and the request's own sampler");
+    MtpCliOptions full;
+    const auto plain=mtp_request_draft_head(full,prompt,4096,{},false);
+    require(plain.full && plain.base_tokens.empty() && !plain.context_capacity,"no proposal rows: the full head is unchanged");
+    const std::vector<std::uint32_t> listed{5,9,11};
+    full.draft_vocab="file";
+    const auto file=mtp_request_draft_head(full,prompt,4096,listed,true);
+    require(!file.full && file.base_tokens==listed,"a resolved draft vocabulary is kept as the head's base rows");
+}
+
+// The per-slot draft charge covers every head mtp_request_draft_head can build, for any prompt and either sampler.
+void request_draft_head_bytes_contract(){
+    using namespace strix::decode_cli;
+    namespace fs=std::filesystem;
+    const auto dir=fs::temp_directory_path()/("strix-draft-vocab-"+std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+    const auto write_ids=[&](const char* name,std::uint32_t first,std::uint32_t count){
+        std::ofstream out(dir/name,std::ios::binary);
+        for(std::uint32_t i=0;i<count;++i){const auto id=first+i;
+            const char b[4]={static_cast<char>(id&0xFFU),static_cast<char>((id>>8U)&0xFFU),
+                static_cast<char>((id>>16U)&0xFFU),static_cast<char>((id>>24U)&0xFFU)};
+            out.write(b,4);}
+    };
+    constexpr std::uint32_t vocab=8192,hidden=256;
+    write_ids("core32k.bin",0,1000);write_ids("pack-es16k.bin",3000,400);write_ids("pack-de16k.bin",5000,700);
+    const auto spec="auto:"+dir.string();
+    require(strix::HipMtpDraftHead::vocabulary_capacity_bound(spec,vocab)==1700U,"auto: bound = core + largest pack");
+    require(strix::HipMtpDraftHead::vocabulary_capacity_bound(spec+"/core32k.bin,prefix:300",vocab)==vocab,
+        "an unreadable entry counts as the whole vocabulary");
+    require(strix::HipMtpDraftHead::vocabulary_capacity_bound((dir/"core32k.bin").string()+",prefix:300",vocab)==1300U,
+        "a list bound is the sum of its entries");
+    require(strix::HipMtpDraftHead::vocabulary_capacity_bound("",vocab)==0U,"no configured vocabulary: no rows");
+    const auto shape_of=[&](const strix::HipMtpDraftHeadConfig& c){
+        strix::spec::MtpDraftHeadShape s;s.full=c.full;s.vocabulary=vocab;
+        s.capacity=c.base_tokens.size()+c.context_capacity;s.row_bytes=hidden/32U*(c.q4?18U:34U);
+        return strix::spec::mtp_draft_head_bytes(s);
+    };
+    std::vector<std::vector<std::uint32_t>> prompts{{},{1,2,3}};
+    for(std::uint32_t i=0;i<400;++i) prompts.back().push_back(3000U+i%400U);  // selects the es pack
+    for(const auto cap:{0U,512U,vocab+5U}) for(const bool q4:{false,true}) for(const std::uint32_t context:{0U,64U})
+    for(const bool configured:{false,true}) {
+        MtpCliOptions m;m.draft_q4=q4;m.draft_context_vocab=context;m.decode_policy.proposal_vocabulary_rows=cap;
+        if(configured) m.draft_vocab=spec;
+        const auto charge=mtp_request_draft_head_bytes(m,vocab,hidden,false);
+        for(const auto& prompt:prompts) for(const bool sampled:{false,true}) {
+            std::string chosen;std::vector<std::uint32_t> base;
+            if(configured) base=strix::HipMtpDraftHead::read_token_file(
+                strix::HipMtpDraftHead::resolve_vocabulary_spec(m.draft_vocab,prompt,vocab,chosen),vocab);
+            require(charge>=shape_of(mtp_request_draft_head(m,prompt,vocab,base,sampled)),
+                "the draft charge covers the head a request builds");
+        }
+    }
+    // Preset shape (auto: + Q4_0 rows + 4096 context rows + 32768-row proposal cap) at the Qwen4 vocabulary: here the
+    // proposal head prices the slot, far below the full-vocabulary bound vocab*(row+77).
+    MtpCliOptions preset;preset.draft_vocab=spec;preset.draft_q4=true;preset.draft_context_vocab=4096;
+    preset.decode_policy.proposal_vocabulary_rows=32768;
+    const auto exact=mtp_request_draft_head_bytes(preset,248320,2048,false);
+    require(exact==strix::spec::mtp_draft_head_bytes({false,32768,248320,1152,false}),
+        "proposal cap 32768 > 1700 + 4096 configured rows: the proposal head prices the slot");
+    require(exact<248320ULL*(1152U+77U),"the exact charge is below the full-vocabulary bound");
+    require(mtp_request_draft_head_bytes(preset,248320,2048,true)>exact,"the runner-up diagnostic is charged");
+    std::error_code ignored;fs::remove_all(dir,ignored);
+}
+
 int main(){try{
+    request_draft_head_contract();
+    request_draft_head_bytes_contract();
+    {
+        // Window-cost table key: drafting sources and front-end settings do not split the persisted window costs;
+        // settings that change a window's work still do.
+        using strix::decode_cli::cost_table_key_option;
+        require(!cost_table_key_option("--mtp-ngram-draft") && !cost_table_key_option("--mtp-copy-wide-rows"),
+            "drafting sources are not part of the window-cost key");
+        require(!cost_table_key_option("--http-bind") && !cost_table_key_option("--prompt-ids"),
+            "front-end settings and prompts are not part of the window-cost key");
+        require(cost_table_key_option("--mtp-target-window-rows") && cost_table_key_option("--http-batch") &&
+            cost_table_key_option("--context") && cost_table_key_option("--mtp-spec-min-p"),
+            "window shape, batching, context and min-p stay in the window-cost key");
+    }
     {
         Env graph_env("STRIX_PRINT_MODEL_GRAPH",nullptr), plan_env("STRIX_PRINT_EXEC_PLAN",nullptr);
         const auto plain=parse({"decode","MODEL.gguf","1"});
@@ -551,12 +872,21 @@ int main(){try{
     selected.deferred_moe_status=selected.virtual_q8_gdn_input=selected.prefetch_q8_gdn_input=selected.virtual_q8_gdn_output=
         selected.wave8_q8_gdn_input=selected.wave8_q8_gdn_output=true;
     // Issue 758: the greedy window rows run only on the virtual Q8 LM head, which the resolved decode profile (or
-    // --virtual-q8-lm-head) supplies; a resolved route without it is refused before any model load.
-    bool head_rejected=false;
-    try{strix::decode_cli::validate_resolved_mtp_cli(selected);}catch(const std::invalid_argument& e){
-        head_rejected=std::string(e.what()).starts_with("MTP target windows require resolved --virtual-q8-lm-head");
+    // --virtual-q8-lm-head) supplies. Unset STRIX_MTP_GREEDY_ROWS is automatic: a route without that head (a K-quant
+    // head) keeps the per-row selectors, same tokens, and is admitted; an explicit greedy-rows request is refused
+    // before any model load, naming the flag.
+    {
+        Env automatic("STRIX_MTP_GREEDY_ROWS",nullptr);
+        strix::decode_cli::validate_resolved_mtp_cli(selected);
     }
-    require(head_rejected,"MTP target windows without the virtual Q8 LM head are refused, naming the flag");
+    bool head_rejected=false;
+    {
+        Env requested("STRIX_MTP_GREEDY_ROWS","1");
+        try{strix::decode_cli::validate_resolved_mtp_cli(selected);}catch(const std::invalid_argument& e){
+            head_rejected=std::string(e.what()).starts_with("MTP target windows require resolved --virtual-q8-lm-head");
+        }
+    }
+    require(head_rejected,"explicit greedy window rows without the virtual Q8 LM head are refused, naming the flag");
     // A golden dump and a fixed single-request session build no window (hip_mtp_decode_bridge.hpp allocate_window):
     // the two window-only refusals (greedy head rows, window hyper-mix) must not reach them; the server still builds.
     {
@@ -713,5 +1043,6 @@ int main(){try{
     }
     expert_copy_cli_contract();
     depth_policy_options_contract();
+    draft_profile_min_p_contract();
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

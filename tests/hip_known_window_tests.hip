@@ -4,11 +4,15 @@
 #include "strix/execution_io.hpp"
 #include "strix/execution_plan.hpp"
 #include "strix/hip_gdn_launcher.hpp"
+#include "strix/hip_embedding_launcher.hpp"
+#include "../src/spec/mtp/hip/hip_mtp_window_graph.hpp"
 #include "strix/hip_generation_output.hpp"
+#include "strix/spec/mtp/hip_mtp_device_accept.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
 #include "strix/hip_hyper_mix_launcher.hpp"
 #include "strix/hip_moe_experts_launcher.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
+#include "strix/known_window_cohort.hpp"
 #include "strix/indexed_attention_state.hpp"
 #include "strix/indexed_attention_workspace.hpp"
 #include "strix/hip_launch_context.hpp"
@@ -19,6 +23,9 @@
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/hip_shared_expert_launcher.hpp"
 #include "strix/q6p_registry.hpp"
+#include "strix/projection_role_policy.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 #include "strix/hip_qwen_router_bf16.hpp"
 #include "strix/qwen_router_bf16.hpp"
 #include "strix/session_state_layout.hpp"
@@ -26,6 +33,7 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -34,6 +42,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <chrono>
@@ -392,7 +401,26 @@ struct Fixture {
         return result;
     }
 };
+// First differing byte of each row view, so a failure names the stage (GDN temporaries: qkv, z, beta, gate, core).
+void report_difference(const char* name, const std::vector<unsigned char>& left, const std::vector<unsigned char>& right,
+    unsigned row) {
+    if (left == right) return;
+    std::size_t at = 0;
+    while (at < left.size() && at < right.size() && left[at] == right[at]) ++at;
+    std::uint32_t a = 0, b = 0;
+    const auto word = at / 4U * 4U;
+    if (word + 4U <= left.size() && word + 4U <= right.size()) {
+        std::memcpy(&a, left.data() + word, 4U); std::memcpy(&b, right.data() + word, 4U);
+    }
+    std::fprintf(stderr, "differ %s row %u byte %zu of %zu: %08x vs %08x\n", name, row, at, left.size(), a, b);
+}
 void same(const Result& left, const Result& right) {
+    for (unsigned row = 0; row < 2U; ++row) {
+        report_difference("output", left.output[row], right.output[row], row);
+        report_difference("temporary", left.temporary[row], right.temporary[row], row);
+    }
+    report_difference("matrix", left.matrix, right.matrix, 0U);
+    report_difference("convolution", left.convolution, right.convolution, 0U);
     require(left.output == right.output, "R2 output rows differ bitwise from two selected serial calls");
     require(left.temporary == right.temporary, "R2 complete row temporaries differ bitwise from selected serial calls");
     require(left.matrix == right.matrix, "R2 complete recurrent matrix differs from serial after two rows");
@@ -831,7 +859,8 @@ struct QsaFixture {
     ExecutionLauncher selected;
 
     const bool bf16_indexer;
-    QsaFixture(bool prefetch, bool wave8, bool bf16_index, std::uint64_t context_tokens, bool dense = false) : bf16_indexer(bf16_index) {
+    QsaFixture(bool prefetch, bool wave8, bool bf16_index, std::uint64_t context_tokens, bool dense = false,
+        bool qwen4 = false) : model(qwen4 ? ModelContract::qwen4_35b_a3b() : ModelContract::qwen38_flash_next()), bf16_indexer(bf16_index) {
         const auto found = std::find_if(execution.steps.begin(), execution.steps.end(),
             [](const auto& value) { return value.op == SerialOp::indexed_attention; });
         require(found != execution.steps.end(), "canonical QSA operator missing");
@@ -843,8 +872,11 @@ struct QsaFixture {
             serial.allocations.push_back({use, step.id, step.id, offset, bytes});
             serial.total_bytes = offset + bytes;
         };
-        allocation(step_io.reads[0], 2560U * 2U);
-        allocation(step_io.writes[0], 2560U * 2U);
+        const auto hidden = static_cast<std::uint32_t>(model.hidden_size);
+        const auto attention = static_cast<std::uint32_t>(model.attention_heads * model.head_dim);
+        const auto kv_width = static_cast<std::uint32_t>(model.kv_heads * model.head_dim);
+        allocation(step_io.reads[0], hidden * 2U);
+        allocation(step_io.writes[0], hidden * 2U);
         allocation(step_io.temporaries[0], build_indexed_attention_workspace_layout(model).total_bytes);
         serial.total_bytes = (serial.total_bytes + 255U) / 256U * 256U;
         serial.naive_nonaliased_bytes = serial.total_bytes;
@@ -853,19 +885,19 @@ struct QsaFixture {
         memory = {0x4b4e4f574e515341ULL, scratch.address, scratch.bytes, 43U};
         manifest.architecture = "qwen4_exp";
         const auto layer = std::to_string(*step.layer);
-        add("blk." + layer + ".attn_q.weight", TensorRole::attention_projection, {2560, 12288}, q8(2560, 12288, 11));
-        add("blk." + layer + ".attn_k.weight", TensorRole::attention_projection, {2560, 512}, q8(2560, 512, 12));
-        add("blk." + layer + ".attn_v.weight", TensorRole::attention_projection, {2560, 512}, q8(2560, 512, 13));
-        add("blk." + layer + ".attn_output.weight", TensorRole::attention_projection, {6144, 2560}, q8(6144, 2560, 14));
+        add("blk." + layer + ".attn_q.weight", TensorRole::attention_projection, {hidden, 2U * attention}, q8(hidden, 2U * attention, 11));
+        add("blk." + layer + ".attn_k.weight", TensorRole::attention_projection, {hidden, kv_width}, q8(hidden, kv_width, 12));
+        add("blk." + layer + ".attn_v.weight", TensorRole::attention_projection, {hidden, kv_width}, q8(hidden, kv_width, 13));
+        add("blk." + layer + ".attn_output.weight", TensorRole::attention_projection, {attention, hidden}, q8(attention, hidden, 14));
         add("blk." + layer + ".attn_q_norm.weight", TensorRole::normalization, {256}, f32(256U, 1.0F, 0.03F), 0U);
         add("blk." + layer + ".attn_k_norm.weight", TensorRole::normalization, {256}, f32(256U, 0.9F, 0.02F), 0U);
         // The real checkpoint keeps both indexer projections in BF16.
         if (bf16_indexer) {
-            add("blk." + layer + ".indexer.q_proj.weight", TensorRole::sparse_index, {2560, 512}, bf16_matrix(2560, 512, 15), 30U);
-            add("blk." + layer + ".indexer.k_proj.weight", TensorRole::sparse_index, {2560, 128}, bf16_matrix(2560, 128, 16), 30U);
+            add("blk." + layer + ".indexer.q_proj.weight", TensorRole::sparse_index, {hidden, 512}, bf16_matrix(hidden, 512, 15), 30U);
+            add("blk." + layer + ".indexer.k_proj.weight", TensorRole::sparse_index, {hidden, 128}, bf16_matrix(hidden, 128, 16), 30U);
         } else {
-            add("blk." + layer + ".indexer.q_proj.weight", TensorRole::sparse_index, {2560, 512}, q8(2560, 512, 15));
-            add("blk." + layer + ".indexer.k_proj.weight", TensorRole::sparse_index, {2560, 128}, q8(2560, 128, 16));
+            add("blk." + layer + ".indexer.q_proj.weight", TensorRole::sparse_index, {hidden, 512}, q8(hidden, 512, 15));
+            add("blk." + layer + ".indexer.k_proj.weight", TensorRole::sparse_index, {hidden, 128}, q8(hidden, 128, 16));
         }
         add("blk." + layer + ".indexer.q_norm.weight", TensorRole::sparse_index, {128}, f32(128U, 1.1F, 0.02F), 0U);
         add("blk." + layer + ".indexer.k_norm.weight", TensorRole::sparse_index, {128}, f32(128U, 0.95F, 0.03F), 0U);
@@ -927,7 +959,7 @@ struct QsaFixture {
             context.reads_state = step.reads_state; context.writes_state = step.writes_state;
             context.input_token_id = 101U + row;
             const auto input = resolve_dispatch_read(context, 0);
-            std::vector<std::uint16_t> values(2560U);
+            std::vector<std::uint16_t> values(hidden);
             for (std::size_t i = 0; i < values.size(); ++i)
                 values[i] = bf16(static_cast<float>(static_cast<int>((i * 7U + row * 13U) % 41U) - 20) * (0.011F + 0.003F * static_cast<float>(row)));
             std::memcpy(seed.data() + (input.address - scratch.address), values.data(), values.size() * 2U);
@@ -975,7 +1007,7 @@ void qsa_rows_family(bool prefetch, bool wave8, bool bf16_indexer) {
     QsaFixture f(prefetch, wave8, bf16_indexer, 2304U);
     f.config.window_pool = make_hip_qsa_window_pool();
     const std::uint64_t prefetched = bf16_indexer ? 3U : 5U; // BF16 indexer stays on the legacy256 tree
-    const char* skip_env = std::getenv("STRIX_QSA_SKIP_INDEX_Q");
+    const char* skip_env = ::strix::levers::raw("STRIX_QSA_SKIP_INDEX_Q");
     const bool skip_index_q = !skip_env || skip_env[0] != '0';
     const auto qsa_layout = build_indexed_attention_workspace_layout(f.model);
     // STRIX_QSA_SKIP_INDEX_Q (default ON): a step whose complete blocks fit block_topk never projects the index
@@ -1141,7 +1173,7 @@ void qsa_rows_family(bool prefetch, bool wave8, bool bf16_indexer) {
     std::cout << "QSA rows prefetch=" << prefetch << " wave8=" << wave8 << " bf16_indexer=" << bf16_indexer << ": " << compared
               << " bit-exact windows, " << commits << " tail commits\n";
 
-    if (!std::getenv("STRIX_QSA_ROWS_BENCH")) return;
+    if (!::strix::levers::raw("STRIX_QSA_ROWS_BENCH")) return;
     hipEvent_t begin{}, end{};
     check(hipEventCreate(&begin), "bench event"); check(hipEventCreate(&end), "bench event");
     const auto time = [&](auto&& work) {
@@ -1235,19 +1267,21 @@ void qsa_pool_idle_owner() {
 
 // Cohort: the rows of two or three sessions (own KV and raw-index state, own positions) in one
 // cohort launch against each session's own rows launch from the same state and inputs.
-void qsa_cohort_family(bool dense, bool bf16_indexer) {
-    QsaFixture f(!dense, true, bf16_indexer, 2304U, dense);
-    const char* skip_env = std::getenv("STRIX_QSA_SKIP_INDEX_Q");
+void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
+    QsaFixture f(!dense, true, bf16_indexer, 2304U, dense, exact_wide);
+    const char* skip_env = ::strix::levers::raw("STRIX_QSA_SKIP_INDEX_Q");
     const bool skip_index_q = !skip_env || skip_env[0] != '0';
     const auto qsa_layout = build_indexed_attention_workspace_layout(f.model);
     // Each session: its own window arena (the fixture's layout and inputs), state and resources.
     struct Session {
         Span state, scratch; std::vector<unsigned char> host, initial; SessionStateMemoryBinding memory;
         ExecutionMemoryBinding arena; ExecutionRuntimeResources resources; std::array<ExecutionDispatchContext, 8> rows;
+        HipIndexedAttentionLauncherConfig config;
     };
     std::array<Session, 16> sessions;
     for (std::size_t k = 0; k < sessions.size(); ++k) {
         auto& session = sessions[k];
+        session.config = f.config;
         session.scratch = f.owner.allocate(f.window.physical.total_bytes);
         session.arena = {f.memory.execution_identity, session.scratch.address, session.scratch.bytes, 43U + k};
         session.state = f.owner.allocate(f.state_layout.device_total_bytes);
@@ -1272,27 +1306,40 @@ void qsa_cohort_family(bool dense, bool bf16_indexer) {
             std::memcpy(session.initial.data() + (view.address - session.state.address), values.data(), values.size() * 2U);
         }
     }
-    const auto run = [&](const std::vector<std::uint32_t>& sizes, const std::vector<std::uint64_t>& positions, bool cohort) {
+    // reuse: a second window over the same positions on the state the first left (every row rejected, the slots
+    // reused): the pool frontier clamp and the KV rewrite of each session must match its own second window.
+    const auto run = [&](const std::vector<std::uint32_t>& sizes, const std::vector<std::uint64_t>& positions, bool cohort,
+        bool mixed_epsilon = false, bool reuse = false) {
         std::vector<HipQsaCohortSegment> segments;
         for (std::size_t k = 0; k < sizes.size(); ++k) {
             auto& session = sessions[k];
             write(session.scratch, f.seed); write(session.state, session.initial);
             for (std::uint32_t r = 0; r < sizes[k]; ++r) session.rows[r].position = positions[k] + r;
-            segments.push_back({std::span<const ExecutionDispatchContext>(session.rows.data(), sizes[k]), &f.config});
+            session.config.model.rms_norm_epsilon = mixed_epsilon && k == 1U ? 1.0F : f.model.rms_norm_epsilon;
+            segments.push_back({std::span<const ExecutionDispatchContext>(session.rows.data(), sizes[k]), &session.config});
         }
-        {
-            const HipLaunchScope active(f.scope());
-            if (cohort) { indexed_attention_known_window_cohort_preflight(segments); indexed_attention_known_window_cohort_launch(segments); }
-            else for (const auto& segment : segments) indexed_attention_known_window_rows_launch(segment.rows, f.config);
+        for (unsigned pass = 0; pass < (reuse ? 2U : 1U); ++pass) {
+            if (pass != 0U) for (std::size_t k = 0; k < sizes.size(); ++k) write(sessions[k].scratch, f.seed);
+            {
+                const HipLaunchScope active(f.scope());
+                if (cohort) { indexed_attention_known_window_cohort_preflight(segments); indexed_attention_known_window_cohort_launch(segments); }
+                else for (const auto& segment : segments) indexed_attention_known_window_rows_launch(segment.rows, *segment.config);
+            }
+            f.owner.finish();
         }
-        f.owner.finish();
         std::vector<std::vector<unsigned char>> out;
         for (std::size_t k = 0; k < sizes.size(); ++k) { out.push_back(read(sessions[k].scratch)); out.push_back(read(sessions[k].state)); }
         return out;
     };
     unsigned compared = 0;
-    // 4 / 8 rows; 16 / 32 rows (cohorts of several 8-row chunks) with dense A8 only.
+    // Cover both exact tile widths separately from the incumbent dense A8 cases.
     std::vector<std::vector<std::uint32_t>> shapes{{2U, 2U}, {4U, 4U}, {2U, 2U, 4U}, {4U, 2U, 2U}};
+    const bool irregular = known_window_qsa_irregular_tile_enabled();
+    if (exact_wide) {
+        // C8 d=1 / d=3 and C16 d=1 (one 32-row tile of 16 sessions: the merged verify tables' capacity).
+        shapes = {std::vector<std::uint32_t>(8U, 2U), std::vector<std::uint32_t>(8U, 4U), std::vector<std::uint32_t>(16U, 2U)};
+        if (irregular) shapes.insert(shapes.end(), {{4U, 2U, 2U, 2U}, {4U, 4U, 2U, 2U}, {8U, 8U, 4U, 2U, 2U}});
+    }
     if (dense)
         for (const auto& wide : std::vector<std::vector<std::uint32_t>>{{8U, 8U}, {4U, 4U, 4U, 4U}, {8U, 4U, 2U, 2U},
                  {2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U}, {8U, 8U, 8U, 8U}, {8U, 4U, 4U, 8U, 2U, 2U, 2U, 2U},
@@ -1306,9 +1353,15 @@ void qsa_cohort_family(bool dense, bool bf16_indexer) {
         positions.insert(positions.end(), repeat.begin(), repeat.end());
     }
     for (const auto& sizes : shapes)
-        for (const auto& positions : placements) {
-            const auto reference_bytes = run(sizes, positions, false);
-            const auto candidate_bytes = run(sizes, positions, true);
+        for (const auto& positions : placements) for (const bool reuse : {false, true}) {
+            // Slot reject / reuse on the exact tiles, first placement (short and unequal long frontiers).
+            if (reuse && (!exact_wide || &positions != &placements.front())) continue;
+            const auto reference_bytes = run(sizes, positions, false, exact_wide, reuse);
+            if (exact_wide) {
+                const auto lead_epsilon_bytes = run(sizes, positions, false);
+                require(reference_bytes[3] != lead_epsilon_bytes[3], "QSA cohort fixture must expose lead epsilon in session 1 KV");
+            }
+            const auto candidate_bytes = run(sizes, positions, true, exact_wide, reuse);
             // STRIX_QSA_SKIP_INDEX_Q (default ON): a rows launch skips the index-query projection only when every
             // one of its rows takes every visible token. The cohort projects the union of its segments, so a
             // session whose own window skips can get its index-query slots written by the cohort. Those rows
@@ -1359,7 +1412,7 @@ void qsa_cohort_family(bool dense, bool bf16_indexer) {
         require(thrown, message);
     };
     rejected({2U, 4U}, false, "QSA cohort admits only 4, 8 or 9..32 rows in total");
-    if (!dense) rejected({8U, 4U}, false, "QSA cohort of more than 8 rows requires dense A8");
+    if (!dense && !irregular) rejected({8U, 4U}, false, "irregular Q8 QSA requires its explicit schedule");
     rejected({2U, 2U}, true, "QSA cohort rejects two segments of one session state");
     std::cout << "QSA cohort dense=" << dense << " bf16_indexer=" << bf16_indexer << ": " << compared
               << " cohort windows bit-exact against per-session windows\n";
@@ -1483,6 +1536,70 @@ void family_prefill_tiles(bool gdn,std::uint32_t count) {
     f.owner.finish();require(read(storage)==seed&&(!gdn||read(f.state)==state_before),"late T admission failure changed arena or state");
 }
 
+// All-Q8 GDN known-prefill T-row entry vs the all-Q8 R2 pair entry and ascending R1 calls on the same arena: every
+// output row and the committed recurrent/conv state bit-equal. strided_input=false swaps the input views of rows 0
+// and 1, so the launcher's input stride is 0 and the layer takes the tile core (rows=false) instead of the row core:
+// each path must apply the beta/gate transform exactly once.
+void family_prefill_q8_gates(std::uint32_t count,bool strided_input) {
+    Fixture f(true,false,false,count+8U);
+    auto arena=build_known_prefill_arena(f.serial,256U,count);
+    if(!strided_input) {
+        const auto input_of=[&](ExecutionArenaPlan& view)->ExecutionArenaAllocation& {
+            const auto it=std::find_if(view.allocations.begin(),view.allocations.end(),[&](const auto& x){return x.use==f.rows[0].reads[0];});
+            require(it!=view.allocations.end(),"prefill fixture row view lacks the input allocation");
+            return *it;
+        };
+        std::swap(input_of(arena.row_view[0]).offset,input_of(arena.row_view[1]).offset);
+    }
+    const auto storage=f.owner.allocate(arena.physical.total_bytes);
+    const ExecutionMemoryBinding memory{0x5450524546514731ULL,storage.address,storage.bytes,43U};
+    auto resources=f.resources[0];resources.scratch=&memory;
+    std::vector<ExecutionDispatchContext> rows(count);
+    std::vector<ExecutionBufferAddress> output(count);
+    std::vector<unsigned char> seed(static_cast<std::size_t>(storage.bytes),0x5aU);
+    for(std::uint32_t r=0;r<count;++r) {
+        rows[r]=f.rows[0];rows[r].execution_identity=memory.execution_identity;rows[r].arena=&arena.row_view[r];
+        rows[r].memory=&memory;rows[r].resources=&resources;rows[r].position=r;rows[r].input_token_id=31U+r;
+        const auto input=resolve_dispatch_read(rows[r],0);output[r]=resolve_dispatch_write(rows[r],0);
+        std::vector<std::uint16_t> values(2560U);
+        for(std::size_t col=0;col<values.size();++col)
+            values[col]=bf16(static_cast<float>(static_cast<int>((col*11U+r*17U)%41U)-20)*(.004F+static_cast<float>(r%7U)*.002F));
+        std::memcpy(seed.data()+(input.address-storage.address),values.data(),values.size()*2U);
+    }
+    require(strided_input==(resolve_dispatch_read(rows[1],0).address>resolve_dispatch_read(rows[0],0).address),
+        "prefill fixture input order does not select the intended GDN core");
+    struct Payload {std::vector<unsigned char> out,state;};
+    enum class Entry {r1,r2,prefill};
+    const auto run=[&](Entry entry) {
+        write(storage,seed);write(f.state,f.initial_state);
+        {
+            const HipLaunchScope active(f.scope());
+            if(entry==Entry::prefill) {
+                gdn_known_prefill_rows_preflight(rows,f.gdn_config,true);
+                gdn_known_prefill_rows_launch(rows,f.gdn_config,true);
+            } else if(entry==Entry::r2) {
+                for(std::uint32_t r=0;r<count;r+=2U) gdn_known_window_r2_preflight(std::span<const ExecutionDispatchContext,2>(rows.data()+r,2U),f.gdn_config);
+                for(std::uint32_t r=0;r<count;r+=2U) gdn_known_window_r2_launch(std::span<const ExecutionDispatchContext,2>(rows.data()+r,2U),f.gdn_config);
+            } else {
+                for(const auto& row:rows) f.selected.preflight(row,f.selected.user_data);
+                for(const auto& row:rows) f.selected.function(row,f.selected.user_data);
+            }
+        }
+        f.owner.finish();
+        const auto bytes=read(storage);Payload result{{},read(f.state)};
+        for(const auto view:output) result.out.insert(result.out.end(),bytes.begin()+static_cast<std::ptrdiff_t>(view.address-storage.address),
+            bytes.begin()+static_cast<std::ptrdiff_t>(view.address-storage.address+view.bytes));
+        guards(storage);guards(f.state);
+        return result;
+    };
+    const auto serial=run(Entry::r1),pairs=run(Entry::r2),prefill=run(Entry::prefill);
+    require(serial.state!=f.initial_state,"all-Q8 prefill fixture did not advance the recurrent state");
+    require(serial.out!=std::vector<unsigned char>(serial.out.size(),0x5aU),"all-Q8 prefill fixture wrote no output row");
+    require(pairs.out==serial.out&&pairs.state==serial.state,"all-Q8 R2 pairs differ from ascending R1 calls");
+    require(prefill.out==pairs.out,"all-Q8 known-prefill output rows differ from the R2 pair entry");
+    require(prefill.state==pairs.state,"all-Q8 known-prefill recurrent/conv state differs from the R2 pair entry");
+}
+
 void family(bool gdn, bool prefetch = false) {
     Fixture fixture(gdn, prefetch);
     Result finite_reference;
@@ -1517,7 +1634,8 @@ void family(bool gdn, bool prefetch = false) {
     }
 }
 // HC rows: one canonical attn/mlp/final mixer, T row views of the window arena,
-// real HC shapes and formats (F32 norm, Q8 down/up, F32 injection).
+// real HC shapes and formats (F32 norm, Q8 down/up, F32 injection; q8_inject: the Q8_0 injection of hc-q8-inject
+// packs, serial rows on decode's lane-chain projection, lane_chain_hyper_projection_kernel<.., Q8Inject>).
 struct HyperFixture {
     Owner owner;
     ModelContract model = ModelContract::qwen38_flash_next();
@@ -1539,8 +1657,15 @@ struct HyperFixture {
     std::string selected_id;
     ExecutionLauncher selected;
     bool final_mix;
+    // HC geometry of the contract: hidden, streams, low rank, flattened width.
+    std::uint32_t hidden = 0, streams = 0, rank = 0, width = 0;
 
-    HyperFixture(SerialOp op, bool splitk, bool lane, std::uint32_t count) : final_mix(op == SerialOp::final_hyper_mix) {
+    // contract: the flash-next default, or another described HC geometry (Qwen4: 2048 x 4, rank 256).
+    HyperFixture(SerialOp op, bool splitk, bool lane, std::uint32_t count, bool q8_inject = false,
+        const ModelContract& contract = ModelContract::qwen38_flash_next()) :
+        model(contract), final_mix(op == SerialOp::final_hyper_mix) {
+        hidden = static_cast<std::uint32_t>(model.hidden_size); streams = static_cast<std::uint32_t>(model.hc_count);
+        rank = static_cast<std::uint32_t>(model.hc_lowrank); width = hidden * streams;
         const auto found = std::find_if(execution.steps.begin(), execution.steps.end(),
             [&](const auto& value) { return value.op == op && (final_mix || value.layer == 0U); });
         require(found != execution.steps.end(), "canonical HC mixer missing");
@@ -1554,10 +1679,10 @@ struct HyperFixture {
             serial.allocations.push_back({use, step.id, step.id, offset, bytes});
             serial.total_bytes = offset + bytes;
         };
-        allocation(step_io.reads[0], 10240U * 2U);
-        allocation(step_io.writes[0], 2560U * 2U);
-        if (!final_mix) allocation(step_io.writes[1], 4U * 4U);
-        allocation(step_io.temporaries[0], (10240U + 320U) * 4U);
+        allocation(step_io.reads[0], std::uint64_t{width} * 2U);
+        allocation(step_io.writes[0], std::uint64_t{hidden} * 2U);
+        if (!final_mix) allocation(step_io.writes[1], std::uint64_t{streams} * 4U);
+        allocation(step_io.temporaries[0], (std::uint64_t{width} + rank) * 4U);
         serial.total_bytes = (serial.total_bytes + 255U) / 256U * 256U;
         serial.naive_nonaliased_bytes = serial.total_bytes;
         window = build_known_window_arena(serial, 256U, count);
@@ -1565,10 +1690,11 @@ struct HyperFixture {
         memory = {0x4b4e4f574e484301ULL, scratch.address, scratch.bytes, 19U};
         manifest.architecture = "qwen4_exp";
         const auto salt = static_cast<unsigned>(op) * 7U;
-        add("hc_norm.weight", 0U, {10240}, f32(10240U, 1.0F, 0.04F));
-        add("hc_down.weight", 8U, {10240, 320}, q8(10240, 320, 11U + salt));
-        add("hc_up.weight", 8U, {320, 10240}, q8(320, 10240, 5U + salt));
-        if (!final_mix) add("hc_inject.weight", 0U, {10240, 4}, f32(40960U, 0.0004F, 0.0002F));
+        add("hc_norm.weight", 0U, {width}, f32(width, 1.0F, 0.04F));
+        add("hc_down.weight", 8U, {width, rank}, q8(width, rank, 11U + salt));
+        add("hc_up.weight", 8U, {rank, width}, q8(rank, width, 5U + salt));
+        if (!final_mix && q8_inject) add("hc_inject.weight", 8U, {width, streams}, q8(width, streams, 3U + salt));
+        else if (!final_mix) add("hc_inject.weight", 0U, {width, streams}, f32(std::size_t{width} * streams, 0.0004F, 0.0002F));
         for (std::uint32_t slot = 0; slot < weights.size(); ++slot) access.accesses.push_back({step.id, step.op, slot, {slot}});
         manifest.layout_identity = model_manifest_layout_identity(manifest);
         runtime.manifest_layout_identity = manifest.layout_identity;
@@ -1576,11 +1702,12 @@ struct HyperFixture {
         access.manifest_layout_identity = manifest.layout_identity;
         access.plan_identity = 0x4b4e4f574e484302ULL;
         resources = {&memory, &manifest, &runtime, &access};
-        config.hidden_size = 2560U; config.hc_count = 4U; config.lowrank = 320U;
+        config.hidden_size = hidden; config.hc_count = streams; config.lowrank = rank;
         config.rms_epsilon = model.rms_norm_epsilon;
         config.parallel = config.staged_projections = config.fused_injection = config.typed_projection = true;
         config.prefetch_rows = config.prefetch_q8_output = true;
         config.lane_chain_output = lane; config.splitk_projection = splitk;
+        config.q8_injection = q8_inject; config.lane_chain_projection = q8_inject && !splitk;
         ExecutionBindingRequest binding; binding.lane_chain_hyper_output = lane;
         kernels::KernelRegistry registry;
         register_hip_hyper_mix_kernel_variant(model, binding, config, registry);
@@ -1618,7 +1745,7 @@ struct HyperFixture {
         constexpr std::array<std::uint16_t, 10> edge{0, 0x8000, 1, 0x8001, 0x007f, 0x807f, 0x0080, 0x4f00, 0xcf00, 0x3f80};
         for (std::uint32_t r = 0; r < rows.size(); ++r) {
             const auto source = flavor == 3U ? 0U : r;
-            std::vector<std::uint16_t> values(10240U);
+            std::vector<std::uint16_t> values(width);
             for (std::size_t i = 0; i < values.size(); ++i) {
                 if (flavor == 1U) values[i] = edge[(i * 3U + source) % edge.size()];
                 else if (flavor == 2U) values[i] = bf16((i % 2U ? -1.0F : 1.0F) * std::ldexp(1.0F, static_cast<int>((i + source * 5U) % 41U) - 20));
@@ -1662,12 +1789,16 @@ struct HyperFixture {
     }
 };
 
-void family_hyper_rows(SerialOp op, bool splitk, bool lane, std::uint32_t count) {
-    HyperFixture f(op, splitk, lane, count);
+void family_hyper_rows(SerialOp op, bool splitk, bool lane, std::uint32_t count, bool q8_inject = false,
+    const ModelContract& contract = ModelContract::qwen38_flash_next()) {
+    HyperFixture f(op, splitk, lane, count, q8_inject, contract);
+    const auto rank = f.rank, width = f.width;
+    // The split-K Q6P32 down copy is bound at the fast (flash-next) geometry only; other widths keep the Q8_0 down.
+    const bool fast = width == 10240U && rank == 320U;
     // Q6P32 copies of the (six-bit) down and up tensors.
-    std::vector<unsigned char> q6_down(q6p::q6p32_bytes(320U, 10240U)), q6_up(q6p::q6p32_bytes(10240U, 320U));
-    require(q6p::to_q6p32(f.weights[1].original.data(), 320U, 10240U, q6_down.data()) &&
-        q6p::to_q6p32(f.weights[2].original.data(), 10240U, 320U, q6_up.data()), "HC fixture weights are not six-bit");
+    std::vector<unsigned char> q6_down(q6p::q6p32_bytes(rank, width)), q6_up(q6p::q6p32_bytes(width, rank));
+    require(q6p::to_q6p32(f.weights[1].original.data(), rank, width, q6_down.data()) &&
+        q6p::to_q6p32(f.weights[2].original.data(), width, rank, q6_up.data()), "HC fixture weights are not six-bit");
     const auto q6_down_device = f.owner.allocate(q6_down.size()), q6_up_device = f.owner.allocate(q6_up.size());
     write(q6_down_device, q6_down); write(q6_up_device, q6_up);
     for (unsigned flavor = 0; flavor < 4U; ++flavor) {
@@ -1677,15 +1808,16 @@ void family_hyper_rows(SerialOp op, bool splitk, bool lane, std::uint32_t count)
         require(candidate == serial, "HC rows output/injection/workspace differ bitwise from ascending R1 calls");
         require(f.run(true) == candidate, "HC rows are not deterministic across repeats");
         q6p::register_tensor(reinterpret_cast<const void*>(f.weights[1].device.address),
-            {reinterpret_cast<const unsigned char*>(q6_down_device.address), 320U, 10240U, q6p::Kind::q6p32});
+            {reinterpret_cast<const unsigned char*>(q6_down_device.address), rank, width, q6p::Kind::q6p32});
         q6p::register_tensor(reinterpret_cast<const void*>(f.weights[2].device.address),
-            {reinterpret_cast<const unsigned char*>(q6_up_device.address), 10240U, 320U, q6p::Kind::q6p32});
+            {reinterpret_cast<const unsigned char*>(q6_up_device.address), width, rank, q6p::Kind::q6p32});
         const auto hits = q6p::hits();
         const auto q6 = f.run(true);
         const auto used = q6p::hits() - hits;
         q6p::clear();
         require(q6 == candidate, "Q6P32 HC rows differ from the Q8_0 rows");
-        require(used == (splitk ? 1U : 0U) + (lane ? 1U : 0U), "Q6P32 HC rows did not read the registered copies");
+        require(used == (splitk && fast && !q8_inject ? 1U : 0U) + (lane ? 1U : 0U),
+            "Q6P32 HC rows did not read the registered copies");
         if (flavor == 0U) {
             for (std::uint32_t r = 0; r < count; ++r) {
                 const auto bytes = f.output(candidate, r);
@@ -1722,6 +1854,31 @@ void family_hyper_rows(SerialOp op, bool splitk, bool lane, std::uint32_t count)
     reject([&] { hyper_mix_known_window_rows_launch(bad, f.config); }, "late HC row without resources was admitted");
     auto fp64 = f.config; fp64.splitk_projection = true; fp64.splitk_projection_fp64 = true;
     reject([&] { hyper_mix_known_window_rows_preflight(f.rows, fp64); }, "FP64 HC oracle was admitted as a window entry");
+}
+
+// Q8_0 HC injection (split-K keeps the F32 injection): attn/mlp mixers, serial = decode's lane-chain projection.
+std::uint32_t family_hyper_rows_q8_inject() {
+    std::uint32_t cases = 0;
+    for (auto op : {SerialOp::attn_hyper_mix, SerialOp::mlp_hyper_mix})
+        for (bool lane : {false, true}) for (std::uint32_t rows : {2U, 4U, 8U}) {
+            family_hyper_rows(op, false, lane, rows, true); ++cases;
+        }
+    return cases;
+}
+
+// Split-K geometry trait (HcSplitGeometries beyond the fast width): the Qwen4 HC geometry (2048 x 4 streams, rank
+// 256, width 8192 = 16 tiles of 512) with its F32 and Q8_0 injections. Serial rows = the R1 launcher of the same
+// config: split-K rows bitwise the R1 split-K chains (FAST identity, eager FP32), and without split-K the typed rows
+// bitwise the R1 typed / lane-chain projection (EXACT).
+std::uint32_t family_hyper_rows_split_geometry() {
+    std::uint32_t cases = 0;
+    const auto qwen4 = ModelContract::qwen4_35b_a3b();
+    for (auto op : {SerialOp::attn_hyper_mix, SerialOp::mlp_hyper_mix, SerialOp::final_hyper_mix})
+        for (bool splitk : {false, true}) for (bool q8_inject : {false, true}) for (std::uint32_t rows : {2U, 4U, 8U}) {
+            if (op == SerialOp::final_hyper_mix && q8_inject) continue;
+            family_hyper_rows(op, splitk, true, rows, q8_inject, qwen4); ++cases;
+        }
+    return cases;
 }
 
 // Fold corpus, BF16 bits (`x` random): 1 one value in eight special (Inf, -0, denormal, the largest finite,
@@ -1883,7 +2040,7 @@ bool family_window_fold(SerialOp inject_op, std::uint32_t inject_layer, bool com
     register_hip_hyper_mix_kernel_variant(model, binding, config, registry);
     require(registry.variants().size() == 1U, "HC serial selection is ambiguous");
     const auto mix_id = registry.variants().front().id;
-    HipElementwiseLauncherConfig elementwise{2560U, 4U, activation};
+    HipElementwiseLauncherConfig elementwise{2560U, 4U, activation, {}};
     const auto inject_launcher = make_hip_inject_launcher("hip.inject.test", &elementwise);
     const auto combine_launcher = make_hip_moe_combine_launcher("hip.moe_combine.test", &elementwise);
     const auto contexts = [&](const ExecutionStep& s, std::string_view id) {
@@ -2037,7 +2194,7 @@ bool family_hyper_inject_rows(SerialOp inject_op, std::uint32_t inject_layer, st
     register_hip_hyper_mix_kernel_variant(model, binding, config, registry);
     require(registry.variants().size() == 1U, "HC serial selection is ambiguous");
     const auto mix_id = registry.variants().front().id;
-    HipElementwiseLauncherConfig elementwise{2560U, 4U, activation};
+    HipElementwiseLauncherConfig elementwise{2560U, 4U, activation, {}};
     const auto inject_launcher = make_hip_inject_launcher("hip.inject.test", &elementwise);
     const auto contexts = [&](const ExecutionStep& s, std::string_view id) {
         std::vector<ExecutionDispatchContext> out(count);
@@ -2180,13 +2337,13 @@ void bench_hyper_rows_uc(std::uint32_t count, std::uint32_t sets) {
     f.runtime.tensors = original;
     f.owner.finish();
     std::string phases;
-    if (std::getenv("STRIX_HC_PERSISTENT_TRACE")) {
+    if (::strix::levers::raw("STRIX_HC_PERSISTENT_TRACE")) {
         // Last launch: per phase, min / median / max over blocks, us after the earliest block start.
         const auto trace = hip_hyper_mix_testing_persistent_trace();
         std::uint64_t first = UINT64_MAX;
         for (std::size_t b = 0; b < 40U; ++b) first = std::min(first, trace[b * 8U]);
         // Per block: the last wave's unit end minus the first wave's (static form), and the block's B end.
-        if (std::getenv("STRIX_HC_UC_WAVES")) {
+        if (::strix::levers::raw("STRIX_HC_UC_WAVES")) {
             std::string blocks = " waves(block: first-last-Bdone us)";
             for (std::size_t b = 0; b < 40U; ++b) {
                 std::uint64_t lo = UINT64_MAX, hi = 0;
@@ -2212,8 +2369,8 @@ void bench_hyper_rows_uc(std::uint32_t count, std::uint32_t sets) {
     check(hipHostUnregister(host), "unregister UC bench weights");
     std::free(host);
     std::sort(samples.begin(), samples.end());
-    const char* b = std::getenv("STRIX_HC_PERSISTENT_B");
-    const char* p = std::getenv("STRIX_HC_PERSISTENT");
+    const char* b = ::strix::levers::raw("STRIX_HC_PERSISTENT_B");
+    const char* p = ::strix::levers::raw("STRIX_HC_PERSISTENT");
     std::cout << "hc-uc-bench T=" << count << " sets=" << sets << " persistent=" << (p ? p : "-") << " B=" << (b ? b : "queue")
         << " us/mix min/med/max=" << samples.front() << '/' << samples[samples.size() / 2U] << '/' << samples.back()
         << " floor_us=" << static_cast<double>(set_bytes) / 236e3 << phases << '\n';
@@ -2427,7 +2584,7 @@ struct RowsStepFixture {
     ExecutionTensorAccessPlan access;
     std::shared_ptr<const WaveRouterManifestAdmission> admission;
     ExecutionRuntimeResources resources;
-    HipElementwiseLauncherConfig elementwise{2560U, 4U, HipActivationStorage::bf16};
+    HipElementwiseLauncherConfig elementwise{2560U, 4U, HipActivationStorage::bf16, {}};
     std::vector<unsigned char> seed;
     const std::uint32_t rows;
     explicit RowsStepFixture(std::uint32_t row_count, std::uint32_t router_type = 0U) : rows(row_count) {
@@ -2602,6 +2759,46 @@ void router_rows_family() {
 // Dedicated Q-09 fixture: exercise the model-load owner, exactness fallback,
 // reuse/retirement and the actual serial/window launchers. Compare the WHOLE
 // arena, including every logit, selected ID/weight and untouched byte.
+// Cohort router: moe_route_known_window_cohort_launch (narrow up to 32 rows, wide 32-row tiles above) against the
+// serial router, bytes. Segments repeat one window's rows, so repeated rows write the same bytes; 4-row windows leave dead
+// lanes in every tile. F32 weights and a registered BF16 copy of BF16-exact weights (the wave form reads the F32 rows).
+void router_cohort_family() {
+    for (const auto rows : {4U, 8U}) for (const bool copy_arm : {false, true}) {
+        RowsStepFixture f(rows, 0U);
+        const auto& s = f.step(SerialOp::moe_route, 0U);
+        auto config = router_config(f, false, false, true);
+        const auto launcher = make_hip_moe_route_launcher("hip.moe_route.test.parallel", &config);
+        const auto contexts = f.contexts(s, launcher.key);
+        const auto original = read(f.router);
+        Span copy{};
+        if (copy_arm) {
+            std::vector<float> exact(original.size() / 4U);
+            std::vector<std::uint16_t> half(exact.size());
+            for (std::size_t i = 0; i < exact.size(); ++i) {
+                float value; std::memcpy(&value, original.data() + 4U * i, 4U);
+                half[i] = bf16(value);
+                exact[i] = std::bit_cast<float>(static_cast<std::uint32_t>(half[i]) << 16U);
+            }
+            write(f.router, bytes_of(exact));
+            copy = f.owner.allocate(half.size() * 2U);
+            write(copy, bytes_of(half));
+            q6p::register_tensor(reinterpret_cast<const void*>(f.router.address),
+                {reinterpret_cast<const unsigned char*>(copy.address), 512U, 2560U, q6p::Kind::bf16});
+        }
+        for (const std::size_t sessions : {2U, 3U, 5U}) {
+            const std::vector<std::span<const ExecutionDispatchContext>> segments(sessions, std::span<const ExecutionDispatchContext>(contexts));
+            const auto serial = f.run([&] { for (const auto& c : contexts) launcher.function(c, launcher.user_data); }, f.seed);
+            const auto cohort = f.run([&] { moe_route_known_window_cohort_launch(segments, config); }, f.seed);
+            if (cohort != serial)
+                throw std::runtime_error("cohort router differs from the serial router: rows " + std::to_string(rows) +
+                    " sessions " + std::to_string(sessions) + (copy_arm ? " bf16 copy" : " f32"));
+            require(f.run([&] { moe_route_known_window_cohort_launch(segments, config); }, f.seed) == cohort,
+                "cohort router is not deterministic");
+        }
+        if (copy_arm) { q6p::clear(); write(f.router, original); }
+    }
+    std::cout << "router cohort 8..40 rows (narrow and wide tiles) x F32/BF16 copy equal the serial router\n";
+}
 void router_bf16_family() {
     struct SourceFile {
         std::filesystem::path path = std::filesystem::temp_directory_path() /
@@ -2744,6 +2941,135 @@ template <class Work> float median_us(RowsStepFixture& f, Span flush, bool cold,
     check(hipEventDestroy(begin), "destroy bench event"); check(hipEventDestroy(end), "destroy bench event");
     return result;
 }
+// The model geometry comes from the same role descriptors as the decode binding.
+void q8_decode_layout_case(bool gdn, bool input_side, unsigned rows, projection_role::View shape,
+                           std::string_view arm, bool cold) {
+    using q8_decode::Layout;
+    const auto matrix = q8_decode::Matrix::from_shape(shape.inputs, shape.outputs);
+    Owner owner;
+    std::array<Span, 2> inputs{}, outputs{};
+    std::array<GdnKnownWindowProjectionView, 2> gdn_in{}, gdn_out{};
+    std::array<HipQsaInputProjectionView, 2> qsa_in{}, qsa_out{};
+    std::array<std::vector<unsigned char>, 2> reference{};
+    for (unsigned r = 0; r < rows; ++r) {
+        const auto f32_input = f32(shape.inputs, 0.003F, static_cast<float>(r + 1U) * 0.04F);
+        std::vector<std::uint16_t> half(shape.inputs);
+        for (std::size_t i = 0; i < half.size(); ++i) {
+            float value;
+            std::memcpy(&value, f32_input.data() + i * sizeof(float), sizeof(value));
+            half[i] = bf16(value);
+        }
+        inputs[r] = owner.allocate(static_cast<std::uint64_t>(shape.inputs) * (input_side ? 2U : 4U));
+        outputs[r] = owner.allocate(static_cast<std::uint64_t>(shape.outputs) * (input_side ? 4U : 2U));
+        write(inputs[r], input_side ? bytes_of(half) : f32_input);
+        gdn_in[r] = {inputs[r].address, inputs[r].bytes};
+        gdn_out[r] = {outputs[r].address, outputs[r].bytes};
+        qsa_in[r] = {inputs[r].address, inputs[r].bytes};
+        qsa_out[r] = {outputs[r].address, outputs[r].bytes};
+    }
+    const auto weights = owner.allocate(matrix.bytes());
+    auto image = q8(shape.inputs, shape.outputs, 41U);
+    std::vector<std::uint8_t> tile(matrix.staging_bytes());
+    const auto run = [&](Layout layout, bool compare) {
+        using Clock = std::chrono::steady_clock;
+        const auto load_begin = Clock::now();
+        if (layout == Layout::planes4) q8_decode::repack_in_place(matrix, image, tile, layout);
+        const auto packed_at = Clock::now();
+        write(weights, image);
+        const auto loaded_at = Clock::now();
+        for (unsigned r = 0; r < rows; ++r)
+            check(hipMemset(reinterpret_cast<void*>(outputs[r].address), layout == Layout::native ? 0xA5 : 0x5A,
+                static_cast<std::size_t>(outputs[r].bytes)), "initialize Q8 decode output");
+        const auto launch = [&] {
+            if (gdn) {
+                gdn_known_window_rows_projection_probe(
+                    input_side ? GdnKnownWindowProjectionDirection::bf16_to_fp32
+                               : GdnKnownWindowProjectionDirection::fp32_to_bf16,
+                    std::span(gdn_in).first(rows), {weights.address, weights.bytes}, std::span(gdn_out).first(rows),
+                    shape.inputs, shape.outputs, owner.stream, layout == Layout::planes4
+                        ? GdnKnownWindowRowsProbeMode::decode_planes4 : GdnKnownWindowRowsProbeMode::decode_native);
+            } else {
+                launch_hip_qsa_rows_projection_probe(input_side ? HipQsaRowsProjection::input : HipQsaRowsProjection::output,
+                    layout == Layout::planes4 ? HipQsaRowsProbeMode::decode_planes4 : HipQsaRowsProbeMode::decode_native,
+                    std::span(qsa_in).first(rows), {weights.address, weights.bytes}, std::span(qsa_out).first(rows),
+                    shape.inputs, shape.outputs, owner.stream);
+            }
+        };
+        launch();
+        owner.finish();
+        guards(weights);
+        if (compare) require(read(weights) == image, "Q8 projection mutates resident weights");
+        for (unsigned r = 0; r < rows; ++r) {
+            guards(inputs[r]);
+            guards(outputs[r]);
+            if (compare && layout == Layout::planes4)
+                require(read(outputs[r]) == reference[r], "Q8 planes4 projection output differs");
+            else if (compare)
+                reference[r] = read(outputs[r]);
+        }
+        if (compare) return;
+        hipEvent_t begin{}, end{};
+        check(hipEventCreate(&begin), "create Q8 decode begin event");
+        check(hipEventCreate(&end), "create Q8 decode end event");
+        std::array<float, 15> samples{};
+        const unsigned repeats = cold ? 1U : 20U;
+        const auto flush = cold ? owner.allocate(96ULL << 20U) : Span{};
+        for (auto& sample : samples) {
+            if (cold) {
+                hipLaunchKernelGGL(bench_sweep_kernel, dim3(640), dim3(256), 0, owner.stream,
+                    reinterpret_cast<const uint4*>(flush.address), flush.bytes / 16U,
+                    reinterpret_cast<unsigned*>(flush.address));
+                check(hipGetLastError(), "sweep MALL for Q8 decode");
+            }
+            check(hipEventRecord(begin, owner.stream), "record Q8 decode begin");
+            for (unsigned i = 0; i < repeats; ++i) launch();
+            check(hipEventRecord(end, owner.stream), "record Q8 decode end");
+            check(hipEventSynchronize(end), "finish Q8 decode timing");
+            check(hipEventElapsedTime(&sample, begin, end), "time Q8 decode sample");
+        }
+        std::sort(samples.begin(), samples.end());
+        check(hipEventDestroy(begin), "destroy Q8 decode begin event");
+        check(hipEventDestroy(end), "destroy Q8 decode end event");
+        const auto us = [](auto duration) { return std::chrono::duration<double, std::micro>(duration).count(); };
+        std::cout << (gdn ? "GDN" : "QSA") << (input_side ? " input" : " output") << " T=" << rows
+                  << " K=" << shape.inputs << " N=" << shape.outputs << " layout=" << arm
+                  << " resident_bytes=" << matrix.bytes() << " staging_bytes="
+                  << (layout == Layout::planes4 ? tile.size() : 0U)
+                  << " pack_us=" << us(packed_at - load_begin) << " upload_us=" << us(loaded_at - packed_at)
+                  << (cold ? " cold_kernel_us=" : " steady_us=")
+                  << samples[samples.size() / 2U] * 1000.0F / static_cast<float>(repeats) << '\n';
+    };
+    if (arm == "compare") {
+        run(Layout::native, true);
+        run(Layout::planes4, true);
+    } else {
+        run(q8_weight_projection_organization::resolve_decode_layout(arm), false);
+    }
+}
+
+void q8_decode_layout_fixture(std::string_view arm, bool cold) {
+    const auto flash = projection_role::kMeasuredRoles;
+    const auto qwen4 = STRIX_PROJECTION_ROLES(::strix::model_data::qwen4_35b_a3b);
+    for (bool gdn : {true, false}) {
+        for (bool input_side : {true, false}) {
+            for (unsigned rows : {1U, 2U}) {
+                if (arm == "compare") {
+                    for (unsigned outputs : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 9U})
+                        q8_decode_layout_case(gdn, input_side, rows, {288U, outputs}, arm, false);
+                }
+                for (const auto roles : {flash, qwen4}) {
+                    const auto shape = gdn
+                        ? (input_side ? roles.gdn_qkv() : roles.gdn_output())
+                        : (input_side ? roles.attention_query_gate() : roles.attention_output());
+                    q8_decode_layout_case(gdn, input_side, rows, shape, arm, cold);
+                    if (gdn && input_side) q8_decode_layout_case(true, true, rows, roles.gdn_decay_input(), arm, cold);
+                }
+            }
+        }
+    }
+    if (arm == "compare") std::cout << "Q8 native/planes4 GDN/QSA projection bytes match\n";
+}
+
 void rows_bench() {
     for (const auto rows : {2U, 4U, 8U}) {
         RowsStepFixture f(rows);
@@ -2771,9 +3097,149 @@ void rows_bench() {
         }
     }
 }
+void mtp_resident_graph_fixture() {
+    Owner owner;
+    const auto weights=owner.allocate(8U*sizeof(float));
+    const auto ids=owner.allocate(2U*sizeof(std::uint32_t));
+    const auto output=owner.allocate(4U*sizeof(float));
+    write(weights,bytes_of(std::vector<float>{1,2,3,4,5,6,7,8}));
+    write(ids,bytes_of(std::vector<std::uint32_t>{3U,1U}));
+
+    const HipEmbeddingTable table{reinterpret_cast<const void*>(weights.address),0U,2U,4U};
+    const auto work=[&] {
+        for(std::size_t row=0;row<2U;++row)
+            launch_hip_embedding_device_row(table,HipActivationStorage::fp32,
+                reinterpret_cast<const std::uint32_t*>(ids.address)+row,
+                reinterpret_cast<float*>(output.address)+2U*row,owner.stream);
+    };
+    const spec::MtpWindowGraphKey key{2U,4U,64U,1U,2U,1U,
+        {weights.address,ids.address,output.address},spec::MtpWindowFrontierSource::host_scalars,0U,0U};
+    const spec::MtpWindowFrontier frontier{16U,0U,0U};
+    using Action=spec::MtpWindowGraphAction;
+    HipMtpWindowGraph graph;
+    require(graph.action(key,frontier)==Action::capture && graph.record(key,frontier,owner.stream,work),
+        "resident target embedding capture failed");
+    graph.launch(owner.stream);
+    owner.finish();
+    require(read(output)==bytes_of(std::vector<float>{7,8,3,4}),"resident target captured the wrong rows");
+
+    write(ids,bytes_of(std::vector<std::uint32_t>{2U,0U}));
+    require(graph.action(key,frontier)==Action::replay,"resident target lost an identical binding");
+    graph.launch(owner.stream);
+    owner.finish();
+    require(read(output)==bytes_of(std::vector<float>{5,6,1,2}),"resident replay did not reread proposal slots");
+
+    auto other=frontier;++other.position;
+    require(graph.action(key,other)==Action::eager,"resident target replay accepted a different position");
+    write(ids,bytes_of(std::vector<std::uint32_t>{0U,3U}));
+    work();
+    owner.finish();
+    require(read(output)==bytes_of(std::vector<float>{1,2,7,8}),"resident eager fallback returned stale rows");
+
+    HipMtpWindowGraph declined;
+    require(!declined.record(key,frontier,owner.stream,[]{throw std::runtime_error("fixture capture decline");}) &&
+        declined.action(key,frontier)==Action::eager,"failed resident graph did not return to eager admission");
+    work();
+    owner.finish();
+    guards(output);
+    std::cout << "MTP resident embedding: capture, replay, shape fallback and capture rollback passed\n";
+}
+
+void mtp_cohort_accept_fixture(bool batch) {
+    constexpr std::size_t lanes = 8U, width = 4U, rounds = 128U;
+    constexpr std::array<std::uint32_t, width - 1U> drafts{4U, 5U, 6U};
+    constexpr std::array<std::uint32_t, 1U> stops{9U};
+    Owner owner;
+    HipGreedyRowsReply* mapped = nullptr;
+    check(hipHostMalloc(reinterpret_cast<void**>(&mapped), lanes * width * sizeof(*mapped),
+        hipHostMallocMapped | hipHostMallocCoherent), "allocate cohort fixture head replies");
+    const auto release = [](HipGreedyRowsReply* replies) { (void)hipHostFree(replies); };
+    const std::unique_ptr<HipGreedyRowsReply, decltype(release)> replies(mapped, release);
+    const auto controls = owner.allocate(lanes * sizeof(GdnRowSpanControl));
+    const auto* device_controls = reinterpret_cast<const GdnRowSpanControl*>(controls.address);
+    std::array<GdnRowSpanControl, lanes> host_controls{};
+    for (std::size_t i = 0; i < lanes; ++i)
+        host_controls[i].pending_slot = static_cast<std::uint32_t>(i % 2U);
+    check(hipMemcpy(reinterpret_cast<void*>(controls.address), host_controls.data(),
+        sizeof(host_controls), hipMemcpyHostToDevice), "upload cohort fixture GDN bank controls");
+    std::array<std::shared_ptr<HipMtpDeviceAccept>, lanes> single;
+    std::shared_ptr<HipMtpCohortAccept> cohort;
+    if (batch) cohort = std::make_shared<HipMtpCohortAccept>();
+    else for (auto& accept : single) accept = std::make_shared<HipMtpDeviceAccept>();
+    double microseconds = 0.0;
+    for (std::size_t round = 0; round < rounds; ++round) {
+        std::array<spec::DeviceWindowAcceptPlan, lanes> expected{};
+        std::array<std::uint32_t, lanes> budgets{};
+        for (std::size_t i = 0; i < lanes; ++i) {
+            auto* row = replies.get() + i * width;
+            const auto outcome = (round + i) % width;
+            constexpr std::array<std::uint32_t, width> counts{1U, 4U, 2U, 3U};
+            constexpr std::array<std::uint32_t, width> next{8U, 7U, 9U, 6U};
+            const auto keep = counts[outcome];
+            row[0] = {outcome == 0U ? 8U : 4U, 0U};
+            row[1] = {outcome == 2U ? 9U : 5U, 0U};
+            row[2] = {6U, 0U};
+            row[3] = {7U, 0U};
+            budgets[i] = outcome == 3U ? 3U : 8U;
+            expected[i] = {100U * (i + 1U) + round + keep, next[outcome], keep - 1U,
+                {keep, host_controls[i].pending_slot ^ 1U}, outcome >= 2U};
+        }
+        const auto start = std::chrono::steady_clock::now();
+        if (cohort) cohort->begin(lanes, owner.stream);
+        for (std::size_t i = 0; i < lanes; ++i) {
+            const auto* row = replies.get() + i * width;
+            const auto position = 100U * (i + 1U) + round;
+            if (cohort) cohort->enqueue_lane(i, row, device_controls + i, owner.stream, position,
+                1U, drafts, static_cast<std::uint32_t>(width), budgets[i], stops);
+            else single[i]->enqueue(row, device_controls + i, owner.stream, position, 1U, drafts,
+                static_cast<std::uint32_t>(width), budgets[i], stops);
+        }
+        owner.finish();
+        const auto plans = cohort ? cohort->completed() : std::span<const spec::DeviceWindowAcceptPlan>{};
+        for (std::size_t i = 0; i < lanes; ++i) {
+            const auto& actual = cohort ? plans[i] : single[i]->collect();
+            const auto& gold = expected[i];
+            require(actual.next_position == gold.next_position && actual.next_input == gold.next_input &&
+                actual.accepted == gold.accepted && actual.terminal == gold.terminal &&
+                actual.commit.pending_rows == gold.commit.pending_rows && actual.commit.pending_slot == gold.commit.pending_slot,
+                "MTP cohort fixture published the wrong lane frontier");
+        }
+        if (round >= width) microseconds += std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - start).count();
+        if (round + 1U == rounds && cohort) {
+            for (std::size_t i = 0; i < lanes; ++i) {
+                const auto keep = expected[i].commit.pending_rows;
+                require(!cohort->seed(i, keep - 1U).input, "shortened scheduler keep retained a device seed");
+                const auto seed = cohort->seed(i, keep);
+                require(static_cast<bool>(seed.input) != expected[i].terminal, "terminal lane retained a device seed");
+                if (!seed.input) continue;
+                std::uint32_t token = 0;
+                check(hipMemcpy(&token, seed.input.get(), sizeof(token), hipMemcpyDeviceToHost), "read fixture seed");
+                require(token == expected[i].next_input && seed.position == expected[i].next_position,
+                    "device seed disagrees with the committed lane frontier");
+            }
+        }
+        if (cohort) cohort->release();
+    }
+    guards(controls);
+    std::cout << "MTP_COHORT_ACCEPT PASS lanes=" << lanes << " rounds=" << rounds
+        << " arm=" << (batch ? "batch" : "single")
+        << " us_per_round=" << microseconds / static_cast<double>(rounds - width) << '\n';
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
+    if (argc > 1 && std::string_view(argv[1]) == "--mtp-cohort-accept") {
+        require(argc == 3 && (std::string_view(argv[2]) == "batch" || std::string_view(argv[2]) == "single"),
+            "expected --mtp-cohort-accept single|batch");
+        mtp_cohort_accept_fixture(std::string_view(argv[2]) == "batch");
+        return 0;
+    }
+    if(argc>1 && std::string_view(argv[1])=="--mtp-resident-graph") {
+        mtp_resident_graph_fixture();
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--qsa-cohort") {
         // Optional family index 0..3 (dense * 2 + !bf16_indexer): one family per run keeps each run short.
         const int only = argc > 2 ? std::atoi(argv[2]) : -1;
@@ -2782,7 +3248,20 @@ int main(int argc, char** argv) try {
             if (only < 0 || only == family++) qsa_cohort_family(dense, bf16_indexer);
         return 0;
     }
+    if (argc > 1 && std::string_view(argv[1]) == "--qsa-cohort-exact") {
+        require(strix::envcfg::flag("STRIX_COHORT_EXACT_BATCH", false) &&
+            strix::envcfg::flag("STRIX_COHORT_QSA2_MERGED", false), "exact fixture requires exact batching and merged prelude");
+        qsa_cohort_family(false, true, true);
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "--gdn-prefill-q8") {
+        // All-Q8 GDN known-prefill: row core and tile core vs R2 pairs and R1 calls (also part of the full run).
+        for(auto rows:{16U,24U,48U,72U}) for(bool strided:{true,false}) family_prefill_q8_gates(rows,strided);
+        std::cout << "known-window all-Q8 GDN prefill rows/tiles bit-exact vs R2 pairs\n";
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--router-bf16") { router_bf16_family(); return 0; }
+    if (argc > 1 && std::string_view(argv[1]) == "--router-cohort") { router_cohort_family(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--qsa-pool-lifecycle") { qsa_pool_idle_owner(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--qsa-pool-tests") {
         for (bool prefetch : {false, true}) for (bool bf16_indexer : {false, true})
@@ -2790,8 +3269,35 @@ int main(int argc, char** argv) try {
         qsa_pool_idle_owner();
         return 0;
     }
-    if (std::getenv("STRIX_QSA_LONG_BENCH")) { bench_qsa_long_context(); return 0; }
+    if (::strix::levers::raw("STRIX_QSA_LONG_BENCH")) { bench_qsa_long_context(); return 0; }
+    if (argc > 1 && std::string_view(argv[1]) == "--q8-decode-layout") {
+        const std::string_view arm = argc > 2 ? argv[2] : "native";
+        const std::string_view timing = argc > 3 ? argv[3] : "steady";
+        if (argc > 4 || (timing != "steady" && timing != "cold") || (arm == "compare" && timing == "cold"))
+            throw std::invalid_argument("Q8 decode layout accepts native|planes4 [steady|cold], or compare");
+        q8_decode_layout_fixture(arm, timing == "cold");
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--rows-bench") { rows_bench(); return 0; }
+    if (argc > 1 && std::string_view(argv[1]) == "--exact-moe-grouped") {
+        // q4pf-P1: grouped exact routed experts == serial row loop, every output byte (argv[2] rows, default 512;
+        // argv[3] grouped chunk rows, default 0 = the prompt step's cap; argv[4] grouped form: 0 wave, 1 tile trait,
+        // default both).
+        const auto rows = argc > 2 ? static_cast<std::uint32_t>(std::atoi(argv[2])) : 512U;
+        const auto chunk = argc > 3 ? static_cast<std::uint32_t>(std::atoi(argv[3])) : 0U;
+        const int only = argc > 4 ? std::atoi(argv[4]) : -1;
+        for (const int tile : {0, 1}) {
+            if (only >= 0 && tile != only) continue;
+            for (const std::uint32_t down : {12U, 13U, 14U, 7U}) {  // Q4_K, Q5_K, Q6_K down (UD pack), Q5_1 down (Q4_K file)
+                const auto r = moe_exact_grouped_selftest(rows, down, 11U + down, chunk, tile);
+                std::cout << "exact grouped moe rows " << rows << " chunk " << chunk << " down " << down << " form "
+                          << (tile ? "tile" : "wave") << ": " << r[1] << " of " << r[0] << " differ, serial " << r[2]
+                          << " ms, grouped " << r[3] << " ms\n";
+                require(r[1] == 0.0, "exact grouped routed experts differ from the serial row loop");
+            }
+        }
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--window-folds") {
         // attn inject -> MLP mix, MLP inject -> next attention mix (layer 2: PLE follows layer 0's MLP inject),
         // last MLP inject -> final mix; with combine, the MoE combine before each MLP inject as well.
@@ -2871,12 +3377,18 @@ int main(int argc, char** argv) try {
         for (std::uint32_t rows : {2U, 4U, 8U}) bench_hyper_rows_uc(rows, sets);
         return 0;
     }
+    if (argc > 1 && std::string_view(argv[1]) == "--hc-rows-q8-inject") {
+        std::cout << "known-window HC rows, Q8_0 injection: differing_bytes 0 in " << family_hyper_rows_q8_inject() << " cases\n";
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--hc-rows") {
         std::uint32_t cases = 0;
         for (auto op : {SerialOp::attn_hyper_mix, SerialOp::mlp_hyper_mix, SerialOp::final_hyper_mix})
             for (bool splitk : {false, true}) for (bool lane : {false, true}) for (std::uint32_t rows : {2U, 4U, 8U}) {
                 family_hyper_rows(op, splitk, lane, rows); ++cases;
             }
+        cases += family_hyper_rows_q8_inject();
+        cases += family_hyper_rows_split_geometry();
         const auto persistent = hip_hyper_mix_testing_persistent_launches();
         std::cout << "known-window HC rows bit-exact cases passed: " << cases << ", persistent launches " << persistent << '\n';
         const auto on = [](const char* name) { const char* v = std::getenv(name); return v && std::string_view(v) == "1"; };
@@ -2906,10 +3418,10 @@ int main(int argc, char** argv) try {
             std::cout << "persistent HC, NaN corpora: " << nan_pairs << " pairs equal the separate launches (" << nan_fused
                       << " with the inject folded)\n";
         }
-        if (std::getenv("STRIX_HC_ROWS_BENCH"))
+        if (::strix::levers::raw("STRIX_HC_ROWS_BENCH"))
             for (bool cold : {false, true}) for (std::uint32_t rows : {2U, 4U, 8U}) {
                 bench_hyper_rows(true, true, rows, cold);
-                if (!std::getenv("STRIX_HC_PERSISTENT_TRACE")) continue;
+                if (!::strix::levers::raw("STRIX_HC_PERSISTENT_TRACE")) continue;
                 // Last launch: per phase, min / median / max over blocks, us after the earliest block start.
                 const auto trace = hip_hyper_mix_testing_persistent_trace();
                 std::uint64_t start = UINT64_MAX;
@@ -2926,19 +3438,24 @@ int main(int argc, char** argv) try {
         return 0;
     }
     router_rows_family();
+    router_cohort_family();
     elementwise_rows_family();
     family(false, false);
     family(false, true);
     family(true);
     family_gdn_f32_gates();
     for(auto rows:{16U,17U}) {family_prefill_tiles(false,rows);family_prefill_tiles(true,rows);}
+    for(auto rows:{16U,24U,48U,72U}) for(bool strided:{true,false}) family_prefill_q8_gates(rows,strided);
+    std::cout << "known-window all-Q8 GDN prefill rows/tiles bit-exact vs R2 pairs\n";
     std::uint32_t hc_cases = 0;
     for (auto op : {SerialOp::attn_hyper_mix, SerialOp::mlp_hyper_mix, SerialOp::final_hyper_mix})
         for (bool splitk : {false, true}) for (bool lane : {false, true}) for (std::uint32_t rows : {2U, 4U, 8U}) {
             family_hyper_rows(op, splitk, lane, rows); ++hc_cases;
         }
+    hc_cases += family_hyper_rows_q8_inject();
+    hc_cases += family_hyper_rows_split_geometry();
     std::cout << "known-window HC rows bit-exact cases passed: " << hc_cases << '\n';
-    if (std::getenv("STRIX_HC_ROWS_BENCH"))
+    if (::strix::levers::raw("STRIX_HC_ROWS_BENCH"))
         for (bool cold : {false, true}) for (bool splitk : {false, true}) for (bool lane : {false, true})
             for (std::uint32_t rows : {2U, 4U, 8U}) bench_hyper_rows(splitk, lane, rows, cold);
     qsa_rows_family(true, true, true); // real checkpoint formats

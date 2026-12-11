@@ -55,7 +55,7 @@ struct PrefillBudget {
 };
 std::uint64_t admission_margin_bytes();
 PrefillBudget prefill_budget(unsigned kda_heads, unsigned mla_heads, std::uint64_t capacity, unsigned max_rows, bool mtp = true,
-                            TierB tierb = TierB::gemv, bool kv_shard = false);
+                            TierB tierb = TierB::gemv, bool kv_shard = false, bool prefill_iu4 = false);
 
 // heads: rank KDA / MLA heads; capacity: DSA positions per slot; max_rows: largest chunk.
 // Fails closed (std::runtime_error, nothing allocated) unless path + workspace + a margin fit both the free device
@@ -66,7 +66,7 @@ PrefillBudget prefill_budget(unsigned kda_heads, unsigned mla_heads, std::uint64
 // kv_shard reserves bounded redistribution scratch, never a full cache copy.
 std::shared_ptr<engine::PrefillPath> make_prefill_path(unsigned kda_heads, unsigned mla_heads, std::uint64_t capacity,
                                                        unsigned max_rows, TierB tierb, std::uint64_t margin = admission_margin_bytes(),
-                                                       bool kv_shard = false, std::uint64_t first_forward_reserve = 0);
+                                                       bool kv_shard = false, std::uint64_t first_forward_reserve = 0, bool prefill_iu4 = false);
 // TierB from STRIX_GLM_PF_TIERB (gemv | wmma; default gemv, exact).
 TierB tierb_from_env();
 // gemv identity: rows per strix_gemv / MoE-seam call over a chunk, STRIX_GLM_PF_GEMV_BLOCK in 1..8 (default 8). A row's

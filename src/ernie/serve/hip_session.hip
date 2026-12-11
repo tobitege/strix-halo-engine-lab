@@ -1,0 +1,360 @@
+// Bind resident ERNIE pair lanes to the shared HTTP cohort.
+#include "ernie/hip/dspark/ernie_dspark_binding.hpp"
+#include "ernie/serve/session_service.hpp"
+#include "strix/ernie/pair_speculation.hpp"
+#include "strix/ernie/serve_slots.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/pair/lane_overlap.hpp"
+#include "strix/pair/link.hpp"
+#include "strix/serve/co_forward_policy.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace strix::ernie::serve_engine {
+namespace {
+
+using Rank = device::HipRank;
+using Link = ::strix::dist::Transport;
+using Slot = pair::PairSlot<Rank, Link>;
+
+// One node (--world 1): the resident rank holds all 43 layers and the head, owns its drafter binding, and serves the
+// shared cohort through pair::LocalSlots (grouped rounds, per-slot KV).
+struct LocalAssets {
+    device::HipRank rank;
+    device::DsparkBinding draft;
+    pair::Settings settings;
+
+    explicit LocalAssets(const Options& options)
+        : rank(options.pair, {}, options.slots, true),
+          draft(rank, options.pair.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(options.pair)),
+                options.lane_speculation ? options.slots : 1U),
+          settings(options.pair) {
+        settings.draft = options.pair.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(options.pair));
+    }
+};
+
+// LocalAssets is the first base: constructed before and destroyed after the adapter that references it.
+class LocalResident : private LocalAssets, public pair::LocalSlots<device::HipRank> {
+public:
+    LocalResident(const Options& options, bool opt_in_burst)
+        : LocalAssets(options),
+          pair::LocalSlots<device::HipRank>(rank, settings, options.slots, {},
+                                            options.prefix_reuse && !options.session_cli, draft.slot_hooks(),
+                                            opt_in_burst) {}
+    [[nodiscard]] const std::string& mode() const { return settings.draft; }
+    [[nodiscard]] double device_gib() { return double(rank.weights().device_bytes()) / 1073741824.0; }
+};
+
+SessionAssets load_local_service(const Options& options) {
+    SessionAssets assets;
+    const auto context = std::min(options.pair.context, pair::kContextMax);
+    const auto grouping = sv::PrefillGroupPolicy::from_process_env(sv::PrefillGroupPolicy::Mode::automatic,
+        pair::kMaxRows + 1U);
+    auto slots = std::make_unique<LocalResident>(options, grouping.requested_grouping());
+    auto* const resident = slots.get();
+    using Backend = sv::FixedKvCohort<LocalResident>;
+    const auto rows = pair::serve_verify_rows(options.slots);
+    auto backend = std::make_unique<Backend>(std::move(slots), context, rows, options.slots);
+    // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt rides the step where the lanes verify.
+    const auto phase = sv::co_forward_phase_program(options.pair.product.profile, {});
+    backend->set_phase_program(phase);
+    sv::print_co_forward_receipt(stderr, "ernie", phase, backend->forward_prompt_rows().phase_programs);
+    backend->bind_lanes(std::make_unique<pair::PairDraft<LocalResident>>(
+        *resident, resident->mode(), options.lane_speculation ? options.slots : 1U,
+        options.lane_speculation ? rows - options.slots : 0U));
+    assets.leader.tokenizer = sv::load_ernie_tokenizer(tokenizer_path(options));
+    assets.leader.backend = std::move(backend);
+    assets.leader.config = pair::cohort_config(context, resident->mode(), options.pair.draft_depth,
+                                               options.slots, options.lane_speculation);
+    auto& config = assets.leader.config;
+    config.prompt_group = grouping;
+    (void)sv::bind_served_mixed_rounds(config, options.mixed_rounds, options.slots,
+        options.pair.product.profile == profile::Name::standard, nullptr, "dspark-serial-proposal-executor");
+    if (config.prompt_group.groups() && options.slots > 1U)
+        assets.leader.arrival_gather = std::chrono::milliseconds(2);
+    if ((options.prefix_reuse || options.session_cache_mb != 0U) && !options.pair.approximate_prefill()) {
+        auto& retention = assets.leader.retention;
+        retention.identity = {options.pair.model, "exact", "ernie-kv-v1-local", 1U};
+        if (options.prefix_reuse && !options.session_cli) retention.resident = sv::CohortRetention::Resident::conversation;
+        if (options.session_cache_mb != 0U) {
+            retention.policy.completed_turns = true;
+            retention.policy.max_bytes = std::uint64_t{options.session_cache_mb} << 20U;
+            const auto bound = sizeof(pair::ServeSnapshot) + pair::kStateBytesPerRow * context;
+            assets.leader.turn = [bound](const sv::GenerationJob& job) -> std::shared_ptr<const sv::CohortTurn> {
+                const auto& name = job.session_id.empty() ? job.session : job.session_id;
+                if (name.empty()) return {};
+                return std::make_shared<sv::CohortTurn>(sv::CohortTurn{{name, "ernie-chat", "local", ""}, bound});
+            };
+        }
+    }
+    assets.leader.abort = [resident] { resident->abort(); };
+    std::printf("ernie rank 0 ready world 1 context %u slots %u device GiB=%.2f\n", context, options.slots,
+                resident->device_gib());
+    std::fflush(stdout);
+    return assets;
+}
+
+class ResidentSlots {
+public:
+    explicit ResidentSlots(const Options& options)
+        : rank_(options.pair, {}, options.slots),
+          link_(::strix::pair::open_link(0U, "ERNIE", options.pair.port)),
+          settings_(options.pair),
+          mode_(settings_.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(settings_))),
+          lanes_(options.slots), payload_(*link_), round_(options.slots, settings_.context),
+          grouped_(options.pair_decode_batch), drafted_rounds_(options.lane_speculation),
+          shapes_(pair::parse_decode_shape(options.pair_decode_shape).value(), kDecodeRowsInvariant) {
+        if (drafted_rounds_) windows_.configure(options.slots, settings_.context, max_mixed_rows());
+        pair::agree_cohort(*link_, 0U, options.slots, settings_.context, grouped_, drafted_rounds_,
+                           pair::prompt_program(settings_));
+    }
+    ~ResidentSlots() {
+        if (shapes_.mode() != pair::DecodeShapeMode::grouped)
+            std::fprintf(stderr, "%s\n", shapes_.describe().c_str());
+        if (!failed_) {
+            try { pair::send_value(*link_, pair::CohortCommand{pair::CohortOp::done, 0U}); }
+            catch (const std::exception&) {}  // the follower already left its loop
+        }
+    }
+
+    [[nodiscard]] std::string_view mode() const { return mode_; }
+    void allocate_slots(std::uint32_t slots) const {
+        if (slots != lanes_.size()) throw std::logic_error("ernie serve: inconsistent slot plan");
+    }
+    [[nodiscard]] std::uint32_t max_slot_window() const { return pair::kVerifyRows; }
+    [[nodiscard]] std::uint32_t max_slot_window(std::uint32_t lane) const {
+        const auto& slot = lanes_.at(lane).slot;
+        return slot ? slot->max_slot_window(lane) : pair::kVerifyRows;
+    }
+    [[nodiscard]] bool model_ready(std::uint32_t lane) const {
+        const auto& slot = lanes_.at(lane).slot;
+        return slot && slot->model_ready();
+    }
+    [[nodiscard]] std::uint32_t max_mixed_rows() const {
+        return drafted_rounds_ ? pair::serve_verify_rows(static_cast<std::uint32_t>(lanes_.size())) : 0U;
+    }
+    [[nodiscard]] bool mixed_slot_scores_supported() const { return drafted_rounds_; }
+    [[nodiscard]] sv::CohortVerifyWork mixed_slot_work() const {
+        const auto rows = windows_.planned_rows();
+        return {.physical_rows = rows, .passes = 1U, .max_pass_rows = rows};
+    }
+    [[nodiscard]] bool final_logits_supported() const { return true; }
+    // Per-request score policy: 0 = ids, 1 = final scores, 2 = sampled window scores.
+    void bind_slot(std::uint32_t lane, std::uint64_t, std::span<const std::uint32_t> traits) {
+        if (traits.size() > 1U || (!traits.empty() && traits.front() > 2U))
+            throw std::logic_error("ernie serve: invalid score policy");
+        lanes_.at(lane).final_logits = traits.empty() || traits.front() != 0U;
+    }
+    [[nodiscard]] std::uint32_t logit_width() const { return static_cast<std::uint32_t>(draft_data::dims::vocab); }
+    [[nodiscard]] sv::CohortVerifyWork decode_slot_work() const { return decode_work_; }
+    void read_slot_logits(std::uint32_t row, std::span<float> out) const {
+        lanes_.at(score_lanes_.at(row)).slot.value().read_slot_logits(0U, out);
+    }
+
+    [[nodiscard]] static constexpr const char* prefill_group_refusal() noexcept {
+        return Slot::prefill_group_refusal();
+    }
+
+    std::uint32_t prefill_slot_first(std::uint32_t lane, std::span<const std::uint32_t> prompt, bool first) {
+        if (failed_) throw std::runtime_error("ernie serve: pair link aborted");
+        if (!first) throw std::logic_error("ernie serve: expected whole prompt");
+        rank_.select_slot(lane);
+        auto& entry = lanes_.at(lane);
+        entry.request.window = pair::prompt_window(settings_, prompt.size());
+        pair::check_window(entry.request.window);
+        entry.request.chat = chats_++;
+        entry.request.context = settings_.context;
+        entry.request.max_tokens = settings_.context;
+        entry.request.final_logits = entry.final_logits;
+        entry.slot.emplace(rank_, *link_, entry.request,
+                           (lane == 0U || drafted_rounds_) && (mode_ == "auto" || mode_ == dspark_declaration.id), lane);
+        score_lanes_.assign(1U, lane);
+        return entry.slot->prefill_slot_first(lane, prompt, first);
+    }
+    void stage_slot_window(std::uint32_t lane, std::span<const std::uint32_t> ids, std::span<std::uint32_t> top,
+                           bool read_scores = false) {
+        rank_.select_slot(lane);
+        score_lanes_.assign(1U, lane);
+        lanes_.at(lane).slot.value().stage_slot_window(lane, ids, top, read_scores);
+    }
+    void read_slot_window_logits(std::uint32_t lane, std::uint32_t row, std::span<float> out) const {
+        lanes_.at(lane).slot.value().read_slot_window_logits(lane, row, out);
+    }
+    void commit_slot_window(std::uint32_t lane, std::span<const std::uint32_t> ids, std::uint32_t keep) {
+        rank_.select_slot(lane);
+        lanes_.at(lane).slot.value().commit_slot_window(lane, ids, keep);
+    }
+    void stage_slot_rows(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> ids,
+                         std::span<std::uint32_t> top, bool = false) {
+        if (failed_ || !drafted_rounds_) throw std::logic_error("ernie pair: grouped verify is unavailable");
+        try {
+            pair::lead_group_verify(rank_, *link_, payload_, windows_, groups, ids, top,
+                                    [&](std::uint32_t lane) -> Slot& { return lanes_.at(lane).slot.value(); });
+            score_lanes_.assign(ids.size(), 0U);
+            for (const auto& group : windows_.pending())
+                score_lanes_[group.row0 + group.rows - 1U] = group.slot;
+        } catch (...) {
+            abort();
+            throw;
+        }
+    }
+    void commit_slot_rows(std::span<const session::SlotRows>, std::span<const std::uint32_t>,
+                          std::span<const std::uint32_t> keep) {
+        if (failed_) return;
+        try {
+            pair::lead_group_commit(rank_, *link_, windows_, keep,
+                                    [&](std::uint32_t lane) -> Slot& { return lanes_.at(lane).slot.value(); });
+        } catch (...) {
+            abort();
+            throw;
+        }
+    }
+    void decode_slots(std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> ids,
+                      std::span<std::uint32_t> top) {
+        if (failed_) throw std::runtime_error("ernie serve: pair link aborted");
+        score_lanes_.assign(lanes.begin(), lanes.end());
+        const auto rows = static_cast<std::uint32_t>(lanes.size());
+        if (grouped_ && rows > 1U) {
+            // --pair-decode-shape: grouped (default) is the incumbent packed round; rotated / auto may send the step's
+            // rows as two cohorts (shared rotation, strix/pair/lane_overlap.hpp). A wire error aborts the pair.
+            try {
+                const auto step = shapes_.decode(rank_, *link_, payload_, round_, lanes, ids, top,
+                    [&](std::uint32_t lane) -> Slot& { return lanes_.at(lane).slot.value(); },
+                    [&](std::uint32_t lane) { rank_.select_slot(lane); });
+                decode_work_ = {.physical_rows = rows, .passes = step.passes, .max_pass_rows = step.max_pass_rows};
+            } catch (...) {
+                if (shapes_.mode() != pair::DecodeShapeMode::grouped) abort();
+                throw;
+            }
+            return;
+        }
+        const auto slot = [&](std::size_t row) -> Slot& {
+            rank_.select_slot(lanes[row]);
+            return lanes_.at(lanes[row]).slot.value();
+        };
+        const auto issue = [&](std::size_t row) { slot(row).issue_decode(ids.subspan(row, 1U)); };
+        const auto finish = [&](std::size_t row) { slot(row).finish_decode(ids.subspan(row, 1U), top.subspan(row, 1U)); };
+        const auto safe = [&](std::size_t row) { return lanes_.at(lanes[row]).slot.value().decode_overlappable(); };
+        try {
+            (void)::strix::pair::rotate_decode_lane_step(lanes.size(), issue, finish, safe, lane_overlap_);
+        } catch (...) {
+            abort();
+            throw;
+        }
+        decode_work_ = {.physical_rows = rows, .passes = rows, .max_pass_rows = 1U};
+    }
+    void release_slot(std::uint32_t lane) {
+        auto& slot = lanes_.at(lane).slot;
+        if (slot && !failed_) slot->release_slot(lane);
+        slot.reset();
+    }
+    void set_live(std::uint32_t lane, bool live) {
+        if (auto& slot = lanes_.at(lane).slot) slot->set_live(live);
+    }
+    void propose(std::uint32_t lane, std::uint32_t anchor, std::uint32_t depth, std::vector<std::uint32_t>& out) {
+        lanes_.at(lane).slot.value().propose(anchor, depth, out);
+    }
+    void abort() {
+        if (failed_) return;
+        failed_ = true;
+        link_->abort("ernie serve cohort stopped");
+    }
+
+private:
+    struct Lane {
+        pair::LeadRequest request;
+        std::optional<Slot> slot;
+        bool final_logits = true;
+    };
+
+    Rank rank_;
+    std::unique_ptr<Link> link_;
+    pair::Settings settings_;
+    std::string mode_;
+    std::vector<Lane> lanes_;
+    std::vector<std::uint32_t> score_lanes_;
+    ::strix::pair::layers::CohortLayers payload_;
+    ::strix::pair::layers::LayerDecodeRound round_;
+    session::SlotBook windows_;
+    sv::CohortVerifyWork decode_work_;
+    bool grouped_, drafted_rounds_;
+    bool lane_overlap_ = envcfg::flag("STRIX_PAIR_LANE_OVERLAP", true);
+    // Binder contract for the cohort rotation: the rank's decode rows are batch invariant (a row's bits depend neither
+    // on the other rows of the pass nor on their count; the device EXACT contract of the ERNIE rank). The ids
+    // identity of grouped vs rotated rounds is the device check owed before rotation may become a default.
+    static constexpr bool kDecodeRowsInvariant = true;
+    pair::PairDecodeShapes shapes_;
+    unsigned chats_ = 0;
+    bool failed_ = false;
+};
+
+}  // namespace
+
+SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions&) {
+    if (options.world == 1U) return load_local_service(options);
+    SessionAssets assets;
+    if (options.pair.rank == 1U) {
+        assets.follow = [options] {
+            device::HipRank rank(options.pair, {}, options.slots);
+            device::DsparkBinding draft(rank, options.pair.draft_depth == 0U ? std::string("off")
+                                                                             : std::string(pair::draft_mode(options.pair)),
+                                        options.lane_speculation ? options.slots : 1U);
+            auto link = ::strix::pair::open_link(1U, "ERNIE", options.pair.port);
+            pair::agree_cohort(*link, 1U, options.slots, options.pair.context,
+                               options.pair_decode_batch, options.lane_speculation, pair::prompt_program(options.pair));
+            std::printf("ernie rank 1 ready layers [%u, %u) device GiB=%.2f\n", rank.first(), rank.last(),
+                        double(rank.weights().device_bytes()) / 1073741824.0);
+            std::fflush(stdout);
+            std::uint64_t steps = 0;
+            try {
+                const auto slot_drafts = draft.slot_hooks();
+                steps = pair::follow_cohort(rank, *link, options.slots, {}, options.pair.context,
+                                            options.pair_decode_batch, options.lane_speculation, slot_drafts);
+            } catch (...) {
+                link->abort("ernie follower cohort stopped");
+                throw;
+            }
+            std::printf("ernie rank 1 done steps=%llu\n", static_cast<unsigned long long>(steps));
+            return 0;
+        };
+        return assets;
+    }
+    const auto context = std::min(options.pair.context, pair::kContextMax);
+    auto slot = std::make_unique<ResidentSlots>(options);
+    auto* const resident = slot.get();
+    const auto rows = options.lane_speculation ? pair::serve_verify_rows(options.slots) : pair::kVerifyRows;
+    auto backend = std::make_unique<sv::FixedKvCohort<ResidentSlots>>(std::move(slot), context, rows,
+        options.slots, sv::FixedKvCohort<ResidentSlots>::PrefillPolicy{}, std::max(rows, options.slots));
+    // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt rides the step where the lanes verify.
+    const auto phase = sv::co_forward_phase_program(options.pair.product.profile, {});
+    backend->set_phase_program(phase);
+    sv::print_co_forward_receipt(stderr, "ernie", phase, backend->forward_prompt_rows().phase_programs);
+    backend->bind_lanes(std::make_unique<pair::PairDraft<ResidentSlots>>(
+        *resident, resident->mode(), options.lane_speculation ? options.slots : 1U,
+        options.lane_speculation ? rows - options.slots : 0U));
+    assets.leader.tokenizer = sv::load_ernie_tokenizer(tokenizer_path(options));
+    assets.leader.backend = std::move(backend);
+    assets.leader.config = pair::cohort_config(context, resident->mode(), options.pair.draft_depth,
+                                               options.slots, options.lane_speculation);
+    assets.leader.config.prompt_group = sv::PrefillGroupPolicy::from_process_env(sv::PrefillGroupPolicy::Mode::automatic,
+        pair::kMaxRows + 1U);
+    (void)sv::bind_served_mixed_rounds(assets.leader.config, options.mixed_rounds, options.slots,
+        options.pair.product.profile == profile::Name::standard, nullptr, "dspark-serial-pair-proposal-executor");
+    assets.leader.config.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
+    if (options.pair_decode_batch) assets.leader.arrival_gather = sv::CohortSessionHooks::kArrivalGather;
+    assets.leader.abort = [resident] { resident->abort(); };
+    std::printf("ernie rank 0 ready context %u slots %u\n", context, options.slots);
+    std::fflush(stdout);
+    return assets;
+}
+
+}  // namespace strix::ernie::serve_engine

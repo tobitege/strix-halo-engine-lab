@@ -47,11 +47,19 @@ struct GpuDirectScratch {
     unsigned int pad;
 };
 
+// How the scatter orders its slot stores before the `produced` record.
+//   block_seq_cst  the incumbent: thread 0's wave of each block runs a system-scope seq_cst fence before the block is
+//                  counted. The other waves of a block are not fenced, so `produced` alone does not order every slot
+//                  store: the caller confirms the copy with the kernel's event before the slots are read.
+//   wave_release   every wave of every block completes its own stores (a release fence) before the block is counted,
+//                  and the header's before `produced`. `produced` then follows every slot store of the launch.
+enum class GpuDirectScatterFence { block_seq_cst, wave_release };
+
 // One launch: message -> slots, then the header (identity + checksum of every 4-byte word) after the last part.
-// `produced` (host-mapped, may be null): the scatter's last block stores identity.sequence there after a system-scope
-// fence, once every slot write is visible outside the GPU.
+// `produced` (host-mapped, may be null): the scatter's last block stores identity.sequence there after the header's
+// fence (see GpuDirectScatterFence for what that record orders).
 void enqueue_scatter(const GpuDirectParts& parts, const void* message, const GpuDirectIdentity& identity, GpuDirectScratch* scratch,
-                     std::uint64_t* produced, hipStream_t stream);
+                     std::uint64_t* produced, hipStream_t stream, GpuDirectScatterFence fence = GpuDirectScatterFence::block_seq_cst);
 // One launch: slots -> message, then the received header is checked against `identity`, the checksum of the
 // received words and the failure flag; any mismatch records the reason in `error` and traps (the stream's queue
 // faults, so no later work runs on it and later HIP calls fail). `flag` is the exchange's 64-bit completion flag (failure

@@ -1,7 +1,8 @@
 #include "strix/cohort_step_plan.hpp"
-#include "strix/mtp_cohort_partition.hpp"
-#include "strix/mtp_window_controller.hpp"
-#include "strix/mtp_batch_window_controller.hpp"
+#include "strix/spec/mtp/mtp_cohort_partition.hpp"
+#include "strix/spec/mtp/mtp_window_controller.hpp"
+#include "strix/spec/mtp/mtp_batch_window_controller.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -62,6 +64,65 @@ Run simulate(Model model,const std::vector<std::vector<float>>& script,std::size
     for(const auto& s:c.owner_stats()) out.probes+=s.probes;
     return out;
 }
+// Replay of the recorded Qwen4 Q4_K C1 MTP decode shape (same-binary receipts, gfx1151): verify-only window cost
+// R2 23.7, R4 27.8 ms (the seeded controller's own estimates), R8 38 ms (the min-p R8 cycle 45.8 ms minus about seven
+// draft steps), 24 ms per serial token, 1 ms per draft step, +6 ms on each owner's first window. Each request starts
+// cold (a fresh controller) and emits `tokens` tokens, like the recorded 127-token code and 255-token prose requests.
+// Its token stream alternates easy and hard regions (a two-state chain); a draft's confidence is uniform in
+// [easy_lo, 1) in an easy region and in [0, hard_hi) in a hard one, and it is right with that probability. Draft k of a
+// cycle proposes token pos+k with confidence conf[pos+k]; it is right when hit[pos+k], and the first wrong draft ends
+// the accepted run.
+struct Shape {double stay_easy,stay_hard,easy_lo,hard_hi;};
+struct Stream {std::vector<float> conf;std::vector<std::uint8_t> hit;};
+Stream make_stream(std::uint64_t seed,const Shape& shape,std::size_t n) {
+    Stream s;bool easy=true;
+    const auto uniform=[&seed]{seed=seed*6364136223846793005ULL+1442695040888963407ULL;
+        return static_cast<double>(seed>>11U)/9007199254740992.0;};
+    for(std::size_t t=0;t<n;++t) {
+        easy=uniform()<(easy?shape.stay_easy:1.0-shape.stay_hard);
+        const auto u=uniform();
+        const auto p=static_cast<float>(easy?shape.easy_lo+(1.0-shape.easy_lo)*u:shape.hard_hi*u);
+        s.conf.push_back(p);
+        s.hit.push_back(static_cast<std::uint8_t>(uniform()<static_cast<double>(p)?1U:0U));
+    }
+    return s;
+}
+struct Replay {double ms=0.0;std::uint64_t tokens=0,cycles=0,accepted=0,drafts=0;std::array<std::uint64_t,4> windows{};};
+Replay replay(bool seeded,const Shape& shape,std::size_t tokens,std::size_t requests,double first_r8_ms=0.0) {
+    const std::array<double,3> verify{23.7,27.8,38.0};
+    const std::array<std::uint32_t,3> rows{2U,4U,8U};
+    const std::array<std::uint8_t,3> fits{1U,1U,1U};
+    Replay out;
+    for(std::size_t r=0;r<requests;++r) {
+        MtpMinPWindowController c({2U,4U,8U},0.35F,Model::robust,64,false,seeded,seeded);
+        const auto s=make_stream(1000U+r,shape,tokens+8U);
+        std::array<bool,3> warm{};
+        for(std::size_t pos=0,cycle=0;pos<tokens;++cycle) {
+            std::vector<float> p;
+            for(std::size_t k=0;k<7U;++k) {
+                p.push_back(s.conf[pos+k]);
+                if(p.back()<0.35F || (k+1U<7U && !c.worth_drafting(p))) break;
+            }
+            const auto paid=static_cast<double>(p.size());
+            std::size_t accepted=0;while(accepted<p.size() && s.hit[pos+accepted]) ++accepted;
+            const auto chosen=c.choose(p,p.size(),fits,paid);
+            std::size_t emitted;double ms;
+            if(chosen==MtpMinPWindowController::serial) {
+                emitted=accepted+1U;ms=24.0*static_cast<double>(emitted)+paid;
+                c.calibrate(p,accepted,emitted);++out.windows[0];
+            } else {
+                emitted=std::min<std::size_t>(accepted,rows[chosen]-1U)+1U;
+                ms=verify[chosen]+paid+(warm[chosen]?0.0:chosen==2U && first_r8_ms>0.0?first_r8_ms:6.0);
+                warm[chosen]=true;
+                c.calibrate(p,emitted-1U,rows[chosen]-1U);++out.windows[chosen+1U];
+            }
+            if(cycle) c.observe(chosen,emitted,ms,static_cast<std::uint32_t>(p.size()),paid); // the first cycle is untimed
+            ++out.cycles;out.accepted+=emitted-1U;out.drafts+=p.size();out.tokens+=emitted;out.ms+=ms;pos+=emitted;
+        }
+    }
+    return out;
+}
+double rate(const Replay& r) {return static_cast<double>(r.tokens)/r.ms;}
 double share(const Run& r,std::uint32_t rows) {
     std::uint64_t total=0;for(const auto& [k,v]:r.rows) total+=v;
     return total?static_cast<double>(r.rows.count(rows)?r.rows.at(rows):0U)/static_cast<double>(total):0.0;
@@ -69,6 +130,76 @@ double share(const Run& r,std::uint32_t rows) {
 } // namespace
 
 int main() {
+    {
+        expect(strix::mtp_seeded_minp(true,false,"seeded-minp") &&
+            !strix::mtp_seeded_minp(false,false,"seeded-minp") &&
+            !strix::mtp_seeded_minp(true,true,"seeded-minp") &&
+            !strix::mtp_seeded_minp(true,false,"min-p") && strix::mtp_seeded_minp(true,false,"") &&
+            !strix::mtp_seeded_minp(false,false,"") && !strix::mtp_seeded_minp(true,true,"") &&
+            !strix::mtp_seeded_minp(true,false,"priced-minp") && !strix::mtp_seeded_minp(true,false,"depth"),
+            "seeded min-p is the FAST/TURBO default; min-p, another controller, EXACT and the baseline keep theirs");
+        MtpMinPWindowController seeded({2U,4U,8U},0.5F,Model::robust,2,false,true,true);
+        const std::array<float,1> weak{0.6F},strong{0.95F};
+        const std::array<float,3> verified{0.95F,0.95F,0.95F};
+        const std::array<std::uint8_t,3> fits{1U,1U,1U};
+        const auto cold=seeded.draft_schedule();
+        expect(cold.horizon==1U && cold.owners[0].cost==1.0 && cold.owners[1].cost==1.5 &&
+            cold.owners[2].cost==2.5 && seeded.measured_costs(1U).empty(),
+            "relative prior prices each owner without inventing timed samples");
+        expect(!seeded.worth_drafting(strong) && seeded.choose(strong,strong.size(),fits)==0U,
+            "cold seeded min-p starts with one draft and the narrow window");
+        seeded.observe(0U,2U,10.0,1U,2.0);
+        const auto anchored=seeded.draft_schedule();
+        expect(anchored.draft==2.0 && anchored.owners[0].cost==8.0 && anchored.owners[1].cost==12.0 &&
+            anchored.owners[2].cost==20.0,"the first timed R2 sample scales the unmeasured priors");
+        expect(!seeded.worth_drafting(weak) && seeded.worth_drafting(strong) &&
+            !seeded.worth_drafting(strong,2U),"a wider window has to earn its draft work within the budget");
+        expect(anchored.keep(1U,strong.data(),nullptr)==seeded.worth_drafting(strong),
+            "host and device snapshots use the same seeded decision");
+        expect(seeded.choose(verified,verified.size(),fits,6.0)==1U,"a profitable R4 can replace its prior");
+        // Priced draft steps: observe() takes the cycle including its draft time and ranks the verify part (30 - 6 = 24 ms)
+        // plus the paid draft: R4 3.71 tokens / 30 ms < R2 1.95 tokens / 14 ms.
+        seeded.observe(1U,2U,30.0,3U,6.0);
+        for(unsigned n=0;n<6U;++n)
+            expect(seeded.choose(verified,verified.size(),fits,6.0)==0U,
+                "a costly R4 gets no forced warm-up or periodic reprobe");
+        seeded.begin_session();
+        expect(seeded.seeds_short_prompt_costs() && seeded.draft_schedule().horizon==1U &&
+            seeded.owner_stats()[1].cycles==0U,"a reused verifier starts each short request cold");
+    }
+    {
+        using Kind = strix::spec::MtpDraftSchedule::Kind;
+        expect(strix::mtp_priced_minp(true, false, "priced-minp"), "explicit TURBO enables priced min-p");
+        expect(!strix::mtp_priced_minp(false, false, "priced-minp") &&
+               !strix::mtp_priced_minp(true, true, "priced-minp") &&
+               !strix::mtp_priced_minp(true, false, ""), "baseline, lower tiers and no override keep the incumbent");
+        MtpMinPWindowController priced({2U,4U,8U},0.5F,Model::robust,64,false,true);
+        const std::array<MtpMinPWindowController::CostPrior,1> priors{{{2U,48.0,4U}}};
+        priced.seed_costs(priors);
+        expect(priced.active_priors()==0U,"inclusive persisted costs do not seed separated estimates");
+        for (unsigned n=0;n<4U;++n) {
+            priced.observe(0U,2U,12.0,1U,4.0);
+            priced.observe(1U,3U,24.0,3U,12.0);
+        }
+        const auto schedule=priced.draft_schedule(3U);
+        expect(schedule.kind==Kind::priced_min_p && schedule.horizon==3U && schedule.draft==4.0,
+            "priced min-p exports the measured draft-step cost and the current depth budget");
+        expect(schedule.owners[0].cost==8.0 && schedule.owners[1].cost==12.0,
+            "priced min-p owner samples exclude draft work");
+        const std::array<float,1> confidence{0.9F};
+        expect(priced.worth_drafting(confidence,3U)==schedule.keep(1U,confidence.data(),nullptr),
+            "host continuation uses the same schedule as the device");
+        const std::array<float,3> verified{0.6F,0.6F,0.6F};
+        const std::array<std::uint8_t,3> fits{1U,1U,1U};
+        expect(priced.choose(verified,3U,fits)==0U && priced.choose(verified,3U,fits,20.0)==1U,
+            "verify sizing includes the draft time already paid");
+        priced.begin_session();
+        const auto cold=priced.draft_schedule();
+        expect(cold.kind==Kind::priced_min_p && cold.draft==0.0 && cold.owners[0].cost==0.0,
+            "request reset preserves policy and clears measured costs");
+        MtpMinPWindowController deterministic({2U,4U,8U},0.5F,Model::robust,64,true,true);
+        expect(deterministic.draft_schedule().kind==Kind::off,"timing-independent sessions decline priced min-p");
+    }
     {
         // budget-measured: synthetic topology costs (policy behaviour, not device measurements).
         using C=strix::MtpBatchWindowController;
@@ -81,7 +212,7 @@ int main() {
         expect(C::parse_rule("budget").measured_lanes==strix::mtp_serve_row_measured_lanes(),"plain budget takes the lane table");
         expect(strix::mtp_serve_row_measured_lane_list("7,8")==((1U<<7U)|(1U<<8U)) && strix::mtp_serve_row_measured_lane_list("7")==(1U<<7U)
             && strix::mtp_serve_row_measured_lane_list("9")==0U && strix::mtp_serve_row_measured_lane_list("7,x")==0U,"lane list override");
-        if(!std::getenv("STRIX_SERVE_ROW_MEASURED") && !std::getenv("STRIX_MTP_JOINT_PLAN") && !std::getenv("STRIX_SERVE_ROW_BUDGET"))
+        if(!::strix::levers::raw("STRIX_SERVE_ROW_MEASURED") && !::strix::levers::raw("STRIX_MTP_JOINT_PLAN") && !::strix::levers::raw("STRIX_SERVE_ROW_BUDGET"))
             expect(C::rule_from_env(false).measured_lanes==strix::kMtpRowMeasuredAutoLanes,"serve and CLI default = auto table");
         const std::array<float,7> p{1,1,1,1,1,1,1};
         std::vector<C::Request> q;
@@ -185,7 +316,7 @@ int main() {
         for(int i=0;i<16;++i) aged.observe(ctx7,s4,s3,0.0,160.0,0U);
         expect(aged.choose(ctx7,32)==s4,"the yield calibration ages with the workload");
     }
-    for (const std::size_t count : {0U, 1U, 2U, 6U, 7U, 8U, 9U, 16U, 19U, 24U}) {
+    for (const std::size_t count : {0U, 1U, 2U, 6U, 7U, 8U, 9U, 16U, 19U, 24U, 32U, 64U}) {
         for (std::size_t round = 0; round < count + 2U; ++round) {
             std::vector<unsigned> seen(count, 0U);
             strix::MtpBatchWindowController controller(count);
@@ -202,21 +333,24 @@ int main() {
             expect(std::all_of(seen.begin(), seen.end(), [](unsigned n) { return n == 1U; }), "round covers every live slot once");
         }
         // Budget rule above the lane bound: fixed two rows per request, so one group (one logical target
-        // execution) takes up to 16 requests = 32 rows; at or below the bound, and for searching rules, 8.
+        // execution) takes up to 64 requests = 128 rows; at or below the bound, and for searching rules, 8.
         for (std::size_t round = 0; round < count + 2U; ++round) {
             strix::MtpBatchWindowController budget(count, strix::MtpBatchWindowController::parse_rule("budget"));
             strix::MtpBatchWindowController search(count);
-            // The cap under test: 16 (the default; STRIX_SERVE_JOINT_GROUP_LANES=8 is the old form) above the bound.
+            // The cap under test: 64 (the default; STRIX_SERVE_JOINT_GROUP_LANES=8 is the old form) above the bound.
             const auto cap = count > strix::mtp_serve_row_budget_max_lanes() ? std::size_t{strix::kMtpJointGroupLanesMax} : std::size_t{8U};
             expect(search.max_group_lanes(count, round) == 8U, "searching rule keeps eight requests per group");
             expect(budget.max_group_lanes(count, round) == (count > strix::mtp_serve_row_budget_max_lanes() ?
                 strix::mtp_serve_joint_group_lanes(round) : 8U), "budget rule cap follows the switch above the lane bound");
             expect(strix::mtp_serve_joint_group_lanes(round) == strix::kMtpJointGroupLanesMax,
-                "default: one forward per sixteen requests above the lane bound");
-            expect(strix::kMtpJointGroupLanesMax <= strix::kCohortWideMaxSessions, "a group fits one wide cohort step");
+                "default: one forward per sixty-four requests above the lane bound");
+            expect(strix::kMtpJointGroupLanesMax == 64U && strix::kMtpJointGroupLanesMax <= strix::kCohortOperatorMaxSessions,
+                "a group of sixty-four requests fits one wide cohort step");
             std::vector<unsigned> seen(count, 0U);
             const auto groups = strix::mtp_cohort_partition(count, round, cap);
             expect(groups.size() == (count + cap - 1U) / cap, "fewest groups for the cap");
+            if (count > strix::mtp_serve_row_budget_max_lanes() && count <= 64U)
+                expect(groups.size() == 1U, "C64 and below run one joint group (one verify pass)");
             for (const auto& group : groups) {
                 expect(!group.empty() && group.size() <= cap, "group within the cap");
                 std::vector<strix::MtpBatchWindowController::Request> requests;
@@ -408,7 +542,7 @@ int main() {
     }
     {
         using Controller=strix::MtpBatchWindowController;
-        const char* previous=std::getenv("STRIX_MTP_JOINT_PLAN");
+        const char* previous=::strix::levers::raw("STRIX_MTP_JOINT_PLAN");
         const bool had_previous=previous!=nullptr;
         const std::string saved=previous?previous:"";
         const auto set_env=[](const char* value) {
@@ -552,8 +686,108 @@ int main() {
         Controller planner(4,rule);
         for(int k=0;k<40;++k) for(const auto r:planner.plan(four,32)) expect(r==0U || r==2U || r==4U || r==8U,"budget plan rows are owners or no draft");
     }
+    // Served json on hardware: persisted priors R2 48 / R4 57 / R8 78.6 ms; R8's first window is untimed and its
+    // first timed window is a 226 ms stall (steady R8 is 80 ms). With that one sample as R8's cost, drafting
+    // stopped at three drafts and every later cycle ran in R4 (64 cycles instead of 35 for the same ids).
+    // One more R8 window gives the provisional minimum its second sample, and the request runs in R8.
+    double json_rate=0.0;
+    {
+        MtpMinPWindowController c({2U,4U,8U},0.8F,Model::robust);
+        const std::array<MtpMinPWindowController::CostPrior,4> priors{{{1U,45.0,5U},{2U,48.0,103U},{4U,57.0,59U},{8U,78.6,20U}}};
+        c.seed_costs(priors);
+        const std::array<double,3> steady{48.0,57.0,80.0};
+        const std::array<std::uint8_t,3> fits{1U,1U,1U};
+        std::uint32_t r8_windows=0,r8_cycles=0;std::uint64_t tokens=0;double ms_total=0.0;
+        for(int cycle=0;cycle<60;++cycle) {
+            std::vector<float> p;
+            for(std::size_t k=0;k<7U;++k) {p.push_back(0.99F);if(k+1U<7U && !c.worth_drafting(p)) break;}
+            const auto chosen=c.choose(p,p.size(),fits);
+            expect(chosen!=MtpMinPWindowController::serial,"json: a confident chain is verified by an owner");
+            if(chosen==MtpMinPWindowController::serial) break;
+            const std::uint32_t rows=chosen==0?2U:chosen==1?4U:8U;
+            const auto emitted=std::min<std::size_t>(p.size(),rows-1U)+1U;
+            double ms=steady[chosen]+static_cast<double>(p.size());
+            if(rows==8U) {++r8_windows;if(r8_windows==1U) ms=93.6;else if(r8_windows==2U) ms=226.6;}
+            c.calibrate(p,emitted-1U,rows-1U);
+            c.observe(chosen,emitted,ms);
+            if(rows==8U) ++r8_cycles;
+            tokens+=emitted;ms_total+=ms;
+        }
+        expect(r8_cycles>=57U,"json: one slow first R8 sample does not keep the request in R4");
+        json_rate=static_cast<double>(tokens)/ms_total;
+        expect(json_rate>1.2*(4.0/(57.0+3.0)),"json: tokens per ms above an R4-only request");
+    }
+    // The extra window is bounded: an owner with one slow timed sample is the cap's choice once more; after a
+    // second slow sample the cost model ranks it out and drafting stops before it again.
+    {
+        MtpMinPWindowController c({2U,4U,8U},0.8F,Model::robust);
+        for(int k=0;k<4;++k) c.observe(1,4,60.0); // R4: warm-up + three samples
+        c.observe(2,8,93.6);c.observe(2,8,226.6); // R8: warm-up + one slow sample
+        const std::vector<float> full(7,0.99F),three(3,0.99F);
+        const std::array<std::uint8_t,3> fits{1U,1U,1U};
+        expect(c.worth_drafting(three),"single slow sample: drafting continues toward R8");
+        expect(c.choose(full,full.size(),fits)==2U,"single slow sample: the cap R8 is chosen once more");
+        c.observe(2,8,226.6);
+        expect(!c.worth_drafting(three),"two slow samples: drafting stops before R8");
+        expect(c.choose(full,full.size(),fits)==1U,"two slow samples: R4 ranks first");
+        MtpMinPWindowController legacy({2U,4U,8U},0.8F,Model::legacy);
+        for(int k=0;k<4;++k) legacy.observe(1,4,60.0);
+        legacy.observe(2,8,93.6);legacy.observe(2,8,226.6);
+        expect(legacy.choose(full,full.size(),fits)==1U,"legacy model unchanged: its first sample sets the estimate");
+    }
+    // Seeded min-p on a short request: the relative prior bootstraps only until two widths are timed; then an unmeasured
+    // wider owner is priced on the request's measured slope. Recorded a62 code request: R2 23.71, R4 27.78 ms verify
+    // made the 0.25-per-row prior price R8 at 59.27 ms, so R8 was never drafted toward nor sampled.
+    std::ostringstream replay_line;
+    {
+        MtpMinPWindowController c({2U,4U,8U},0.35F,Model::robust,64,false,true,true);
+        const std::array<std::uint8_t,3> fits{1U,1U,1U};
+        c.observe(0U,2U,24.71,1U,1.0);
+        expect(std::abs(c.owner_stats()[3].cycle_ms-59.275)<1e-9,"one timed width: the relative prior prices R8");
+        c.observe(1U,4U,30.78,3U,3.0);
+        const auto stats=c.owner_stats();
+        expect(std::abs(stats[3].cycle_ms-(27.78+4.0*(27.78-23.71)/2.0))<1e-9 && stats[3].cycles==0U,
+            "two timed widths: R8 is priced on the measured slope, without inventing a sample");
+        const std::vector<float> three(3,0.95F),seven(7,0.95F);
+        expect(c.worth_drafting(three) && c.draft_schedule().keep(3U,three.data(),nullptr),
+            "confident drafts continue toward R8 on host and device snapshots");
+        expect(c.choose(seven,seven.size(),fits,7.0)==2U,"confident seven drafts choose R8 at its measured-slope price");
+        const std::vector<float> weak(3,0.6F);
+        expect(!c.worth_drafting(weak),"mid-confidence drafts still stop before R8");
+        // A cold first R8 window cannot rank it out: one more window at most, the second sample decides.
+        c.observe(2U,8U,7.0+70.0,7U,7.0);
+        expect(c.choose(seven,seven.size(),fits,7.0)==2U,"one slow R8 sample: ranked at the measured slope once more");
+        c.observe(2U,8U,7.0+70.0,7U,7.0);
+        expect(c.choose(seven,seven.size(),fits,7.0)==1U,"two slow R8 samples: R4 ranks first");
+        // Mid widths interpolate between the nearest timed owners.
+        MtpMinPWindowController mid({2U,4U,8U},0.35F,Model::robust,64,false,true,true);
+        mid.observe(0U,2U,21.0,1U,1.0);mid.observe(2U,8U,37.0,7U,7.0);
+        expect(std::abs(mid.owner_stats()[2].cycle_ms-(20.0+2.0*(30.0-20.0)/6.0))<1e-9,"R4 interpolates between R2 and R8");
+        MtpMinPWindowController unpriced({2U,4U,8U},0.35F,Model::robust);
+        unpriced.observe(0U,2U,24.0);unpriced.observe(0U,2U,24.0);unpriced.observe(1U,4U,30.0);unpriced.observe(1U,4U,30.0);
+        expect(unpriced.owner_stats()[3].cycle_ms==0.0,"the unpriced min-p controller keeps its unmeasured owners at zero");
+
+        // Shapes fitted to the recorded min-p arms: code 2.18 accepted per cycle over 40 cycles, 4.1 drafts per cycle,
+        // R2/R4/R8 13/13/13; prose 1.09 per cycle over 122 cycles, R8 5 of 122. The same replay of the previous seeded
+        // prior gives 48 code cycles per request with R8 in 4 % of them (recorded: 49 cycles, R8 never).
+        const Shape code{0.93,0.5,0.7,0.5},prose{0.8,0.6,0.5,0.6};
+        const auto sc=replay(true,code,127U,64U),mc=replay(false,code,127U,64U);
+        const auto sp=replay(true,prose,255U,64U),mp=replay(false,prose,255U,64U);
+        const auto cold=replay(true,code,127U,64U,40.0);
+        const auto share8=[](const Replay& r){return static_cast<double>(r.windows[3])/static_cast<double>(r.cycles);};
+        expect(share8(sc)>0.15 && static_cast<double>(sc.cycles)<1.1*static_cast<double>(mc.cycles),
+            "code replay: seeded uses R8 and stays within 10 % of the min-p cycle count");
+        expect(rate(sp)>=rate(mp) && share8(sp)<0.06,"prose replay: seeded is not slower than min-p and rarely widens to R8");
+        expect(share8(cold)>0.15,"code replay with a 40 ms cold first R8 window still uses R8 after its first window");
+        const auto line=[](const char* name,const Replay& r){
+            std::ostringstream o;o<<' '<<name<<' '<<rate(r)<<" tok/ms acc/cyc "<<static_cast<double>(r.accepted)/static_cast<double>(r.cycles)
+                <<" cycles/req "<<static_cast<double>(r.cycles)/64.0<<" R2/R4/R8 "<<r.windows[1]<<'/'<<r.windows[2]<<'/'<<r.windows[3]
+                <<" drafts "<<r.drafts<<';';return o.str();};
+        replay_line<<"; replay"<<line("code-seeded",sc)<<line("code-minp",mc)<<line("prose-seeded",sp)<<line("prose-minp",mp)
+            <<line("code-seeded-coldR8",cold);
+    }
     if(failures) {std::cerr<<failures<<" failure(s)\n";return 1;}
-    std::cout<<"mtp window controller: legacy R2 share "<<share(stuck,2)<<", robust R8 share "<<share(fixed,8)
-             <<" with "<<fixed.probes<<" probes; tok/ms "<<stuck_rate<<" -> "<<fixed_rate<<'\n';
+    std::cout<<"mtp window controller: json stall case tok/ms "<<json_rate<<"; legacy R2 share "<<share(stuck,2)<<", robust R8 share "<<share(fixed,8)
+             <<" with "<<fixed.probes<<" probes; tok/ms "<<stuck_rate<<" -> "<<fixed_rate<<replay_line.str()<<'\n';
     return 0;
 }

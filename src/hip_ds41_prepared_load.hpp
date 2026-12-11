@@ -1,12 +1,14 @@
 #pragma once
 #include "strix/ds41_prepared_load.hpp"
 #include "strix/ds41_expert_tp.hpp"
+#include "strix/pinned_host.hpp"
 #include <hip/hip_runtime.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include "strix/levers.hpp"
 
 namespace strix::ds41::prepared {
 // Default-discovered adapter; legacy loading remains the authority and overwrites the complete tensor
@@ -16,7 +18,7 @@ public:
     HipLoader(const std::filesystem::path& model, const std::filesystem::path& overlay,
               const deepseek41::TargetModel& target, unsigned rank, unsigned world, bool tp,
               const std::filesystem::path* trellis = nullptr, const std::string* sites = nullptr) : rank_(rank) {
-        const char* directory = std::getenv("STRIX_DS41_PREPARED_LOAD");
+        const char* directory = ::strix::levers::raw("STRIX_DS41_PREPARED_LOAD");
         if ((directory && std::strcmp(directory, "0") == 0) || world != 2) return;
         const bool automatic = !directory || !*directory;
         try {
@@ -42,14 +44,15 @@ public:
             else std::fprintf(stderr, "prepared rank %u REJECT %s; legacy fallback\n", rank_, e.what());
         }
     }
-    ~HipLoader() { if (pinned_) (void)hipHostFree(pinned_); }
+    ~HipLoader() { if (pinned_) (void)strix::host_pin::release(pinned_); }
     bool active() const noexcept { return bool(reader_); }
     bool load(const std::string& name, std::uint64_t bytes, std::uint8_t* dst, hipStream_t stream) {
         if (!reader_) return false;
         try {
             if (!pinned_) {
                 const auto pin_start = std::chrono::steady_clock::now();
-                if (hipHostMalloc(reinterpret_cast<void**>(&pinned_), staging_slots * chunk_bytes + 4096, hipHostMallocDefault) != hipSuccess)
+                // allocate_io: the slots are O_DIRECT read targets (strix/pinned_host.hpp).
+                if (strix::host_pin::allocate_io(reinterpret_cast<void**>(&pinned_), staging_slots * chunk_bytes + 4096, hipHostMallocDefault) != hipSuccess)
                     throw std::runtime_error("pin allocation failed");
                 pin_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - pin_start).count();
             }
@@ -92,7 +95,7 @@ private:
 // Per-tensor digest is SHA256(concatenated ASCII chunk SHA256s); never timed as a load benchmark.
 template<class Weights>
 void device_hashes(const Weights& weights, unsigned rank, hipStream_t stream) {
-    const char* flag = std::getenv("STRIX_DS41_WEIGHT_HASHES");
+    const char* flag = ::strix::levers::raw("STRIX_DS41_WEIGHT_HASHES");
     if (!flag || *flag != '1') return;
     if (hipStreamSynchronize(stream) != hipSuccess) throw std::runtime_error("weight hash stream drain failed");
     std::vector<std::uint8_t> host(staging_slots * chunk_bytes);

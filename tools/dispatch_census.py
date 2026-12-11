@@ -25,6 +25,7 @@ import csv
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
+from math import prod
 from pathlib import Path
 import re
 import statistics
@@ -271,12 +272,56 @@ def census(records, window_kernel=None, markers=None, tokens=None, include_bound
     return result
 
 
+def small_grid_census(trace, records, markers, window_kernel, include_boundary, drop_last, names):
+    rx = re.compile(window_kernel) if window_kernel else None
+    if rx is not None and names == 'base':
+        records = [(s, e, base_name(n)) for s, e, n in records]
+    starts = list(markers) if markers is not None else ([s for s, _, n in records if rx.search(n)] if rx else [])
+    first = starts[0] if starts else None
+    last = starts[-1] if starts and drop_last else None
+    dimensions = ('X', 'Y', 'Z')
+    columns = {key + axis for key in ('Grid_Size_', 'Workgroup_Size_') for axis in dimensions}
+    totals = {'zero': 0, 'single': 0, 'multiple': 0}
+    by_name = {}
+    with Path(trace).open(encoding='utf-8', newline='') as source:
+        reader = csv.DictReader(source)
+        if not columns.issubset(reader.fieldnames or ()):
+            raise ValueError('grid census requires rocprofv3 Grid_Size and Workgroup_Size CSV columns')
+        for row in reader:
+            name = str(_pick(row, NAME_KEYS, 'a kernel name'))
+            if names == 'base':
+                name = base_name(name)
+            start = parse_ns(_pick(row, START_KEYS, 'a start timestamp'))
+            if (first is not None and start < first) or (last is not None and start >= last):
+                continue
+            if markers is None and rx and rx.search(name) and not include_boundary:
+                continue
+            grid = [int(row['Grid_Size_' + axis]) for axis in dimensions]
+            group = [int(row['Workgroup_Size_' + axis]) for axis in dimensions]
+            if min(grid) < 0 or min(group) <= 0:
+                raise ValueError('invalid grid or workgroup geometry in CSV row %d' % reader.line_num)
+            # A partial last workgroup on any axis still occupies one workgroup.
+            groups = prod((g + w - 1) // w for g, w in zip(grid, group))
+            size = 'zero' if groups == 0 else 'single' if groups == 1 else 'multiple'
+            totals[size] += 1
+            if size != 'multiple':
+                counts = by_name.setdefault(name, {'zero': 0, 'single': 0})
+                counts[size] += 1
+    return {'totals': totals, 'by_kernel': dict(sorted(by_name.items()))}
+
+
 def run(trace, **options):
+    grid_census = options.pop('grid_census', False)
     marker_file = options.pop('marker_file', None)
     marker_regex = options.pop('marker_regex', None)
     fmt, records = load_trace(trace)
     markers = load_markers(marker_file, marker_regex or '.') if marker_file else None
     out = census(records, markers=markers, **options)
+    if grid_census:
+        if fmt != 'rocprofv3-csv':
+            raise ValueError('--grid-census requires a rocprofv3 CSV trace')
+        out['small_grids'] = small_grid_census(trace, records, markers, options.get('window_kernel'),
+            options.get('include_boundary', False), options.get('drop_last', False), options.get('names', 'base'))
     digest = hashlib.sha256(Path(trace).read_bytes()).hexdigest()
     out['source'] = {'format': fmt, 'trace': Path(trace).name, 'trace_sha256': digest}
     if marker_file:
@@ -292,6 +337,7 @@ def main(argv=None):
     ap.add_argument('--include-boundary', action='store_true', help='count the boundary kernel inside its window')
     ap.add_argument('--markers', help='rocprofv3 marker_api_trace.csv; matching markers start windows')
     ap.add_argument('--marker-regex', default='.', help='regex on the marker name (default: every marker)')
+    ap.add_argument('--grid-census', action='store_true', help='count zero- and one-workgroup dispatches by name (CSV)')
     ap.add_argument('--drop-last', action='store_true', help='drop the final (possibly partial) window')
     ap.add_argument('--tokens', type=int, help='engine-reported token count covered by the measured windows/trace')
     ap.add_argument('--names', choices=('base', 'full'), default='base', help='group by name without (args) or full name')
@@ -303,7 +349,7 @@ def main(argv=None):
     try:
         result = run(a.trace, window_kernel=a.window_kernel, marker_file=a.markers, marker_regex=a.marker_regex,
                      tokens=a.tokens, include_boundary=a.include_boundary, names=a.names, top_n=a.top,
-                     drop_last=a.drop_last)
+                     drop_last=a.drop_last, grid_census=a.grid_census)
     except (ValueError, KeyError, OSError, re.error) as exc:
         print('dispatch_census: ' + str(exc), file=sys.stderr)
         return 1

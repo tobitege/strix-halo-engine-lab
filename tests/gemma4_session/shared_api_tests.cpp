@@ -3,7 +3,9 @@
 #define STRIX_G4_SHARED_API_TEST_SUPPORT
 #include "turn_cache_integration_tests.cpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/request_fields.hpp"
 #include "gemma4/features/features.hpp"
+#include "gemma4/engine/runtime.hpp"
 #include <thread>
 #include <fstream>
 #include <iterator>
@@ -62,7 +64,17 @@ Json converted(const Json& b,const std::string& path) {
 }
 void routes(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const g::serve::Tokenizer> tok) {
     g::serve::Adapter adapter(tok);auto b=body();const auto expected=prompt(b,adapter);
-    std::vector<std::uint32_t> ids;
+    const auto sampled_ids=[&](const Json& request) {
+        e::Sampling sampling;
+        sampling.temperature=float(request.find("temperature")->as_double());
+        sampling.seed=std::uint64_t(request.find("seed")->as_int());
+        if (const auto* min_p=request.find("min_p")) sampling.min_p=float(min_p->as_double());
+        Reference reference(m,rope,sampling);reference.append(expected);
+        std::vector<std::uint32_t> wanted;
+        for(std::size_t i=0;i<3;++i){const auto id=reference.decode();wanted.push_back(id);if(id==1 || id==106 || id==110)break;}
+        return wanted;
+    };
+    const auto ids=sampled_ids(b);
     for(const auto* path:{"/v1/chat/completions","/v1/messages","/v1/responses"})for(bool stream:{false,true}) {
         std::cout<<"route "<<path<<" stream="<<stream<<std::endl;
         RealBackend backend(m,rope);e::Api api(backend,tok,{},e::DraftMode::off,"model");
@@ -70,7 +82,7 @@ void routes(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const g
         const auto w=route(api,path,request);const auto j=terminal(w);
         CHECK(backend.log.rows.size()>=expected.size());
         for(std::size_t i=0;i<expected.size();++i)CHECK(backend.log.rows[i].position==i && backend.log.rows[i].token==expected[i]);
-        if(ids.empty())ids=generated(j);else CHECK(ids==generated(j));
+        CHECK(ids==generated(j));
         CHECK(j.find("strix")->find("phases")->size()==1);
         if(stream) {
             if(std::string(path)=="/v1/chat/completions")CHECK(w.bytes.ends_with("data: [DONE]\n\n"));
@@ -89,18 +101,14 @@ void routes(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const g
     RealBackend backend(m,rope);e::Api api(backend,tok,{},e::DraftMode::off,"model");
     for(bool stream:{false,true}) {
         Json raw=Json::array();for(auto id:expected)raw.push(std::uint64_t(id));
-        auto request=Json(Json::Object{{"prompt",raw},{"max_tokens",3},{"temperature",1.0},{"seed",19},{"stream",stream}});
+        auto request=Json(Json::Object{{"prompt",raw},{"max_tokens",3},{"temperature",1.0},{"seed",*b.find("seed")},{"stream",stream}});
         const auto j=terminal(route(api,"/v1/completions",request));CHECK(generated(j)==ids);
         CHECK(j.find("usage")->find("completion_tokens")->as_int()==std::int64_t(ids.size()));
     }
-    for(const double temperature:{3.5,1e-50}) {
-        auto request=body();request.set("temperature",temperature);
+    for (const auto min_p:{0.0,0.99}) {
+        auto request=body();request.set("temperature",3.5);request.set("min_p",min_p);
         const auto actual=generated(response(http(api,request)));
-        e::Sampling sampling;sampling.temperature=float(temperature);sampling.seed=19;
-        Reference reference(m,rope,sampling);reference.append(expected);
-        std::vector<std::uint32_t> wanted;
-        for(std::size_t i=0;i<3;++i){const auto id=reference.decode();wanted.push_back(id);if(id==1 || id==106 || id==110)break;}
-        CHECK(actual==wanted);
+        CHECK(actual==sampled_ids(request));
     }
     const auto shared=g::serve::api_tokenizer(tok);
     CHECK(shared->encode("<bos> hi")==tok->encode("<bos> hi"));
@@ -113,13 +121,26 @@ void routes(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const g
     const auto stop=response(http(api,stopped));CHECK(stop.find("choices")->as_array()[0].find("finish_reason")->as_string()=="stop");
     CHECK(stop.find("choices")->as_array()[0].find("message")->find("content")->as_string().empty());
     CHECK(stop.find("usage")->find("completion_tokens")->as_int()==std::int64_t(generated(stop).size()));
+    // The shared request fields reach this server like every other: the same chat body with return_token_ids parses on the
+    // family parser and on the service, the answer carries the generated ids, and the shared "strix" block times the
+    // prompt and decode passes.
+    auto with_ids=body();with_ids.set("return_token_ids",true);
+    CHECK(e::parse_chat_request(with_ids).generation.max_tokens==e::parse_chat_request(body()).generation.max_tokens);
+    for(const auto* field:{"return_token_ids","return_token_emissions"}) CHECK(srv::is_presentation_field(field));
+    CHECK(!srv::is_presentation_field("unknown_policy"));
+    const auto timed=response(http(api,with_ids));const auto* receipt=timed.find("strix");CHECK(receipt);
+    const auto* token_ids=receipt->find("token_ids");CHECK(token_ids && token_ids->as_array().size()==generated(timed).size());
+    for(std::size_t i=0;i<generated(timed).size();++i)CHECK(token_ids->as_array()[i].as_int()==std::int64_t(generated(timed)[i]));
+    CHECK(receipt->find("prefill_ms") && receipt->find("decode_ms") && receipt->find("queue_ms"));
+    CHECK(receipt->find("prefill_ms")->as_double()>=0 && receipt->find("decode_ms")->as_double()>0);
+    CHECK(receipt->find("prefill_ms")->as_double()+receipt->find("decode_ms")->as_double()>0);
 }
 void invalid(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const g::serve::Tokenizer> tok) {
     RealBackend backend(m,rope);e::Api api(backend,tok,{},e::DraftMode::off,"model");
     for(const auto* path:{"/v1/chat/completions","/v1/messages","/v1/responses"}) {
-        for(const auto& field:std::vector<std::pair<std::string,Json>>{{"logprobs",true},{"min_p",0.1},{"presence_penalty",1},
+        for(const auto& field:std::vector<std::pair<std::string,Json>>{{"logprobs",true},{"min_p",1.0},{"presence_penalty",1},
             {"response_format",Json(Json::Object{{"type","json_object"}})},{"ngram_draft",true},{"session","public"},
-            {"dflash","invalid"},{"temperature",-1},{"stream",1},{"unknown_policy",true},{"max_tokens",1.5}}) {
+            {"dflash","invalid"},{"temperature",-1},{"temperature",1e-50},{"stream",1},{"unknown_policy",true},{"max_tokens",1.5}}) {
             auto request=converted(body(),path);request.set(field.first,field.second);
             const auto before=backend.log.calls;const auto w=route(api,path,request);
             CHECK(w.status==400 && w.bytes.find(field.first)!=std::string::npos && backend.log.calls==before);
@@ -313,10 +334,28 @@ void live_stream(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<co
     client.join();if(failure)std::rethrow_exception(failure);
     CHECK(generated(terminal(writer.final)).size()==3 && api.runtime().live()==0);
 }
-void grouped(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const g::serve::Tokenizer> tok) {
-    environment("STRIX_G4_SERVE_SLOTS","2");RealBackend backend(m,rope);
-    e::Api api(backend,tok,{},e::DraftMode::off,"model",{}, {},e::Api::Owner::external);
-    std::array<Writer,3> writers;std::array<std::exception_ptr,3> failures;
+void grouped(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const g::serve::Tokenizer> tok,
+             std::size_t slots = 2) {
+    const bool wide = slots > 8;
+    const std::size_t count = wide ? slots : slots + 1U;
+    environment("STRIX_G4_SERVE_SLOTS",wide ? "1" : "2");
+    environment("STRIX_G4_LANE_SPEC",wide ? "1" : "0");
+    RealBackend backend(m,rope);
+    std::vector<std::uint32_t> solo;
+    if (wide) {
+        CHECK(e::serve_slots(slots,backend,false)==8);
+        backend.supported=false;
+        CHECK(e::serve_slots(slots,backend,false)==slots);
+        CHECK(e::serve_slots(slots,true)==8);
+        RealBackend solo_backend(m,rope);
+        solo_backend.supported=false;
+        e::Api solo_api(solo_backend,tok,{},e::DraftMode::off,"model");
+        solo=generated(response(http(solo_api,body())));
+        CHECK(solo.size()==3);
+    }
+    e::Api api(backend,tok,{},e::DraftMode::off,"model",{}, {},e::Api::Owner::external,{},wide ? slots : 0U);
+    std::vector<Writer> writers(count);
+    std::vector<std::exception_ptr> failures(count);
     std::vector<std::thread> clients;std::atomic<int> completed=0;
     for(std::size_t i=0;i<writers.size();++i)clients.emplace_back([&,i]{
         try{writers[i]=http(api,body(i==1));}catch(...){failures[i]=std::current_exception();}++completed;
@@ -325,28 +364,101 @@ void grouped(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const 
         const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(15);
         for(;;) {
             const auto j=srv::parse_json_unique(route(api,"/api/status",{},"GET").bytes);
-            if(j.find("queue")->find("queued")->as_int()==3)break;
+            if(j.find("queue")->find("queued")->as_int()==static_cast<std::int64_t>(count))break;
             CHECK(std::chrono::steady_clock::now()<deadline);std::this_thread::yield();
         }
         CHECK(backend.log.calls==0);
-        while(completed!=3){api.runtime().step(false);CHECK(std::chrono::steady_clock::now()<deadline);std::this_thread::yield();}
+        api.runtime().step(false);
+        if (wide) CHECK(api.runtime().live()==slots);
+        while(static_cast<std::size_t>(completed.load())!=count){api.runtime().step(false);CHECK(std::chrono::steady_clock::now()<deadline);std::this_thread::yield();}
     }catch(...){api.runtime().shutdown();while(api.runtime().live())api.runtime().step(false);for(auto& c:clients)c.join();throw;}
     for(auto& c:clients)c.join();for(auto f:failures)if(f)std::rethrow_exception(f);
     bool grouped=false;
     for(const auto& w:writers) {
         const auto j=response(w);CHECK(generated(j).size()==3);
-        grouped|=phase(j).find("serve_batch")->find("max_batch")->as_int()==2;
+        if (wide) CHECK(generated(j)==solo);
+        grouped|=phase(j).find("serve_batch")->find("max_batch")->as_int()==static_cast<std::int64_t>(slots);
     }
-    CHECK(grouped && api.runtime().live()==0);
+    CHECK((wide || grouped) && api.runtime().live()==0);
     environment("STRIX_G4_SERVE_SLOTS","1");
+    environment("STRIX_G4_LANE_SPEC","0");
 }
+}
+// The common serving options take the names every server takes: --slots (the stream count, as --streams) and --context.
+void serve_options() {
+    const auto prepare=[](std::vector<std::string> words) {
+        words.insert(words.begin(),"strix-serve");words.emplace_back("--help");
+        std::vector<char*> argv;for(auto& w:words)argv.push_back(w.data());
+        return e::prepare_serve(int(argv.size()),argv.data());
+    };
+    const auto slots=prepare({"m","--slots","3","--context","2048"});
+    CHECK(slots.options.streams==3 && slots.deployment_slots==3 && slots.options.deployment_context==2048);
+    const auto streams=prepare({"m","--streams","2"});
+    CHECK(streams.options.streams==2 && streams.deployment_slots==2 && streams.options.deployment_context==0);
+    CHECK(prepare({"m"}).options.deployment_context==0);
+    for(const auto* bad:{"0","x","4294967296"}) {
+        bool refused=false;try{(void)prepare({"m","--context",bad});}catch(const std::invalid_argument&){refused=true;}CHECK(refused);
+    }
+    bool too_many=false;try{(void)prepare({"m","--slots","9"});}catch(const std::invalid_argument&){too_many=true;}CHECK(too_many);
+}
+// Packed PLE prefill (STRIX_G4_PREFILL_PACKED_PLE) has no server-only form: strix-gemma4-serve resolves it through
+// prepare_serve -> parse_options with App::engine, the resolution the one-prompt CLI uses, and its Runtime builds the
+// same DeviceBackend/DevicePrefill arm for prefill_rows and prefill_rows_batch. parse_options exports the profile's
+// switches into this process (profile::apply), so each resolution scrubs them before the next one.
+void packed_ple_serve_parity() {
+    namespace pr=strix::gemma4::profile;
+    const auto unset=[](const char* key) {
+#ifdef _WIN32
+        _putenv_s(key,"");
+#else
+        unsetenv(key);
+#endif
+    };
+    const auto scrub=[&](const pr::Resolution& r) {
+        for(const auto& entry:r.entries)
+            if((entry.status==pr::Status::set || entry.status==pr::Status::unqualified) && !entry.lever->env.empty() &&
+               !entry.lever->asset && entry.lever->off.empty())  // exactly what profile::apply exported
+                unset(std::string(entry.lever->env).c_str());
+    };
+    const auto cli=[&](const char* tier) {
+        std::vector<std::string> words{"strix-gemma4-decode","m","--rope-tables","r","--profile",tier};
+        std::vector<char*> argv;for(auto& w:words)argv.push_back(w.data());
+        auto o=e::parse_options(int(argv.size()),argv.data());scrub(o.profile);return o;
+    };
+    const auto serve=[&](const char* tier) {
+        std::vector<std::string> words{"strix-serve","m","--rope-tables","r","--profile",tier};
+        std::vector<char*> argv;for(auto& w:words)argv.push_back(w.data());
+        auto prepared=e::prepare_serve(int(argv.size()),argv.data());scrub(prepared.options.profile);return prepared;
+    };
+    const auto refuses=[](auto&& f) {
+        try{(void)f();}catch(const std::invalid_argument& error){
+            return std::string(error.what()).find(pr::packed_ple_switch)!=std::string::npos;
+        }
+        return false;
+    };
+    environment(pr::packed_ple_switch,"1");
+    CHECK(refuses([&]{return cli("exact");}) && refuses([&]{return serve("exact");}));
+    for(const char* value:{"","0","1"}) {
+        if(*value)environment(pr::packed_ple_switch,value);else unset(pr::packed_ple_switch);
+        for(const char* tier:{"fast","turbo"}) {
+            const auto c=cli(tier);const auto h=serve(tier);
+            CHECK(!c.profile.entries.empty() && c.profile.json()==h.options.profile.json());
+            const auto* x=c.profile.find(pr::packed_ple_lever);const auto* y=h.options.profile.find(pr::packed_ple_lever);
+            CHECK(bool(x)==bool(y) && (!x || (x->value==y->value && x->status==y->status)));
+            CHECK(c.profile.active(pr::packed_ple_lever)==(std::string_view(value)=="1"));
+            CHECK(h.options.profile.active(pr::packed_ple_lever)==(std::string_view(value)=="1"));
+            CHECK(c.backend==h.options.backend);
+        }
+    }
+    unset(pr::packed_ple_switch);
 }
 int main(int argc,char** argv) {
     try {
         CHECK(argc==2);environment("STRIX_G4_SERVE_SLOTS","1");environment("STRIX_G4_SERVE_BATCH","1");environment("STRIX_G4_SERVE_PREFIX","0");
+        packed_ple_serve_parity();  // options only: no model, before any served request
         auto tok=tokenizer(std::filesystem::absolute(argv[1]));auto m=http_model();identify(m);Tables tables;auto rope=tables.view();
         ratio_request(m,rope,tok);
-        legacy_hook_contract();live_stream(m,rope,tok);routes(m,rope,tok);invalid(m,rope,tok);grouped(m,rope,tok);wire_no_store(m,rope,tok);features_with_live_work(m,rope,tok);tool_stream_protocol(tok);sse_disconnects(m,rope,tok);
+        legacy_hook_contract();live_stream(m,rope,tok);routes(m,rope,tok);invalid(m,rope,tok);serve_options();grouped(m,rope,tok);grouped(m,rope,tok,32);wire_no_store(m,rope,tok);features_with_live_work(m,rope,tok);tool_stream_protocol(tok);sse_disconnects(m,rope,tok);
         // Existing independent model/cursor/cache proofs now execute through the
         // same production frontend, including failed restoration and accounting.
         two_turns(m,rope,tok);refusals(m,rope,tok);mismatches(m,rope,tok);retention(m,rope,tok);

@@ -36,6 +36,8 @@ struct RuntimeWorkspace {
     std::uint64_t gate_up_offset = 0, gate_up_bytes = 0;
     std::uint64_t accumulation_offset = 0, accumulation_bytes = 0;
     std::uint64_t status_offset = 0;
+    // A8 down only: the slot-merge ticket words (strix/moe_slot_merge.hpp), directly after status, inside its pad.
+    std::uint64_t ticket_offset = 0, ticket_bytes = 0;
     std::uint64_t codes_offset = 0, codes_bytes = 0;
     std::uint64_t deltas_offset = 0, deltas_bytes = 0;
     std::uint64_t sums_offset = 0, sums_bytes = 0;
@@ -98,8 +100,10 @@ struct RuntimeLayerClassification {
     const ModelContract& model, const ModelManifest& manifest);
 // Explicit current-model slot-parallel admission before residency. The five
 // noneligible layers retain their existing per-slot fallback.
+// `capability_contracts`: the capability lever set applied (strix/qwen_lever_capability.hpp): another described
+// contract is admitted by the Q5_1 contract envelope; false keeps the Flash Next layer map only.
 void validate_slot_parallel_manifest(
-    const ModelContract& model, const RuntimeLayerClassification& classification);
+    const ModelContract& model, const RuntimeLayerClassification& classification, bool capability_contracts = false);
 // Source/content scope is distinct from numerical qualification. The explicit
 // arithmetic candidates retain one canonical Q5_K fallback and, if Q8_0 is not
 // requested, the four canonical Q4_K/Q8_0 fallback layers.

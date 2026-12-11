@@ -60,7 +60,7 @@ inline void append_yarn_owner_requirements(const Options& options, const ModelCo
     // per-group maxima and key-range descriptors are launcher-owned globals.
     result.owners["qsa_group_rotary_rows"] = 5U*1024U*64U*8U;
     // Compact score rings own the selection maxima (no deferred maxima arena).
-    result.owners["qsa_selection_maxima"] = geometry.compact_scores ? 0U : add(mul(std::max(UINT64_C(16)<<20U,
+    result.owners["sparse_key_selection_maxima"] = geometry.compact_scores ? 0U : add(mul(std::max(UINT64_C(16)<<20U,
         mul(1024U,add(blocks,3U)/4U)),sizeof(float)),mul(3U*64U*16384U,sizeof(float)));
     result.owners["rotary_upload_host_staging"] = 256U*256U;
     result.owners["qsa_key_ranges"] = mul(blocks,sizeof(std::uint64_t));
@@ -97,9 +97,9 @@ inline void append_yarn_owner_requirements(const Options& options, const ModelCo
             static_cast<std::uint32_t>(model.num_experts),static_cast<std::uint32_t>(model.num_experts_per_token));
     };
     const auto append_window = [&](const std::string& prefix, std::uint64_t rows) {
-        result.owners[prefix + "ple_staging"] = mul(mul(rows,PleHashContract::maximum_heads),1024U);
+        result.owners[prefix + "ple_staging"] = mul(mul(rows,PleHistoryHashContract::maximum_heads),1024U);
         result.owners[prefix + "ple_projections_and_gates"] = mul(mul(rows,add(mul(model.hidden_size,add(model.hc_count,1U)),model.hc_count)),4U);
-        result.owners[prefix + "ple_snapshot_and_hashes"] = add(ple_conv_state_bytes_per_session(model),mul(rows,sizeof(PleHashResult)));
+        result.owners[prefix + "ple_snapshot_and_hashes"] = add(ple_conv_state_bytes_per_session(model),mul(rows,sizeof(PleHistoryHashResult)));
         result.owners[prefix + "routed_csr"] = csr_bytes(rows);
     };
     append_window("",t);

@@ -4,7 +4,7 @@
 Two subcommands (Python 3.9+, numpy):
 
   seal     Run on the node that wrote one rank's dumps, right after the engine exits. Checks that every expected
-           dump exists, is fresh, has the declared row count and only finite values, then writes
+           dump exists, is fresh, has the declared row count and only finite values unless captured as failure evidence, then writes
            manifest-r<rank>.json (schema strix-fast-dump/v1): run id, arm, rank, binary sha256, the environment the
            arm was launched with, per prompt the token-file sha256 and per dump its bytes / sha256 / width.
            A missing, short, stale or already sealed dump is an error: nothing is written.
@@ -19,6 +19,8 @@ Two subcommands (Python 3.9+, numpy):
            the engine / profile pairs in DNLL_POLICY; the absolute verdict stays a reference. DS41 FAST prefill:
            dNLL only, layer-0 nulls. MiniMax FAST prefill: onset-matched nulls (one ulp at the candidate's first
            FAST layer) and six checks (KL, top-1, capped dNLL, KL quantiles, sign test, copy rows), see MM_FLOOR.
+           --rule v2 --tier turbo applies the shared absolute TURBO gate to sealed dumps. --mode turbo runs
+           the reference-pack-relative comparison.
 
   witness  Launcher-side producer of the execution witness (schema strix-fast-execution/v1) that `seal
            --execution-witness` binds and the floor rule requires. Reads the rank's engine log after the engine
@@ -44,12 +46,19 @@ import time
 
 import numpy as np
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import tail_rule  # noqa: E402
+
 SCHEMA = "strix-fast-dump/v1"
 SEL_MAGIC = 0x444C4553
 
 
 class GateError(Exception):
     """Identity or input defect: the comparison has no verdict."""
+
+
+class NonfiniteCandidate(Exception):
+    """A candidate on the sealed, paired FAST history emitted a non-finite logit."""
 
 
 # dNLL rules per engine / profile. "abs" (every engine, the default): pooled dNLL <= --max-dnll. "floor": pooled dNLL <=
@@ -411,8 +420,7 @@ def seal(a):
 
 
 def dump_entries(a, attest):
-    """The sealed prompts map of one rank (seal and witness): every expected dump present, fresh, of the declared rows and
-    finite; per prompt the token count / sha256 and per dump its bytes / sha256 / width (selection: records / mode)."""
+    """Validate the dumps and seal their shape and contents; nonfinite values need explicit failure capture."""
     d = pathlib.Path(a.dir)
     prompts = {}
     for name, tok_path in parse_pairs(a.prompt, "--prompt").items():
@@ -436,7 +444,7 @@ def dump_entries(a, attest):
                     raise GateError(f"seal: {f} has {st.st_size} bytes, not {a.rows} rows of FP32")
                 entry["width"] = st.st_size // (a.rows * 4)
                 z = np.memmap(f, "<f4", "r")
-                if not np.isfinite(z).all():
+                if not np.isfinite(z).all() and not a.capture_nonfinite:
                     raise GateError(f"seal: nonfinite logits in {f}")
             else:
                 recs = read_selection(f)
@@ -698,7 +706,7 @@ def arm_logits(d, docs, name):
     return shards, rows
 
 
-def compare_logits(da, a, db, b, name, tokens, chunk=16):
+def compare_logits(da, a, db, b, name, tokens, chunk=16, *, candidate_evidence=False):
     sa, rows = arm_logits(da, a, name)
     sb, rows_b = arm_logits(db, b, name)
     if rows != rows_b or [s.shape for s in sa] != [s.shape for s in sb]:
@@ -706,18 +714,26 @@ def compare_logits(da, a, db, b, name, tokens, chunk=16):
     total = len(tokens)
     if rows > total:
         raise GateError(f"{name}: {rows} rows scored but the prompt has {total} tokens")
-    kl, agree, nla, nlb, hia, hib = np.empty(rows), np.empty(rows, bool), [], [], [], []
-    identical = True
+    if (tokens[total - rows + 1:] >= sum(s.shape[1] for s in sa)).any():
+        raise GateError(f"{name}: label outside the sealed vocabulary")
+    kl, agree, margin, nla, nlb, hia, hib = np.empty(rows), np.empty(rows, bool), np.empty(rows), [], [], [], []
+    identical, nonfinite_candidate = True, False
     for i in range(0, rows, chunk):
         za = np.concatenate([s[i:i + chunk] for s in sa], axis=1).astype(np.float64)
         zb = np.concatenate([s[i:i + chunk] for s in sb], axis=1).astype(np.float64)
-        if not (np.isfinite(za).all() and np.isfinite(zb).all()):
-            raise GateError(f"{name}: nonfinite logits")
+        if not np.isfinite(za).all():
+            raise GateError(f"{name}: nonfinite reference logits")
+        if not np.isfinite(zb).all():
+            if not candidate_evidence:
+                raise GateError(f"{name}: nonfinite comparison logits")
+            nonfinite_candidate = True
+            continue
         identical = identical and bool((za == zb).all())
         la, lb = log_softmax(za), log_softmax(zb)
         kl[i:i + chunk] = (np.exp(la) * (la - lb)).sum(axis=1)
         ta, tb = za.argmax(axis=1), zb.argmax(axis=1)
         agree[i:i + chunk] = ta == tb
+        margin[i:i + chunk] = tail_rule.ref_margin(la)
         for j in range(za.shape[0]):
             pos = total - rows + i + j  # the row at prompt position pos predicts token pos + 1
             if pos + 1 < total:
@@ -725,7 +741,9 @@ def compare_logits(da, a, db, b, name, tokens, chunk=16):
                 nlb.append(-lb[j, tokens[pos + 1]])
                 hia.append(ta[j] == tokens[pos + 1])
                 hib.append(tb[j] == tokens[pos + 1])
-    return {"rows": rows, "kl": kl, "agree": agree, "nll_ref": np.array(nla), "nll_cand": np.array(nlb),
+    if nonfinite_candidate:
+        raise NonfiniteCandidate(name)
+    return {"rows": rows, "kl": kl, "agree": agree, "margin_ref": margin, "nll_ref": np.array(nla), "nll_cand": np.array(nlb),
             "hit_ref": np.array(hia, dtype=bool), "hit_cand": np.array(hib, dtype=bool), "identical": identical}
 
 
@@ -770,14 +788,52 @@ def compare_selection(da, a, db, b, name):
     return layers
 
 
+def compare_v2(a, names, results, null_prompt_kl, report, null_prompt=None):
+    """Gate v2 verdict over the per-prompt rows using the same tier limits as gate_v2.py qual."""
+    import gate_v2
+    limits = gate_v2.TIERS[getattr(a, "tier", "fast")]
+    windows = []
+    try:
+        for name, r in zip(names, results):
+            gate_v2.null_moved(name, null_prompt_kl[name])
+            nu = (null_prompt or {}).get(name) or {}
+            w = gate_v2.window_stats(name, r["kl"], r["agree"], r["nll_ref"], r["nll_cand"], null_prompt_kl[name],
+                                     r["hit_ref"], r["hit_cand"], limits=limits, null_top1s=nu.get("top1") or None,
+                                     null_nlls=nu.get("nll") or None,
+                                     null_kl_rows=nu.get("kl") or None, null_top1_rows=nu.get("agree") or None)
+            windows.append(w)
+            print(gate_v2.window_line(w, limits=limits))
+        p = gate_v2.verdict(windows, limits=limits)
+    except gate_v2.GateError as e:
+        raise GateError(str(e)) from e
+    print(gate_v2.pooled_line(p, limits))
+    report["pooled"] = dict(p, rule="v2")
+    report["windows"] = [{k: v for k, v in w.items() if k != "_rows"} for w in windows]
+    if a.json:
+        pathlib.Path(a.json).write_text(json.dumps(report, indent=1, sort_keys=True, default=str) + "\n", encoding="utf-8",
+                                        newline="\n")
+    return gate_v2.EXIT[p["state"]]
+
+
 def compare(a):
+    if not a.expect_identical:
+        print("HISTORICAL COMPARISON: use gate_v2.py qual --promotion for tier admission")
+    if getattr(a, "route_flips", None):
+        raise GateError("MoE qualification requires free-running logits and replay receipts; use gate_v2.py qual "
+                        "with --cand-free and --null-free")
+    v2 = getattr(a, "rule", "v1") == "v2"
+    tier = getattr(a, "tier", "fast")
+    if tier != "fast" and (not v2 or a.mode != "fast"):
+        raise GateError("--tier turbo requires --rule v2 in the absolute comparison")
     if a.mode == "turbo":
         return compare_turbo(a)
     ranks = sorted(set(a.ranks))
     null_dirs = a.null_arm or []
     if a.expect_identical and (a.dnll_rule != "abs" or null_dirs):
         raise GateError("--expect-identical has no dNLL limit: drop --dnll-rule / --null-arm")
-    check_dnll_policy(a.dnll_rule, a.engine, a.profile, len(null_dirs))
+    if v2 and (a.expect_identical or a.dnll_rule != "abs" or not null_dirs):
+        raise GateError("--rule v2 needs at least one --null-arm and the plain dNLL rule (no --dnll-rule floor / --expect-identical)")
+    check_dnll_policy(a.dnll_rule, a.engine, a.profile, 0 if v2 else len(null_dirs))
     da, ma = load_arm(a.ref, ranks)
     db, mb = load_arm(a.cand, ranks)
     if ma[0]["run_id"] == mb[0]["run_id"]:
@@ -799,8 +855,13 @@ def compare(a):
         nulls.append((dn, mn))
     onset = check_floor_execution(ma, mb, nulls, a.engine, a.profile) if a.dnll_rule == "floor" else None
     mm_floor = a.dnll_rule == "floor" and a.engine == "minimax"
-    report = {"ref": {k: ma[0][k] for k in ("run_id", "arm", "env", "attest")}, "cand": {k: mb[0][k] for k in ("run_id", "arm", "env", "attest")},
+    report = {"purpose": "identity" if a.expect_identical else "historical", "ref": {k: ma[0][k] for k in ("run_id", "arm", "env", "attest")}, "cand": {k: mb[0][k] for k in ("run_id", "arm", "env", "attest")},
               "ref_binary": [m["binary"]["sha256"] for m in ma], "cand_binary": [m["binary"]["sha256"] for m in mb], "prompts": {}}
+    if tier != "fast":
+        import gate_v2
+        limits = gate_v2.TIERS[tier]
+        report.update(tier=tier, limits=limits)
+        print(gate_v2.tier_line(tier, limits))
     if a.dnll_rule == "floor":
         report["ref"]["execution"] = ma[0]["execution"]
         report["cand"]["execution"] = mb[0]["execution"]
@@ -808,7 +869,7 @@ def compare(a):
     print(f"cand run {mb[0]['run_id']} arm {mb[0]['arm']} env {mb[0]['env']} binary {report['cand_binary'][0][:12]}")
     pooled = {"kl": [], "agree": [], "nll_ref": [], "nll_cand": []}
     identical, sel_slots, sel_slot_diff, sel_id_diff, sel_seen = True, 0, 0, 0, False
-    results, copy_masks, tok_of = [], [], {}
+    results, copy_masks, tok_of, nonfinite = [], [], {}, []
     for name in names:
         tok_sha = sha256_file(tokens[name])
         for m in ma + mb + [m for _, mn in nulls for m in mn]:
@@ -817,7 +878,12 @@ def compare(a):
         tok = np.fromfile(tokens[name], "<u4").astype(np.int64)
         if nulls:
             tok_of[name] = tok
-        r = compare_logits(da, ma, db, mb, name, tok)
+        layers = compare_selection(da, ma, db, mb, name)
+        try:
+            r = compare_logits(da, ma, db, mb, name, tok, candidate_evidence=True)
+        except NonfiniteCandidate:
+            nonfinite.append(name)
+            continue
         results.append(r)
         copy_masks.append(copy_rows(tok, r["rows"]))
         identical = identical and r["identical"]
@@ -829,7 +895,6 @@ def compare(a):
                "identical": r["identical"]}
         print(f"{name}: rows {row['rows']} KL mean {row['kl_mean']:.5f} median {row['kl_median']:.5f} max {row['kl_max']:.4f}; "
               f"top-1 {row['top1']:.4f}; NLL ref {row['nll_ref']:.4f} dNLL {row['dnll']:+.5f}; logits identical {row['identical']}")
-        layers = compare_selection(da, ma, db, mb, name)
         if layers is not None:
             sel_seen = True
             slots, sd, idd = (sum(x[k] for x in layers) for k in ("slots", "slot_diff", "id_diff"))
@@ -844,6 +909,22 @@ def compare(a):
             if first is not None:
                 print(f"{name}: differing slots per layer: {' '.join(str(x['slot_diff']) for x in layers)}")
         report["prompts"][name] = row
+    if nonfinite:
+        # The failure applies only to valid paired evidence, including any control captures.
+        from gate_v2 import GateError as GateV2Error, null_moved
+        for name in names:
+            rs = [compare_logits(da, ma, dn, mn, name, tok_of[name]) for dn, mn in nulls]
+            if v2:
+                try:
+                    null_moved(name, [float(r["kl"].mean()) for r in rs])
+                except GateV2Error as e:
+                    raise GateError(str(e)) from e
+        report["pooled"] = {"state": "FAIL", "pass": False, "checks": {"candidate_finite": False},
+                            "nonfinite_candidate": nonfinite, "rule": "v2" if v2 else "v1"}
+        print(f"POOLED -> FAIL nonfinite candidate logits: {', '.join(nonfinite)}")
+        if a.json:
+            pathlib.Path(a.json).write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+        return 1
     kl = float(np.concatenate(pooled["kl"]).mean())
     top1 = float(np.concatenate(pooled["agree"]).mean())
     dnll = float(np.concatenate(pooled["nll_cand"]).mean() - np.concatenate(pooled["nll_ref"]).mean())
@@ -851,18 +932,29 @@ def compare(a):
     print(f"rows {stats['rows']}: KL q50 {stats['kl_q']['q50']:.2e} q90 {stats['kl_q']['q90']:.2e} "
           f"q99 {stats['kl_q']['q99']:.2e}; true token worse {stats['worse']} better {stats['better']}; copy rows "
           f"{stats['copy_rows']} misses ref {stats['copy_miss_ref']} cand {stats['copy_miss']} (copy dNLL {stats['copy_dnll']:+.5f})")
-    null_rows, null_stats = [], []
+    null_rows, null_stats, null_prompt_kl = [], [], {name: [] for name in names}
+    null_results = []
+    null_prompt = {name: {"nll": [], "top1": [], "kl": [], "agree": []} for name in names}
     for dn, mn in nulls:  # pooled exactly like the candidate: same reference, same prompts, same labels
         rs = [compare_logits(da, ma, dn, mn, name, tok_of[name]) for name in names]
+        null_results.append(rs)
+        for name, r in zip(names, rs):
+            null_prompt_kl[name].append(float(r["kl"].mean()))
+            null_prompt[name]["nll"].append(r["nll_cand"])
+            null_prompt[name]["top1"].append(float(r["agree"].mean()))
+            null_prompt[name]["kl"].append(r["kl"])
+            null_prompt[name]["agree"].append(r["agree"])
         st = arm_stats(rs, copy_masks)
         null_stats.append(st)
         null_rows.append({"dir": str(dn), "run_id": mn[0]["run_id"], "arm": mn[0]["arm"], "env": mn[0]["env"],
-                          "execution": mn[0]["execution"], "rows": st["rows"], "kl": st["kl"], "top1": st["top1"],
+                          "execution": mn[0].get("execution"), "rows": st["rows"], "kl": st["kl"], "top1": st["top1"],
                           "dnll": st["dnll"], "stats": st})
         print(f"null {mn[0]['arm']} run {mn[0]['run_id']} env {mn[0]['env']}: KL {st['kl']:.5f}, top-1 {st['top1']:.4f}, "
               f"dNLL {st['dnll']:+.5f}; KL q50/q90/q99 {st['kl_q']['q50']:.2e}/{st['kl_q']['q90']:.2e}/{st['kl_q']['q99']:.2e}; "
               f"worse {st['worse']} better {st['better']}; copy misses {st['copy_miss']} (ref {st['copy_miss_ref']})")
     dv = None
+    if v2:
+        return compare_v2(a, names, results, null_prompt_kl, report, null_prompt)
     if a.expect_identical:
         ok = identical and sel_slot_diff == 0
         rule = "identical logits and selections"
@@ -902,6 +994,10 @@ def compare(a):
     sel = f"; selection {sel_slot_diff}/{sel_slots} slots differ, {sel_id_diff} ids" if sel_seen else ""
     print(f"POOLED rows {report['pooled']['rows']}: KL {kl:.5f}, top-1 {top1:.4f}, dNLL {dnll:+.5f}, logits identical {identical}{sel} "
           f"[{rule}] -> {'PASS' if ok else 'FAIL'}")
+    if not a.expect_identical:
+        # Reported beside the verdict, not part of it: it classifies a failing window by its confident rows.
+        report["tail"] = tail_rule.tail_verdict(results, null_results, binom_sf=binom_sf)
+        print(f"TAIL (reported, not in the exit code) {tail_rule.describe(report['tail'], names)}")
     if a.json:
         pathlib.Path(a.json).write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     return 0 if ok else 1
@@ -1180,6 +1276,7 @@ def main(argv=None):
     s.add_argument("--attest", action="append", metavar="KEY=VALUE", help="sel_mode=N must equal the selection dump's mode")
     s.add_argument("--execution-witness", metavar="JSON", help="launcher/engine execution evidence; required on every floor arm")
     s.add_argument("--select", action="store_true", help="selection dumps are required")
+    s.add_argument("--capture-nonfinite", action="store_true", help="seal nonfinite logits as FAST candidate failure evidence")
     s.add_argument("--not-before", type=float, help="unix time the run started: older dumps are stale")
     s.add_argument("--model-sha", metavar="SHA", help="weights/pack sha recorded in the seal (checked by compare --mode turbo)")
     w = sub.add_parser("witness")
@@ -1192,12 +1289,13 @@ def main(argv=None):
     w.add_argument("--prompt", action="append", metavar="NAME=TOKENS.u32")
     w.add_argument("--attest", action="append", metavar="KEY=VALUE", help="sel_mode=N must equal the selection dump's mode")
     w.add_argument("--select", action="store_true", help="selection dumps are required")
+    w.add_argument("--capture-nonfinite", action="store_true", help="witness nonfinite logits as FAST candidate failure evidence")
     w.add_argument("--not-before", type=float, help="unix time the run started: older dumps are stale")
     w.add_argument("--engine", required=True, choices=sorted(WITNESS_ADAPTERS))
     w.add_argument("--engine-log", required=True, help="the rank's complete engine stdout + stderr")
     w.add_argument("--model", required=True, help="model directory the rank loaded")
     w.add_argument("--out", required=True, help="execution-r<rank>.json to write (then: seal --execution-witness)")
-    c = sub.add_parser("compare")
+    c = sub.add_parser("compare", help="compare archived captures or verify bit identity")
     c.add_argument("ref")
     c.add_argument("cand")
     c.add_argument("--ranks", type=int, nargs="+", default=[0])
@@ -1213,6 +1311,13 @@ def main(argv=None):
     c.add_argument("--engine", help="engine of the candidate (floor rule policy check), e.g. ds41")
     c.add_argument("--profile", help="profile of the candidate (floor rule policy check), e.g. fast-prefill")
     c.add_argument("--expect-identical", action="store_true", help="repeat of one identity: any difference fails")
+    c.add_argument("--rule", choices=("v1", "v2"), default="v1",
+                   help="v2: shared gate (gate_v2.py): null-relative per-prompt KL, top-1 and dNLL "
+                        "per prompt and pooled, >= 800 rows, dNLL se; needs >= 1 --null-arm")
+    c.add_argument("--tier", choices=("fast", "turbo"), default="fast",
+                   help="absolute acceptance limits for --rule v2 (default fast)")
+    c.add_argument("--route-flips", action="append", metavar="PROMPT=REF,CAND_FREE,NULL_FREE",
+                   help="retired route-only input; use gate_v2.py qual for MoE qualification")
     c.add_argument("--json")
     c.add_argument("--mode", choices=("fast", "turbo"), default="fast",
                    help="fast (default): absolute bar; turbo: T's loss vs E must not exceed the reference pack R's")

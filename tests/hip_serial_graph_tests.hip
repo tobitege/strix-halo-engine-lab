@@ -51,7 +51,7 @@ struct TensorData {
 TensorData tensors(const strix::ModelContract& m){
     TensorData d;d.manifest.architecture="qwen4_exp";const auto h=m.hidden_size,e=h*m.hc_count,r=m.hc_lowrank;
     d.add("token_embd.weight",strix::TensorRole::embedding,{h,m.vocab_size},{},0.03F);
-    const auto hash=strix::build_ple_hash_contract(m);
+    const auto hash=strix::build_ple_history_hash_contract(m);
     d.add("per_layer_token_embd.weight",strix::TensorRole::ngram_table,{m.ple_head_dim(),hash.minimum_table_rows},{},0.02F,true);
     d.add("blk.0.ple_key.weight",strix::TensorRole::ple_parameter,{m.ple_embed_dim,e},0,0.002F);
     d.add("blk.0.ple_value.weight",strix::TensorRole::ple_parameter,{m.ple_embed_dim,h},0,0.002F);
@@ -120,22 +120,22 @@ struct DeviceModel {
 };
 // Eager control gathers the real resident BF16 table with actual HIP D2H copies;
 // captured execution gathers those same resident bytes directly on the device.
-class ResidentLookup final:public strix::PleLookupBackend {
+class ResidentLookup final:public strix::PleEmbeddingLookupBackend {
 public:
     std::uint64_t implementation_identity()const noexcept override{return 0x47525048544c4f4fULL;}
-    strix::PleLookupHandle start(const strix::PleLookupRequest& r)override{
+    strix::PleEmbeddingLookupHandle start(const strix::PleEmbeddingLookupRequest& r)override{
         expect(!active&&r.table_runtime&&r.table_manifest&&r.table_manifest->ggml_type==30&&r.row_bytes,"resident fixture lookup request");
         table=r.table_runtime->address;row_bytes=r.row_bytes;rows.assign(r.row_ids.begin(),r.row_ids.end());
         for(auto row:rows){expect(row<r.table_runtime->bytes/row_bytes,"resident fixture lookup bounds");}
         active=true;return 1;
     }
-    void finish(strix::PleLookupHandle handle,std::span<std::byte> out)override{
+    void finish(strix::PleEmbeddingLookupHandle handle,std::span<std::byte> out)override{
         expect(active&&handle==1&&out.size()>=rows.size()*row_bytes,"resident fixture lookup completion");
         for(std::size_t i=0;i<rows.size();++i){check(hipMemcpy(out.data()+i*row_bytes,reinterpret_cast<const void*>(table+rows[i]*row_bytes),
             static_cast<std::size_t>(row_bytes),hipMemcpyDeviceToHost),"resident table eager gather");}
         active=false;
     }
-    void cancel(strix::PleLookupHandle)noexcept override{active=false;}
+    void cancel(strix::PleEmbeddingLookupHandle)noexcept override{active=false;}
 private:
     bool active=false;std::uintptr_t table=0;std::uint64_t row_bytes=0;std::vector<std::uint64_t> rows;
 };
@@ -151,7 +151,8 @@ struct Owner final:strix::HipSerialGraphResources {
     strix::ExecutionTensorAccessPlan access;
     strix::ExecutionRuntimeResources resources;
     ResidentLookup lookup;
-    Owner(const strix::ModelContract& m,std::shared_ptr<DeviceModel> weights,bool graph):model_weights(std::move(weights)),compiled(compile(m,graph)){
+    // host_fallback: a graph owner that also carries the eager host lookup (device PLE mode, STRIX_PLE_DEVICE=1).
+    Owner(const strix::ModelContract& m,std::shared_ptr<DeviceModel> weights,bool graph,bool host_fallback=false):model_weights(std::move(weights)),compiled(compile(m,graph)){
         strix::SerialSessionStateLayoutRequest request;request.context_tokens=16;layout=strix::build_serial_session_state_layout(m,request);
         allocation=strix::RuntimeExecutionMemoryOwner::allocate(compiled,layout,allocator,generations);scratch=allocation.scratch();state=allocation.state();
         hipDeviceptr_t native_base=nullptr;std::size_t native_bytes=0;
@@ -165,7 +166,7 @@ struct Owner final:strix::HipSerialGraphResources {
         access=strix::compile_execution_tensor_access_plan(compiled.execution,manifest,index,requirements);
         resources.scratch=&scratch;resources.model_manifest=&manifest;resources.model_weights=&model_weights->binding;
         resources.tensor_access=&access;resources.session_state_layout=&layout;resources.session_state_memory=&state;
-        if(!graph)resources.ple_lookup=&lookup;
+        if(!graph||host_fallback)resources.ple_embedding_lookup=&lookup;
     }
     const strix::ExecutionRuntimeResources& current()const override{return resources;}
     strix::SerialSessionContext session()const{
@@ -189,7 +190,11 @@ void validate_fixture(){
 }
 void run(){
     const auto m=model();auto weights=std::make_shared<DeviceModel>(tensors(m));
-    auto eager=std::make_shared<Owner>(m,weights,false),captured=std::make_shared<Owner>(m,weights,true);
+    // STRIX_PLE_DEVICE=1 runs the whole comparison in device PLE mode: the graph owner keeps the host lookup
+    // as its eager fallback, the captured PLE step gathers through the hot row cache with the n-gram history
+    // resident on the device, and (STRIX_PLE_L0_OVERLAP=1) the gather is an event fork/join inside the graph.
+    const bool device_ple=strix::ple_device_mode_enabled();
+    auto eager=std::make_shared<Owner>(m,weights,false),captured=std::make_shared<Owner>(m,weights,true,device_ple);
     auto eager_catalog=std::make_shared<strix::HipLauncherCatalog>(m);
     strix::HipLauncherCatalogConfig config;config.enable_device_graph_inputs=true;auto graph_catalog=std::make_shared<strix::HipLauncherCatalog>(m,config);
     strix::ExecutionLauncherRegistry eager_registry;eager_catalog->register_for_compiled_execution(eager->compiled,eager_registry);
@@ -217,10 +222,40 @@ void run(){
     rejects([&]{strix::HipSerialGraph denied(captured->compiled,graph_catalog,captured,memory);},
         "declared model view exceeding native allocation cannot capture");
     weights->binding.tensors[scalar_index].address=original_scalar_address;
+    expect((graph_catalog->ple_device_gather()!=nullptr)==device_ple,"the catalog owns a device PLE gather exactly in device PLE mode");
+    if(!device_ple){
+        auto fallback=std::make_shared<Owner>(m,weights,true,true);
+        rejects([&]{strix::HipSerialGraph denied(fallback->compiled,graph_catalog,fallback,memory);},
+            "a host PLE lookup without device PLE mode stays refused");
+    }
+    const bool overlap=device_ple&&strix::ple_l0_overlap_enabled();
+    if(overlap){
+        // A capture that fails between the device PLE fork and its join: the auxiliary stream is inside the
+        // capture, unjoined. The graph must end that capture, free its handles and leave the catalog's shared
+        // owner clean, so that the graph built next on the same catalog (below) captures and replays.
+        auto* const owner=graph_catalog->ple_device_gather();
+        strix::testing::fail_next_serial_graph_capture_after_fork();
+        rejects([&]{strix::HipSerialGraph broken(captured->compiled,graph_catalog,captured,memory);},
+            "a capture that fails after the device PLE fork is refused");
+        strix::testing::clear_serial_graph_capture_fault();
+        expect(!owner->forked()&&owner->usable(),"a failed capture leaves the shared device PLE owner unforked and usable");
+        const auto failed=owner->stats();
+        expect(failed.forks==1&&failed.joins==0&&failed.inline_gathers==0,"the failed capture forked and never joined");
+        expect(eager->device_state()==captured->device_state()&&eager->host_state()==captured->host_state(),
+            "a failed capture executes nothing");
+    }
     strix::HipSerialGraph graph(captured->compiled,graph_catalog,captured,memory);
+    if(device_ple){
+        const auto stats=graph_catalog->ple_device_gather()->stats();
+        expect(stats.forks==(overlap?2U:0U)&&stats.joins==(overlap?1U:0U)&&stats.inline_gathers==(overlap?0U:1U),
+            "the capture records one device PLE gather: forked and joined, or inline");
+        expect(stats.cache_hits==0&&stats.cache_misses==0,"capture executes no device PLE work");
+        expect(graph_catalog->ple_device_gather()->usable()&&!graph_catalog->ple_device_gather()->forked(),
+            "a completed capture leaves no fork behind");
+    }
     auto es=eager->session(),gs=captured->session();
     expect(eager->device_state()==captured->device_state()&&eager->host_state()==captured->host_state(),"capture must not execute or mutate persistent state");
-    const auto hash=strix::build_ple_hash_contract(m);std::vector<std::uint32_t> history(2,1);
+    const auto hash=strix::build_ple_history_hash_contract(m);std::vector<std::uint32_t> history(2,1);
     const std::array<std::uint32_t,12> tokens{2,3,2,5,1,4,6,6,7,2,3,5};
     std::optional<strix::SerialPrefixCacheEntry> graph_prefix;
     strix::HipSessionSnapshotTransferBackend snapshot_transfer;
@@ -250,6 +285,18 @@ void run(){
         std::memcpy(&recorded,reinterpret_cast<const void*>(where.address),8);expect(recorded==position,"host position is current committed absolute position");
     }
     expect(varied&&eager->device_state()!=initial,"fixture executes nonzero token/state work, not constant outputs");
+    if(device_ple){
+        // The fixture's table is BF16: its rows already are the gathered bytes, so the owner gathers without
+        // the hot row cache and no counter moves. A table the cache serves counts one hit or miss per head
+        // and replay, and the fixture's 12 tokens repeat n-grams, so some rows hit.
+        const auto stats=graph_catalog->ple_device_gather()->stats();
+        expect(!stats.cache_active,"a BF16 table is gathered without the hot row cache");
+        expect(std::uint64_t{stats.cache_hits}+stats.cache_misses==(stats.cache_active?tokens.size()*hash.head_count:0U),
+            "every replayed head probed the hot row cache once, or the cache is inactive");
+        expect(!stats.cache_active||stats.cache_hits!=0,"repeated n-grams hit the hot row cache");
+        std::cout<<"device PLE mode: slots "<<stats.cache_slots<<" active "<<stats.cache_active<<" hits "<<stats.cache_hits<<" misses "<<stats.cache_misses
+                 <<" forks "<<stats.forks<<" joins "<<stats.joins<<" inline "<<stats.inline_gathers<<"\n";
+    }
     const auto full_device = captured->device_state(), full_host = captured->host_state();
     const auto full_logits = captured->logits();
     const auto full_metadata = gs;
@@ -292,7 +339,17 @@ void run(){
 }
 int main(int argc,char** argv)try{
     if(argc==2&&std::string_view(argv[1])=="--validate-fixture"){validate_fixture();return 0;}
-    if(argc!=1)throw std::invalid_argument("usage: strix-hip-serial-graph-tests [--validate-fixture]");
+    // --device-ple-overlap (needs STRIX_PLE_DEVICE=1 STRIX_PLE_L0_OVERLAP=1): the same graph-versus-eager
+    // comparison, a different token every replay, with a deliberately slow auxiliary branch. A replay whose
+    // main stream does not wait for the join, or a gather that ran outside the capture, projects from stale
+    // staging rows and differs from the eager token.
+    const bool slow_overlap=argc==2&&std::string_view(argv[1])=="--device-ple-overlap";
+    if(argc!=1&&!slow_overlap)throw std::invalid_argument("usage: strix-hip-serial-graph-tests [--validate-fixture|--device-ple-overlap]");
+    if(slow_overlap){
+        if(!strix::ple_device_mode_enabled()||!strix::ple_l0_overlap_enabled())
+            throw std::invalid_argument("--device-ple-overlap requires STRIX_PLE_DEVICE=1 and STRIX_PLE_L0_OVERLAP=1");
+        strix::testing::set_device_ple_fork_delay(4000000U);
+    }
     int count=0;if(hipGetDeviceCount(&count)!=hipSuccess||count==0){std::cout<<"SKIP: gfx1151 unavailable\n";return 77;}
     check(hipSetDevice(0),"full graph fixture device");hipDeviceProp_t properties{};check(hipGetDeviceProperties(&properties,0),"full graph fixture properties");
     const std::string architecture=properties.gcnArchName;if(architecture.substr(0,architecture.find(':'))!="gfx1151"){std::cout<<"SKIP: gfx1151 unavailable\n";return 77;}

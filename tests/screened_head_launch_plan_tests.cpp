@@ -1,0 +1,151 @@
+// Host contract of one screened-head enqueue (core/screened_head_plan.hpp): the launch record a resident screen binds for
+// the INT8 packed head and the BF16 head at K 2304 is valid for every lane count up to kMaxLanes, each broken argument is
+// named by launch_fault, and pass 2 of a packed head launches the rescore kernels' own block (kRescoreWaves warps).
+#include "core/screened_head.hpp"
+#include "core/screened_head_candidates.hpp"
+#include "core/screened_head_plan.hpp"
+
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <string_view>
+
+namespace {
+
+namespace plan = strix::core::screened_head_plan;
+namespace sh = strix::core::screened_head;
+namespace packed = strix::core::screened_head_candidates;
+
+int failures = 0;
+void expect(bool ok, const char* what, unsigned a = 0U) {
+    if (ok) return;
+    ++failures;
+    std::fprintf(stderr, "FAIL: %s (%u)\n", what, a);
+}
+
+// Fake device addresses: only their values are checked by the contract (no dereference).
+template <class T>
+T* at(std::uintptr_t address) {
+    return reinterpret_cast<T*>(address);
+}
+
+constexpr unsigned kRows = 200058U;  // the --packed-head-bench head
+constexpr unsigned kWidth = 2304U;
+constexpr std::size_t kOptinShared = 99U * 1024U;  // sm_120 opt-in limit per block
+
+enum class Head { int8_packed, bf16 };
+
+plan::Launch make(Head head, unsigned lanes) {
+    const auto layout = sh::plane_layout(kWidth, plan::kPackedPlaneBits);
+    plan::HeadSpec spec{};
+    spec.rows = kRows;
+    spec.width = kWidth;
+    spec.softcap = 30.0F;
+    if (head == Head::int8_packed)
+        spec.candidates = {at<const std::uint8_t>(0x20000000U), at<const float>(0x20000000U + std::uintptr_t{kRows} * kWidth),
+                           packed::Format::int8_row, false};
+    else
+        spec.weights = at<const std::uint16_t>(0x20000000U);
+    plan::PlaneView view{at<const std::uint8_t>(0x40000000U), at<const float>(0x48000000U), at<const float>(0x49000000U),
+                         layout.row_bytes, layout.scales_offset, 1.0F, kRows, kWidth, plan::kPackedPlaneBits};
+    plan::Launch a{view, sh::make_bound(kWidth), spec, at<const float>(0x50000000U), at<std::uint8_t>(0x60000000U),
+                   plan::kCapacity, lanes, kWidth, plan::Grids{188U * 8U, 188U * 2U, 188U * 4U}};
+    a.pass1_lanes = plan::pass1_lanes(kWidth, lanes, kOptinShared);
+    return a;
+}
+
+void lane_limits(Head head) {
+    for (unsigned lanes = 1U; lanes <= plan::kMaxLanes; ++lanes) {
+        const auto a = make(head, lanes);
+        expect(plan::launch_fault(a) == plan::LaunchFault::none, "lanes 1..kMaxLanes valid", lanes);
+        expect(plan::launch_valid(a), "launch_valid agrees with launch_fault", lanes);
+        expect(a.pass1_lanes == (lanes >= 8U ? 8U : std::bit_ceil(lanes)), "pass-1 lanes at K 2304 (opt-in shared)", lanes);
+        expect(plan::pass1_grid(a).shared_bytes <= kOptinShared, "pass-1 staging fits", lanes);
+        const auto pass2 = plan::pass2_grid(a);
+        const unsigned threads = pass2.threads[0];
+        expect(threads == (head == Head::int8_packed ? plan::kPackedPass2Threads : 256U), "pass-2 block", threads);
+        expect(pass2.blocks[1] == lanes, "pass-2 one grid row per lane", lanes);
+    }
+    // The 48 KiB default limit halves the group at K 2304 (8 lanes stage 72 KiB).
+    expect(plan::pass1_lanes(kWidth, 8U, 48U * 1024U) == 4U, "48 KiB stages four lanes");
+    auto a = make(head, plan::kMaxLanes + 1U);
+    expect(plan::launch_fault(a) == plan::LaunchFault::lanes, "lanes over kMaxLanes");
+    a = make(head, 1U);
+    a.lanes = 0U;
+    expect(plan::launch_fault(a) == plan::LaunchFault::lanes, "lanes 0");
+}
+
+void invalid_values(Head head) {
+    const auto base = make(head, 8U);
+    auto a = base;
+    a.pass1_lanes = 3U;
+    expect(plan::launch_fault(a) == plan::LaunchFault::pass1_lanes, "pass-1 lanes not a power of two");
+    a = base;
+    a.pass1_lanes = 0U;
+    expect(plan::launch_fault(a) == plan::LaunchFault::pass1_lanes, "pass-1 lanes 0 (width does not fit)");
+    a = base;
+    a.x_stride = kWidth - 4U;
+    expect(plan::launch_fault(a) == plan::LaunchFault::x_stride, "x stride below width");
+    a = base;
+    a.x_stride = kWidth + 2U;
+    expect(plan::launch_fault(a) == plan::LaunchFault::x_stride, "x stride not 4-aligned");
+    a = make(head, 1U);
+    a.x_stride = 0U;
+    expect(plan::launch_fault(a) == plan::LaunchFault::none, "one lane ignores x stride");
+    a = base;
+    a.x = nullptr;
+    expect(plan::launch_fault(a) == plan::LaunchFault::missing_x, "missing x");
+    a = base;
+    a.x = at<const float>(0x50000008U);
+    expect(plan::launch_fault(a) == plan::LaunchFault::x_alignment, "x alignment");
+    a = base;
+    a.scratch = at<std::uint8_t>(0x60000080U);
+    expect(plan::launch_fault(a) == plan::LaunchFault::scratch_alignment, "scratch alignment");
+    a = base;
+    a.plane.rows = kRows - 1U;
+    expect(plan::launch_fault(a) == plan::LaunchFault::plane_rows, "plane rows");
+    a = base;
+    a.bound.width = 2048U;
+    expect(plan::launch_fault(a) == plan::LaunchFault::bound_width, "bound width");
+    a = base;
+    a.grids.pass2 = 0U;
+    expect(plan::launch_fault(a) == plan::LaunchFault::grids, "zero pass-2 grid");
+    a = base;
+    a.capacity = 0U;
+    expect(plan::launch_fault(a) == plan::LaunchFault::capacity, "capacity 0");
+    a = base;
+    a.plane.row_bytes += 8U;
+    expect(plan::launch_fault(a) == plan::LaunchFault::plane_layout, "plane row bytes");
+    a = base;
+    if (head == Head::int8_packed) {
+        a.head.candidates.scales = nullptr;
+        expect(plan::launch_fault(a) == plan::LaunchFault::candidates, "INT8 candidates without scales");
+        a = base;
+        a.head.candidates.data = at<const std::uint8_t>(0x20000004U);
+        expect(plan::launch_fault(a) == plan::LaunchFault::weights_alignment, "INT8 candidate rows alignment");
+    } else {
+        a.head.weights = nullptr;
+        expect(plan::launch_fault(a) == plan::LaunchFault::missing_weights, "BF16 weights missing");
+    }
+    for (unsigned f = 0U; f < plan::kLaunchFaultNames.size(); ++f)
+        expect(!plan::launch_fault_name(static_cast<plan::LaunchFault>(f)).empty(), "every fault is named", f);
+    expect(plan::launch_fault_name(static_cast<plan::LaunchFault>(200U)) == "unknown", "out-of-range fault name");
+}
+
+}  // namespace
+
+int main() {
+    static_assert(plan::kPackedPass2Threads == packed::kRescoreWaves * 32U, "pass-2 block is the rescore block");
+    static_assert(plan::kPackedPass2Threads <= 1024U, "packed pass-2 block fits a launch");
+    for (const auto head : {Head::int8_packed, Head::bf16}) {
+        lane_limits(head);
+        invalid_values(head);
+    }
+    if (failures != 0) {
+        std::fprintf(stderr, "screened head launch plan: %d failure(s)\n", failures);
+        return 1;
+    }
+    std::puts("SCREENED_HEAD_LAUNCH_PLAN PASS");
+    return 0;
+}

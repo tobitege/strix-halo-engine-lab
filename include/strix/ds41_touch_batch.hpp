@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/lever_cache.hpp"
+#include "strix/levers.hpp"
 
 #include <atomic>
 #include <cstdlib>
@@ -20,7 +21,7 @@ inline bool touch_batch() {
     const int mode = touch_batch_override().load(std::memory_order_relaxed);
     if (mode >= 0) return mode != 0;
     static ::strix::lever_cache<bool> env{[] {
-        const char* v = std::getenv("STRIX_DS41_TOUCH_BATCH");
+        const char* v = ::strix::levers::raw("STRIX_DS41_TOUCH_BATCH");
         return !(v != nullptr && std::strcmp(v, "0") == 0);
     }};
     return env.get();

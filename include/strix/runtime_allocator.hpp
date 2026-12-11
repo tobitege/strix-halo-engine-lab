@@ -77,6 +77,21 @@ public:
         std::shared_ptr<RuntimeMemoryAllocator> allocator,
         AllocationGenerationSource& generations);
 
+    // The caller schedules serial scratch users in sequence and fences the
+    // previous user before switching sessions. Each borrower owns its state.
+    [[nodiscard]] static RuntimeExecutionMemoryOwner allocate_with_serial_scratch(
+        const CompiledSerialExecution& compiled,
+        const SerialSessionStateLayout& state_layout,
+        std::shared_ptr<const RuntimeExecutionMemoryOwner> scratch_owner,
+        AllocationGenerationSource& generations);
+
+    [[nodiscard]] bool borrows_serial_scratch() const noexcept {
+        return static_cast<bool>(scratch_owner_);
+    }
+    [[nodiscard]] bool borrows_serial_scratch_from(const RuntimeExecutionMemoryOwner& primary) const noexcept {
+        return scratch_owner_.get() == &primary;
+    }
+
     [[nodiscard]] const std::shared_ptr<RuntimeMemoryAllocator>& retained_allocator() const noexcept {
         return allocator_owner_;
     }
@@ -101,10 +116,16 @@ public:
     }
 
 private:
+    [[nodiscard]] static RuntimeExecutionMemoryOwner allocate_pools(
+        const CompiledSerialExecution&, const SerialSessionStateLayout&,
+        RuntimeMemoryAllocator&, AllocationGenerationSource&,
+        std::shared_ptr<const RuntimeExecutionMemoryOwner>);
+    void remember_pool_leases(std::shared_ptr<RuntimeMemoryAllocator>);
     void release() noexcept;
 
     RuntimeMemoryAllocator* allocator_ = nullptr;
     std::shared_ptr<RuntimeMemoryAllocator> allocator_owner_;
+    std::shared_ptr<const RuntimeExecutionMemoryOwner> scratch_owner_;
     ExecutionMemoryBinding scratch_;
     SessionStateMemoryBinding state_;
     ExecutionMemoryBinding original_scratch_;

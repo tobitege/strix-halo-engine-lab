@@ -1,4 +1,5 @@
 #pragma once
+#include "xport/exchange_format.hpp"
 #include "xport/transport_backend.hpp"
 
 namespace strix::minimax::pfx {
@@ -9,13 +10,20 @@ template<class ExchangerType, class TagType> class Route {
     struct Runtime {
         using Tag = TagType;
         ExchangerType& exchanger;
+        bool slabbed = false;  // the posted message carries consumer slabs (Tag::slab_bytes)
         const auto& options() const { return exchanger.options(); }
         auto sent() const { return exchanger.sent(); }
         void send_copy(const void* source, std::size_t bytes, const Tag& tag) {
             exchanger.send_copy(source, bytes, tag);
         }
         void send(std::size_t bytes, const Tag& tag, Publication) { exchanger.send(bytes, tag); }
-        auto recv_view() { return exchanger.recv(); }
+        auto recv_view() {
+            if (!slabbed) return exchanger.recv();
+            // Slab 0 only: the engine enqueues wait_slab(k) before each later slab's consumer.
+            auto view = exchanger.recv_slabs();
+            exchanger.wait_slab(0);
+            return view;
+        }
         const void* recv() { return exchanger.recv().peer; }
         void drain() { exchanger.drain(); }
     };
@@ -26,13 +34,13 @@ public:
     using Ticket = typename Core::Ticket;
     explicit Route(ExchangerType& exchanger) : runtime_{exchanger}, backend_(runtime_) {}
     Ticket post(const void* source, std::size_t bytes, const TagType& tag) {
-        return source == runtime_.exchanger.tx()
-            ? backend_.post_publish(tag, bytes, Publication::kernel)
-            : backend_.post_copy(tag, source, bytes);
+        runtime_.slabbed = tag.slab_bytes != 0;
+        return backend_.post_half_sum(tag, bytes, source, source == runtime_.exchanger.tx(), Publication::kernel);
     }
-    // STRIX_TP2_EXCHANGE_FMT=f16: the copy route's pack form (FP32 device source rounded to binary16 in the TX slot).
-    Ticket post_pack_f16(const float* source, std::size_t elems, const TagType& tag) {
-        runtime_.exchanger.send_pack_f16(source, elems, tag);
+    // The copy route packs FP32 device values directly into the TX slot.
+    Ticket post_packed(const float* source, std::size_t elems, const TagType& tag, strix::xport::ExchangeFormat format) {
+        runtime_.slabbed = false;
+        runtime_.exchanger.send_packed(source, elems, tag, format);
         return Ticket{runtime_.exchanger.sent()};
     }
     auto wait(Ticket ticket) {

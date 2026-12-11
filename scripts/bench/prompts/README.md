@@ -19,3 +19,5 @@ results. Use the eventual README prompt manifest to compare identical workloads.
 `classes/` holds the three decode-class prompts used by `scripts/bench/common/serve-decode.sh`
 (prose essay, code edit that returns most of a file, CSV to JSON). Drafting acceptance differs by
 an order of magnitude between them, so served decode is always reported per class.
+`classes/physics.txt` is a fourth, short chat question (C1 single-question reference workload); select it
+with `--classes physics`.

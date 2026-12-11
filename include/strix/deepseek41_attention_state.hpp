@@ -35,6 +35,11 @@ struct AttentionState {
     std::uint32_t next_token = 0;                // greedy token after position - 1
     std::vector<std::uint32_t> tokens;           // tokens of positions [0, position)
     std::vector<AttentionLayerState> layers;
+    // The whole-prompt route pin of the prefill rows of this state (strix/prefill_dense_plan.hpp PromptRoutePin: 0 off,
+    // 1 the explicit prompt tile on every call of the prompt). Kept in memory beside the state (not in its bytes): the
+    // prefix cache files it under the pin's own chain, and a prefill continues an imported state with it. 0 for a state
+    // whose producer pins nothing (the decode forward, a file).
+    std::uint8_t prompt_route = 0;
 
     // FNV of each layer's pieces, labelled and ordered as DeviceForward::state_hashes (ring@l, kv@l, idx_keys@l, carry@l,
     // topk@l); a topk the state does not know hashes as 0.

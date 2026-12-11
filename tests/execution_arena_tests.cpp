@@ -316,6 +316,23 @@ int main() {
         expect(persistent, "persistent arena lookup index matches the linear search");
     }
 
+    {
+        // FP32 router input (HipResidualPrecision): the arena admits hidden slot 3 only with the matching request.
+        strix::ExecutionBufferRequest residual;
+        residual.stream_element_bytes = 4;
+        residual.fp32_router_input = true;
+        const auto router_io = strix::build_serial_execution_io_plan(execution, false, true);
+        const auto arena = strix::build_serial_execution_arena_plan(model, residual, execution, router_io, 256);
+        expect(arena.total_bytes > 0, "FP32 router input arena builds");
+        bool refused = false;
+        try {
+            (void)strix::build_serial_execution_arena_plan(model, strix::ExecutionBufferRequest{}, execution, router_io, 256);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        expect(refused, "router-input slot without the buffer request is refused");
+    }
+
     request.logical_rows=1;request.parallel_moe_router=true;
     const auto fast_io=strix::build_serial_execution_io_plan(execution,true);
     request.q4k_a8g32_gate_up=true;request.grouped_exact_q51_down=true;request.q51_slot_parallel_down=true;
@@ -419,11 +436,11 @@ int main() {
                 last.offset + last.bytes <= physical.offset + physical.bytes && last.bytes == aligned.allocations[i].bytes,
                 "T16384 final row keeps exact serial payload and aligned stripe bounds");
         }
-        for (const auto rows : {16385U,32768U}) {
+        for (const auto rows : {32769U,65536U}) {
             bool rejected = false;
             try { (void)strix::build_known_prefill_arena(aligned, aligned.alignment, rows); }
             catch (const std::invalid_argument&) { rejected = true; }
-            expect(rejected, "arena rejects rows beyond the T16384 capacity contract");
+            expect(rejected, "arena rejects rows beyond the T32768 capacity contract");
         }
     }
     if (failures == 0) {

@@ -1,0 +1,628 @@
+schema = "strix-kernel-instances-v1"
+
+# HIP decode rows (R1) of the TOML stage lowering (src/exec/lowering.cpp, models/spec/*.toml). Every row binds an
+# existing shared HIP launcher in the call form the hy4 / inkling2 production forwards use today: no new kernel.
+
+[[instance]]
+id = "hip_decode_embedding_bf16"
+backend = "hip"
+arch = "gfx1151"
+op = "gather"
+form = "embedding"
+weights = [["plain.bf16", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-embedding-bf16-r1-v1"
+source = "src/core/hip_bf16_embedding_rows.hpp"
+launcher = "strix::core::enqueue_hip_bf16_embedding_rows"
+mode = "bf16"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_rms_f32"
+backend = "hip"
+arch = "gfx1151"
+op = "norm"
+form = "norm.rms"
+weights = [["plain.f32", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-norm-rms-f32-gain-r1-v1"
+source = "src/ops/norm/norm_device.hpp"
+launcher = "strix::ops::norm::rmsnorm_kernel"
+mode = "fp32_gain.256"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_rows_bf16"
+backend = "hip"
+arch = "gfx1151"
+op = "linear"
+form = "rows.fma_bf16"
+weights = [["plain.bf16", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-dense-rows-fma-bf16-r1-v1"
+source = "src/core/fma_bf16_rows.hpp"
+launcher = "strix::core::fma_rows::enqueue_bf16_rows"
+mode = "tight.fp32_store"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_rows_heads_q8"
+backend = "hip"
+arch = "gfx1151"
+op = "linear"
+form = "rows.heads"
+weights = [["gguf.q8_0", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-dense-rows-heads-q8-r1-v1"
+source = "src/hip_q8_rows_sites.hpp"
+launcher = "strix::q8_rows::launch_heads_f32"
+mode = "heads.f32"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_head_q8"
+backend = "hip"
+arch = "gfx1151"
+op = "head"
+form = "head.rows"
+weights = [["gguf.q8_0", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-head-rows-q8-r1-v1"
+source = "src/hip_q8_rows_gemv.hpp"
+launcher = "strix::q8_rows::launch"
+mode = "linear_f32"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_head_bf16_softcap"
+backend = "hip"
+arch = "gfx1151"
+op = "head"
+form = "head.bf16_softcap"
+weights = [["plain.bf16", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-head-bf16-softcap-r1-v1"
+source = "src/core/bf16_lm_head.hpp"
+launcher = "strix::core::enqueue_bf16_softcap_head"
+mode = "bf16.softcap"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_message_rms"
+backend = "hip"
+arch = "gfx1151"
+op = "norm"
+form = "message_rms"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-mix-message-rms-r1-v1"
+source = "src/core/residual_mix.hpp"
+launcher = "strix::core::residual_mix::launch_normalize"
+mode = "r1"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_bank_mix"
+backend = "hip"
+arch = "gfx1151"
+op = "mix"
+form = "residual_bank"
+weights = [["plain.f32", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-mix-residual-bank-r1-v1"
+source = "src/core/residual_mix.hpp"
+launcher = "strix::core::residual_mix::launch_mix"
+mode = "bank_softmax.r1"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_bank_controller"
+backend = "hip"
+arch = "gfx1151"
+op = "mix"
+form = "message_bank"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-mix-message-bank-r1-v1"
+source = "src/core/residual_mix.hpp"
+launcher = "strix::core::residual_mix::launch_controller"
+mode = "r1"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_mix_add"
+backend = "hip"
+arch = "gfx1151"
+op = "combine"
+form = "residual.add_mix"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-mix-add-r1-v1"
+source = "src/core/residual_mix.hpp"
+launcher = "strix::core::residual_mix::launch_add"
+mode = "r1"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_mix_add_round"
+backend = "hip"
+arch = "gfx1151"
+op = "combine"
+form = "residual.add_round_bf16"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-mix-add-round-bf16-r1-v1"
+source = "src/core/residual_mix.hpp"
+launcher = "strix::core::residual_mix::launch_add"
+mode = "r1.round_bf16"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_convolution"
+backend = "hip"
+arch = "gfx1151"
+op = "elementwise"
+form = "conv4"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-conv4-r1-v1"
+source = "src/core/short_convolution.hpp"
+launcher = "strix::core::causal_conv::launch_with_store"
+mode = "r1"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_kv_append"
+backend = "hip"
+arch = "gfx1151"
+op = "elementwise"
+form = "conv4.clip.kv_append"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-prepared-gqa-kv-append-r1-v1"
+source = "src/attn_core/prepared_gqa_glue_hip.hpp"
+launcher = "strix::attn_core::enqueue_prepared_gqa_glue"
+mode = "conv4.clip.kv_append"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_prepared_gqa"
+backend = "hip"
+arch = "gfx1151"
+op = "attend"
+form = "prepared_gqa"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-prepared-gqa-r1-v1"
+source = "src/attn_core/prepared_gqa.hpp"
+launcher = "strix::attn_core::enqueue_prepared_gqa_forward"
+mode = "step"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_route_wave"
+backend = "hip"
+arch = "gfx1151"
+op = "route"
+form = "top_k"
+weights = [["", 0], ["plain.f32", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-route-wave-top-k-r1-v1"
+source = "src/moe_core/route_wave_kernel.hpp"
+launcher = "strix::moe_core::enqueue_route_wave"
+mode = "r1"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_gate_up_microscaled"
+backend = "hip"
+arch = "gfx1151"
+op = "linear"
+form = "microscaled.packed_gate_up.k8"
+weights = [["nvidia.nvfp4", 1], ["block.mxfp8.e4m3-e8m0.g32", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-packed-microscaled-gate-up-k8-r1-v1"
+source = "src/moe_core/microscaled_r1.hpp"
+launcher = "strix::moe_core::microscaled_r1::enqueue_gate_up"
+mode = "r1.k8"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_down_combine_microscaled"
+backend = "hip"
+arch = "gfx1151"
+op = "combine"
+form = "microscaled.packed_down_combine.k8"
+weights = [["nvidia.nvfp4", 1], ["block.mxfp8.e4m3-e8m0.g32", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-packed-microscaled-down-combine-k8-r1-v1"
+source = "src/moe_core/microscaled_r1.hpp"
+launcher = "strix::moe_core::microscaled_r1::enqueue_down_combine"
+mode = "r1.k8"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_gate_up_q4k_a8"
+backend = "hip"
+arch = "gfx1151"
+op = "linear"
+form = "q4k_a8.gate_up"
+weights = [["gguf.q4_k", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-q4k-a8-gate-up-r1-v1"
+source = "src/hip_moe_q4k_a8_probe.hip"
+launcher = "strix::moe_q4k_a8::enqueue_probe"
+mode = "c1"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_down_q4k_a8"
+backend = "hip"
+arch = "gfx1151"
+op = "linear"
+form = "q4k_a8.down"
+weights = [["gguf.q4_k", 1], ["gguf.q6_k", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-q4k-a8-down-r1-v1"
+source = "src/hip_moe_q4k_a8_probe.hip"
+launcher = "strix::moe_q4k_a8::enqueue_down_rawdots"
+mode = "c1.quantize_rawdots"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_moe_combine"
+backend = "hip"
+arch = "gfx1151"
+op = "combine"
+form = "moe.bf16_steps"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-moe-combine-bf16-steps-r1-v1"
+source = "src/moe_core/route_wave_kernel.hpp"
+launcher = "strix::moe_core::enqueue_combine"
+mode = "bf16_steps"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_hc_mixes"
+backend = "hip"
+arch = "gfx1151"
+op = "mix"
+form = "hyper_connection"
+weights = [["plain.f32", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-hc-mixes-r1-v1"
+source = "src/core/hc_core.hpp"
+launcher = "strix::core::hc::enqueue_mixes"
+mode = "f32_fn"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_hc_collapse"
+backend = "hip"
+arch = "gfx1151"
+op = "combine"
+form = "hc.collapse"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-hc-collapse-r1-v1"
+source = "src/core/hc_core.hpp"
+launcher = "strix::core::hc::enqueue_collapse"
+mode = "f32"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_hc_expand"
+backend = "hip"
+arch = "gfx1151"
+op = "combine"
+form = "hc.expand"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-hc-expand-r1-v1"
+source = "src/core/hc_core.hpp"
+launcher = "strix::core::hc::enqueue_expand"
+mode = "f32"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_rope"
+backend = "hip"
+arch = "gfx1151"
+op = "elementwise"
+form = "rope"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-rope-bf16-r1-v1"
+source = "src/ops/rope/rope_device.hpp"
+launcher = "strix::ops::rope::launch"
+mode = "bf16_round"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_group_select"
+backend = "hip"
+arch = "gfx1151"
+op = "select"
+form = "group_top_k"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-group-select-r1-v1"
+source = "src/attn_core/group_select_kernel.hpp"
+launcher = "strix::attn_core::group_select::enqueue_select"
+mode = "position_rows"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_sparse_flash"
+backend = "hip"
+arch = "gfx1151"
+op = "attend"
+form = "mla.sparse"
+weights = [["plain.f32", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-mla-sparse-flash-r1-v1"
+source = "src/attn_core/sparse_flash_wmma.hpp"
+launcher = "strix::attn_core::sparse::launch_flash_rows"
+mode = "mla.list"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_window_flash"
+backend = "hip"
+arch = "gfx1151"
+op = "attend"
+form = "mla.window"
+weights = [["plain.f32", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-mla-window-flash-r1-v1"
+source = "src/attn_core/sparse_flash_wmma.hpp"
+launcher = "strix::attn_core::sparse::launch_flash_rows"
+mode = "mla.window"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_round_bf16"
+backend = "hip"
+arch = "gfx1151"
+op = "elementwise"
+form = "round_bf16"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-round-bf16-r1-v1"
+source = "src/ops/glu/glu_device.hpp"
+launcher = "strix::ops::glu::launch_epilogue"
+mode = "round_bf16"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_sigmoid_gate"
+backend = "hip"
+arch = "gfx1151"
+op = "elementwise"
+form = "sigmoid_gate"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-sigmoid-gate-bf16-r1-v1"
+source = "src/ops/glu/glu_device.hpp"
+launcher = "strix::ops::glu::launch_sigmoid_gate"
+mode = "declared_exp.round_bf16"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_swiglu"
+backend = "hip"
+arch = "gfx1151"
+op = "elementwise"
+form = "act.swiglu.bf16"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-swiglu-bf16-r1-v1"
+source = "src/ops/glu/glu_device.hpp"
+launcher = "strix::ops::glu::launch_swiglu"
+mode = "declared_exp.round_bf16"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_engram_prep"
+backend = "hip"
+arch = "gfx1151"
+op = "elementwise"
+form = "engram.row_prep"
+weights = [["plain.f32", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-engram-row-prep-r1-v1"
+source = "src/engram/hip/row_kernel.hpp"
+launcher = "strix::engram::hip::enqueue_row_prep"
+mode = "head_rms_bf16"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_engram_inject"
+backend = "hip"
+arch = "gfx1151"
+op = "inject"
+form = "engram.normalized_bf16"
+weights = [["plain.f32", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-engram-inject-r1-v1"
+source = "src/engram/hip/inject_kernel.hpp"
+launcher = "strix::engram::hip::enqueue_inject"
+mode = "normalized_bf16"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_greedy"
+backend = "hip"
+arch = "gfx1151"
+op = "argmax"
+form = "greedy"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-greedy-index-r1-v1"
+source = "src/hip_generation_output.hip"
+launcher = "strix::enqueue_hip_greedy_rows"
+mode = "index"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_embedding_copies"
+backend = "hip"
+arch = "gfx1151"
+op = "gather"
+form = "embedding.copies"
+weights = [["gguf.q8_0", 1], ["plain.bf16", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-embedding-rows-copies-r1-v1"
+source = "src/hip_embedding_launcher.hip"
+launcher = "strix::launch_hip_embedding_rows"
+mode = "fp32.copies"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_dense_rows"
+backend = "hip"
+arch = "gfx1151"
+op = "linear"
+form = "rows.dense"
+weights = [["plain.f32", 1], ["plain.bf16", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-dense-rows-launcher-r1-v1"
+source = "src/hip_lm_head_launcher.hip"
+launcher = "strix::launch_hip_dense_rows"
+mode = "fp32_store"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_head_dense_bf16"
+backend = "hip"
+arch = "gfx1151"
+op = "head"
+form = "head.rows"
+weights = [["plain.bf16", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-head-dense-rows-bf16-r1-v1"
+source = "src/hip_lm_head_launcher.hip"
+launcher = "strix::launch_hip_dense_rows"
+mode = "fp32_store"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_cache_store"
+backend = "hip"
+arch = "gfx1151"
+op = "store"
+form = "cache_rows"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-cache-rows-store-bf16-r1-v1"
+source = "src/attn_core/cache_rows.hpp"
+launcher = "strix::attn_core::cache_rows::store_rows"
+mode = "bf16"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_group_pool_q8"
+backend = "hip"
+arch = "gfx1151"
+op = "combine"
+form = "group_pool"
+weights = [["gguf.q8_0", 1]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-group-pool-q8-ape-r1-v1"
+source = "src/attn_core/group_pool.hpp"
+launcher = "strix::attn_core::group_pool::pool_groups_kernel"
+mode = "q8_ape"
+cost = "unpriced_single_launch"
+workspace = "none"
+
+[[instance]]
+id = "hip_decode_group_score"
+backend = "hip"
+arch = "gfx1151"
+op = "select"
+form = "group_score"
+weights = [["", 0]]
+act = "f32_fma"
+max_rows = 1
+identity = "hip-gfx1151-group-score-scan-r1-v1"
+source = "src/attn_core/group_score_scan.hpp"
+launcher = "strix::attn_core::group_scan::score_kernel"
+mode = "position_rows"
+cost = "unpriced_single_launch"
+workspace = "none"

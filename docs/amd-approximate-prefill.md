@@ -4,7 +4,7 @@
 
 The registered gate is per prompt family and length: mean KL <= 0.002 and top-1 >= 98%. Local operator accuracy did not predict model fidelity. A conservative activation/residual revision also failed. Keep all switches off until a revised profile passes the complete gate.
 
-- Build `-DSTRIX_DS41_PREFILL_FP16_LT=ON` to include the hipBLASLt dense backend. Select with `STRIX_DS41_PREFILL_FP16_DENSE=1` or `PrefillOptions::fp16_dense`.
+- When the build finds the hipBLASLt library and headers, select dense FP16 with `STRIX_DS41_PREFILL_FP16_DENSE=1` or `PrefillOptions::fp16_dense`.
 - Select BF16 high/low attention independently with `STRIX_DS41_PREFILL_BF16_ATTN=1` or `PrefillOptions::bf16_attention`.
 
 Dense projects original FP32 activations through FP16 operands with FP32 accumulation. A power-of-two scale per activation row protects FP16 range and is undone in FP32. Effective Q8 weights are reconstructed once per model-owned view, including grouped output projections and K-split parts. Staging and solutions remain allocated until the prefill is destroyed. This increases resident memory and has an initial conversion cost.

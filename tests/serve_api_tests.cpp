@@ -7,10 +7,11 @@
 #include "strix/serve/constraint_selection.hpp"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <cmath>
 #include "strix/serve/deepseek_chat.hpp"
-#include "../apps/state_cache_stats.hpp"
+#include "strix/serve/state_cache_stats.hpp"
 #include "../apps/hip_session_store.hpp"
 #include "../apps/qwen_effective_config.hpp"
 #include "strix/serve/http_server.hpp"
@@ -31,6 +32,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <tuple>
 
 namespace {
 #ifdef _WIN32
@@ -104,12 +106,15 @@ class ScriptedEngine final : public GenerationEngine {
 public:
     explicit ScriptedEngine(std::shared_ptr<const BpeTokenizer> t) : tokenizer_(std::move(t)), trie_(std::make_shared<TokenByteTrie>(*tokenizer_)) {}
     std::atomic<bool> budget_headers{false};
+    bool supports_sampling() const override { return true; }
     bool supports_constraints() const override { return true; }
     bool supports_thinking_budget() const override { return true; }
     std::vector<std::string> constraint_execution_routes() const override { return {"serial-host"}; }
     GenerationStats generate(GenerationJob& job) override {
         last_retention.store(job.cache_retention);
+        last_session_anchor.store(job.session_anchor);
         { const std::lock_guard lock(mutex_); prompts_.push_back({job.prompt, job.stable_prefix}); sampling_.push_back(job.sampling); }
+        if (job.sampling.temperature > 0 && job.constraint) return sampled_selection(job);
         if (job.constraint && !job.constraint->program && !job.constraint->thinking) return scored(job);
         if (job.constraint && job.constraint->thinking) return thinking_budget(job);
         if (job.constraint) return constrained(job);
@@ -143,6 +148,8 @@ public:
             script = "Need weather.\n</think>\n\nChecking.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n"
                      "<parameter=days>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>";
         if (prompt.find("LONG") != std::string::npos) { script.clear(); for (int i = 0; i < 400; ++i) script += "word "; }
+        // A cancelled stream must remain active well past its first response frame even on a heavily loaded CI runner.
+        if (prompt.find("LONG_ABORT") != std::string::npos) { script.clear(); for (int i = 0; i < 4000; ++i) script += "word "; }
         if (prompt.find("<think>\n\n</think>") != std::string::npos) script = "Plain answer.<|im_end|>";
         if (prompt.find("IMITATE") != std::string::npos)  // a history with an earlier call: the model repeats it
             script = "Need weather.\n</think>\n\nChecking.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n"
@@ -151,12 +158,25 @@ public:
         GenerationStats stats;
         stats.prompt_tokens = job.prompt.size();
         stats.sampling = "greedy";
+        std::optional<strix::TokenSampler> sampler;
+        std::vector<float> logits;
+        if (job.sampling.temperature > 0) {
+            sampler.emplace(token_sampling_policy(job.sampling), strix::TokenSamplerOptions{});
+            logits.assign(tokenizer_->vocab_size(), -10000.0F);
+            stats.sampling = "sampling-v1";
+        }
         if (!job.session_id.empty()) stats.engine_extra.emplace_back("session_echo", Json(job.session_id).dump());
         std::size_t at = 0;
         while (at < ids.size()) {
             const auto n = std::min<std::size_t>(3U, ids.size() - at);
             std::vector<std::uint32_t> step(ids.begin() + static_cast<std::ptrdiff_t>(at), ids.begin() + static_cast<std::ptrdiff_t>(at + n));
             if (stats.generated_tokens + step.size() >= job.max_tokens) { step.resize(job.max_tokens - stats.generated_tokens); }
+            if (sampler) for (std::size_t k = 0; k < step.size(); ++k) {
+                const auto target = step[k];
+                logits[target] = 0;
+                step[k] = sampler->decide(logits, job.prompt.size() + at + k, nullptr).token;
+                logits[target] = -10000.0F;
+            }
             bool stop = false;  // after the budget cut: a stop token beyond the budget is not generated
             for (std::size_t k = 0; k < step.size(); ++k)
                 if (std::find(job.stop_tokens.begin(), job.stop_tokens.end(), step[k]) != job.stop_tokens.end()) { step.resize(k + 1U); stop = true; break; }
@@ -175,6 +195,7 @@ public:
     }
     std::uint64_t context_tokens() const override { return 4096; }
     std::atomic<CacheRetention> last_retention{CacheRetention::server_policy};
+    std::atomic<std::uint32_t> last_session_anchor{0};
     std::atomic<int> calls{0}, cancelled{0};
     using Captured = std::pair<std::vector<std::uint32_t>, std::uint32_t>;
     std::vector<SamplingParameters> sampling() { const std::lock_guard lock(mutex_); return sampling_; }
@@ -219,10 +240,37 @@ private:
         stats.constraint = row.verdict(stats.finish);
         return stats;
     }
+    GenerationStats sampled_selection(GenerationJob& job) {
+        ConstraintSelection selector(job.constraint, trie_, tokenizer_);
+        strix::TokenSampler sampler(token_sampling_policy(job.sampling), strix::TokenSamplerOptions{});
+        GenerationStats stats;
+        stats.prompt_tokens = job.prompt.size();
+        stats.sampling = "sampling-v1";
+        stats.finish = "length";
+        while (stats.generated_tokens < job.max_tokens) {
+            std::vector<float> row(tokenizer_->vocab_size(), -1000);
+            row['a'] = 2; row['b'] = 1; row['c'] = 0; row['d'] = -1;
+            if (job.constraint->program) {
+                row['a'] = 100;
+                row[stats.generated_tokens == 0 ? '{' : '}'] = 10;
+            }
+            // Sampled selection uses serial steps so every draw sees the current frontier and final row.
+            const auto staged = selector.select_sampled_row(row, selector.state(), sampler, job.prompt.size() + stats.generated_tokens);
+            selector.commit(staged);
+            ++stats.generated_tokens;
+            if (!job.on_tokens(std::span<const std::uint32_t>(&staged.token, 1))) { stats.finish = "cancelled"; break; }
+            if (selector.state().terminal) { stats.finish = "stop"; break; }
+        }
+        stats.constraint = selector.verdict(stats.finish, "serial-host");
+        return stats;
+    }
     GenerationStats constrained(GenerationJob& job) {
         ConstraintSelection selector(job.constraint, trie_, tokenizer_);
         GenerationStats stats; stats.prompt_tokens = job.prompt.size();
         const auto prompt = tokenizer_->decode(job.prompt);
+        if (prompt.find("DECLINE_FIXTURE") != std::string::npos)
+            stats.declined.push_back({"draft-fixture", "on", "off", strix::profile::DeclineOrigin::request,
+                                      "decode", "verify window unavailable"});
         std::vector<std::uint32_t> desired;
         if (job.constraint->starts_in_reasoning) {
             desired = tokenizer_->encode("why", false);
@@ -274,7 +322,8 @@ const Json& at(const Json& json, std::string_view key) {
     if (const auto* value = json.find(key)) return *value;
     throw std::runtime_error("missing key " + std::string(key) + " in " + json.dump());
 }
-struct Reply { int status = 0; std::string headers, body; };
+const Json& first_choice(const Json& response) { return at(response, "choices").as_array().at(0); }
+struct Reply { int status = 0; std::string headers, body; bool aborted = false; };
 // Plain HTTP/1.1 client; decodes chunked bodies. `abort_after` closes the socket after that many body bytes.
 Reply http(std::uint16_t port, const std::string& method, const std::string& path, const std::string& body,
     const std::string& extra = {}, std::size_t abort_after = 0, std::atomic<bool>* headers_seen = nullptr) {
@@ -288,16 +337,29 @@ Reply http(std::uint16_t port, const std::string& method, const std::string& pat
         "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
     (void)socket_send(fd, request.data(), request.size(), MSG_NOSIGNAL);
     std::string raw;
+    bool aborted = false;
     char buffer[4096];
     for (;;) {
         const auto n = ::recv(fd, buffer, sizeof(buffer), 0);
         if (n <= 0) break;
         raw.append(buffer, static_cast<std::size_t>(n));
         if (headers_seen && raw.find("\r\n\r\n") != std::string::npos) headers_seen->store(true);
-        if (abort_after && raw.size() > abort_after) break;
+        if (abort_after) {  // body bytes only: closing on the headers could cancel the job while it is still queued
+            const auto end = raw.find("\r\n\r\n");
+            if (end != std::string::npos && raw.size() - (end + 4U) > abort_after) { aborted = true; break; }
+        }
+    }
+    if (aborted) {
+        // The abort test needs an abrupt client disconnect. A normal FIN can let a buffered stream finish before
+        // the server observes the close; RST makes subsequent writes detect the lost consumer.
+        struct linger reset{};
+        reset.l_onoff = 1;
+        reset.l_linger = 0;
+        (void)socket_option(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
     }
     close_socket(fd);
     Reply out;
+    out.aborted = aborted;
     const auto end = raw.find("\r\n\r\n");
     if (end == std::string::npos) return out;
     out.headers = raw.substr(0, end);
@@ -844,6 +906,65 @@ void test_thinking_frontier(const std::shared_ptr<const BpeTokenizer>& tokenizer
     check(selection->state().reasoning_tokens == 2, "answer does not increment reasoning count");
 }
 
+void test_sampled_selection(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
+    const auto trie = std::make_shared<TokenByteTrie>(*tokenizer);
+    auto spec = std::make_shared<ConstraintSpec>();
+    spec->program = std::make_shared<ConstraintProgram>(compile_json_object());
+    spec->logprobs = true;
+    spec->top_logprobs = 20;
+    ConstraintSelection selector(spec, trie, tokenizer);
+    selector.set_argmax_first(true);
+    const std::array<std::uint32_t, 3> ids{'{', ' ', '\n'};
+    const auto prepared = selector.prepare();
+    std::vector<float> row(tokenizer->vocab_size(), -1000);
+    row['x'] = 100;
+    check(!prepared.mask.contains('x'), "fixture masks the highest raw logit");
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        check(prepared.mask.contains(ids[i]), "fixture admits each candidate");
+        row[ids[i]] = static_cast<float>(std::log(static_cast<double>(i + 1)));
+    }
+    check(!strix::token_sampling_enabled(token_sampling_policy(SamplingParameters{})) &&
+        selector.select_row(row, selector.state()).token == ids.back(), "temperature zero keeps the current constrained choice");
+    strix::TokenSampler sampler({1, 3, 1, 0, 37}, strix::TokenSamplerOptions{});
+    constexpr std::uint64_t draws = 6000;
+    std::array<unsigned, 3> counts{};
+    for (std::uint64_t position = 0; position < draws; ++position) {
+        const auto selected = selector.select_sampled_row(row, selector.state(), sampler, position);
+        const auto found = std::find(ids.begin(), ids.end(), selected.token);
+        if (found == ids.end()) { check(false, "sample belongs to the allowed and filtered support"); break; }
+        const auto i = static_cast<std::size_t>(found - ids.begin());
+        ++counts[i];
+        const double probability = static_cast<double>(i + 1) / 6;
+        check(selected.score.logprob && std::abs(*selected.score.logprob - std::log(probability)) < 1e-6 &&
+            selected.score.top.size() == 3 && selected.score.top.front().first == ids.back(), "scores use the kept, normalized support");
+    }
+    double chi_square = 0;
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+        const double expected = static_cast<double>(draws) * static_cast<double>(i + 1) / 6;
+        const double residual = counts[i] - expected;
+        chi_square += residual * residual / expected;
+    }
+    check(chi_square < 18 && sampler.stats().plain == draws, "masked sampling matches renormalized reference (chi-square < 18)");
+
+    auto transformed_spec = std::make_shared<ConstraintSpec>();
+    transformed_spec->transform = {.presence = .5, .frequency = .25, .repetition = 2, .bias = {{'c', .75}}};
+    transformed_spec->prompt_ids = {'a', 'b'};
+    ConstraintSelection transformed_selector(transformed_spec, trie, tokenizer);
+    auto state = transformed_selector.state();
+    state.reply_counts = {{'b', 2}};
+    row.assign(row.size(), -1000);
+    row['a'] = 4; row['b'] = -1; row['c'] = 1;
+    auto reference = row;
+    reference['a'] = 2; reference['b'] = -3; reference['c'] = 1.75F;
+    auto actual = row;
+    apply_logit_transform(actual, transformed_spec->transform, transformed_spec->prompt_ids, state.reply_counts);
+    check(actual == reference, "shared transform applies repetition, presence, frequency and bias in order");
+    strix::TokenSampler reference_sampler(sampler.policy(), strix::TokenSamplerOptions{});
+    for (std::uint64_t position = 0; position < 128; ++position)
+        check(transformed_selector.select_sampled_row(row, state, sampler, position).token == reference_sampler.decide(reference, position, nullptr).token,
+            "transform then sample matches the shared sampler on independently transformed logits");
+}
+
 void test_scoring_transforms(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
     const auto trie = std::make_shared<TokenByteTrie>(*tokenizer);
     auto spec = std::make_shared<ConstraintSpec>(); spec->logprobs = true; spec->top_logprobs = 20;
@@ -1054,7 +1175,8 @@ void test_ollama_contract(std::uint16_t port, const std::string& auth, ScriptedE
         "X-Test-Config: strict-context\r\n").status == 400, "OpenAI strict-context overflow still refused after bounded request");
     // disconnect cancels the generation (same ticket path as OpenAI)
     const auto cancelled = engine.cancelled.load();
-    (void)http(port, "POST", "/api/chat", R"({"model":"test-model","messages":[{"role":"user","content":"LONG"}],"options":{"num_predict":400}})", auth, 300);
+    const auto disconnected = http(port, "POST", "/api/chat", R"({"model":"test-model","messages":[{"role":"user","content":"LONG_ABORT"}],"options":{"num_predict":4000}})", auth, 300);
+    check(disconnected.aborted, "ollama disconnect test saw body bytes and deliberately aborted the stream");
     for (int i = 0; i < 200 && engine.cancelled.load() == cancelled; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     check(engine.cancelled.load() > cancelled, "ollama client disconnect cancels the generation");
     // re-encoding cost per streamed token (the HTTP overhead budget): one SSE frame -> one NDJSON line
@@ -1076,7 +1198,214 @@ void test_ollama_contract(std::uint16_t port, const std::string& auth, ScriptedE
     check(bytes > 0 && us < 200.0, "ollama re-encode cost per token frame");
 }
 
-int main() try {
+void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
+    ScriptedEngine engine(tokenizer);
+    GenerationQueue queue;
+    ApiConfig config;
+    config.model_id = "test-model";
+    config.sampling_policy = "greedy"; // this fixture pins the explicit downgrade fallback (the default is reject)
+    config.stop_tokens = {tokenizer->find("<|im_end|>"), tokenizer->find("<|endoftext|>")};
+    config.engine_constraints = engine.supports_constraints();
+    config.engine_thinking_budget = engine.supports_thinking_budget();
+    config.engine_logprobs = config.engine_logit_transforms = true;
+    config.constraint_execution_routes = engine.constraint_execution_routes();
+    ApiService unavailable(config, tokenizer, queue, engine.context_tokens(), engine.supports_sampling());
+    config.engine_sampled_constraints = config.engine_sampled_logprobs = true;
+    config.engine_sampled_transforms = config.engine_sampled_thinking_budget = true;
+    ApiService enabled(config, tokenizer, queue, engine.context_tokens(), engine.supports_sampling());
+    ApiService greedy_only(config, tokenizer, queue, engine.context_tokens(), false);
+    config.engine_sampling_filters.top_k = false;
+    ApiService partial(config, tokenizer, queue, engine.context_tokens(), engine.supports_sampling());
+    std::jthread worker([&](std::stop_token stop) {
+        const std::stop_callback shutdown(stop, [&] { queue.shutdown(); });
+        queue.run(engine);
+    });
+    using TestHeaders = std::vector<std::pair<std::string, std::string>>;
+    struct Capture final : HttpResponseWriter {
+        Reply reply;
+        void send(int status, std::string_view, std::string_view body, const TestHeaders&) override {
+            reply.status = status;
+            reply.body = body;
+        }
+        bool begin_stream(int status, std::string_view, const TestHeaders&) override {
+            reply.status = status;
+            return true;
+        }
+        bool write(std::string_view data) override { reply.body += data; return true; }
+        void end_stream() override {}
+        bool client_gone() const override { return false; }
+    };
+    const auto call = [](ApiService& api, const char* method, const char* path, std::string body = {}) {
+        HttpRequest request;
+        request.method = method;
+        request.target = request.path = path;
+        request.headers.emplace_back("content-type", "application/json");
+        request.body = std::move(body);
+        Capture response;
+        api.handle(request, response);
+        return std::move(response.reply);
+    };
+    const auto post = [&](const char* path, const Json& request, ApiService& api) {
+        return call(api, "POST", path, request.dump());
+    };
+    const auto error_is = [](const Reply& reply, std::string_view field, std::string_view message) {
+        if (reply.status != 400) return false;
+        const auto doc = parse_json(reply.body);
+        const auto& error = at(doc, "error");
+        return at(error, "param").as_string() == field && at(error, "message").as_string().find(message) != std::string::npos;
+    };
+    {   // request_timings: the plain per-request split under `timings`, absent without the option.
+        auto timed_config = config;
+        timed_config.request_timings = true;
+        ApiService timed(timed_config, tokenizer, queue, engine.context_tokens(), engine.supports_sampling());
+        const auto request = parse_json(R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":4})");
+        const auto with = parse_json(post("/v1/chat/completions", request, timed).body);
+        const auto without = parse_json(post("/v1/chat/completions", request, enabled).body);
+        const auto* t = with.find("timings");
+        const auto* usage = with.find("usage");
+        check(t && t->is_object() && usage && t->find("prompt_n") && t->find("prompt_ms") && t->find("predicted_n") &&
+                  t->find("predicted_ms") && t->find("cache_n") && t->find("queue_ms") &&
+                  at(*t, "prompt_n").as_int() == at(*usage, "prompt_tokens").as_int() &&
+                  at(*t, "predicted_n").as_int() == at(*usage, "completion_tokens").as_int() && !without.find("timings"),
+              "request_timings adds prompt_n/prompt_ms/predicted_n/predicted_ms, off by default");
+    }
+    {
+        auto quiet_config = config;
+        quiet_config.stream_receipts = false;
+        ApiService quiet(quiet_config, tokenizer, queue, engine.context_tokens(), false);
+        constexpr auto path = "/v1/chat/completions";
+        auto body = parse_json(R"({"messages":[{"role":"user","content":"DECLINE_FIXTURE"}],"enable_thinking":false,"max_tokens":256,"response_format":{"type":"json_object"}})");
+        const auto plain = parse_json(post(path, body, quiet).body);
+        const auto& declined = at(at(plain, "strix"), "declined");
+        check(declined.size() == 1 && at(declined.as_array().front(), "reason").as_string() == "verify window unavailable",
+              "compact constraint receipt preserves the request's decline");
+        body.set("stream", Json(true));
+        const auto events = sse_data(post(path, body, quiet).body);
+        check(!events.empty() && !at(events.front(), "strix").find("declined") &&
+              at(at(events.back(), "strix"), "declined").dump() == declined.dump(),
+              "terminal SSE receipt carries the same request decline");
+        body.set("stream", Json(false));
+        body.set("messages", parse_json(R"([{"role":"user","content":"JSON"}])"));
+        const auto next = parse_json(post(path, body, quiet).body);
+        check(!at(next, "strix").find("declined"), "a decline does not leak into the next request");
+    }
+    const auto base = parse_json(R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":8,"temperature":1,"seed":37,"return_token_ids":true})");
+    for (const auto& [field, capability, feature] : std::vector<std::tuple<const char*, const char*, const char*>>{
+             {"response_format", "sampled_constraints", R"({"response_format":{"type":"json_object"},"enable_thinking":false,"max_tokens":1})"},
+             {"logprobs", "sampled_logprobs", R"({"logprobs":true})"},
+             {"presence_penalty", "sampled_transforms", R"({"presence_penalty":1})"},
+             {"strix.thinking_policy", "sampled_thinking_budget", R"({"enable_thinking":true,"strix":{"thinking_policy":"thinking-budget-v1","max_thinking_tokens":1}})"}}) {
+        auto request = parse_json(base.dump());
+        const auto fields = parse_json(feature);
+        for (const auto& [key, value] : fields.as_object()) request.set(key, value);
+        for (auto* api : {&unavailable, &greedy_only}) {
+            const auto before = engine.prompts().size();
+            check(error_is(post("/v1/chat/completions", request, *api), field, capability) && engine.prompts().size() == before,
+                std::string(capability) + " refusal names the field and capability before submission");
+        }
+        const auto response = post("/v1/chat/completions", request, enabled);
+        check(response.status == 200, std::string(capability) + " opt-in admits positive temperature");
+        check(at(at(parse_json(response.body), "strix"), "sampling").as_string() == "sampling-v1", "capability opt-in executes sampling");
+    }
+    for (auto* api : {&enabled, &unavailable, &greedy_only, &partial}) {
+        const auto doc = parse_json(call(*api, "GET", "/v1/capabilities").body);
+        const auto& sampling = at(doc, "sampling");
+        check(at(sampling, "sample").as_bool() == (api != &greedy_only), "sampling capability follows engine support");
+        for (const auto* key : {"sampled_constraints", "sampled_logprobs", "sampled_transforms", "sampled_thinking_budget"})
+            check(at(sampling, key).as_bool() == (api == &enabled || api == &partial), std::string("capability ") + key);
+        for (const auto* field : {"temperature", "top_k", "top_p", "min_p", "seed"})
+            check(at(at(at(sampling, "filters"), field), "supported").as_bool() ==
+                (api != &greedy_only && (api != &partial || std::string_view(field) != "top_k")), std::string("filter capability ") + field);
+    }
+
+    auto scored = parse_json(base.dump());
+    scored.set("enable_thinking", Json(false)); scored.set("max_tokens", Json(16));
+    scored.set("temperature", Json(1.25)); scored.set("top_k", Json(2));
+    scored.set("top_p", Json(.95)); scored.set("min_p", Json(.05));
+    scored.set("logprobs", Json(true)); scored.set("top_logprobs", Json(8));
+    scored.set("logit_bias", parse_json(R"({"98":1})"));
+    check(error_is(post("/v1/chat/completions", scored, partial), "top_k", "top_k is not supported"), "unsupported filter is refused before sampling");
+    const auto run = [&](const Json& request, ApiService& api) {
+        const auto reply = post("/v1/chat/completions", request, api);
+        check(reply.status == 200, "scored chat succeeds");
+        return parse_json(reply.body);
+    };
+    const auto first = run(scored, enabled);
+    const auto first_ids = at(at(first, "strix"), "token_ids").dump();
+    check(at(at(first, "strix"), "sampling_effective").as_string() == "sample" &&
+        at(at(at(first, "strix"), "scoring"), "basis").as_string() == "sampling-distribution", "sampled transforms and scores have sampled receipts");
+    const auto captured = token_sampling_policy(engine.sampling().back());
+    check(captured.temperature == 1.25F && captured.top_k == 2 && captured.top_p == .95F && captured.min_p == .05F && captured.seed == 37,
+        "adapter forwards all request sampling parameters");
+    strix::TokenSampler reference({1.25F, 2, .95F, .05F, 37}, strix::TokenSamplerOptions{});
+    std::vector<float> row(tokenizer->vocab_size(), -1000);
+    row['a'] = row['b'] = 2; row['c'] = 0; row['d'] = -1;
+    auto reference_ids = Json::array();
+    const auto prompt_tokens = engine.prompts().back().first.size();
+    for (std::size_t i = 0; i < 16; ++i)
+        reference_ids.push(Json(static_cast<std::uint64_t>(reference.decide(row, prompt_tokens + i, nullptr).token)));
+    check(first_ids == reference_ids.dump(), "engine adapter draws from the shared sampler on the final row");
+    check(at(at(run(scored, enabled), "strix"), "token_ids").dump() == first_ids, "same prompt and seed repeat the sampled IDs");
+    scored.set("seed", Json(38));
+    check(at(at(run(scored, enabled), "strix"), "token_ids").dump() != first_ids, "different seeds change sampled IDs");
+    scored.set("seed", Json());
+    const auto drawn_reply = run(scored, enabled);
+    const auto drawn_ids = at(at(drawn_reply, "strix"), "token_ids").dump();
+    const auto drawn_seed = static_cast<std::uint64_t>(at(at(drawn_reply, "strix"), "seed").as_int());
+    check(engine.sampling().back().seed == drawn_seed, "omitted HTTP seed submits and echoes its drawn seed");
+    scored.set("seed", Json(static_cast<std::int64_t>(drawn_seed)));
+    check(at(at(run(scored, enabled), "strix"), "token_ids").dump() == drawn_ids, "echoed omitted seed replays IDs");
+    scored.set("seed", Json(0));
+    const auto zero_ids = at(at(run(scored, enabled), "strix"), "token_ids").dump();
+    check(engine.sampling().back().seed == strix::TokenSamplingPolicy{}.seed, "explicit zero HTTP seed equals CLI default");
+    check(at(at(run(scored, enabled), "strix"), "token_ids").dump() == zero_ids, "explicit zero seed repeats IDs");
+    scored.set("temperature", Json(0));
+    check(at(at(run(scored, enabled), "strix"), "token_ids").dump() ==
+        at(at(run(scored, unavailable), "strix"), "token_ids").dump(), "temperature zero preserves greedy IDs with sampled capabilities enabled");
+    const auto score_records = at(at(first_choice(first), "logprobs"), "content");
+    check(score_records.size() == 16, "sampled chat returns per-token scores");
+    for (const auto& score : score_records.as_array())
+        check(at(score, "top_logprobs").size() == 2 && at(score, "logprob").as_double() == std::log(.5),
+            "sampled chat score omits filtered tokens and uses normalized probability");
+
+    auto completion = parse_json(R"({"prompt":"Hi","max_tokens":2,"temperature":1,"seed":37,"top_k":2,"logprobs":5,"logit_bias":{"98":1}})");
+    for (const bool stream : {false, true}) {
+        completion.set("stream", Json(stream));
+        const auto reply = post("/v1/completions", completion, enabled);
+        check(reply.status == 200, "sampled completion scoring succeeds");
+        const auto events = stream ? sse_data(reply.body) : std::vector<Json>{parse_json(reply.body)};
+        std::size_t scored_count = 0;
+        for (const auto& event : events) {
+            const auto* choices = event.find("choices");
+            if (!choices || choices->size() == 0) continue;
+            const auto& scores = at(first_choice(event), "logprobs");
+            const auto& values = at(scores, "token_logprobs").as_array();
+            const auto& alternatives = at(scores, "top_logprobs").as_array();
+            check(values.size() == alternatives.size(), "completion scores pair each token with its alternatives");
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                check(values[i].as_double() == std::log(.5) && alternatives.at(i).size() == 2,
+                    "sampled completion renders scores for the kept support");
+            }
+            scored_count += values.size();
+        }
+        check(scored_count == 2, "sampled completion emits every score once");
+    }
+    for (const auto* field : {"n", "best_of"}) {
+        completion.set(field, Json(2));
+        check(error_is(post("/v1/completions", completion, enabled), field, std::string(field) + " > 1 is not supported; send " + field + " = 1"),
+            "multiple candidates explicitly refused");
+        completion.set(field, Json(1));
+    }
+}
+
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--sampling-only") {
+        const auto tokenizer = tiny_tokenizer();
+        test_sampled_selection(tokenizer);
+        test_sampled_api(tokenizer);
+        std::cout << "serve API sampling tests: failures=" << failures << '\n';
+        return failures ? 1 : 0;
+    }
     strix::power::register_source("authorization-test", [](const std::string&) { return std::make_unique<AuthorizationPowerSource>(); });
     [[maybe_unused]] SocketRuntime sockets;
     {
@@ -1385,6 +1714,7 @@ int main() try {
     GenerationQueue queue;
     ApiConfig config;
     config.model_id = "test-model";
+    config.sampling_policy = "greedy"; // this fixture pins the explicit downgrade fallback (the default is reject)
     config.http_slots = 9;
     config.capabilities_extra=[](Json& out) {
         strix::decode_cli::Options modes;
@@ -1425,6 +1755,8 @@ int main() try {
     session_mirror->publish(startup_store.snapshot(),parse_json(startup_store.command("stats","","")));
     session_config.state_cache_stats=[session_mirror] {return session_mirror->read();};
     ApiService session_api(session_config, tokenizer, queue, engine.context_tokens(), false);
+    auto anchor_config = session_config; anchor_config.session_anchor = true;
+    ApiService anchor_api(anchor_config, tokenizer, queue, engine.context_tokens(), false);
     auto constrained_session_config = constrained_config; constrained_session_config.sessions_enabled = true;
     constrained_session_config.stream_receipts = true;
     ApiService constrained_session_api(constrained_session_config, tokenizer, queue, engine.context_tokens(), false);
@@ -1450,6 +1782,13 @@ int main() try {
     ApiService defaults_api(defaults_config, tokenizer, queue, engine.context_tokens(), true);
     auto reject_config = config; reject_config.sampling_policy = "reject"; reject_config.responses = false;
     ApiService reject_api(reject_config, tokenizer, queue, engine.context_tokens(), false);
+    // What an adopter that names no policy gets: the ApiConfig default on an engine that cannot sample.
+    auto default_policy_config = config; default_policy_config.sampling_policy = ApiConfig{}.sampling_policy;
+    ApiService default_policy_api(default_policy_config, tokenizer, queue, engine.context_tokens(), false);
+    auto fixed_seed_config = defaults_config; fixed_seed_config.random_omitted_seed = false;
+    ApiService fixed_seed_api(fixed_seed_config, tokenizer, queue, engine.context_tokens(), true);
+    auto server_seed_config = defaults_config; server_seed_config.default_seed = 91;
+    ApiService server_seed_api(server_seed_config, tokenizer, queue, engine.context_tokens(), true);
     std::atomic<bool> rendered_thinking{false};
     auto thinking_config = config;
     thinking_config.chat_renderer = [&](const ChatTemplateInput& input) {
@@ -1470,6 +1809,7 @@ int main() try {
         else if (mode == "thinking-on") thinking_on_api.handle(r, w);
         else if (r.header("x-test-sessions") == "1" && mode == "constraints") constrained_session_api.handle(r, w);
         else if (r.header("x-test-sessions") == "1") session_api.handle(r, w);
+        else if (r.header("x-test-sessions") == "anchor") anchor_api.handle(r, w);
         else if (mode == "constraints") constrained_api.handle(r, w);
         else if (mode == "constraints-greedy") constrained_greedy_api.handle(r, w);
         else if (mode == "constraints-quiet") constrained_quiet_api.handle(r, w);
@@ -1480,6 +1820,11 @@ int main() try {
         else if (mode == "defaults") defaults_api.handle(r, w);
         else if (mode == "sample") sample_api.handle(r, w);
         else if (mode == "reject") reject_api.handle(r, w);
+        else if (mode == "default-policy") default_policy_api.handle(r, w);
+        else if (mode == "fixed-seed") fixed_seed_api.handle(r, w);
+        else if (mode == "server-seed") server_seed_api.handle(r, w);
+        else if (mode == "throw-utf8") throw std::runtime_error("handler failed: caf\xc3\xa9\x01!");
+        else if (mode == "throw-bad-utf8") throw std::runtime_error("handler failed: \xff\xc3(\xe2\x82 end");
         else api.handle(r, w);
     });
     server.listen();
@@ -1487,6 +1832,30 @@ int main() try {
     std::thread http_thread([&] { server.serve(); });
     std::thread engine_thread([&] { queue.run(engine); });
     const std::string auth = "Authorization: Bearer secret\r\n";
+    {   // a handler failure keeps the UTF-8 text of its message and blanks control bytes in the 500 body
+        const auto reply = http(port, "GET", "/v1/capabilities", "", auth + "X-Test-Config: throw-utf8\r\n");
+        check(reply.status == 500 && reply.body.find("handler failed: caf\xc3\xa9 !") != std::string::npos,
+              "500 body keeps UTF-8 bytes of the error text");
+    }
+    {   // invalid UTF-8 in the message becomes U+FFFD: a strict client still parses the 500 body
+        const auto reply = http(port, "GET", "/v1/capabilities", "", auth + "X-Test-Config: throw-bad-utf8\r\n");
+        bool parsed = false;
+        try {
+            parsed = parse_json_unique(reply.body).find("error") != nullptr;
+        } catch (const std::exception&) {}
+        check(reply.status == 500 && parsed &&
+                  reply.body.find("handler failed: \xef\xbf\xbd\xef\xbf\xbd(\xef\xbf\xbd end") != std::string::npos,
+              "500 body replaces invalid UTF-8 with U+FFFD");
+    }
+    {   // a fractional max_tokens is a client error in the clamping (non-exact) mode too
+        const auto reply = http(port, "POST", "/v1/completions", R"({"model":"test-model","prompt":"hello","max_tokens":1.5})", auth);
+        const auto error = parse_json(reply.body);
+        check(reply.status == 400 && at(at(error, "error"), "param").as_string() == "max_tokens", "fractional max_tokens refused");
+    }
+    for (const char* key : {"Authorization: Bearer secreT\r\n", "Authorization: Bearer secre\r\n", "Authorization: Bearer secrets\r\n",
+                            "x-api-key: Secret\r\n", "x-api-key: \r\n"})  // near-miss keys are refused
+        check(http(port, "GET", "/v1/capabilities", "", key).status == 401, "near-miss API key refused");
+    check(http(port, "GET", "/v1/capabilities", "", "x-api-key: secret\r\n").status == 200, "x-api-key spelling accepted");
     for (const char* value : {"1.5", "1e100", "1e999", "-1", "17", "true", "\"8\""}) {
         const auto reply = http(port, "POST", "/v1/completions",
             std::string("{\"model\":\"test-model\",\"prompt\":\"hello\",\"max_tokens\":1,\"window_rows\":") + value + "}", auth);
@@ -1494,7 +1863,6 @@ int main() try {
         check(reply.status == 400 && at(at(error, "error"), "type").as_string() == "invalid_request_error" &&
               at(at(error, "error"), "param").as_string() == "window_rows", "invalid window_rows is a client error");
     }
-    const auto first_choice = [](const Json& j) -> const Json& { return at(j, "choices").as_array().at(0); };
     for (const bool server_default : {false, true}) {
         const auto headers = auth + std::string("X-Test-Config: thinking-") + (server_default ? "on" : "off") + "\r\n";
         const auto caps = parse_json(http(port, "GET", "/v1/capabilities", "", headers).body);
@@ -1879,9 +2247,9 @@ int main() try {
             }
         }
         {
-            auto body = parse_json(R"({"messages":[{"role":"user","content":"JSON"}],"response_format":{"type":"json_object"},"enable_thinking":false,"stop":"","temperature":0.7,"tools":[],"tool_choice":"none"})");
+            auto body = parse_json(R"({"messages":[{"role":"user","content":"JSON"}],"response_format":{"type":"json_object"},"enable_thinking":false,"stop":"","temperature":0,"tools":[],"tool_choice":"none"})");
             const auto reply = http(port, "POST", "/v1/chat/completions", body.dump(), auth + "X-Test-Config: constraints-greedy\r\n");
-            check(reply.status == 200, "effective greedy downgrade, empty stop and disabled tools admitted"); verdict(parse_json(reply.body), "complete");
+            check(reply.status == 200, "greedy constraints with empty stop and disabled tools admitted"); verdict(parse_json(reply.body), "complete");
         }
         for (const auto& scenario : {std::string("CONSTRAINT_FAILURE"), std::string("CONSTRAINT_CONTEXT"), std::string("CONSTRAINT_REASON_EOS")}) {
             auto body = parse_json(R"({"input":"JSON","text":{"format":{"type":"json_object"}},"max_output_tokens":128})");
@@ -1917,6 +2285,7 @@ int main() try {
         }
     }
 
+
     {
         const auto request = [&](const std::string& fields, const std::string& mode = "sample") {
             return http(port, "POST", "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":1" + fields + "}",
@@ -1937,7 +2306,41 @@ int main() try {
         filters_equal(receipt, "server", 0.7, 20, 0.9, 0.1);
         const auto captured = engine.sampling().back();
         check(captured.temperature == 0.7 && captured.top_k == 20 && captured.top_p == 0.9 && captured.min_p == 0.1, "engine receives server filters");
-        check(captured.seeded && captured.seed == static_cast<std::uint64_t>(at(receipt, "seed").as_int()), "API draws and echoes effective seed");
+        // S2: an omitted seed at temperature > 0 is fresh per request, echoed, and replays exactly when sent back.
+        check(captured.seeded && captured.seed == static_cast<std::uint64_t>(at(receipt, "seed").as_int()) &&
+              at(receipt, "seed_source").as_string() == "random", "API submits and echoes the drawn seed");
+        {
+            std::set<std::uint64_t> drawn{captured.seed};
+            for (int k = 0; k < 7; ++k) {
+                const auto again = parse_json(request("", "defaults").body);
+                const auto seed = static_cast<std::uint64_t>(at(at(again, "strix"), "seed").as_int());
+                check(engine.sampling().back().seed == seed && seed <= static_cast<std::uint64_t>(INT64_MAX), "regenerate: echoed seed is the submitted one, in range");
+                drawn.insert(seed);
+            }
+            check(drawn.size() >= 7, "regenerate: repeated unseeded sampled requests draw fresh seeds");
+            const auto replay = parse_json(request(",\"seed\":" + std::to_string(captured.seed), "defaults").body);
+            check(engine.sampling().back().seed == captured.seed && at(at(replay, "strix"), "seed_source").as_string() == "request" &&
+                  static_cast<std::uint64_t>(at(at(replay, "strix"), "seed").as_int()) == captured.seed, "the echoed seed replays the request");
+            for (int k = 0; k < 3; ++k) {  // an explicit seed 0 is a seed, never replaced
+                const auto zero = parse_json(request(",\"seed\":0", "defaults").body);
+                check(engine.sampling().back().seeded && engine.sampling().back().seed == 0 && at(at(zero, "strix"), "seed").as_int() == 0 &&
+                      at(at(zero, "strix"), "seed_source").as_string() == "request", "explicit seed 0 stays deterministic");
+            }
+            for (int k = 0; k < 3; ++k) {  // the off switch: the omitted seed of the command line
+                const auto fixed = parse_json(request("", "fixed-seed").body);
+                check(engine.sampling().back().seed == strix::TokenSamplingPolicy{}.seed && at(at(fixed, "strix"), "seed_source").as_string() == "fixed" &&
+                      static_cast<std::uint64_t>(at(at(fixed, "strix"), "seed").as_int()) == strix::TokenSamplingPolicy{}.seed, "random_omitted_seed off keeps the CLI default seed");
+                const auto configured = parse_json(request("", "server-seed").body);
+                check(engine.sampling().back().seed == 91 && at(at(configured, "strix"), "seed_source").as_string() == "server", "a configured default seed is never replaced");
+            }
+            const auto greedy = parse_json(request(",\"temperature\":0", "defaults").body);
+            check(!at(greedy, "strix").find("seed") && !at(greedy, "strix").find("seed_source") && engine.sampling().back().temperature == 0.0 &&
+                  !engine.sampling().back().seeded, "temperature 0 draws no seed");
+            const auto caps = [&](const std::string& mode) {
+                return at(at(parse_json(http(port, "GET", "/v1/capabilities", "", auth + "X-Test-Config: " + mode + "\r\n").body), "sampling"), "omitted_seed").as_string();
+            };
+            check(caps("defaults") == "random" && caps("fixed-seed") == "fixed" && caps("server-seed") == "server", "capabilities state the omitted-seed policy");
+        }
         const auto explicit_values = parse_json(request(",\"temperature\":0.5,\"top_k\":5,\"top_p\":0.8,\"min_p\":0.2,\"seed\":42", "defaults").body);
         filters_equal(at(explicit_values, "strix"), "request", 0.5, 5, 0.8, 0.2);
         check(at(at(explicit_values, "strix"), "seed").as_int() == 42 && engine.sampling().back().seed == 42, "explicit seed echoed and submitted");
@@ -2043,7 +2446,7 @@ int main() try {
         Json canonical = Json::object();
         for (const auto& [key, value] : doc.as_object()) if (key != "capabilities_id") canonical.set(key, value);
         std::uint64_t hash = 14695981039346656037ULL;
-        for (const unsigned char c : canonical.dump()) { hash ^= c; hash *= 1099511628211ULL; }
+        for (const char c : canonical.dump()) { hash ^= static_cast<unsigned char>(c); hash *= 1099511628211ULL; }
         char hex[17]; std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(hash));
         check(id == hex, "capabilities FNV-1a canonical dump");
         for (const char* path : {"/api/status", "/health"})
@@ -2069,8 +2472,54 @@ int main() try {
             "Qwen HTTP rotary capabilities declare native and CLI-only YaRN");
         const auto rejected = parse_json(http(port, "GET", "/v1/capabilities", "", auth + "X-Test-Config: reject\r\n").body);
         check(at(at(rejected, "sampling"), "positive_temperature").as_string() == "reject" && !at(at(rejected, "endpoints"), "responses").as_bool(), "reject policy and disabled endpoint capabilities");
+        // An omitted temperature stays greedy whatever filters arrive (the existing HTTP contract): filter-only traffic
+        // runs on a server that cannot sample, and only a positive temperature is refused, with the stable reason.
+        for (const char* fields : {R"(,"top_k":2)", R"(,"top_p":0.5)", R"(,"min_p":0.1)", R"(,"top_p":0.9,"seed":7)",
+                                   R"(,"temperature":0,"top_k":2)"}) {
+            const auto before_filter = engine.sampling().size();
+            const auto greedy = http(port, "POST", "/v1/completions",
+                std::string(R"({"model":"test-model","prompt":"hello","max_tokens":1)") + fields + "}", auth + "X-Test-Config: reject\r\n");
+            check(greedy.status == 200 && engine.sampling().size() == before_filter + 1 && engine.sampling().back().temperature == 0.0,
+                  "reject server runs a request without temperature greedy, filters or not");
+        }
+        const auto refused = http(port, "POST", "/v1/completions", R"({"model":"test-model","prompt":"hello","max_tokens":1,"temperature":1})",
+                                  auth + "X-Test-Config: reject\r\n");
+        check(refused.status == 400 && at(parse_json(refused.body), "error").dump().find("sampling is refused on this server") != std::string::npos,
+              "reject server refuses a positive temperature with the stable reason");
         const auto before = engine.prompts().size();
         check(http(port, "POST", "/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"temperature":1})", auth + "X-Test-Config: reject\r\n").status == 400 && engine.prompts().size() == before, "sampling reject semantics unchanged");
+        // S1: with no policy named, a positive temperature on an engine that cannot sample is a 400 on every
+        // generation route (never a 200 with greedy text); greedy requests still run; the fallback is explicit.
+        check(ApiConfig{}.sampling_policy == "reject", "the default sampling policy rejects");
+        const auto default_policy = auth + "X-Test-Config: default-policy\r\n";
+        check(at(at(parse_json(http(port, "GET", "/v1/capabilities", "", default_policy).body), "sampling"), "positive_temperature").as_string() == "reject",
+              "default policy capabilities state reject");
+        for (const auto& [path, body] : std::vector<std::pair<std::string, std::string>>{
+                {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":1,"temperature":0.7})"},
+                {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":1,"temperature":0.7,"stream":true})"},
+                {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":1,"temperature":0.7,"seed":3})"},
+                {"/v1/completions", R"({"prompt":"hello","max_tokens":1,"temperature":1})"},
+                {"/v1/responses", R"({"input":"Hi","max_output_tokens":1,"temperature":0.2})"},
+                {"/v1/messages", R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":1,"temperature":1})"}}) {
+            const auto prompts_before = engine.prompts().size();
+            const auto answer = http(port, "POST", path, body, default_policy);
+            check(answer.status == 400 && engine.prompts().size() == prompts_before, "default policy: positive temperature is a 400 before any engine work on " + path);
+            const auto error = at(parse_json(answer.body), "error").dump();
+            check(error.find("sampling is refused on this server") != std::string::npos && error.find("temperature") != std::string::npos,
+                  "default policy: the 400 names the reason and the field on " + path);
+        }
+        {
+            const auto prompts_before = engine.prompts().size();
+            const auto greedy = http(port, "POST", "/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":1,"temperature":0})", default_policy);
+            check(greedy.status == 200 && engine.prompts().size() == prompts_before + 1 && engine.sampling().back().temperature == 0.0, "default policy: temperature 0 still runs");
+            const auto omitted = http(port, "POST", "/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":1})", default_policy);
+            check(omitted.status == 200 && at(at(parse_json(omitted.body), "strix"), "sampling_effective").as_string() == "greedy", "default policy: omitted temperature still runs greedy");
+            // the explicit fallback (this fixture's base policy) states the downgrade in the strix block of a 200
+            const auto fallback = parse_json(http(port, "POST", "/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":1,"temperature":0.7})", auth + "X-Test-Config: quiet\r\n").body);
+            check(at(at(fallback, "strix"), "sampling_requested").as_string() == "sample" && at(at(fallback, "strix"), "sampling_effective").as_string() == "greedy" &&
+                  at(at(fallback, "strix"), "note").as_string() == "temperature ignored: this engine decodes greedy (exact)" && engine.sampling().back().temperature == 0.0,
+                  "explicit greedy fallback states requested vs effective sampling");
+        }
         const auto off = auth + "X-Test-Config: off\r\n";
         check(http(port, "GET", "/v1/capabilities", "", off).status == 404, "capabilities off");
         check(http(port, "POST", "/v1/responses", "{}", off).status == 404, "responses off");
@@ -2175,6 +2624,10 @@ int main() try {
         for (const auto& recent : at(status, "requests").as_array()) check(!recent.find("power"), "request power receipt served without the API key");
         check(strix::power::sampler_enabled(), "authorization fixture needs the sampler enabled");
         const auto keyed = parse_json(http(port, "GET", "/api/status", "", auth).body);
+        const auto* instance = status.find("worker_instance_id");
+        check(instance && instance->is_string() && !instance->as_string().empty() &&
+              at(keyed, "worker_instance_id").as_string() == instance->as_string(),
+              "status exposes the same worker instance with and without authentication");
         check(keyed.find("power") && at(*keyed.find("power"), "schema").as_string() == "strix-power-status-v1", "power view with the API key");
         const auto& keyed_recent = at(keyed, "requests").as_array();
         check(!keyed_recent.empty() && keyed_recent[0].find("power"), "keyed recent request must carry an actual power receipt");
@@ -2788,6 +3241,28 @@ int main() try {
             }
         }
         const auto session_auth = auth + "X-Test-Sessions: 1\r\n";
+        {
+            // The session anchor (ApiConfig::session_anchor): a named chat turn carries the token count of its prompt
+            // without the generation header, and the next turn's prompt repeats those tokens whatever the reply
+            // renders to. No mark without a session name, on a raw prompt, or on a server that did not ask for it.
+            const auto anchor_auth = auth + "X-Test-Sessions: anchor\r\n";
+            const std::string first = R"("messages":[{"role":"user","content":"Hello"}],"max_tokens":1)";
+            const std::string second = R"("messages":[{"role":"user","content":"Hello"},{"role":"assistant","content":"He"},{"role":"user","content":"Hell"}],"max_tokens":1)";
+            check(http(port,"POST","/v1/chat/completions","{"+first+R"(,"session":"anchor_a"})",anchor_auth).status==200,"anchored session turn runs");
+            const auto anchor=engine.last_session_anchor.load();
+            const auto turn1=engine.prompts().back().first;
+            check(anchor!=0U && anchor<turn1.size(),"a named chat turn carries its session anchor before the generation header");
+            check(http(port,"POST","/v1/chat/completions","{"+second+R"(,"session":"anchor_a"})",anchor_auth).status==200,"anchored follow-up runs");
+            const auto turn2=engine.prompts().back().first;
+            check(engine.last_session_anchor.load()>anchor && turn2.size()>anchor &&
+                  std::equal(turn1.begin(),turn1.begin()+anchor,turn2.begin()),"the next turn's prompt repeats the tokens before the anchor");
+            check(http(port,"POST","/v1/chat/completions","{"+first+"}",anchor_auth).status==200 && engine.last_session_anchor.load()==0U,
+                  "no session name: no anchor");
+            check(http(port,"POST","/v1/completions",R"({"prompt":[1,2],"max_tokens":1,"session":"anchor_b"})",anchor_auth).status==200 &&
+                  engine.last_session_anchor.load()==0U,"a raw prompt has no anchor");
+            check(http(port,"POST","/v1/chat/completions","{"+first+R"(,"session":"anchor_c"})",session_auth).status==200 &&
+                  engine.last_session_anchor.load()==0U,"a server that keeps no anchors computes none");
+        }
         const auto budget=http(port,"POST","/v1/completions",
             R"({"prompt":[1,2],"max_tokens":1,"session":"budget_refusal"})",session_auth);
         check(budget.status==507 && at(at(parse_json(budget.body),"error"),"code").as_string()=="session_budget",

@@ -1,5 +1,6 @@
 // deepseek41 CUDA prefill: device profile (cuda_ds41_gpu_profile.hpp).
 #include "strix/cuda/ds41_gpu_profile.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/cuda/ds41_common.hpp"
 
@@ -68,7 +69,7 @@ void query_pcie(GpuProfile& p) {
 }
 
 std::filesystem::path default_cache_dir() {
-    if (const char* v = std::getenv("STRIX_GPU_PROFILE_DIR")) return v;
+    if (const char* v = ::strix::levers::raw("STRIX_GPU_PROFILE_DIR")) return v;
 #ifdef _WIN32
     if (const char* v = std::getenv("LOCALAPPDATA")) return std::filesystem::path(v) / "strix";
 #endif
@@ -153,7 +154,7 @@ GpuProfile query_gpu_profile(int device, bool probe, bool force_probe, double se
     const std::filesystem::path dir = cache_dir.empty() ? default_cache_dir() : std::filesystem::path(cache_dir);
     const std::filesystem::path file = dir / ("strix-gpu-" + p.uuid + ".json");
     p.cache_file = file.string();
-    if (const char* v = std::getenv("STRIX_GPU_PROBE"); v && std::string(v) == "force") force_probe = true;
+    if (const char* v = ::strix::levers::raw("STRIX_GPU_PROBE"); v && std::string(v) == "force") force_probe = true;
     {
         // a value older than a day is measured again (drivers, BIOS and slots change)
         std::error_code ec;

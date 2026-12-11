@@ -11,7 +11,7 @@
 #include <string>
 
 #include "strix/cuda/qwen_prefill.hpp"
-#include "strix/profiles/qwen.hpp"
+#include "strix/profiles/qwen_cuda.hpp"
 
 namespace strix::cuda::qwen_turbo {
 
@@ -39,6 +39,7 @@ inline bool take_option(int argc, char** argv, int& i, Request& r) {
 struct Resolved {
     pq::Resolution resolution;
     bool onfly_nvfp4 = false;
+    std::string pack;  // converted: the nvfp4-a8 pack the images are read from (empty: onfly conversion at load)
     std::string cache_namespace;
 
     // --print-effective-config text: profile, requested / effective weights with the reason, namespace, arithmetic.
@@ -47,6 +48,7 @@ struct Resolved {
         if (resolution.is_turbo()) {
             out += resolution.weights.describe();
             out += "turbo cache_namespace " + cache_namespace + "\n";
+            if (!pack.empty()) out += "turbo pack " + pack + " (nvfp4-a8 images, same bytes as onfly)\n";
             out += std::string("turbo onfly ") + (onfly_nvfp4 ?
                 "dense Q8_0 roles (gdn qkv/z/out, qsa q/k/v/o, shared expert) -> nvfp4 at load, arithmetic nvfp4-a8-v1 in "
                 "decode windows; prefill blocks, routed experts, LM head, hyper mixes, router, MTP draft: pack form" :
@@ -60,19 +62,27 @@ struct Resolved {
     }
 };
 
-// Resolves and validates (throws when a turbo weight request cannot be honoured).
-inline Resolved resolve(const Request& r) {
+// Resolves and validates (throws when a turbo weight request cannot be honoured). `rows`: the engine's lever table read
+// through its turbo cells (the Qwen CUDA engine passes strix/profiles/qwen_cuda.hpp); empty: the weight toggle alone.
+inline Resolved resolve(const Request& r, std::span<const pq::Lever> rows = {}) {
     pq::Inputs inputs = r.inputs;
     inputs.caps = &pq::kCudaWeightCaps;
-    Resolved out{pq::resolve(r.profile.value_or(pq::Name::standard), inputs, {}), false, {}};
+    Resolved out{pq::resolve(r.profile.value_or(pq::Name::standard), inputs, rows,
+                             ::strix::qwen::cuda_profile::ladder_rows), false, {}, {}};
     out.resolution.weights.require_honoured();
-    out.onfly_nvfp4 = out.resolution.is_turbo() && out.resolution.weights.effective == tb::Source::onfly;
+    // converted reads the same nvfp4-a8 images from a pack (strix/weight/formats/nvfp4_a8_pack.hpp): every route is the
+    // onfly one, only the images' source differs.
+    out.onfly_nvfp4 = out.resolution.is_turbo() && (out.resolution.weights.effective == tb::Source::onfly ||
+                                                    out.resolution.weights.effective == tb::Source::converted);
+    if (out.resolution.is_turbo() && out.resolution.weights.effective == tb::Source::converted)
+        out.pack = out.resolution.weights.pack;
     out.cache_namespace = out.resolution.cache_namespace();
     return out;
 }
 
 inline void apply(const Resolved& r, qwen_prefill::Config& config) {
     config.turbo_onfly_nvfp4 = r.onfly_nvfp4;
+    config.turbo_pack = r.pack;
     config.turbo_namespace = r.cache_namespace;
 }
 

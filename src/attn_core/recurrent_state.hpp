@@ -20,9 +20,6 @@
 #define STRIX_RS_FN inline
 #define STRIX_RS_UNROLL
 #endif
-#if defined(__CUDACC__)
-#include <cuda_fp16.h>
-#endif
 
 namespace strix::attn_core::rstate {
 
@@ -178,6 +175,35 @@ template <RecurrentStateType Type> STRIX_RS_FN float round_in_register(float val
         return f32_from_f16_host(f16_from_f32_host(value));
 #endif
     } else return value;
+}
+
+// Codec<Type>::store(value) bit for bit in select form: the NaN early return of bf16_from_f32 / the HIP f16_from_f32
+// became one exec-masked branch per element in an unrolled register tile (GDN chunk scan, allin56 g31: 436-476 B of
+// spills). Codec::store keeps its own form: the decode recurrent kernels are tuned around it (their SGPR spill records
+// grow with the select form).
+template <RecurrentStateType Type> STRIX_RS_FN typename Codec<Type>::Elem store_select(float value) {
+    if constexpr (Type == RecurrentStateType::f32) return value;
+    else if constexpr (Type == RecurrentStateType::bf16) {
+        const auto bits = f32_bits(value);
+        const auto canonical_nan = static_cast<std::uint16_t>(((bits >> 16) & 0x8000U) | 0x7fc0U);
+        const auto rounded = static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16);
+        return (bits & 0x7fffffffU) > 0x7f800000U ? canonical_nan : rounded;
+    } else {
+#if defined(__HIP_DEVICE_COMPILE__)
+        __asm__ volatile("" : "+v"(value));  // no fptrunc(fmul / fma) -> v_fma_mixlo fold (see f16_from_f32)
+        const auto narrowed = __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(value));
+#elif defined(__CUDA_ARCH__)
+        const auto narrowed = __half_as_ushort(__float2half_rn(value));
+#else
+        const auto narrowed = f16_from_f32_host(value);
+#endif
+        const auto canonical_nan = static_cast<std::uint16_t>((f32_bits(value) >> 16 & 0x8000U) | 0x7e00U);
+        return value != value ? canonical_nan : narrowed;
+    }
+}
+// The value the state holds after one store, load(store(value)), canonical NaN included (select form).
+template <RecurrentStateType Type> STRIX_RS_FN float stored_value(float value) {
+    return Codec<Type>::load(store_select<Type>(value));
 }
 
 // Host round trip (reference arms, quality oracles): the float the state holds after one store.

@@ -26,6 +26,7 @@ struct Q6pPackHeader {
 struct HipQ6pPack {
     std::shared_ptr<const MappedModelFile> mapped;
     std::shared_ptr<const HipModelResidency> residency;
+    ModelContentIdentity content;  // SHA-256 of the pack bytes actually mapped (for the cache key)
     std::uint64_t q6p_tensors = 0, bf16_tensors = 0, q6p_bytes = 0, replaced_bytes = 0;
     ~HipQ6pPack();
 };

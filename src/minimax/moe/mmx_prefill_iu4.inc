@@ -12,7 +12,7 @@ int g_iu4_override = -1;
 // plan 2 when the (expert, token) pairs average >= min_rows rows per expert, else plan 1. Both the unfused control
 // and the chain use the shared moe_i4::kPlan2Rows policy.
 int iu4_plan(std::size_t pairs, std::size_t min_rows = strix::core::moe_i4::kPlan2Rows) {
-    const char* p = std::getenv("STRIX_MMX_IU4_PLAN");
+    const char* p = ::strix::levers::raw("STRIX_MMX_IU4_PLAN");
     if (p == nullptr || *p == '\0') return pairs >= min_rows * kI4Experts ? 2 : 1;
     if (std::strcmp(p, "0") == 0) return 0;
     if (std::strcmp(p, "1") == 0) return 1;
@@ -327,13 +327,13 @@ void i4_convert(const I4Source& src, const I4Layer& out, hipStream_t stream, boo
 void set_prefill_iu4(int on) { g_iu4_override = on; }
 bool prefill_iu4() {
     if (g_iu4_override >= 0) return g_iu4_override != 0;
-    const char* p = std::getenv("STRIX_MMX_PF_IU4");
+    const char* p = ::strix::levers::raw("STRIX_MMX_PF_IU4");
     if (p == nullptr || *p == '\0' || std::strcmp(p, "1") == 0) return true;
     if (std::strcmp(p, "0") == 0) return false;
     throw std::invalid_argument("STRIX_MMX_PF_IU4 must be 0 or 1");
 }
 bool prefill_fakeq_a4() {
-    const char* p = std::getenv("STRIX_MMX_FAKEQ_A4");
+    const char* p = ::strix::levers::raw("STRIX_MMX_FAKEQ_A4");
     if (p == nullptr || *p == '\0' || std::strcmp(p, "0") == 0) return false;
     if (std::strcmp(p, "1") == 0) return true;
     throw std::invalid_argument("STRIX_MMX_FAKEQ_A4 must be 0 or 1");

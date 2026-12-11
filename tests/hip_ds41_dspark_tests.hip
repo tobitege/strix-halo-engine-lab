@@ -5,12 +5,13 @@
 // STRIX_DS41_DSPARK_DUMP=<dir> writes the inputs and outputs of the real draft steps as raw files.
 
 #include "strix/gguf_reader.hpp"
-#include "strix/hip_ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/hip_ds41_dspark.hpp"
 #include "ds41_dspark_model.hpp"
-#include "strix/dist/communicator.hpp"
-#include "strix/ds41_dspark_vocab.hpp"
+#include "strix/dist/communicator_hip.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -218,9 +219,35 @@ void test_real(const Files& f) {
     const auto model = load_model(f);
     const auto& w = model->w;
     DeviceDrafter device(w);
+    {
+        device.set_sequences(2U);
+        device.select(0U);
+        device.skip_to(11U);
+        const auto first = device.draft(17U, false, nullptr, 1U);
+        device.select(1U);
+        device.skip_to(29U);
+        const auto second = device.draft(19U, false);
+        const std::array<DeviceDrafter::DraftRequest, 2> requests{{{1U, 19U, block_size}, {0U, 17U, 1U}}};
+        const auto batch = device.draft_batch(requests);
+        report("independent batch keeps selected sequence and frontier",
+               device.selected() == 1U && device.next() == 29U ? 0U : 1U);
+        for (std::size_t i = 0; i < requests.size(); ++i) {
+            const auto& ref = i == 0U ? second : first;
+            const auto count = requests[i].depth;
+            const auto& actual = batch[i];
+            std::size_t mismatch = actual.tokens[0] != ref.tokens[0] ? 1U : 0U;
+            for (std::size_t j = 0; j < count; ++j) {
+                mismatch += actual.tokens[j + 1U] != ref.tokens[j + 1U] ? 1U : 0U;
+                mismatch += std::memcmp(&actual.confidence[j], &ref.confidence[j], sizeof(float)) != 0 ? 1U : 0U;
+            }
+            report("independent batch token and confidence words, lane " + std::to_string(i), mismatch);
+        }
+        device.set_sequences(1U);
+        device.reset();
+    }
     std::cout << "real weights loaded and uploaded in "
               << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s\n";
-    const char* dump_env = std::getenv("STRIX_DS41_DSPARK_DUMP");
+    const char* dump_env = ::strix::levers::raw("STRIX_DS41_DSPARK_DUMP");
     const std::string dir = dump_env ? dump_env : "";
 
     // Main rows: 130 committed rows of synthetic target hidden states (positions 0..129).
@@ -295,7 +322,7 @@ void test_real(const Files& f) {
         compare_drafts(device.draft(42U, true), draft(w, s7, 42U, true, v), "draft at position 7, vocabulary 32768 + 3");
         // The real draft vocabulary (STRIX_DS41_DSPARK_VOCAB_DIR): automatic choice for a prompt made of
         // pack-es tokens (core32k + pack-es + context rows), then context rows added during generation.
-        if (const char* vocab_dir = std::getenv("STRIX_DS41_DSPARK_VOCAB_DIR"); vocab_dir && *vocab_dir) {
+        if (const char* vocab_dir = ::strix::levers::raw("STRIX_DS41_DSPARK_VOCAB_DIR"); vocab_dir && *vocab_dir) {
             const auto es = read_vocabulary_file(std::string(vocab_dir) + "/pack-es16k.bin");
             const std::vector<std::uint32_t> prompt(es.begin(), es.begin() + 40);
             auto choice = choose_vocabulary(std::string("auto:") + vocab_dir, prompt);
@@ -472,15 +499,146 @@ void test_cand(const Files& f) {
     setenv("STRIX_DS41_DSPARK_MARKOV", "full", 1);
 }
 
+// Contexts with different histories, positions and vocabulary domains (the lanes of a batched draft).
+void build_batch_contexts(DeviceDrafter& device, std::uint32_t lanes, std::span<const float> hidden_rows, bool mixed_domains) {
+    device.set_sequences(lanes);
+    for (std::uint32_t i = 0; i < lanes; ++i) {
+        device.select(i);
+        if (i % 4U == 1U) device.skip_to(1000U + 37U * i);  // a sequence whose earlier rows the drafter never saw
+        const std::uint32_t rows = i % 4U == 1U ? (i % 3U) * 2U : std::min(3U + 11U * i, 128U);  // some rings wrap, some are empty
+        if (rows != 0U)
+            device.append_hidden(hidden_rows.subspan(static_cast<std::size_t>(i % 8U) * main_width, static_cast<std::size_t>(rows) * main_width), rows);
+        if (!mixed_domains) continue;
+        if (i % 5U == 2U) device.set_vocabulary(Vocab{32768U, {40000U + i, 50000U, 60000U + i}});
+        else if (i % 3U == 1U) device.set_vocabulary(Vocab{32768U, {}});
+        else if (i == 8U) device.set_vocabulary(Vocab{65536U, {}});
+    }
+    device.select(0U);
+}
+
+// STRIX_DS41_DSPARK_BATCH_1PASS: the batched forward against one draft per context, the same build and weights. Every
+// lane's drafted tokens, confidence bits and domain size must be those of the serial loop, for both Markov forms, for
+// one pass and several, and for the wide-row launches.
+void test_batch_one_pass(const Files& f) {
+    const auto model = load_model(f);
+    const std::uint32_t lanes = 17U;
+    const auto hidden_rows = normal_values(static_cast<std::size_t>(136) * main_width, 1.0F, 91);
+    std::vector<DeviceDrafter::DraftRequest> requests;
+    for (std::uint32_t i = 0; i < lanes; ++i) requests.push_back({i, 1000U + 13U * i, 1U + i % block_size});
+    // Two proposals of one context with extra ids (context 2), among others: the call must be the serial loop.
+    std::vector<DeviceDrafter::DraftRequest> repeated(requests.begin(), requests.begin() + 6);
+    repeated.push_back({2U, 4242U, block_size});
+    // single_passes: passes of one lane, which run the single draft (17 lanes in passes of 16: 16 + 1).
+    struct Arm { const char* one_pass; const char* pass_lanes; const char* wide; const char* label; std::uint64_t passes, single_passes; };
+    const Arm arms[] = {{"0", "16", "0", "serial", 0U, 0U}, {"1", "32", "0", "one pass", 1U, 0U},
+                        {"1", "16", "0", "passes of 16 + 1 lanes", 2U, 1U}, {"1", "5", "0", "passes of 5 lanes", 4U, 0U},
+                        {"1", "32", "16", "wide 16", 1U, 0U}, {"1", "32", "32", "wide 32", 1U, 0U}};
+    for (const char* markov : {"full", "cand"}) {
+        setenv("STRIX_DS41_DSPARK_MARKOV", markov, 1);
+        std::vector<Draft> reference, reference_twice;
+        for (const auto& arm : arms) {
+            setenv("STRIX_DS41_DSPARK_BATCH_1PASS", arm.one_pass, 1);
+            setenv("STRIX_DS41_DSPARK_BATCH_LANES", arm.pass_lanes, 1);
+            setenv("STRIX_DS41_DSPARK_BATCH_WIDE", arm.wide, 1);
+            DeviceDrafter device(model->w);
+            build_batch_contexts(device, lanes, hidden_rows, true);
+            device.select(3U);
+            const auto drafts = device.draft_batch(requests);
+            const auto stats_all = device.batch_stats();
+            const auto twice = device.draft_batch(repeated);
+            const std::string twice_reason = device.batch_stats().reason;
+            const auto single = device.draft_batch(std::span(requests).first(1U));  // one request: always the single draft
+            const auto stats = device.batch_stats();
+            const bool batched = arm.one_pass[0] == '1';
+            const std::string label = std::string("batched draft, markov ") + markov + ", " + arm.label;
+            report(label + ": form (batched calls " + std::to_string(stats.batched_calls) + ", serial " + std::to_string(stats.serial_calls) +
+                       ", passes " + std::to_string(stats.passes) + ", reason " + stats.reason + ")",
+                   stats.batched_calls == (batched ? 1U : 0U) && stats.serial_calls == (batched ? 2U : 3U) && stats.passes == arm.passes &&
+                           stats.single_passes == arm.single_passes && stats_all.reason == std::string(batched ? "one-pass" : "off") &&
+                           twice_reason == (batched ? "duplicate-sequence" : "off") && device.selected() == 3U
+                       ? 0U
+                       : 1U);
+            if (!batched) {
+                reference = drafts;
+                reference_twice = twice;
+                continue;
+            }
+            std::size_t twice_bad = 0;
+            for (std::size_t i = 0; i < repeated.size(); ++i) {
+                twice_bad += twice[i].tokens[0] != reference_twice[i].tokens[0] ? 1U : 0U;
+                for (std::uint32_t j = 0; j < repeated[i].depth; ++j) {
+                    twice_bad += twice[i].tokens[j + 1U] != reference_twice[i].tokens[j + 1U] ? 1U : 0U;
+                    twice_bad += std::memcmp(&twice[i].confidence[j], &reference_twice[i].confidence[j], sizeof(float)) != 0 ? 1U : 0U;
+                }
+            }
+            report(label + ": a repeated sequence = one draft per context (reason " + twice_reason + ")", twice_bad);
+            std::size_t bad = 0;
+            for (std::size_t i = 0; i < requests.size(); ++i) {
+                bad += drafts[i].tokens[0] != reference[i].tokens[0] ? 1U : 0U;
+                for (std::uint32_t j = 0; j < requests[i].depth; ++j) {
+                    bad += drafts[i].tokens[j + 1U] != reference[i].tokens[j + 1U] ? 1U : 0U;
+                    bad += std::memcmp(&drafts[i].confidence[j], &reference[i].confidence[j], sizeof(float)) != 0 ? 1U : 0U;
+                    bad += drafts[i].candidates[j] != reference[i].candidates[j] ? 1U : 0U;
+                }
+            }
+            report(label + ": every lane's tokens, confidence bits and domain size = one draft per context", bad);
+            std::size_t single_bad = single[0].tokens != reference[0].tokens ? 1U : 0U;
+            single_bad += std::memcmp(single[0].confidence.data(), reference[0].confidence.data(), requests[0].depth * sizeof(float)) != 0 ? 1U : 0U;
+            report(label + ": a single request = the single draft", single_bad);
+        }
+    }
+    unsetenv("STRIX_DS41_DSPARK_BATCH_1PASS");
+    unsetenv("STRIX_DS41_DSPARK_BATCH_LANES");
+    unsetenv("STRIX_DS41_DSPARK_BATCH_WIDE");
+    setenv("STRIX_DS41_DSPARK_MARKOV", "full", 1);
+}
+
+// Bench mode STRIX_DS41_DSPARK_BENCH=batch: draft_batch over STRIX_DS41_DSPARK_BENCH_LANES contexts (default 8) at depth
+// STRIX_DS41_DSPARK_BENCH_DEPTH (default 1), with the process's STRIX_DS41_DSPARK_BATCH_* settings (one arm per run; an
+// A/B alternates runs). Prints the call's wall times and an FNV-1a of every lane's tokens and confidence bits, which
+// must be equal across arms.
+void bench_batch(const Files& f) {
+    const auto number = [](const char* name, std::uint32_t fallback) {
+        const char* v = ::strix::levers::raw(name);
+        return v && *v ? static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10)) : fallback;
+    };
+    const std::uint32_t lanes = std::clamp(number("STRIX_DS41_DSPARK_BENCH_LANES", 8U), 1U, 64U);
+    const std::uint32_t depth = std::clamp(number("STRIX_DS41_DSPARK_BENCH_DEPTH", 1U), 1U, block_size);
+    const auto model = load_model(f);
+    DeviceDrafter device(model->w);
+    const auto hidden_rows = normal_values(static_cast<std::size_t>(136) * main_width, 1.0F, 91);
+    build_batch_contexts(device, lanes, hidden_rows, false);
+    std::vector<DeviceDrafter::DraftRequest> requests;
+    for (std::uint32_t i = 0; i < lanes; ++i) requests.push_back({i, 1000U + 13U * i, depth});
+    std::vector<double> ms;
+    std::uint64_t digest = 14695981039346656037ULL;
+    for (int round = 0; round < 24; ++round) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto drafts = device.draft_batch(requests);
+        const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (round >= 4) ms.push_back(elapsed);  // the first calls load code and warm the weights
+        for (const auto& d : drafts)
+            for (std::uint32_t j = 0; j < depth; ++j) {
+                digest = (digest ^ d.tokens[j + 1U]) * 1099511628211ULL;
+                digest = (digest ^ std::bit_cast<std::uint32_t>(d.confidence[j])) * 1099511628211ULL;
+            }
+    }
+    std::sort(ms.begin(), ms.end());
+    const auto stats = device.batch_stats();
+    std::cout << "bench batch: lanes " << lanes << " depth " << depth << " form " << stats.reason << " (batched calls " << stats.batched_calls
+              << ", serial " << stats.serial_calls << ", passes " << stats.passes << "): median " << ms[ms.size() / 2U] << " ms, min " << ms.front()
+              << " ms, max " << ms.back() << " ms per call; digest " << std::hex << digest << std::dec << '\n';
+}
+
 // Bench mode (STRIX_DS41_DSPARK_BENCH=1): no host reference; seed 130 rows, then draft steps and
 // 3-row appends, for one-pass kernel traces.
 void bench(const Files& f) {
     const auto model = load_model(f);
     DeviceDrafter device(model->w);
-    if (const char* v = std::getenv("STRIX_DS41_DSPARK_VOCAB"); v && *v) {
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_VOCAB"); v && *v) {
         // auto: specs see a prompt of pack-es tokens when STRIX_DS41_DSPARK_BENCH_LANG=es, else none.
         std::vector<std::uint32_t> prompt;
-        if (const char* lang = std::getenv("STRIX_DS41_DSPARK_BENCH_LANG"); lang && *lang && std::string(v).rfind("auto:", 0) == 0) {
+        if (const char* lang = ::strix::levers::raw("STRIX_DS41_DSPARK_BENCH_LANG"); lang && *lang && std::string(v).rfind("auto:", 0) == 0) {
             const auto pack = read_vocabulary_file(std::string(v).substr(5) + "/pack-" + lang + "16k.bin");
             prompt.assign(pack.begin(), pack.begin() + 64);
         }
@@ -511,9 +669,13 @@ void bench(const Files& f) {
 
 int main() try {
     Files f;
-    if (const char* q2 = std::getenv("STRIX_DS41_Q2_GGUF")) f.q2 = q2;
-    if (const char* d = std::getenv("STRIX_DS41_DSPARK_GGUF")) f.dspark = d;
-    if (const char* b = std::getenv("STRIX_DS41_DSPARK_BENCH"); b && *b == '1' && !f.q2.empty() && !f.dspark.empty()) {
+    if (const char* q2 = ::strix::levers::raw("STRIX_DS41_Q2_GGUF")) f.q2 = q2;
+    if (const char* d = ::strix::levers::raw("STRIX_DS41_DSPARK_GGUF")) f.dspark = d;
+    if (const char* b = ::strix::levers::raw("STRIX_DS41_DSPARK_BENCH"); b && std::string(b) == "batch" && !f.q2.empty() && !f.dspark.empty()) {
+        bench_batch(f);
+        return 0;
+    }
+    if (const char* b = ::strix::levers::raw("STRIX_DS41_DSPARK_BENCH"); b && *b == '1' && !f.q2.empty() && !f.dspark.empty()) {
         bench(f);
         return 0;
     }
@@ -523,6 +685,7 @@ int main() try {
         test_real(f);
         test_two_ranks(f);
         test_cand(f);
+        test_batch_one_pass(f);
     }
     else std::cout << "real drafter checks skipped (set STRIX_DS41_Q2_GGUF and STRIX_DS41_DSPARK_GGUF)\n";
     if (failures) {

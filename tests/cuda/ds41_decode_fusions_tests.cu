@@ -3,6 +3,7 @@
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/cuda/ds41_layer_core.hpp"
 #include "strix/cuda/ds41_weights.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -302,7 +303,7 @@ void test_chain(c::TensorFile& f, cudaStream_t s) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    const char* path = std::getenv("STRIX_DS41_FIXTURE_GGUF");
+    const char* path = ::strix::levers::raw("STRIX_DS41_FIXTURE_GGUF");
     if (!path) { std::puts("SKIP: set STRIX_DS41_FIXTURE_GGUF"); return 77; }
     bool timing = false;
     std::string overlay;

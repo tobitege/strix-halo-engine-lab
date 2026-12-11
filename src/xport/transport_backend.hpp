@@ -39,6 +39,12 @@ public:
         runtime_.send(bytes, tag, how);
         return {runtime_.sent()};
     }
+    // A half-sum can be produced directly in the channel's slot or copied in
+    // from the engine's partial. Both use the same tag and FP32 payload size.
+    template<class Publish>
+    Ticket post_half_sum(Tag tag, std::size_t bytes, const void* partial, bool in_place, Publish how) {
+        return in_place ? post_publish(tag, bytes, how) : post_copy(tag, partial, bytes);
+    }
     RxView wait(Ticket ticket, Stream stream) {
         ordered(ticket, stream);
         const void* remote = runtime_.recv(); // existing stream wait packet

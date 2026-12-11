@@ -1,7 +1,7 @@
 #pragma once
 #include "hip_decode_options.hpp"
 #include "qwen_tiled_prompt_plan.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/q51_known_rows.hpp"
 #include "strix/session_state_layout.hpp"
 
@@ -28,25 +28,25 @@ inline PrefillExternalMemory qwen_prefill_external_memory(const Options& o, cons
     if(!o.known_prefix_prefill_rows || !o.known_prefix_window || !o.known_prefix_full_rows) return r;
     const auto key=mul(model.gdn_key_heads,model.gdn_key_head_dim);
     const auto value=mul(model.gdn_value_heads,model.gdn_value_head_dim);
-    // gdn_window_saved: aligned BF16 convolution, FP32 k/v/beta/gate;
-    // two banks of eight rows and one mapped GdnWindowControl per owner.
+    // gdn_row_span_saved: aligned BF16 convolution, FP32 k/v/beta/gate;
+    // two banks of eight rows and one mapped GdnRowSpanControl per owner.
     const auto saved=align(add(align(mul(add(mul(2U,key),value),2U)),
         mul(add(add(key,value),mul(2U,model.gdn_value_heads)),4U)));
     const auto owner=[&](std::uint64_t rows) {
-        // Conservative full-MoE/A8 bound even if a runtime off switch disables
-        // this allocation. Include every retained partial-row CSR variant.
-        if(q51_known_rows::prefill_csr_enabled(true,o.known_prefix_expert_union,true,false,
+        // The exact grouped route's lists live in the compiled arena. The A8
+        // bound includes every retained partial-row CSR variant.
+        if(!o.prompt_grouped_moe && q51_known_rows::prefill_csr_enabled(true,o.known_prefix_expert_union,true,false,
                 static_cast<std::uint32_t>(rows))) {
             const auto csr=q51_known_rows::prefill_csr_inventory(static_cast<std::uint32_t>(rows),
                 static_cast<std::uint32_t>(model.num_experts),static_cast<std::uint32_t>(model.num_experts_per_token));
             r.csr_fixed=add(r.csr_fixed,csr.fixed); r.csr_variants=add(r.csr_variants,csr.variants);
         }
-        r.staging=add(r.staging,mul(mul(rows,PleHashContract::maximum_heads),1024U));
+        r.staging=add(r.staging,mul(mul(rows,PleHistoryHashContract::maximum_heads),1024U));
         r.projections=add(r.projections,mul(mul(mul(rows,model.hidden_size),model.hc_count+1U),4U));
         r.gates=add(r.gates,mul(mul(rows,model.hc_count),4U));
         r.snapshots=add(r.snapshots,mul(mul(mul(model.hidden_size,model.hc_count),
             model.ple_conv_kernel_size-1U),mul(model.ngram_size,model.bytes_bf16)));
-        r.hashes=add(r.hashes,mul(rows,sizeof(PleHashResult)));
+        r.hashes=add(r.hashes,mul(rows,sizeof(PleHistoryHashResult)));
         r.gdn=add(r.gdn,add(mul(mul(saved,16U),model.gdn_layers),8U));
     };
     owner(o.known_prefix_prefill_rows);
@@ -84,5 +84,20 @@ inline std::uint64_t qwen_http_batch_staging_reserve(const Options& o,const Mode
     const auto predictor=add(mul(mul(model.kv_heads,model.head_dim),4U),mul(model.indexer_head_dim,2U));
     const auto held=mul(mul(model.hidden_size,model.hc_count),2U);
     return qwen_batch_staging_cap(o.prefix_cache_staging_bytes,row,fixed,predictor,held,o.known_prefix_prefill_rows);
+}
+// The prefix cache's one committed charge beside the OFF-terms owner, shared by inspection (resolve_http_session_ram)
+// and execution (first-slot cache headroom and native session RAM): an explicit payload and its batch staging, each
+// once. An automatic cache charges nothing here: its payload B and staging S are both fitted after residency from what
+// is left (fit_cache_late), so charging S at this boundary as well would count it twice.
+struct QwenCacheCommittedCharge {
+    std::uint64_t payload=0, staging=0;
+    [[nodiscard]] std::uint64_t total() const {
+        if(staging>UINT64_MAX-payload) throw std::overflow_error("prefix cache committed charge overflow");
+        return payload+staging;
+    }
+};
+inline QwenCacheCommittedCharge qwen_cache_committed_charge(const Options& o, std::uint64_t staging_reserve) {
+    if(o.cache_activation && o.cache_activation->automatic_path) return {};
+    return {o.prefix_cache_host_bytes, staging_reserve};
 }
 } // namespace strix::decode_cli

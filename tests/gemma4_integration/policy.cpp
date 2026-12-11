@@ -205,6 +205,31 @@ void multi_stream() {
 }
 // Drafter-confidence window config (STRIX_G4_MTP_CONF*): default ON per drafter, OFF switch, bounds, resolution
 // precedence (env > drafter config > drafter builtin > builtin_tau), and the chunked window rule.
+void shared_row_cost() {
+    for (const std::size_t width : {2U, 4U, 7U}) {
+        for (const bool costly : {false, true}) {
+            e::MultiStreamConfig cfg;
+            cfg.shared_rows = true;
+            cfg.max_k = 7U;
+            e::MultiStreamPolicy policy(cfg);
+            e::AutoPolicy acceptance;
+            std::vector<e::StreamCandidate> streams(width, {&acceptance, 100U, 7U});
+            std::size_t admitted = 0;
+            for (std::uint32_t cycle = 0; cycle < 128U; ++cycle) {
+                const auto plan = policy.choose(streams);
+                CHECK(plan.extra <= e::kDecodePassRows - width);
+                admitted += plan.extra && !plan.probe ? 1U : 0U;
+                const double wall = plan.extra != 0U && costly ? 100.0 : 10.0;
+                for (std::size_t lane = 0; lane < width; ++lane)
+                    if (const auto depth = plan.k[lane]; depth != 0U)
+                        acceptance.observe_multi(100U, depth, 0.1 * depth, outcome(depth, true));
+                policy.observe(width, plan.extra, wall, plan.probe);
+            }
+            CHECK(costly ? admitted == 0U : admitted > 0U);
+        }
+    }
+}
+
 void confidence() {
     const char* names[] = {"STRIX_G4_MTP_CONF","STRIX_G4_MTP_CONF_K","STRIX_G4_MTP_CONF_FIRST","STRIX_G4_MTP_CONF_STEP","STRIX_G4_MTP_CONF_MIN1","STRIX_G4_MTP_CONF_LONG"};
     for (const auto* n : names) set_env(n,nullptr);
@@ -314,6 +339,7 @@ int main() {
         simulate(true,false); simulate(false,false); simulate(true,true);
         measured_profile();
         multi_stream();
+        shared_row_cost();
         confidence();
         e::AutoPolicy changing;
         for (unsigned c = 0; c < 512; ++c) {

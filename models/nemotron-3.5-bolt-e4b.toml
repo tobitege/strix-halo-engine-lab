@@ -1,4 +1,4 @@
-# Export-only Nemotron 3.5 Bolt E4B contract (gemma4 architecture); does not configure execution.
+# Nemotron 3.5 Bolt E4B contract (gemma4 architecture).
 adapter = "gemma4-e4b-v1"
 name = "nemotron-3.5-bolt-e4b"
 schema = "strix-model/v1"
@@ -63,3 +63,74 @@ tap_layers = [5, 11, 17, 23, 35]
 [source]
 gguf_architecture = "gemma4"
 text_model_type = "gemma4_text"
+
+[weights.role]
+dense = ["q4_k", "exl3"]
+
+[drafter]
+kind = "model"
+
+[drafter.policy]
+lookup = true
+assistant = "drafter-mtp"
+block_weights = "drafter-dflash/model.gguf"
+block_rope = "drafter-dflash/rope.g4dr"
+
+# Launchers project these columns into the engine's native, gated registry.
+[presets]
+default = "fast"
+
+[presets.exact]
+levers = "exact"
+
+[presets.fast]
+levers = "fast"
+
+[presets.turbo]
+levers = "turbo"
+
+# Multi-device placement, resolved by the shared profile resolver (strix-serve --device-count N, strix-router
+# --description). The whole model fits one node, so two nodes serve independent requests as replicas behind
+# strix-router: each request runs on one node with the single-node identity. One device resolves single, as before.
+# The engine's layer pair stays an engine switch (legacy_env below) until its form is declared with a receipt.
+[multi_device]
+version = 1
+default = "single"
+fallback = "single"
+
+[multi_device.forms.replica]
+ranks = 2
+objective = "throughput"
+
+# Two or more requests ready at once (strix-serve --concurrency N, strix-router with N endpoints): each request runs on
+# one node with the single-node identity, so both nodes work instead of one. A single request keeps the default.
+[multi_device.regimes.concurrent]
+phase = "request"
+min_ready_requests = 2
+prefer = ["replica"]
+
+# Engine-read switches of this model that a [multi_device] key is planned to replace (listed in the effective
+# config when set; they still act inside the engine).
+[multi_device.legacy_env]
+STRIX_G4_PAIR = "forms.layers"
+STRIX_G4_PAIR_CUT = "forms.layers.cut"
+
+# Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
+[catalogue]
+engines = ["gemma4", "nemotron-3.5-bolt-e4b"]
+
+[multi_device.partition]
+# Weight byte counts are derived from the selected tensor table.
+layers = 42
+width = 2560
+mixer_units = 8
+dense_units = 10240
+experts = 0
+top_k = 0
+vocab_units = 262144
+join_bytes_per_row = 10240
+seam_bytes_per_row = 5120
+join = "gather"
+expert_join = "slots"
+reduce_reference_world = 0
+drafter = true

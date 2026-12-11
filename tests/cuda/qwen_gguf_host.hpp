@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 
 #include "strix/gguf_reader.hpp"
 
@@ -17,7 +18,7 @@ class Model {
 public:
     explicit Model(std::string path = {}) {
         if (path.empty()) {
-            const char* e = std::getenv("STRIX_QWEN_GGUF");
+            const char* e = ::strix::levers::raw("STRIX_QWEN_GGUF");
             path = e && *e ? e : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
         }
         path_ = path;

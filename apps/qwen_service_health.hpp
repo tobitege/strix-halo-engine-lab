@@ -5,6 +5,7 @@
 #include "strix/build_info.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/serve/health.hpp"
+#include "strix/levers.hpp"
 
 namespace strix::decode_cli {
 
@@ -89,11 +90,12 @@ inline serve::Json verify_http_release_assets(const Options& options) {
                 if (ec) throw ReleaseAssetFailure(ReleaseAssetError::io);
             }
         } else {
-            // The explicit vocabulary option accepts a comma-separated file list.
+            // The explicit vocabulary option accepts a comma-separated file list; id ranges name no file.
             std::string_view list = options.mtp.draft_vocab;
             while (!list.empty()) {
                 const auto comma = list.find(',');
-                bound(std::string(list.substr(0, comma)), "vocabulary");
+                if (!HipMtpDraftHead::is_vocabulary_range(list.substr(0, comma)))
+                    bound(std::string(list.substr(0, comma)), "vocabulary");
                 if (comma == std::string_view::npos) break;
                 list.remove_prefix(comma + 1);
             }
@@ -127,7 +129,7 @@ inline std::shared_ptr<const serve::ServeHealthRecord> http_health_record(const 
     c->prefix_disk_enabled = c->prefix_enabled && !options.prefix_cache_dir.empty();
     c->prefix_disk_bytes = options.prefix_cache_disk_bytes;
     if (startup) { c->preflight = startup->observation; c->preflight_assessment = startup->assessment; }
-    const auto* probe = std::getenv("STRIX_SERVE_BACKEND_PROBE");
+    const auto* probe = ::strix::levers::raw("STRIX_SERVE_BACKEND_PROBE");
     c->backend_probe_enabled = !probe || std::string_view(probe) != "0";
     c->interim_unchecked_http_success = true;
     return c;

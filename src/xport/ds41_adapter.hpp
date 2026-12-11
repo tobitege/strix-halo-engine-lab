@@ -1,5 +1,6 @@
 #pragma once
 #include "communicator_backend.hpp"
+#include "half_sum_wire.hpp"
 #include <type_traits>
 
 namespace strix::xport {
@@ -86,9 +87,9 @@ void ds41_exchange_half_sum_ready(Communicator& half_communicator, StreamType ha
     const auto ready_ticket = ready_backend.post(
         half_tag, {prepared_payload, nullptr, AddressSpace::device}, half_bytes, {true, false});
     overlap_work();
-    (void)ready_backend.wait(ready_ticket, half_stream);
-    consume_view(ready_facade.received_view);
-    ready_backend.release(ready_ticket, half_stream);
+    finish_half_sum(ready_backend, ready_ticket, half_stream, [&](const auto&) {
+        consume_view(ready_facade.received_view);
+    });
 }
 
 template<class Communicator, class StreamType, class TagType, class Overlap>
@@ -101,8 +102,7 @@ void ds41_exchange_half_sum(Communicator& half_communicator, StreamType half_str
     const auto half_ticket = half_backend.post(
         half_tag, {own_payload, other_payload, AddressSpace::device}, half_bytes, {false, false});
     overlap_work();
-    (void)half_backend.wait(half_ticket, half_stream);
-    half_backend.release(half_ticket, half_stream);
+    finish_half_sum(half_backend, half_ticket, half_stream, [](const auto&) {});
 }
 // Raw-slot exchanges retain the caller's route and opaque byte/slot ordering.
 // A separate lease supports split-shared producers/consumers in different ops.

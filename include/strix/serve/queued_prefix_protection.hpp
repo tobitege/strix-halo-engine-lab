@@ -108,10 +108,11 @@ public:
         refresh();
     }
     // The admitted job's reference (may be null); the caller keeps it until the restore lookup has run.
-    [[nodiscard]] Handle take(const std::shared_ptr<GenerationTicket>& ticket) {
+    [[nodiscard]] Handle take(const std::shared_ptr<GenerationTicket>& ticket, Prepared* prepared = nullptr) {
         const auto it = jobs_.find(ticket.get());
         if (it == jobs_.end() || !same(it->second.ticket, ticket)) return {};
         auto handle = std::move(it->second.handle);
+        if (prepared) *prepared = std::move(it->second.prepared);
         jobs_.erase(it);
         if (handle) ++stats_.handed_over;
         refresh();

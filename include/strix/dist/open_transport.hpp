@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 namespace strix::dist {
@@ -20,6 +21,7 @@ struct OpenedTransport {
     std::unique_ptr<Transport> host;
     std::unique_ptr<DeviceExchange> direct;
     std::string receipt;
+    Usb4Topology usb4_topology;  // negotiated host streams, empty for TCP or an explicit device list
 };
 inline OpenedTransport open_transport(const std::string& spec, const OpenTransportOptions& options) {
     const auto parsed = parse_transport(spec, options.spellings);
@@ -31,19 +33,31 @@ inline OpenedTransport open_transport(const std::string& spec, const OpenTranspo
     case TransportKind::usb4_auto:
     case TransportKind::usb4_gpu: break;
     }
-    Usb4Topology topology;
-    result.host = usb4_host_auto(options.usb, &topology);
-    result.receipt = topology.receipt();
+    result.host = usb4_host_auto(options.usb, &result.usb4_topology);
+    result.receipt = result.usb4_topology.receipt();
     if (parsed.kind == TransportKind::usb4_gpu) {
+        // The host handshake identifies the global peer. Ring setup then runs over that established link.
+        auto usb = options.usb;
+        usb.rank = options.usb.link_rank();
+        if (usb.peer != unspecified_peer) usb.peer = 1U - usb.rank;
         std::string why, direct_receipt;
-        if (usb4_gpu_direct_streams(options.usb, *result.host, &why) == 0U)
+        if (usb4_gpu_direct_streams(usb, *result.host, &why) == 0U)
             result.receipt += "; gpu-direct unavailable (" + why + "): host path only";
         else {
-            result.direct = usb4_gpu_direct(options.usb, topology, *result.host, {}, &direct_receipt);
+            result.direct = usb4_gpu_direct(usb, result.usb4_topology, *result.host, {}, &direct_receipt);
             result.receipt += "; usb4 " + direct_receipt;
         }
     }
     return result;
+}
+
+// Opens one declared edge. For USB4, options.usb.layout/exclude select that edge's streams.
+inline OpenedTransport open_peer(const std::string& spec, Group group, OpenTransportOptions options = {}) {
+    if (!group.valid_link()) throw std::invalid_argument("dist transport: invalid peer group");
+    options.usb.rank = group.rank;
+    options.usb.peer = group.world == 2U ? unspecified_peer : group.peer_rank();
+    options.usb.transport_capabilities = group.transport_capabilities;
+    return open_transport(spec, options);
 }
 
 struct PairOptions {

@@ -4,20 +4,30 @@
 // strix/recurrent_state_type.hpp). Experimental and opt-in; it is not part of any profile until its quality
 // gate passes. Unknown values are rejected (no silent fallback). The resolved value is recorded for
 // --print-effective-config through envcfg.
+// STRIX_RECURRENT_STATE_ACCUM = row (default, incumbent bits of the chosen type) | window (TURBO, opt-in): the rounding
+// cadence of a 16-bit state across a known window (strix/recurrent_state_type.hpp, RecurrentStateCadence). window with
+// an f32 state is the same bits and resolves to row.
+#include "strix/engine_profile.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/recurrent_state_type.hpp"
 
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace strix {
 
 inline constexpr const char* kRecurrentStateEnv = "STRIX_RECURRENT_STATE";
+inline constexpr const char* kRecurrentStateAccumEnv = "STRIX_RECURRENT_STATE_ACCUM";
+static_assert(std::string_view(kRecurrentStateEnv) == "STRIX_RECURRENT_STATE" &&
+              std::string_view(kRecurrentStateAccumEnv) == "STRIX_RECURRENT_STATE_ACCUM",
+              "the resolver reads these names as literals (recurrent_state_policy)");
 
 struct RecurrentStatePolicy {
     RecurrentStateType type = RecurrentStateType::f32;
     bool fast = false;              // bit-changing relative to the f32 contract
     const char* origin = "default"; // "default" | "explicit"
+    RecurrentStateCadence cadence = RecurrentStateCadence::row;  // window: bit-changing relative to the row cadence
 };
 
 [[nodiscard]] inline RecurrentStatePolicy recurrent_state_policy_from(const char* raw) {
@@ -33,15 +43,57 @@ struct RecurrentStatePolicy {
     return policy;
 }
 
+// Cadence of an already resolved type. Unknown values are rejected; an f32 state has nothing to narrow, so its
+// cadence is row whatever was asked (same bits).
+[[nodiscard]] inline RecurrentStateCadence recurrent_state_cadence_from(const char* raw, RecurrentStateType type) {
+    if (raw == nullptr || raw[0] == '\0') return RecurrentStateCadence::row;
+    const std::string value(raw);
+    if (value != "row" && value != "window") detail::env_reject(kRecurrentStateAccumEnv, raw, "expected one of row, window");
+    return value == "window" && type != RecurrentStateType::f32 ? RecurrentStateCadence::window : RecurrentStateCadence::row;
+}
+[[nodiscard]] inline RecurrentStatePolicy recurrent_state_policy_from(const char* raw, const char* raw_accum) {
+    auto policy = recurrent_state_policy_from(raw);
+    policy.cadence = recurrent_state_cadence_from(raw_accum, policy.type);
+    return policy;
+}
+
 // Process-wide resolution (read once, recorded).
 [[nodiscard]] inline RecurrentStatePolicy recurrent_state_policy() {
     static const RecurrentStatePolicy policy = [] {
-        const char* raw = envcfg::text(kRecurrentStateEnv);
-        const auto resolved = recurrent_state_policy_from(raw);
+        // Literal names at the read site: the switch census and the lever registry (tools/levers_registry_gen.py)
+        // see only literals, and every bit-changing switch must have its registry row.
+        const char* raw = envcfg::text("STRIX_RECURRENT_STATE");
+        const char* raw_accum = envcfg::text("STRIX_RECURRENT_STATE_ACCUM");
+        const auto resolved = recurrent_state_policy_from(raw, raw_accum);
         envcfg::record(kRecurrentStateEnv, raw, recurrent_state_type_name(resolved.type));
+        envcfg::record(kRecurrentStateAccumEnv, raw_accum, recurrent_state_cadence_name(resolved.cadence));
         return resolved;
     }();
     return policy;
+}
+
+inline void require_recurrent_state_tier(RecurrentStateType type, profile::Name tier, bool baseline) {
+    if (type != RecurrentStateType::f32 &&
+        (baseline || (tier != profile::Name::fast && tier != profile::Name::turbo)))
+        throw std::invalid_argument(std::string(kRecurrentStateEnv) + "=" + recurrent_state_type_name(type) +
+            " requires a FAST or TURBO profile");
+}
+
+// The window cadence trades more bits than the stored type alone (its states depend on the commit boundaries): TURBO only.
+inline void require_recurrent_state_tier(RecurrentStateType type, RecurrentStateCadence cadence, profile::Name tier,
+    bool baseline) {
+    require_recurrent_state_tier(type, tier, baseline);
+    if (cadence == RecurrentStateCadence::window && (baseline || tier != profile::Name::turbo))
+        throw std::invalid_argument(std::string(kRecurrentStateAccumEnv) + "=window requires the TURBO profile");
+}
+
+// Admission of a route under the window cadence: only kernels that keep the window in FP32 registers and narrow once
+// on store implement it. Returns an empty string when admitted, else the observable reason.
+[[nodiscard]] inline std::string recurrent_state_cadence_route_refusal(RecurrentStateCadence cadence, bool route_windowed,
+    const char* route) {
+    if (cadence == RecurrentStateCadence::row || route_windowed) return {};
+    return std::string(kRecurrentStateAccumEnv) + "=window refused: route " + route +
+        " narrows the recurrent state after every row (no window-accumulate form)";
 }
 
 // Admission of a route that has no typed form yet: a 16-bit state may only reach kernels that implement the

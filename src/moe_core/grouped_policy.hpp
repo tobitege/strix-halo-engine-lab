@@ -1,5 +1,8 @@
 #pragma once
 
+#include "strix/weight/decoder_format.hpp"
+#include <cerrno>
+#include <cstdlib>
 #include <stdexcept>
 #include <string_view>
 
@@ -12,6 +15,18 @@
 #endif
 
 namespace strix::moe_core {
+
+// STRIX_PF_P1 bit 0 selects the packed decode form. An empty mask uses
+// the qualified packed schedule.
+inline bool packed_decode_enabled(const char* value) {
+    if (!value || !*value) return true;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long mask = std::strtoul(value, &end, 0);
+    if (value[0] < '0' || value[0] > '9' || end == value || *end != '\0' || errno == ERANGE)
+        throw std::invalid_argument("STRIX_PF_P1 must be an unsigned bitmask");
+    return (mask & 1UL) != 0;
+}
 
 template <class Types> struct GroupedF16Fragments;
 
@@ -64,10 +79,7 @@ struct GroupedLdsRing {
 
 // Format identity remains separate from the engine's decoder implementation.
 // A declared case does not admit a new format or provide a missing decoder.
-enum class GroupedWeightFormat {
-    q4_k, q5_k, q2_k, q5_1, q8_0, q2_0,
-    iq2_xxs, iq2_s, iq3_xxs, iq3_s, iq4_xs, iq4_nl
-};
+using GroupedWeightFormat = ::strix::weight::DecoderFormat;
 
 template <GroupedWeightFormat Format, class Operations>
 struct GroupedWeightDecode : Operations {

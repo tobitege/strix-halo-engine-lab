@@ -1,5 +1,9 @@
+#include "strix/ds41_dense_geometry.hpp"
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "strix/hip_check.hpp"
 #include "core/f16_dense_q8a8.hpp"  // FAST lever ds41-dense-f16-v1 (shared policy dense-q8a8-f16-v1)
+#include "core/hc_core.hpp"         // shared HIP hyper-connection core (bound below at hc_spec)
 #include "ds41_dense_adapter.hpp"  // shared tiled core route (STRIX_DS41_PF_CORE=1)
 #include "strix/env_flags.hpp"
 #include "strix/hip_argmax_core.hpp"
@@ -9,7 +13,7 @@
 #include "strix/hip_ds41_layer.hpp"
 #include "strix/hip_ds41_prefill.hpp"
 #include "strix/ds41_exact_flags.hpp"
-#include "strix/dist/staged_ready.hpp"
+#include "strix/dist/staged_ready_hip.hpp"
 #include "strix/hip_ds41_f16_rows.hpp"
 #include "strix/hip_ds41_rn_table.hpp"
 #include "strix/hip_ds41_rn_wide.hpp"
@@ -17,9 +21,14 @@
 
 #include "strix/ds41_attention.hpp"  // q_b's RoPE image (enqueue_q_b_rope_image): RopeRow, rope_pair
 #include "strix/hip_ds41_formats.hpp"
+#include "engram/hip/inject_kernel.hpp"  // shared Engram injection kernel (folded form)
+#include "ops/glu/glu_device.hpp"
+#include "ops/a8/a8_group_device.hpp"  // a8g32-v1 group scale / code (shared device steps)
+#include "ops/rope/rope_device.hpp"      // shared RoPE op (enqueue_rope binds Round::none)
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <array>
 #include <type_traits>
@@ -63,44 +72,34 @@ __device__ inline float butterfly(float v) {
     return v;
 }
 
-// ---- hyper-connections ---------------------------------------------------------------------------
+// ---- hyper-connections: the shared HIP core (src/core/hc_core.hpp) at this model's Spec --------------------------
+namespace hcc = strix::core::hc;
+// mHC of this model: 4 copies, Sinkhorn comb, F16 fn, FP32 streams, post = 2 * sigmoid (no post eps). hidden, the
+// Sinkhorn iterations and the eps values are runtime arguments (HcMixView / HcSiteView).
+constexpr strix::hc::Spec hc_spec{.streams = hc_copies, .hidden = 0, .site = strix::hc::Site::sublayer,
+                                  .comb = strix::hc::Comb::sinkhorn, .sinkhorn_iters = 0, .fn = strix::hc::FnType::f16,
+                                  .store = strix::hc::Store::f32, .post_magnitude = 2.0F};
+static_assert(hc_spec.mix_rows() == hc_mix_count && sizeof(HcMix) == sizeof(hcc::MixRow<hc_spec>) && hc_spec.post_eps == 0.0F);
 constexpr unsigned chunk = dot_chunk;    // elements per wave chunk of the long dots
 constexpr unsigned chunk_k = chunk / 32; // values per lane in a chunk
-constexpr unsigned hc_tile = 8;          // rows per mix-partial block
 constexpr unsigned mix_waves = hc_mix_count + 1;
+static_assert(chunk == hcc::chunk && mix_waves == hcc::mix_waves<hc_spec> && wave == hcc::wave);
 
-// The sublayer input an expansion reads: p[i], or, with the rank partials (HcSiteView::sub_low / sub_high), the canonical
-// rank sum (p[i] + low[i]) + high[i] read in place: the expression and order of canonical_sum_kernel, FP32 adds only (no
-// product, so contraction cannot differ), the same value the materialised sum stored. low and high are both set or both null.
-struct HcSub {
-    const float* __restrict__ p;
-    const float* __restrict__ low;
-    const float* __restrict__ high;
-    __device__ __forceinline__ float operator[](std::size_t i) const {
-        const float s = p[i];
-        return low ? (s + low[i]) + high[i] : s;
-    }
-    __device__ __forceinline__ explicit operator bool() const { return p != nullptr; }
-};
-// Only the collapse site and the separate expansion take the terms (enqueue_hc_site routes them there): the other site
-// kernels see constant null terms, so the branch folds away and their code stays the stored-sub form (a runtime branch
-// there raised hc_site_fast_kernel to 175 VGPRs).
+// The sublayer input an expansion reads (HcSiteView::sub_low / sub_high): hcc::SubSum, the canonical rank sum
+// (p[i] + low[i]) + high[i] read in place, the expression and order of canonical_sum_kernel.
+using HcSub = hcc::SubSum;
+using HcCanonicalSub = hcc::CanonicalSubSum;
+// Incumbent stored-input site kernels keep constant-null terms; canonical-input non-collapse
+// sites use a separate compile-time input policy, avoiding a per-element runtime branch.
 __host__ __device__ inline HcSub hc_sub(const HcSiteView& v) { return HcSub{v.sub, v.sub_low, v.sub_high}; }
 __host__ __device__ inline HcSub hc_sub_stored(const HcSiteView& v) { return HcSub{v.sub, nullptr, nullptr}; }
-
-// Copy k of element i of row r after the expansion of the previous sublayer (as hc_expand):
-// post[k] * sub[i] + sum_j comb[j][k] * residual[j][i], the sum from 0 in ascending j.
-__device__ __forceinline__ float copy_value(HcSub sub, const float* __restrict__ residual,
-                                            const HcMix* __restrict__ em, unsigned r, unsigned k, unsigned i, unsigned hidden) {
-    const float* res = residual + static_cast<std::size_t>(r) * hc_copies * hidden;
-    const HcMix& m = em[r];
-    float s = 0.0F;
-#pragma unroll
-    for (unsigned j = 0; j < hc_copies; ++j) s = s + m.comb[j * hc_copies + k] * res[j * hidden + i];
-    return m.post[k] * sub[static_cast<std::size_t>(r) * hidden + i] + s;
+template <bool Terms> __host__ __device__ inline auto hc_site_sub(const HcSiteView& v) {
+    if constexpr (Terms) return HcCanonicalSub{v.sub, v.sub_low, v.sub_high};
+    else return hc_sub_stored(v);
 }
+
 // All copies of element i of row r: expanded (sub not null) or read from the stored stream.
-__device__ __forceinline__ void site_copies(HcSub sub, const float* __restrict__ residual,
+__device__ __forceinline__ void site_copies(auto sub, const float* __restrict__ residual,
                                             const HcMix* __restrict__ em, const float* __restrict__ stream, unsigned r, unsigned i,
                                             unsigned hidden, float* e) {
     const std::size_t row = static_cast<std::size_t>(r) * hc_copies * hidden;
@@ -110,85 +109,7 @@ __device__ __forceinline__ void site_copies(HcSub sub, const float* __restrict__
         return;
     }
 #pragma unroll
-    for (unsigned k = 0; k < hc_copies; ++k) e[k] = copy_value(sub, residual, em, r, k, i, hidden);
-}
-
-// Mix partials of chunk c for the rows of a tile: wave m < 24 the chunk's lane dot of fn row m with the
-// stream, wave 24 the chunk's sum of squares; the wave's fn values stay in registers over the tile (many
-// rows). partial[(r * 25 + m) * chunks + c].
-__device__ __forceinline__ void mix_partial_block(const float* __restrict__ stream, const std::uint16_t* __restrict__ fn,
-                                                  float* __restrict__ partial, unsigned hidden, unsigned rows, unsigned chunks,
-                                                  unsigned c, unsigned r0) {
-    const unsigned m = threadIdx.x / wave, l = threadIdx.x % wave, n = hc_copies * hidden;
-    const unsigned c0 = c * chunk, len = c0 + chunk < n ? chunk : n - c0, k_count = len / wave;
-    const bool squares = m == hc_mix_count;
-    float f[chunk_k];
-#pragma unroll
-    for (unsigned k = 0; k < chunk_k; ++k)
-        f[k] = !squares && k < k_count ? f16_to_float(fn[static_cast<std::size_t>(m) * n + c0 + k * wave + l]) : 0.0F;
-    for (unsigned r = r0; r < r0 + hc_tile && r < rows; ++r) {
-        const float* x = stream + static_cast<std::size_t>(r) * n + c0 + l;
-        float xv[chunk_k];
-#pragma unroll
-        for (unsigned k = 0; k < chunk_k; ++k) xv[k] = k < k_count ? x[k * wave] : 0.0F;
-        float acc = 0.0F;
-#pragma unroll
-        for (unsigned k = 0; k < chunk_k; ++k)
-            if (k < k_count) acc = acc + (squares ? xv[k] : f[k]) * xv[k];
-        acc = butterfly(acc);
-        if (l == 0) partial[(static_cast<std::size_t>(r) * mix_waves + m) * chunks + c] = acc;
-    }
-}
-
-__global__ __launch_bounds__(32 * mix_waves) void hc_mix_partial_kernel(const float* __restrict__ stream,
-                                                                        const std::uint16_t* __restrict__ fn, unsigned hidden,
-                                                                        unsigned rows, unsigned chunks, float* __restrict__ partial) {
-    mix_partial_block(stream, fn, partial, hidden, rows, chunks, blockIdx.x, blockIdx.y * hc_tile);
-}
-
-// One wave per row: the ascending chunk sums (lane t <= 24 holds dot t), the RMS factor, the split and
-// Sinkhorn (hc_split_sinkhorn). Lane t (and t + 16) holds comb entry (j, k) = (t / 4, t % 4); every row or
-// column sum is gathered from its four lanes and added in ascending order from 0, as on the host.
-__device__ __forceinline__ void mix_final_wave(const float* __restrict__ partial, const float* __restrict__ base,
-                                               const float* __restrict__ scale, unsigned n, unsigned chunks, unsigned iters,
-                                               float hc_eps, float norm_eps, HcMix* __restrict__ out, unsigned r) {
-    const unsigned t = threadIdx.x % wave;
-    float d = 0.0F;
-    if (t < mix_waves) {
-        const float* p = partial + (static_cast<std::size_t>(r) * mix_waves + t) * chunks;
-        for (unsigned c = 0; c < chunks; ++c) d = d + p[c];
-    }
-    constexpr unsigned h = hc_copies;
-    const float rr = declared_rsqrt(__shfl(d, static_cast<int>(hc_mix_count), wave) / static_cast<float>(n) + norm_eps);
-    const unsigned e = t & 15U, j = e / h, k = e % h;
-    HcMix& o = out[r];
-    if (t < h) o.pre[t] = declared_sigmoid((d * rr) * scale[0] + base[t]) + hc_eps;
-    else if (t < 2 * h) o.post[t - h] = 2.0F * declared_sigmoid((d * rr) * scale[1] + base[t]);
-    float v = (__shfl(d, static_cast<int>(2 * h + e), wave) * rr) * scale[2] + base[2 * h + e];
-    auto at = [&](float x, unsigned jj, unsigned kk) { return __shfl(x, static_cast<int>(jj * h + kk), wave); };
-    float mx = at(v, j, 0);
-    for (unsigned kk = 1; kk < h; ++kk) { const float y = at(v, j, kk); mx = y > mx ? y : mx; }
-    v = declared_exp(v - mx);
-    float sum = 0.0F;
-    for (unsigned kk = 0; kk < h; ++kk) sum = sum + at(v, j, kk);
-    v = v / sum + hc_eps;
-    for (unsigned it = 0; it < iters; ++it) {
-        if (it) {
-            float rs = 0.0F;
-            for (unsigned kk = 0; kk < h; ++kk) rs = rs + at(v, j, kk);
-            v = v / (rs + hc_eps);
-        }
-        float cs = 0.0F;
-        for (unsigned jj = 0; jj < h; ++jj) cs = cs + at(v, jj, k);
-        v = v / (cs + hc_eps);
-    }
-    if (t < 16) o.comb[t] = v;
-}
-
-__global__ __launch_bounds__(32) void hc_mix_final_kernel(const float* __restrict__ partial, const float* __restrict__ base,
-                                                          const float* __restrict__ scale, unsigned n, unsigned chunks, unsigned iters,
-                                                          float hc_eps, float norm_eps, HcMix* __restrict__ out) {
-    mix_final_wave(partial, base, scale, n, chunks, iters, hc_eps, norm_eps, out, blockIdx.x);
+    for (unsigned k = 0; k < hc_copies; ++k) e[k] = hcc::copy_value<hc_spec>(sub, residual, em, r, k, i, hidden);
 }
 
 // A8 of one 32-value group held one value per lane (quantize_a8 bitwise): the order-free maximum of
@@ -197,9 +118,10 @@ __global__ __launch_bounds__(32) void hc_mix_final_kernel(const float* __restric
 __device__ inline void a8_group(float y, unsigned l, std::int8_t* code, float* delta, std::int32_t* sum) {
     float amax = fmaxf(0.0F, fabsf(y));
     for (int d = 16; d; d >>= 1) amax = fmaxf(amax, __shfl_xor(amax, d, wave));
-    const bool tiny = amax > 0.0F && amax < 0x1p-119F;
-    const float dl = amax == 0.0F || tiny ? 1.0F : amax / 127.0F;
-    float rounded = tiny ? 0.0F : __builtin_rintf(y / dl);
+    const auto scale = strix::ops::a8::group_scale(amax);
+    const float dl = scale.delta;
+    // the clamp stays in the select form: the min/max form of code_of schedules this kernel differently (same value for every input)
+    float rounded = scale.tiny ? 0.0F : __builtin_rintf(y / dl);
     rounded = -127.0F < rounded ? rounded : -127.0F;  // std::max(-127, rounded)
     rounded = rounded < 127.0F ? rounded : 127.0F;    // std::min(127, .)
     const int c = static_cast<int>(rounded);
@@ -207,30 +129,6 @@ __device__ inline void a8_group(float y, unsigned l, std::int8_t* code, float* d
     for (int d = 16; d; d >>= 1) s = s + __shfl_xor(s, d, wave);
     *code = static_cast<std::int8_t>(c);
     if (l == 0) { *delta = dl; *sum = s; }
-}
-
-__global__ __launch_bounds__(256) void hc_collapse_kernel(const float* __restrict__ stream, const HcMix* __restrict__ mixes,
-                                                          unsigned hidden, unsigned long long total, float* __restrict__ out) {
-    const auto index = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index >= total) return;
-    const auto r = index / hidden, i = index % hidden;
-    const float* x = stream + r * hc_copies * hidden;
-    float y = 0.0F;
-    for (unsigned c = 0; c < hc_copies; ++c) {
-        const float p = mixes ? mixes[r].pre[c] : (c == 0 ? 1.0F : 0.0F);
-        y = y + p * x[c * hidden + i];
-    }
-    out[index] = y;
-}
-
-__global__ __launch_bounds__(256) void hc_expand_kernel(HcSub sub, const float* __restrict__ residual,
-                                                        const HcMix* __restrict__ mixes, unsigned hidden, unsigned long long total,
-                                                        float* __restrict__ out) {
-    const auto index = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index >= total) return;  // total = rows * hc * hidden
-    const auto per_row = static_cast<unsigned long long>(hc_copies) * hidden;
-    const auto r = static_cast<unsigned>(index / per_row), rest = static_cast<unsigned>(index % per_row);
-    out[index] = copy_value(sub, residual, mixes, r, rest / hidden, rest % hidden, hidden);
 }
 
 // ---- RMSNorm ----------------------------------------------------------------------------------------
@@ -390,7 +288,7 @@ __global__ __launch_bounds__(1024) void norm_split_kernel(NormView v) {
 constexpr unsigned site_waves = 8, site_mixes = hc_mix_count / site_waves, site_unroll = 10;
 static_assert(site_waves * site_mixes == hc_mix_count, "three mixes per wave");
 
-__device__ __forceinline__ void site_partial_row(HcSub sub, const float* __restrict__ residual,
+__device__ __forceinline__ void site_partial_row(auto sub, const float* __restrict__ residual,
                                                  const HcMix* __restrict__ em, float* __restrict__ stream,
                                                  const std::uint16_t* __restrict__ fn, float* __restrict__ partial, unsigned hidden,
                                                  unsigned chunks, unsigned c, unsigned r) {
@@ -403,7 +301,7 @@ __device__ __forceinline__ void site_partial_row(HcSub sub, const float* __restr
     float sq = 0.0F;
 #pragma unroll site_unroll
     for (unsigned k = 0; k < chunk_k; ++k) {
-        const float x = sub ? copy_value(sub, residual, em, r, kc, i0 + k * wave + l, hidden) : srow[k * wave];
+        const float x = sub ? hcc::copy_value<hc_spec>(sub, residual, em, r, kc, i0 + k * wave + l, hidden) : srow[k * wave];
         if (w == 0) {
             if (sub) srow[k * wave] = x;
             sq = sq + x * x;
@@ -425,7 +323,7 @@ __device__ __forceinline__ void site_partial_row(HcSub sub, const float* __restr
     }
 }
 
-__device__ __forceinline__ void site_body(const HcSiteView& v, HcSub sub, const float* __restrict__ residual,
+__device__ __forceinline__ void site_body(const HcSiteView& v, auto sub, const float* __restrict__ residual,
                                           const HcMix* __restrict__ em, float* __restrict__ stream, const std::uint16_t* __restrict__ fn,
                                           float* __restrict__ partial, std::uint32_t* __restrict__ counters,
                                           const HcMix* __restrict__ cm, float* __restrict__ out, std::int8_t* __restrict__ codes,
@@ -446,7 +344,7 @@ __device__ __forceinline__ void site_body(const HcSiteView& v, HcSub sub, const 
         // by their fences before their counter increments, are then read with ordinary (batched) loads.
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
         if (w == 0) {
-            mix_final_wave(partial, v.base, v.scale, n, mix_chunks, v.iters, v.hc_eps, v.mix_norm_eps, v.mixes_out, r);
+            hcc::mix_final_wave<hc_spec>(partial, v.base, v.scale, n, mix_chunks, v.iters, v.hc_eps, v.mix_norm_eps, v.mixes_out, r);
             if (l == 0) __hip_atomic_store(counters + r, 0U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
         return;
@@ -489,9 +387,10 @@ __device__ __forceinline__ void site_body(const HcSiteView& v, HcSub sub, const 
         }
     }
 }
+template <bool Terms = false>
 __global__ __launch_bounds__(32 * site_waves) void hc_site_kernel(HcSiteView v, unsigned mix_chunks, unsigned partial_blocks,
                                                                   unsigned norm_chunks) {
-    site_body(v, hc_sub_stored(v), v.residual, v.expand_mixes, v.stream, v.fn, v.partial, v.counters, v.collapse_mixes, v.out, v.codes, v.deltas,
+    site_body(v, hc_site_sub<Terms>(v), v.residual, v.expand_mixes, v.stream, v.fn, v.partial, v.counters, v.collapse_mixes, v.out, v.codes, v.deltas,
               v.sums, mix_chunks, partial_blocks, norm_chunks);
 }
 
@@ -512,7 +411,7 @@ __global__ __launch_bounds__(32 * site_waves) void hc_site_kernel(HcSiteView v, 
 constexpr unsigned site_threads = 32 * site_waves, site_x_per_thread = (chunk + site_threads - 1) / site_threads;
 
 template <unsigned D> __device__ __forceinline__ unsigned site_xor_bits(unsigned x) {  // lane ^ D, without LDS
-    if constexpr (D == 16U) return __builtin_amdgcn_permlanex16(x, x, 0x76543210U, 0xfedcba98U, false, false);
+    if constexpr (D == 16U) return STRIX_HIP_EXCHANGE16(x, x, false, false);
     else return static_cast<unsigned>(__builtin_amdgcn_update_dpp(static_cast<int>(x), static_cast<int>(x), static_cast<int>(0x160U + D), 0xF,
                                                                   0xF, false));
 }
@@ -535,9 +434,10 @@ __device__ __forceinline__ void site_a8_group(float y, unsigned l, std::int8_t* 
     amax = fmaxf(amax, site_xor<4>(amax));
     amax = fmaxf(amax, site_xor<2>(amax));
     amax = fmaxf(amax, site_xor<1>(amax));
-    const bool tiny = amax > 0.0F && amax < 0x1p-119F;
-    const float dl = amax == 0.0F || tiny ? 1.0F : amax / 127.0F;
-    float rounded = tiny ? 0.0F : __builtin_rintf(y / dl);
+    const auto scale = strix::ops::a8::group_scale(amax);
+    const float dl = scale.delta;
+    // the clamp stays in the select form: the min/max form of code_of schedules this kernel differently (same value for every input)
+    float rounded = scale.tiny ? 0.0F : __builtin_rintf(y / dl);
     rounded = -127.0F < rounded ? rounded : -127.0F;  // std::max(-127, rounded)
     rounded = rounded < 127.0F ? rounded : 127.0F;    // std::min(127, .)
     const int c = static_cast<int>(rounded);
@@ -566,7 +466,7 @@ constexpr unsigned long long site_col_sel(unsigned jj) {
 }
 template <unsigned long long S> __device__ __forceinline__ float site_lane16(float x) {
     const unsigned b = __builtin_bit_cast(unsigned, x);
-    return __builtin_bit_cast(float, __builtin_amdgcn_permlane16(b, b, static_cast<unsigned>(S), static_cast<unsigned>(S >> 32U), false, false));
+    return __builtin_bit_cast(float, STRIX_HIP_PERMLANE16(b, b, static_cast<unsigned>(S), static_cast<unsigned>(S >> 32U), false, false));
 }
 template <unsigned K> __device__ __forceinline__ float site_row_at(float x) { return site_lane16<site_row_sel(K)>(x); }
 template <unsigned J> __device__ __forceinline__ float site_col_at(float x) { return site_lane16<site_col_sel(J)>(x); }
@@ -634,10 +534,10 @@ __device__ __forceinline__ void mix_final_fast_wave(const float* __restrict__ pa
 
 // Value e (< chunk) of the stream chunk at c0 of row r: expanded (as copy_value) or read from the stored stream.
 template <bool Expand>
-__device__ __forceinline__ float site_stream_value(HcSub sub, const float* __restrict__ residual,
+__device__ __forceinline__ float site_stream_value(auto sub, const float* __restrict__ residual,
                                                    const HcMix* __restrict__ em, const float* __restrict__ srow, unsigned r,
                                                    unsigned kc, unsigned i, unsigned hidden, unsigned e) {
-    if constexpr (Expand) return copy_value(sub, residual, em, r, kc, i, hidden);
+    if constexpr (Expand) return hcc::copy_value<hc_spec>(sub, residual, em, r, kc, i, hidden);
     else return srow[e];
 }
 
@@ -652,7 +552,7 @@ __device__ __forceinline__ float site_stream_value(HcSub sub, const float* __res
 // (copy_value's expressions, ascending j, so the same bits) into its own LDS slice before the copies' dots; without
 // it each copy's chunk re-reads all the residual copies and sub (4x the loads, the previous form).
 template <bool Expand, bool Mix, unsigned G, bool Collapse = false, bool Once = false>
-__device__ __forceinline__ void site_fast_partial(const HcSiteView& v, HcSub sub, const float* __restrict__ residual,
+__device__ __forceinline__ void site_fast_partial(const HcSiteView& v, auto sub, const float* __restrict__ residual,
                                                   const HcMix* __restrict__ em, float* __restrict__ stream,
                                                   const std::uint16_t* __restrict__ fn, float* __restrict__ partial,
                                                   std::uint32_t* __restrict__ counters, unsigned mix_chunks, float* lds,
@@ -801,7 +701,7 @@ __device__ __forceinline__ void site_fast_partial(const HcSiteView& v, HcSub sub
 // groups over the 8 waves.
 constexpr unsigned site_norm_part_max = 8, site_norm_groups_max = site_norm_part_max * chunk_k / site_waves;
 template <bool Expand>
-__device__ __forceinline__ void site_fast_norm(const HcSiteView& v, HcSub sub, const float* __restrict__ residual,
+__device__ __forceinline__ void site_fast_norm(const HcSiteView& v, auto sub, const float* __restrict__ residual,
                                                const HcMix* __restrict__ em, const float* __restrict__ stream,
                                                const HcMix* __restrict__ cm, float* __restrict__ out, std::int8_t* __restrict__ codes,
                                                float* __restrict__ deltas, std::int32_t* __restrict__ sums_out, unsigned b,
@@ -860,7 +760,7 @@ __device__ __forceinline__ void site_fast_norm(const HcSiteView& v, HcSub sub, c
     }
 }
 
-template <bool Expand, bool Mix, unsigned G>
+template <bool Expand, bool Mix, unsigned G, bool Terms = false>
 __global__ __launch_bounds__(site_threads) void hc_site_fast_kernel(HcSiteView v, unsigned mix_chunks, unsigned partial_blocks,
                                                                     unsigned norm_chunks, unsigned norm_part) {
     // One LDS buffer for either kind of block: a partial block's tile values, a norm block's own chunks.
@@ -869,10 +769,10 @@ __global__ __launch_bounds__(site_threads) void hc_site_fast_kernel(HcSiteView v
     __shared__ float sq[32];
     __shared__ unsigned last;
     if (blockIdx.x < partial_blocks)
-        site_fast_partial<Expand, Mix, G>(v, hc_sub_stored(v), v.residual, v.expand_mixes, v.stream, v.fn, v.partial, v.counters, mix_chunks, lds,
+        site_fast_partial<Expand, Mix, G>(v, hc_site_sub<Terms>(v), v.residual, v.expand_mixes, v.stream, v.fn, v.partial, v.counters, mix_chunks, lds,
                                           last);
     else
-        site_fast_norm<Expand>(v, hc_sub_stored(v), v.residual, v.expand_mixes, v.stream, v.collapse_mixes, v.out, v.codes, v.deltas, v.sums,
+        site_fast_norm<Expand>(v, hc_site_sub<Terms>(v), v.residual, v.expand_mixes, v.stream, v.collapse_mixes, v.out, v.codes, v.deltas, v.sums,
                                blockIdx.x - partial_blocks, norm_chunks, norm_part, lds, sq);
 }
 // Expansion + mixes + the collapse with the expansion's pre (HcSiteView::collapse_out): partial blocks only.
@@ -884,7 +784,10 @@ __global__ __launch_bounds__(site_threads) void hc_site_collapse_kernel(HcSiteVi
                                                  lds, last);
 }
 using SiteFastKernel = void (*)(HcSiteView, unsigned, unsigned, unsigned, unsigned);
-template <unsigned G> SiteFastKernel site_fast_kernel(bool expand, bool mix) {
+template <unsigned G> SiteFastKernel site_fast_kernel(bool expand, bool mix, bool terms) {
+    if constexpr (G <= 4U) {
+        if (terms) return mix ? hc_site_fast_kernel<true, true, G, true> : hc_site_fast_kernel<true, false, G, true>;
+    }
     return expand ? (mix ? hc_site_fast_kernel<true, true, G> : hc_site_fast_kernel<true, false, G>)
                   : (mix ? hc_site_fast_kernel<false, true, G> : hc_site_fast_kernel<false, false, G>);
 }
@@ -903,7 +806,8 @@ __device__ __forceinline__ void inverse_rope_a8_body(const InverseRopeA8View& v,
         const unsigned q = j - tail, p = q / 2U;
         const std::size_t t = static_cast<std::size_t>(v.positions[r]) * v.pairs + p;
         const float cs = v.rope_cos[t], sn = -v.rope_sin[t];
-        y = (q & 1U) ? partner * sn + y * cs : y * cs - partner * sn;
+        y = (q & 1U) ? ops::rope::rotate_half_native<true>(y, partner, cs, sn)
+                     : ops::rope::rotate_half_native<false>(y, partner, cs, sn);
     }
     const std::size_t g = static_cast<std::size_t>(r) * (n / 32U) + group;
     a8_group(y, l, codes + static_cast<std::size_t>(r) * n + i, deltas + g, sums + g);
@@ -912,20 +816,7 @@ __global__ __launch_bounds__(256) void inverse_rope_a8_kernel(InverseRopeA8View 
     inverse_rope_a8_body(v, v.o, v.codes, v.deltas, v.sums);
 }
 
-// ---- RoPE (in place through one pointer) ---------------------------------------------------------
-__global__ __launch_bounds__(256) void rope_kernel(RopeView v) {
-    const unsigned index = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
-    if (index >= v.vectors * v.pairs) return;
-    const unsigned p = index % v.pairs, vec = index / v.pairs;
-    float* x = v.x + static_cast<std::size_t>(r) * v.row_stride + static_cast<std::size_t>(vec) * v.vector_stride + v.offset;
-    const std::size_t t = static_cast<std::size_t>(v.positions[r]) * v.pairs + p;
-    const float c = v.cos[t], s = v.inverse ? -v.sin[t] : v.sin[t];
-    const float2 ab = *reinterpret_cast<const float2*>(x + 2 * p);
-    float2 y;
-    y.x = ab.x * c - ab.y * s;
-    y.y = ab.x * s + ab.y * c;
-    *reinterpret_cast<float2*>(x + 2 * p) = y;
-}
+// ---- RoPE (in place through one pointer): the shared op src/ops/rope (Round::none), see enqueue_rope ----------
 
 // ---- Q8_0 x A8 sites ------------------------------------------------------------------------------
 // One wave per W consecutive output rows (one group of the grouped site), lane l takes the 32-weight
@@ -1005,14 +896,14 @@ __device__ __forceinline__ Q8Raw load_weights(const std::uint8_t* __restrict__ r
 }
 __device__ __forceinline__ int dot32(const int* q, const int4& x0, const int4& x1) {
     int d = 0;
-    d = __builtin_amdgcn_sudot4(true, q[0], true, x0.x, d, false);
-    d = __builtin_amdgcn_sudot4(true, q[1], true, x0.y, d, false);
-    d = __builtin_amdgcn_sudot4(true, q[2], true, x0.z, d, false);
-    d = __builtin_amdgcn_sudot4(true, q[3], true, x0.w, d, false);
-    d = __builtin_amdgcn_sudot4(true, q[4], true, x1.x, d, false);
-    d = __builtin_amdgcn_sudot4(true, q[5], true, x1.y, d, false);
-    d = __builtin_amdgcn_sudot4(true, q[6], true, x1.z, d, false);
-    d = __builtin_amdgcn_sudot4(true, q[7], true, x1.w, d, false);
+    d = STRIX_HIP_SUDOT4(true, q[0], true, x0.x, d, false);
+    d = STRIX_HIP_SUDOT4(true, q[1], true, x0.y, d, false);
+    d = STRIX_HIP_SUDOT4(true, q[2], true, x0.z, d, false);
+    d = STRIX_HIP_SUDOT4(true, q[3], true, x0.w, d, false);
+    d = STRIX_HIP_SUDOT4(true, q[4], true, x1.x, d, false);
+    d = STRIX_HIP_SUDOT4(true, q[5], true, x1.y, d, false);
+    d = STRIX_HIP_SUDOT4(true, q[6], true, x1.z, d, false);
+    d = STRIX_HIP_SUDOT4(true, q[7], true, x1.w, d, false);
     return d;
 }
 constexpr unsigned q8_waves = 8;
@@ -1325,27 +1216,6 @@ __global__ __launch_bounds__(32 * q8_waves) void fp8_a8_kernel(Q8A8View v) {
     fp8_a8_body<MaxRows, W>(v, v.weight, v.scales, v.codes, v.deltas, v.out);
 }
 
-// One wave per 32-value group of a row: the clamped SwiGLU, then the group's A8 code, delta and sum (as quantize_a8,
-// and as the epilogue of the fused gate/up kernels).
-__global__ __launch_bounds__(256) void swiglu_a8_kernel(const float* __restrict__ gate, const float* __restrict__ up, unsigned group_count,
-                                                        float limit, std::int8_t* __restrict__ codes, float* __restrict__ deltas,
-                                                        std::int32_t* __restrict__ sums) {
-    const unsigned gi = blockIdx.x * 8U + threadIdx.x / wave, l = threadIdx.x % wave;
-    if (gi >= group_count) return;
-    const std::size_t i = static_cast<std::size_t>(gi) * 32U + l;
-    const float act = swiglu_clamped(gate[i], up[i], limit);
-    float amax = fabsf(act);
-    for (int stride = 16; stride; stride /= 2) amax = fmaxf(amax, __shfl_xor(amax, stride, wave));
-    const bool tiny = amax > 0.0F && amax < 0x1p-119F;
-    const float delta = amax == 0.0F || tiny ? 1.0F : amax / 127.0F;
-    const float rounded = tiny ? 0.0F : rintf(act / delta);
-    const int code = static_cast<int>(fminf(127.0F, fmaxf(-127.0F, rounded)));
-    int sum = code;
-    for (int stride = 16; stride; stride /= 2) sum += __shfl_xor(sum, stride, wave);
-    codes[i] = static_cast<std::int8_t>(code);
-    if (l == 0U) { deltas[gi] = delta; sums[gi] = sum; }
-}
-
 // ---- dense Q8_0 x A8, many rows: WMMA iu8 ------------------------------------------------------------
 // Block: 16 rows x 32 outputs (two 16 x 16 output tiles), 4 waves that split the 32 lane classes: wave w
 // owns classes w, w + 4, ..., w + 28 and walks the groups in stripes of 32 consecutive groups (group
@@ -1424,8 +1294,8 @@ __device__ __forceinline__ void q8_wide_body(const Q8A8DensePrefillView& v, cons
                 const Q8Raw raw = load_q8(wrow[t], g);
                 const v4i b0{raw.q[0], raw.q[1], raw.q[2], raw.q[3]}, b1{raw.q[4], raw.q[5], raw.q[6], raw.q[7]};
                 const float scale = f16_to_float(raw.d);
-                v8i c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, Staged ? magic : zero, false);
-                c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, c, false);
+                v8i c = STRIX_HIP_WMMA_IU8(true, a0, true, b0, Staged ? magic : zero, false);
+                c = STRIX_HIP_WMMA_IU8(true, a1, true, b1, c, false);
 #pragma unroll
                 for (unsigned e = 0; e < 8; ++e) {
                     if constexpr (Staged) {
@@ -1553,7 +1423,7 @@ __global__ __launch_bounds__(32 * tall_waves) void q8_0_a8_tall_kernel(Q8A8Dense
     const std::size_t abytes = static_cast<std::size_t>(v.rows) * v.x_stride;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wsign-conversion"  // num_records is int in some ROCm builtins, unsigned in others (clamped value)
-    [[maybe_unused]] const __amdgpu_buffer_rsrc_t abuf = __builtin_amdgcn_make_buffer_rsrc(
+    [[maybe_unused]] const __amdgpu_buffer_rsrc_t abuf = STRIX_HIP_BUFFER_RSRC(
         const_cast<std::int8_t*>(v.codes), static_cast<short>(0), static_cast<int>(abytes < 0x7fffffffU ? abytes : std::size_t{0x7fffffffU}), 0x31004000);
 #pragma clang diagnostic pop
     [[maybe_unused]] unsigned aoff[RT];
@@ -1566,7 +1436,7 @@ __global__ __launch_bounds__(32 * tall_waves) void q8_0_a8_tall_kernel(Q8A8Dense
     const std::size_t wbytes = static_cast<std::size_t>(v.count) * row_bytes;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wsign-conversion"  // num_records is int in some ROCm builtins, unsigned in others (clamped value)
-    [[maybe_unused]] const __amdgpu_buffer_rsrc_t wbuf = __builtin_amdgcn_make_buffer_rsrc(
+    [[maybe_unused]] const __amdgpu_buffer_rsrc_t wbuf = STRIX_HIP_BUFFER_RSRC(
         const_cast<std::uint8_t*>(v.weight), static_cast<short>(0), static_cast<int>(wbytes < 0x7fffffffU ? wbytes : std::size_t{0x7fffffffU}), 0x31004000);
 #pragma clang diagnostic pop
     [[maybe_unused]] unsigned woff[OT];
@@ -1581,9 +1451,9 @@ __global__ __launch_bounds__(32 * tall_waves) void q8_0_a8_tall_kernel(Q8A8Dense
 #pragma unroll
         for (unsigned t = 0; t < OT; ++t) {
             const int off = static_cast<int>(woff[t] + 34U * gg);
-            const auto dw16 = __builtin_amdgcn_raw_buffer_load_b16(wbuf, off, 0, 0);
-            const auto q0 = __builtin_amdgcn_raw_buffer_load_b128(wbuf, off + 2, 0, 0);
-            const auto q1 = __builtin_amdgcn_raw_buffer_load_b128(wbuf, off + 18, 0, 0);
+            const auto dw16 = STRIX_HIP_RAW_LOAD_B16(wbuf, off, 0, 0);
+            const auto q0 = STRIX_HIP_RAW_LOAD_B128(wbuf, off + 2, 0, 0);
+            const auto q1 = STRIX_HIP_RAW_LOAD_B128(wbuf, off + 18, 0, 0);
             b0[t] = v4i{static_cast<int>(q0[0]), static_cast<int>(q0[1]), static_cast<int>(q0[2]), static_cast<int>(q0[3])};
             b1[t] = v4i{static_cast<int>(q1[0]), static_cast<int>(q1[1]), static_cast<int>(q1[2]), static_cast<int>(q1[3])};
             sc[t] = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<unsigned short>(dw16)));
@@ -1615,8 +1485,8 @@ __global__ __launch_bounds__(32 * tall_waves) void q8_0_a8_tall_kernel(Q8A8Dense
 #pragma unroll
             for (unsigned rt = 0; rt < RT; ++rt) {
                 if constexpr (Lean >= 2) {
-                    const auto x0 = __builtin_amdgcn_raw_buffer_load_b128(abuf, static_cast<int>(aoff[rt] + 32U * g), 0, 0);
-                    const auto x1 = __builtin_amdgcn_raw_buffer_load_b128(abuf, static_cast<int>(aoff[rt] + 32U * g + 16U), 0, 0);
+                    const auto x0 = STRIX_HIP_RAW_LOAD_B128(abuf, static_cast<int>(aoff[rt] + 32U * g), 0, 0);
+                    const auto x1 = STRIX_HIP_RAW_LOAD_B128(abuf, static_cast<int>(aoff[rt] + 32U * g + 16U), 0, 0);
                     a0[rt] = v4i{static_cast<int>(x0[0]), static_cast<int>(x0[1]), static_cast<int>(x0[2]), static_cast<int>(x0[3])};
                     a1[rt] = v4i{static_cast<int>(x1[0]), static_cast<int>(x1[1]), static_cast<int>(x1[2]), static_cast<int>(x1[3])};
                     continue;
@@ -1657,9 +1527,9 @@ __global__ __launch_bounds__(32 * tall_waves) void q8_0_a8_tall_kernel(Q8A8Dense
                     scale = wscale[t];
                 } else if constexpr (Lean >= 3) {
                     const int off = static_cast<int>(woff[t] + 34U * g);
-                    const auto dw16 = __builtin_amdgcn_raw_buffer_load_b16(wbuf, off, 0, 0);
-                    const auto q0 = __builtin_amdgcn_raw_buffer_load_b128(wbuf, off + 2, 0, 0);
-                    const auto q1 = __builtin_amdgcn_raw_buffer_load_b128(wbuf, off + 18, 0, 0);
+                    const auto dw16 = STRIX_HIP_RAW_LOAD_B16(wbuf, off, 0, 0);
+                    const auto q0 = STRIX_HIP_RAW_LOAD_B128(wbuf, off + 2, 0, 0);
+                    const auto q1 = STRIX_HIP_RAW_LOAD_B128(wbuf, off + 18, 0, 0);
                     b0 = v4i{static_cast<int>(q0[0]), static_cast<int>(q0[1]), static_cast<int>(q0[2]), static_cast<int>(q0[3])};
                     b1 = v4i{static_cast<int>(q1[0]), static_cast<int>(q1[1]), static_cast<int>(q1[2]), static_cast<int>(q1[3])};
                     scale = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<unsigned short>(dw16)));
@@ -1673,8 +1543,8 @@ __global__ __launch_bounds__(32 * tall_waves) void q8_0_a8_tall_kernel(Q8A8Dense
                 for (unsigned rt = 0; rt < RT; ++rt) {
                     const float4 d0 = dsh[rt][g - s0][h][0], d1 = dsh[rt][g - s0][h][1];
                     const float rd[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
-                    v8i c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0[rt], true, b0, magic, false);
-                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1[rt], true, b1, c, false);
+                    v8i c = STRIX_HIP_WMMA_IU8(true, a0[rt], true, b0, magic, false);
+                    c = STRIX_HIP_WMMA_IU8(true, a1[rt], true, b1, c, false);
                     float sc = scale;
                     if constexpr (Lean >= 7) asm("" : "+v"(sc) : "v"(c[0]));  // not volatile: no barrier for the LDS reads
 #pragma unroll
@@ -1730,11 +1600,10 @@ __global__ __launch_bounds__(32 * tall_waves) void q8_0_a8_tall_kernel(Q8A8Dense
                     const float x0 = ys[rt * OT + 2U * g], x1 = ys[rt * OT + 2U * g + 1U];
                     float amax = fmaxf(fabsf(x0), fabsf(x1));
                     for (int stride = 8; stride; stride /= 2) amax = fmaxf(amax, __shfl_xor(amax, stride, 16));
-                    const bool tiny = amax > 0.0F && amax < 0x1p-119F;
-                    const float dl = amax == 0.0F || tiny ? 1.0F : amax / 127.0F;
-                    const float rounded0 = tiny ? 0.0F : rintf(x0 / dl), rounded1 = tiny ? 0.0F : rintf(x1 / dl);
-                    const int c0 = static_cast<int>(fminf(127.0F, fmaxf(-127.0F, rounded0)));
-                    const int c1 = static_cast<int>(fminf(127.0F, fmaxf(-127.0F, rounded1)));
+                    const auto scale = strix::ops::a8::group_scale(amax);
+                    const float dl = scale.delta;
+                    const int c0 = strix::ops::a8::code_of(x0, scale);
+                    const int c1 = strix::ops::a8::code_of(x1, scale);
                     int sum = c0 + c1;
                     for (int stride = 8; stride; stride /= 2) sum += __shfl_xor(sum, stride, 16);
                     const unsigned r = r0 + rt * 16U + 2U * w + (l >> 4U), o = o0 + g * 32U;
@@ -1958,7 +1827,7 @@ __global__ __launch_bounds__(RB / 8U * (OB / 16U) * 32U) void f16_tiled_kernel(F
 template <unsigned RB, unsigned OB, unsigned GROUP, unsigned V>
 void launch_f16_tiled(const F16RowsView& v, hipStream_t stream) {
     const unsigned row_tiles = (v.rows + RB - 1U) / RB, output_tiles = (v.count + OB - 1U) / OB;
-    hipLaunchKernelGGL((f16_tiled_kernel<RB, OB, GROUP, V>), dim3(row_tiles * output_tiles), dim3(RB / 8U * (OB / 16U) * 32U), 0, stream, v,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (f16_tiled_kernel<RB, OB, GROUP, V>), dim3(row_tiles * output_tiles), dim3(RB / 8U * (OB / 16U) * 32U), 0, stream, v,
                        row_tiles, output_tiles);
 }
 
@@ -2136,7 +2005,7 @@ __device__ inline ArgmaxCandidate better(const ArgmaxCandidate& a, const ArgmaxC
 __global__ __launch_bounds__(argmax_threads) void argmax_partial_kernel(const float* __restrict__ logits, unsigned count,
                                                                         unsigned stride, unsigned first_index, unsigned blocks,
                                                                         ArgmaxCandidate* __restrict__ partial) {
-    __shared__ alignas(ArgmaxCandidate) unsigned char storage[sizeof(ArgmaxCandidate) * argmax_threads];
+    alignas(ArgmaxCandidate) __shared__ unsigned char storage[sizeof(ArgmaxCandidate) * argmax_threads];
     auto* s = reinterpret_cast<ArgmaxCandidate*>(storage);
     const unsigned r = blockIdx.y, b = blockIdx.x;
     const float* x = logits + static_cast<std::size_t>(r) * stride;
@@ -2154,7 +2023,7 @@ __global__ __launch_bounds__(argmax_threads) void argmax_partial_kernel(const fl
 
 __global__ __launch_bounds__(argmax_threads) void argmax_final_kernel(const ArgmaxCandidate* __restrict__ partial, unsigned blocks,
                                                                       ArgmaxCandidate* __restrict__ out) {
-    __shared__ alignas(ArgmaxCandidate) unsigned char storage[sizeof(ArgmaxCandidate) * argmax_threads];
+    alignas(ArgmaxCandidate) __shared__ unsigned char storage[sizeof(ArgmaxCandidate) * argmax_threads];
     auto* s = reinterpret_cast<ArgmaxCandidate*>(storage);
     const unsigned r = blockIdx.x;
     ArgmaxCandidate best{-__builtin_huge_valf(), 0xffffffffU, 1};
@@ -2183,47 +2052,7 @@ __global__ __launch_bounds__(256) void round_bf16_kernel(float* __restrict__ val
 // the copy's totals are the ascending chunk sums; then every thread applies the gates (in place through
 // hc_stream only). gate_off (may be null): a row whose flag is nonzero gets gate 0 on every copy, so the add is h + 0 * value,
 // as the upstream model's gate.masked_fill(~token_mask, 0) at image positions.
-__global__ __launch_bounds__(1024) void engram_inject_kernel(float* __restrict__ hc_stream, const float* __restrict__ kv,
-                                                             const float* __restrict__ qn, const float* __restrict__ kn, unsigned hidden,
-                                                             float eps, float inv_sqrt_hidden,
-                                                             const std::uint8_t* __restrict__ gate_off) {
-    __shared__ float part[3][hc_copies][32];
-    __shared__ float gates[hc_copies];
-    const unsigned chunks = (hidden + chunk - 1U) / chunk;
-    const unsigned w = threadIdx.x / wave, l = threadIdx.x % wave, cc = w / chunks, c = w % chunks;
-    float* h = hc_stream + static_cast<std::size_t>(blockIdx.x) * hc_copies * hidden;
-    const float* row_kv = kv + static_cast<std::size_t>(blockIdx.x) * (hc_copies + 1U) * hidden;
-    if (cc < hc_copies) {
-        const float* hcp = h + cc * hidden;
-        const float* key = row_kv + cc * hidden;
-        const float* q = qn + cc * hidden;
-        const float* k = kn + cc * hidden;
-        const unsigned c0 = c * chunk, end = c0 + chunk < hidden ? c0 + chunk : hidden;
-        float hh = 0.0F, kk = 0.0F, dk = 0.0F;
-        for (unsigned i = c0 + l; i < end; i += wave) {
-            hh = hh + hcp[i] * hcp[i];
-            kk = kk + key[i] * key[i];
-            dk = dk + (hcp[i] * (q[i] * k[i])) * key[i];
-        }
-        hh = butterfly(hh);
-        kk = butterfly(kk);
-        dk = butterfly(dk);
-        if (l == 0) { part[0][cc][c] = hh; part[1][cc][c] = kk; part[2][cc][c] = dk; }
-    }
-    __syncthreads();
-    if (threadIdx.x < hc_copies) {
-        const unsigned cp = threadIdx.x;
-        float hh = 0.0F, kk = 0.0F, dk = 0.0F;
-        for (unsigned j = 0; j < chunks; ++j) { hh = hh + part[0][cp][j]; kk = kk + part[1][cp][j]; dk = dk + part[2][cp][j]; }
-        const float rh = declared_rsqrt(hh / static_cast<float>(hidden) + eps);
-        const float rk = declared_rsqrt(kk / static_cast<float>(hidden) + eps);
-        const float gate = engram_gate_of((dk * (rh * rk)) * inv_sqrt_hidden);
-        gates[cp] = gate_off != nullptr && gate_off[blockIdx.x] != 0U ? 0.0F : gate;
-    }
-    __syncthreads();
-    const float* value = row_kv + hc_copies * hidden;
-    for (unsigned i = threadIdx.x; i < hc_copies * hidden; i += blockDim.x) h[i] = h[i] + gates[i / hidden] * value[i % hidden];
-}
+// Engram injection kernel: shared home src/engram/hip/inject_kernel.hpp (InjectForm::folded = this model).
 
 unsigned blocks_for(unsigned long long total, unsigned threads) {
     return static_cast<unsigned>((total + threads - 1) / threads);
@@ -2233,26 +2062,19 @@ std::uint64_t q8_bytes(std::uint64_t rows, std::uint64_t width) { return rows * 
 } // namespace
 
 std::size_t hc_mix_partial_floats(std::uint32_t rows, std::uint32_t hidden) {
-    const std::size_t chunks = (std::size_t{hidden} * hc_copies + chunk - 1) / chunk;
-    return std::size_t{rows} * (hc_mix_count + 1) * chunks;
+    return hcc::mix_partial_floats<hc_spec>(rows, hidden);
 }
 
 void enqueue_hc_mixes(const HcMixView& v, void* stream) {
     require(v.stream && v.fn && v.base && v.scale && v.out && v.partial && v.rows && v.hidden && v.iters >= 1, "hc mixes view");
-    const unsigned n = v.hidden * hc_copies, chunks = (n + chunk - 1U) / chunk;
-    hipLaunchKernelGGL(hc_mix_partial_kernel, dim3(chunks, (v.rows + hc_tile - 1U) / hc_tile), dim3(wave * mix_waves), 0,
-                       as_stream(stream), v.stream, v.fn, v.hidden, v.rows, chunks, v.partial);
-    hipLaunchKernelGGL(hc_mix_final_kernel, dim3(v.rows), dim3(wave), 0, as_stream(stream), v.partial, v.base, v.scale, n, chunks,
-                       v.iters, v.hc_eps, v.norm_eps, v.out);
-    hip_check(hipGetLastError(), "hc mixes launch");
+    hip_check(hcc::enqueue_mixes<hc_spec>(v.stream, v.fn, v.base, v.scale, v.rows, v.hidden, v.iters, v.hc_eps, v.norm_eps, v.out,
+                                          v.partial, as_stream(stream)),
+              "hc mixes launch");
 }
 
 void enqueue_hc_collapse(const float* hc_stream, const HcMix* mixes, std::uint32_t rows, std::uint32_t hidden, float* out,
                          void* stream) {
-    const auto total = static_cast<unsigned long long>(rows) * hidden;
-    hipLaunchKernelGGL(hc_collapse_kernel, dim3(blocks_for(total, 256)), dim3(256), 0, as_stream(stream), hc_stream, mixes,
-                       hidden, total, out);
-    hip_check(hipGetLastError(), "hc collapse launch");
+    hip_check(hcc::enqueue_collapse<hc_spec>(hc_stream, mixes, rows, hidden, out, as_stream(stream)), "hc collapse launch");
 }
 
 // The canonical-sum terms of a sub (HcSub): both or neither, only with sub, none of the three inside [out, out + out_bytes).
@@ -2267,10 +2089,8 @@ void enqueue_hc_expand(const float* sub, const float* residual, const HcMix* mix
     const std::size_t n = std::size_t{rows} * hc_copies * hidden * 4;
     require(!overlap(out, n, residual, n) && sub && sub_terms_clear(sub, sub_low, sub_high, n / hc_copies, out, n),
             "hc expand output must not alias its inputs");
-    const auto total = static_cast<unsigned long long>(rows) * hc_copies * hidden;
-    hipLaunchKernelGGL(hc_expand_kernel, dim3(blocks_for(total, 256)), dim3(256), 0, as_stream(stream), HcSub{sub, sub_low, sub_high},
-                       residual, mixes, hidden, total, out);
-    hip_check(hipGetLastError(), "hc expand launch");
+    hip_check(hcc::enqueue_expand<hc_spec>(HcSub{sub, sub_low, sub_high}, residual, mixes, rows, hidden, out, as_stream(stream)),
+              "hc expand launch");
 }
 
 std::size_t hc_site_counter_count(std::uint32_t rows) { return rows; }
@@ -2307,7 +2127,6 @@ void enqueue_hc_site(const HcSiteView& v, void* stream) {
     const bool once = collapse_route.once;
     const bool one = v.launches == 1 ||
                      (v.launches == 0 && v.rows <= (fast ? hc_site_fast_one_launch_rows : hc_site_one_launch_rows));
-    require(!v.sub_low || v.collapse_out || !one, "hc site: the canonical-sum terms need the collapse site or the separate expansion");
     if (!one) {
         if (v.sub) enqueue_hc_expand(v.sub, v.residual, v.expand_mixes, v.rows, H, v.stream, stream, v.sub_low, v.sub_high);
         if (v.fn) {
@@ -2329,11 +2148,14 @@ void enqueue_hc_site(const HcSiteView& v, void* stream) {
     if (!fast) {
         const unsigned partial_blocks = v.fn || v.sub ? mix_chunks * v.rows : 0U;
         const unsigned norm_blocks = v.norm_weight ? norm_chunks * v.rows : 0U;
-        hipLaunchKernelGGL(hc_site_kernel, dim3(partial_blocks + norm_blocks), dim3(wave * site_waves), 0, as_stream(stream), v, mix_chunks,
+        const auto kernel = v.sub_low ? hc_site_kernel<true> : hc_site_kernel<false>;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(partial_blocks + norm_blocks), dim3(wave * site_waves), 0, as_stream(stream), v, mix_chunks,
                            partial_blocks, norm_chunks);
     } else {
         // Tiles of g rows per partial block (1, 2, 4 or 8) and norm parts of `part` chunks per block (1-8).
-        const unsigned g = v.tile ? v.tile : v.rows == 1 ? 1U : v.rows == 2 ? 2U : 4U;
+        unsigned g = v.tile ? v.tile : v.rows == 1 ? 1U : v.rows == 2 ? 2U : 4U;
+        // The canonical-input G8 mix variant spills; keep rows independent and use the existing G4 geometry.
+        if (v.sub_low && g > 4U) g = 4U;
         unsigned part = v.norm_part ? v.norm_part : v.rows == 1 ? 1U : v.rows == 2 ? 2U : 4U;  // measured (cold fn, R 1-8)
         part = part < norm_chunks ? part : norm_chunks;
         const unsigned tiles = (v.rows + g - 1U) / g;
@@ -2341,18 +2163,18 @@ void enqueue_hc_site(const HcSiteView& v, void* stream) {
             const unsigned gc = collapse_route.tile, ctiles = (v.rows + gc - 1U) / gc;
             const auto kernel = once ? (gc == 1 ? hc_site_collapse_kernel<1, true> : hc_site_collapse_kernel<2, true>)
                                      : (gc == 1 ? hc_site_collapse_kernel<1> : gc == 2 ? hc_site_collapse_kernel<2> : hc_site_collapse_kernel<4>);
-            hipLaunchKernelGGL(kernel, dim3(mix_chunks / hc_copies * ctiles), dim3(site_threads), 0, as_stream(stream), v, mix_chunks);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(mix_chunks / hc_copies * ctiles), dim3(site_threads), 0, as_stream(stream), v, mix_chunks);
             hip_check(hipGetLastError(), "hc site collapse launch");
             return;
         }
         const unsigned partial_blocks = v.fn || v.sub ? mix_chunks * tiles : 0U;
         const unsigned norm_blocks = v.norm_weight ? (norm_chunks + part - 1U) / part * v.rows : 0U;
         const bool expand = v.sub != nullptr, mix = v.fn != nullptr;
-        const SiteFastKernel kernel = g == 1   ? site_fast_kernel<1>(expand, mix)
-                                      : g == 2 ? site_fast_kernel<2>(expand, mix)
-                                      : g == 4 ? site_fast_kernel<4>(expand, mix)
-                                               : site_fast_kernel<8>(expand, mix);
-        hipLaunchKernelGGL(kernel, dim3(partial_blocks + norm_blocks), dim3(site_threads), 0, as_stream(stream), v, mix_chunks,
+        const SiteFastKernel kernel = g == 1   ? site_fast_kernel<1>(expand, mix, v.sub_low != nullptr)
+                                      : g == 2 ? site_fast_kernel<2>(expand, mix, v.sub_low != nullptr)
+                                      : g == 4 ? site_fast_kernel<4>(expand, mix, v.sub_low != nullptr)
+                                               : site_fast_kernel<8>(expand, mix, v.sub_low != nullptr);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(partial_blocks + norm_blocks), dim3(site_threads), 0, as_stream(stream), v, mix_chunks,
                            partial_blocks, norm_chunks, part);
     }
     hip_check(hipGetLastError(), "hc site launch");
@@ -2373,11 +2195,11 @@ void enqueue_norm(const NormView& v, void* stream) {
     const bool apart = !overlap(in, in_bytes, v.out, v.out ? (std::size_t{v.rows - 1U} * v.out_stride + v.n) * 4 : 0) &&
                        !overlap(in, in_bytes, v.codes, v.codes ? std::size_t{v.rows} * v.a8_stride : 0);
     if (v.rows <= 8U && chunks > 1U && apart)
-        hipLaunchKernelGGL(norm_split_kernel, dim3(chunks, v.rows), dim3(wave * chunks), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, norm_split_kernel, dim3(chunks, v.rows), dim3(wave * chunks), 0, as_stream(stream), v);
     else if (norm_ilp_enabled())
-        hipLaunchKernelGGL(norm_ilp_kernel, dim3(v.rows), dim3(wave * chunks), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, norm_ilp_kernel, dim3(v.rows), dim3(wave * chunks), 0, as_stream(stream), v);
     else
-        hipLaunchKernelGGL(norm_kernel, dim3(v.rows), dim3(wave * chunks), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, norm_kernel, dim3(v.rows), dim3(wave * chunks), 0, as_stream(stream), v);
     hip_check(hipGetLastError(), "norm launch");
 }
 
@@ -2392,14 +2214,16 @@ void enqueue_inverse_rope_a8(const InverseRopeA8View& v, void* stream) {
     const unsigned n = v.heads * v.head_dim;
     require(v.o && v.rows && n % 32U == 0 && v.head_dim >= 2U * v.pairs && v.rope_cos && v.rope_sin && v.positions && v.codes &&
                 v.deltas && v.sums, "inverse RoPE + A8 view");
-    hipLaunchKernelGGL(inverse_rope_a8_kernel, dim3((n / 32U + 7U) / 8U, v.rows), dim3(256), 0, as_stream(stream), v);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, inverse_rope_a8_kernel, dim3((n / 32U + 7U) / 8U, v.rows), dim3(256), 0, as_stream(stream), v);
     hip_check(hipGetLastError(), "inverse RoPE + A8 launch");
 }
 
 void enqueue_rope(const RopeView& v, void* stream) {
     require(v.x && v.cos && v.sin && v.positions && v.rows && v.vectors && v.pairs, "RoPE view");
     require(v.offset % 2U == 0 && v.row_stride % 2U == 0 && v.vector_stride % 2U == 0, "RoPE view alignment");
-    hipLaunchKernelGGL(rope_kernel, dim3((v.vectors * v.pairs + 255U) / 256U, v.rows), dim3(256), 0, as_stream(stream), v);
+    ops::rope::launch<ops::rope::Round::none>({v.x, v.rows, v.vectors, v.row_stride, v.vector_stride, v.offset, v.pairs, v.cos,
+                                               v.sin, v.positions, v.inverse},
+                                              as_stream(stream));
     hip_check(hipGetLastError(), "RoPE launch");
 }
 
@@ -2407,26 +2231,26 @@ template <unsigned MaxRows, unsigned W>
 void launch_q8_0_a8(const Q8A8View& v, hipStream_t stream) {
     const unsigned waves = (v.count + W - 1U) / W;
     const dim3 grid((waves + q8_waves - 1U) / q8_waves), block(32 * q8_waves);
-    if (v.packed == 4U) hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_kernel<MaxRows, W, 4>), grid, block, 0, stream, v);
-    else if (v.packed == 5U) hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_kernel<MaxRows, W, 5>), grid, block, 0, stream, v);
-    else if (v.packed == 6U) hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_kernel<MaxRows, W, 6>), grid, block, 0, stream, v);
-    else hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_kernel<MaxRows, W>), grid, block, 0, stream, v);
+    if (v.packed == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_kernel<MaxRows, W, 4>), grid, block, 0, stream, v);
+    else if (v.packed == 5U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_kernel<MaxRows, W, 5>), grid, block, 0, stream, v);
+    else if (v.packed == 6U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_kernel<MaxRows, W, 6>), grid, block, 0, stream, v);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_kernel<MaxRows, W>), grid, block, 0, stream, v);
 }
 
 template <unsigned MaxRows, unsigned W>
 void launch_q8_0_a8_pair(const Q8A8View& a, const Q8A8View& b, hipStream_t stream) {
     const unsigned a_blocks = ((a.count + W - 1U) / W + q8_waves - 1U) / q8_waves, b_blocks = ((b.count + W - 1U) / W + q8_waves - 1U) / q8_waves;
     const dim3 grid(a_blocks + b_blocks), block(32 * q8_waves);
-    if (a.packed == 4U) hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_pair_kernel<MaxRows, W, 4>), grid, block, 0, stream, a, b, a_blocks);
-    else if (a.packed == 5U) hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_pair_kernel<MaxRows, W, 5>), grid, block, 0, stream, a, b, a_blocks);
-    else if (a.packed == 6U) hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_pair_kernel<MaxRows, W, 6>), grid, block, 0, stream, a, b, a_blocks);
-    else hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_pair_kernel<MaxRows, W>), grid, block, 0, stream, a, b, a_blocks);
+    if (a.packed == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_pair_kernel<MaxRows, W, 4>), grid, block, 0, stream, a, b, a_blocks);
+    else if (a.packed == 5U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_pair_kernel<MaxRows, W, 5>), grid, block, 0, stream, a, b, a_blocks);
+    else if (a.packed == 6U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_pair_kernel<MaxRows, W, 6>), grid, block, 0, stream, a, b, a_blocks);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_pair_kernel<MaxRows, W>), grid, block, 0, stream, a, b, a_blocks);
 }
 
 template <unsigned MaxRows, unsigned W>
 void launch_fp8_a8(const Q8A8View& v, hipStream_t stream) {
     const unsigned waves = (v.count + W - 1U) / W;
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(fp8_a8_kernel<MaxRows, W>), dim3((waves + q8_waves - 1U) / q8_waves), dim3(32 * q8_waves), 0, stream, v);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(fp8_a8_kernel<MaxRows, W>), dim3((waves + q8_waves - 1U) / q8_waves), dim3(32 * q8_waves), 0, stream, v);
 }
 namespace {
 std::uint32_t fp8_outputs_per_wave = 0;  // 0: STRIX_DS41_FP8_W or 1
@@ -2440,7 +2264,7 @@ void enqueue_fp8_a8(const Q8A8View& view, hipStream_t q) {
     }
     // Outputs per wave (1, 2 or 4; same bits): STRIX_DS41_FP8_W, default 1 at 1-2 rows (one contiguous row stream per
     // wave) and 2 from 3 rows (each row's unpacked A8 codes serve two outputs). 5-8 rows take at most 2 (4 spills).
-    static strix::lever_cache<unsigned> env_w{[] { const char* e = std::getenv("STRIX_DS41_FP8_W"); return e && (e[0] == '1' || e[0] == '2' || e[0] == '4') ? unsigned(e[0] - '0') : 0U; }};
+    static strix::lever_cache<unsigned> env_w{[] { const char* e = ::strix::levers::raw("STRIX_DS41_FP8_W"); return e && (e[0] == '1' || e[0] == '2' || e[0] == '4') ? unsigned(e[0] - '0') : 0U; }};
     const unsigned set = fp8_outputs_per_wave ? fp8_outputs_per_wave : env_w.get();
     const unsigned want = set ? set : view.rows <= 2 ? 1U : 2U;
     const bool w4 = want >= 4U && view.per_group % 4U == 0, w2 = want >= 2U && view.per_group % 2U == 0;
@@ -2458,7 +2282,9 @@ void enqueue_swiglu_a8(const float* gate, const float* up, std::uint32_t rows, s
                        float* deltas, std::int32_t* sums, void* stream) {
     require(gate && up && codes && deltas && sums && rows && width && width % 32U == 0, "SwiGLU + A8 view");
     const unsigned groups = rows * (width / 32U);
-    hipLaunchKernelGGL(swiglu_a8_kernel, dim3((groups + 7U) / 8U), dim3(256), 0, as_stream(stream), gate, up, groups, limit, codes, deltas, sums);
+    namespace glu = ops::glu;
+    strix::hip::arch::require_current_device(strix::hip::arch::LaunchRequirement::Rdna3Layout);
+    glu::launch_swiglu_a8<glu::DeclaredExp, glu::Round::none>(gate, up, groups, limit, codes, deltas, sums, as_stream(stream));
     hip_check(hipGetLastError(), "SwiGLU + A8 launch");
 }
 
@@ -2480,6 +2306,26 @@ static Q8A8View checked_q8_0_a8(const Q8A8View& v) {
 }
 
 void enqueue_q8_0_a8(const Q8A8View& v, void* stream) {
+    // More than site_part_rows rows (Q8_0, packed and native FP8 rows alike: a part offsets only the activation rows
+    // and the outputs): parts, each the launch a view of only those rows makes, then the output A8 over all rows.
+    if (v.rows > site_part_rows) {
+        require(v.codes && v.deltas && v.out && v.x_stride % 32U == 0 &&
+                    (!v.a8_codes || (v.a8_deltas && v.a8_sums && !v.accumulate && v.count % 32U == 0 && v.out_stride == v.count)),
+                "Q8_0 x A8 site view: rows in parts");
+        for (std::uint32_t first = 0; first < v.rows; first += site_part_rows) {
+            Q8A8View part = v;
+            part.rows = std::min(site_part_rows, v.rows - first);
+            part.codes = v.codes + std::size_t{first} * v.x_stride;
+            part.deltas = v.deltas + std::size_t{first} * (v.x_stride / 32U);
+            part.out = v.out + std::size_t{first} * v.out_stride;
+            part.a8_codes = nullptr;
+            part.a8_deltas = nullptr;
+            part.a8_sums = nullptr;
+            enqueue_q8_0_a8(part, stream);
+        }
+        if (v.a8_codes) enqueue_quantize_a8(v.out, v.count, v.rows, v.a8_codes, v.a8_deltas, v.a8_sums, stream);
+        return;
+    }
     if (v.packed == packed_native_fp8) {
         Q8A8View view = v;
         if (!view.per_group) view.per_group = view.count;
@@ -2528,7 +2374,7 @@ void enqueue_q8_0_a8(const Q8A8View& v, void* stream) {
     // W outputs per wave share every activation load; W must divide the group size.
     // Packed rows (CB4/U5/U6) at 1-2 rows: STRIX_DS41_PACKED_W=1|2|4 caps the outputs per wave (same bits,
     // W-independent). Default 1: P10 turn A, R1 greedy 46.85 -> 43.85 ms/token against 4.
-    static strix::lever_cache<unsigned> packed_w_cache{[] { const char* e = std::getenv("STRIX_DS41_PACKED_W"); return e && (e[0] == '2' || e[0] == '4') ? unsigned(e[0] - '0') : 1U; }};
+    static strix::lever_cache<unsigned> packed_w_cache{[] { const char* e = ::strix::levers::raw("STRIX_DS41_PACKED_W"); return e && (e[0] == '2' || e[0] == '4') ? unsigned(e[0] - '0') : 1U; }};
     const unsigned packed_w = packed_w_cache.get();
     const bool cap = view.packed != 0U && v.rows <= 2;
     const bool w4 = view.per_group % 4U == 0 && !(cap && packed_w < 4U), w2 = view.per_group % 2U == 0 && !(cap && packed_w < 2U);
@@ -2549,10 +2395,10 @@ void enqueue_q8_0_a8(const Q8A8View& v, void* stream) {
     // Staged form when it still fills the GPU (>= 32 blocks); small sites keep one output per wave.
     else if (view.per_group % q8_staged_outputs == 0 && view.count / q8_staged_outputs >= 32U) {
         const dim3 grid((view.count + q8_staged_outputs - 1U) / q8_staged_outputs), block(32 * q8_waves);
-        if (view.packed == 4U) hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_staged_kernel<4>), grid, block, 0, q, view);
-        else if (view.packed == 5U) hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_staged_kernel<5>), grid, block, 0, q, view);
-        else if (view.packed == 6U) hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_staged_kernel<6>), grid, block, 0, q, view);
-        else hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_staged_kernel<0>), grid, block, 0, q, view);
+        if (view.packed == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_staged_kernel<4>), grid, block, 0, q, view);
+        else if (view.packed == 5U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_staged_kernel<5>), grid, block, 0, q, view);
+        else if (view.packed == 6U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_staged_kernel<6>), grid, block, 0, q, view);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_staged_kernel<0>), grid, block, 0, q, view);
     }
     else launch_q8_0_a8<8, 1>(view, q);
     hip_check(hipGetLastError(), "Q8_0 x A8 launch");
@@ -2562,12 +2408,12 @@ namespace {
 template <unsigned R, unsigned W, unsigned P>
 void launch_q8_ready(const Q8A8View& v, dist::ProducerStage stage, hipStream_t q) {
     const dim3 grid((v.count + q8_waves * W - 1U) / (q8_waves * W));
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_ready_kernel<R, W, P>), grid, dim3(32 * q8_waves), 0, q, v, stage);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_ready_kernel<R, W, P>), grid, dim3(32 * q8_waves), 0, q, v, stage);
 }
 template <unsigned P>
 void launch_q8_ready_rows(const Q8A8View& v, dist::ProducerStage stage, hipStream_t q) {
     static strix::lever_cache<unsigned> packed_w_cache{[] {
-        const char* e = std::getenv("STRIX_DS41_PACKED_W");
+        const char* e = ::strix::levers::raw("STRIX_DS41_PACKED_W");
         return e && (e[0] == '2' || e[0] == '4') ? unsigned(e[0] - '0') : 1U;
     }};
     const unsigned packed_w = packed_w_cache.get();
@@ -2586,7 +2432,7 @@ void launch_q8_ready_rows(const Q8A8View& v, dist::ProducerStage stage, hipStrea
         if (w2) launch_q8_ready<4, 2, P>(v, stage, q);
         else launch_q8_ready<4, 1, P>(v, stage, q);
     } else if (v.per_group % q8_staged_outputs == 0 && v.count / q8_staged_outputs >= 32U) {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_staged_ready_kernel<P>), dim3((v.count + 31U) / 32U),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_staged_ready_kernel<P>), dim3((v.count + 31U) / 32U),
                            dim3(32 * q8_waves), 0, q, v, stage);
     } else launch_q8_ready<8, 1, P>(v, stage, q);
 }
@@ -2616,7 +2462,9 @@ bool enqueue_q8_0_a8_ready(const Q8A8View& v, dist::ProducerStage stage, void* s
 }
 
 void enqueue_q8_0_a8_pair(const Q8A8View& a, const Q8A8View& b, void* stream) {
-    if (a.packed == packed_native_fp8 || b.packed == packed_native_fp8) {  // the native FP8 kernel takes one site per launch
+    // Above site_part_rows rows each site launches in its own parts (the pair kernel holds at most 4 rows); the native
+    // FP8 kernel takes one site per launch.
+    if (a.rows > site_part_rows || b.rows > site_part_rows || a.packed == packed_native_fp8 || b.packed == packed_native_fp8) {
         enqueue_q8_0_a8(a, stream);
         enqueue_q8_0_a8(b, stream);
         return;
@@ -2629,7 +2477,7 @@ void enqueue_q8_0_a8_pair(const Q8A8View& a, const Q8A8View& b, void* stream) {
         enqueue_q8_0_a8(b, stream);
         return;
     }
-    static strix::lever_cache<unsigned> packed_w_cache{[] { const char* e = std::getenv("STRIX_DS41_PACKED_W"); return e && (e[0] == '1' || e[0] == '2') ? unsigned(e[0] - '0') : 4U; }};
+    static strix::lever_cache<unsigned> packed_w_cache{[] { const char* e = ::strix::levers::raw("STRIX_DS41_PACKED_W"); return e && (e[0] == '1' || e[0] == '2') ? unsigned(e[0] - '0') : 4U; }};
     const unsigned packed_w = packed_w_cache.get();
     const bool cap = x.packed != 0U && x.rows <= 2;
     const bool w4 = x.per_group % 4U == 0 && y.per_group % 4U == 0 && !(cap && packed_w < 4U);
@@ -2647,6 +2495,10 @@ void enqueue_f16_rows(const F16RowsView& v, void* stream) {
         enqueue_f16_rows_lanes(v, stream);
         return;
     }
+    if (v.weight_f8 && v.rows > site_part_rows) {  // F8 rows have decode kernels only: a wide view is a step's rows
+        enqueue_f16_step_rows(v, stream);
+        return;
+    }
     if (v.weight_f8) {  // F8 rows: only the lanes kernel reads them
         require(v.rows <= max_rows && f16_rows_lanes_supported(v), "F16 rows view: F8 rows need the lanes kernel (decode rows)");
         // STRIX_DS41_ENGRAM_FAST=1, 1 row: 16-byte F8 loads, activations staged once per 32 rows (hip_ds41_f8_rows_fast.hip; same bits)
@@ -2661,25 +2513,25 @@ void enqueue_f16_rows(const F16RowsView& v, void* stream) {
         // DSpark's wide-load kernel (same bits; superseded by the lanes kernel) when the lanes are switched off
         if (f16_rows_wide_enabled && v.width % f16_chunk == 0U && v.x_stride % 4U == 0U) {  // same bits, more bandwidth
             if (v.count >= 2048U)
-                hipLaunchKernelGGL(f16_rows_wide_kernel<4>, dim3((v.count + 4U * f16_waves - 1U) / (4U * f16_waves)), dim3(wave * f16_waves), 0,
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_rows_wide_kernel<4>, dim3((v.count + 4U * f16_waves - 1U) / (4U * f16_waves)), dim3(wave * f16_waves), 0,
                                    as_stream(stream), v);
             else
-                hipLaunchKernelGGL(f16_rows_wide_kernel<1>, dim3((v.count + f16_waves - 1U) / f16_waves), dim3(wave * f16_waves), 0,
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_rows_wide_kernel<1>, dim3((v.count + f16_waves - 1U) / f16_waves), dim3(wave * f16_waves), 0,
                                    as_stream(stream), v);
             hip_check(hipGetLastError(), "F16 rows launch");
             return;
         }
-        hipLaunchKernelGGL(f16_rows_kernel, dim3((v.count + 7U) / 8U), dim3(256), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_rows_kernel, dim3((v.count + 7U) / 8U), dim3(256), 0, as_stream(stream), v);
         hip_check(hipGetLastError(), "F16 rows launch");
         return;
     }
     // prefill rows: the LDS-tiled kernel, else the many-rows kernel (same lane classes, same bits)
     const bool tiled = v.width % f16t_slab == 0U && v.x_stride % 4U == 0U && (reinterpret_cast<std::uintptr_t>(v.x) & 15U) == 0U &&
                        (reinterpret_cast<std::uintptr_t>(v.weight) & 15U) == 0U && v.width % 8U == 0U;
-    if (const char* env = std::getenv("STRIX_DS41_F16_TILED"); tiled && (env == nullptr || env[0] != '0')) {  // 0: old kernel
+    if (const char* env = ::strix::levers::raw("STRIX_DS41_F16_TILED"); tiled && (env == nullptr || env[0] != '0')) {  // 0: old kernel
         // STRIX_DS41_F16_TILE: a 32 x 32 (8 waves), b 64 x 32 (16 waves), c 64 x 64 (32 waves; default); then the LDS read
         // width 1, 2 or 4 (default 2), e.g. "b4"
-        const char* tile = std::getenv("STRIX_DS41_F16_TILE");
+        const char* tile = ::strix::levers::raw("STRIX_DS41_F16_TILE");
         const char t = tile != nullptr ? tile[0] : 'c';
         const char w = tile != nullptr && tile[0] != 0 && tile[1] != 0 ? tile[1] : '2';
         const auto launch = [&]<unsigned V>() {
@@ -2691,7 +2543,7 @@ void enqueue_f16_rows(const F16RowsView& v, void* stream) {
         else if (w == '4') launch.template operator()<4U>();
         else launch.template operator()<2U>();
     } else
-        hipLaunchKernelGGL(f16_many_kernel, dim3((v.count + f16_block_outputs - 1U) / f16_block_outputs, (v.rows + f16_tile_rows - 1U) / f16_tile_rows),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_many_kernel, dim3((v.count + f16_block_outputs - 1U) / f16_block_outputs, (v.rows + f16_tile_rows - 1U) / f16_tile_rows),
                            dim3(256), 0, as_stream(stream), v);
     hip_check(hipGetLastError(), "F16 rows launch");
 }
@@ -2722,8 +2574,8 @@ static EngramWideFlag& engram_wide_flag(void* stream) {
 }
 
 bool engram_f16_pf_supported(const F16RowsView& v) noexcept {
-    return v.weight && !v.weight_f8 && v.x && v.out && v.width == 6144U && v.count == 25600U && v.first == 0U && v.rows >= 32U &&
-           v.rows <= 8192U && v.x_stride >= v.width && v.x_stride % 4U == 0U && v.out_stride >= v.count &&
+    return v.weight && !v.weight_f8 && v.x && v.out && core::dense_sites::engram_prefill_shape(dense_geometry::kGeometry, dense_geometry::kPolicy, v.width, v.count, v.first, v.rows) &&
+           v.x_stride >= v.width && v.x_stride % 4U == 0U && v.out_stride >= v.count &&
            (reinterpret_cast<std::uintptr_t>(v.x) & 15U) == 0U && (reinterpret_cast<std::uintptr_t>(v.weight) & 15U) == 0U;
 }
 
@@ -2738,7 +2590,7 @@ void enqueue_engram_f16_pf(const F16RowsView& v, void* stream) {
     // A stream under graph capture keeps the separate form: the flag allocation is not capturable and graphs captured on
     // one stream would share the flag word when replayed on different streams. So does the per-thread default stream:
     // one handle names a different stream on every host thread, so a flag keyed by the handle would be shared.
-    const char* f = std::getenv("STRIX_DS41_ENGRAM_PF_FMA");
+    const char* f = ::strix::levers::raw("STRIX_DS41_ENGRAM_PF_FMA");
     bool fma = !(f && f[0] == '0') && as_stream(stream) != hipStreamPerThread;
     if (fma) {
         hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
@@ -2747,7 +2599,7 @@ void enqueue_engram_f16_pf(const F16RowsView& v, void* stream) {
     }
     // Tile unset = auto: 48 x 64 whenever the fused form can run (measured up to 3.8 % faster than 48 x 32 at 1056 and 2048
     // rows); with the separate form only, 48 x 32 up to 2048 rows (0.2-0.8 % faster there) and 48 x 64 above.
-    const char* e = std::getenv("STRIX_DS41_ENGRAM_PF_TILE");
+    const char* e = ::strix::levers::raw("STRIX_DS41_ENGRAM_PF_TILE");
     const std::string tile = e && e[0] ? e : (fma || v.rows > 2048U ? "48" : "48x32");
     fma = fma && tile != "24" && tile != "48x32";
     unsigned* flag = nullptr;
@@ -2757,25 +2609,25 @@ void enqueue_engram_f16_pf(const F16RowsView& v, void* stream) {
         submit = std::unique_lock<std::mutex>(w.submit);
         flag = w.p;
         hip_check(hipMemsetAsync(flag, 0, sizeof(unsigned), as_stream(stream)), "Engram x scan reset");
-        hipLaunchKernelGGL(engram_x_exact_scan, dim3(256), dim3(256), 0, as_stream(stream), v, flag);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, engram_x_exact_scan, dim3(256), dim3(256), 0, as_stream(stream), v, flag);
     }
     const auto launch = [&](auto fused) {
         constexpr bool F = decltype(fused)::value;
         if constexpr (F) {
             const unsigned row_tiles = (v.rows + 47U) / 48U, output_tiles = (v.count + 63U) / 64U;
-            hipLaunchKernelGGL((f16_tiled_pf_kernel<48, 64, 8, 6, true>), dim3(row_tiles * output_tiles),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (f16_tiled_pf_kernel<48, 64, 8, 6, true>), dim3(row_tiles * output_tiles),
                                dim3(48U / 6U * (64U / 16U) * 32U), 0, as_stream(stream), v, row_tiles, output_tiles, flag);
         } else if (tile == "24") {
             const unsigned row_tiles = (v.rows + 23U) / 24U, output_tiles = (v.count + 63U) / 64U;
-            hipLaunchKernelGGL((f16_tiled_pf2_kernel<24, 64, 16, 6, F>), dim3(row_tiles * output_tiles), dim3(512), 0,
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (f16_tiled_pf2_kernel<24, 64, 16, 6, F>), dim3(row_tiles * output_tiles), dim3(512), 0,
                                as_stream(stream), v, row_tiles, output_tiles, flag);
         } else if (tile == "48x32") {
             const unsigned row_tiles = (v.rows + 47U) / 48U, output_tiles = (v.count + 31U) / 32U;
-            hipLaunchKernelGGL((f16_tiled_pf2_kernel<48, 32, 8, 6, F>), dim3(row_tiles * output_tiles), dim3(512), 0,
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (f16_tiled_pf2_kernel<48, 32, 8, 6, F>), dim3(row_tiles * output_tiles), dim3(512), 0,
                                as_stream(stream), v, row_tiles, output_tiles, flag);
         } else {
             const unsigned row_tiles = (v.rows + 47U) / 48U, output_tiles = (v.count + 63U) / 64U;
-            hipLaunchKernelGGL((f16_tiled_pf_kernel<48, 64, 8, 6, F>), dim3(row_tiles * output_tiles),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (f16_tiled_pf_kernel<48, 64, 8, 6, F>), dim3(row_tiles * output_tiles),
                                dim3(48U / 6U * (64U / 16U) * 32U), 0, as_stream(stream), v, row_tiles, output_tiles, flag);
         }
     };
@@ -2785,7 +2637,7 @@ void enqueue_engram_f16_pf(const F16RowsView& v, void* stream) {
 }
 
 #if STRIX_DS41_ENGRAM_DIAG
-// Test-enabled builds only (hip_ds41_engram_diag.hpp).
+// Test-enabled builds only (tests/hip_ds41_engram_diag.hpp).
 bool engram_f16_pf_x_exact(const F16RowsView& v) {
     require(engram_f16_pf_supported(v), "Engram F16 prefetch tile view");
     unsigned* flag = nullptr;
@@ -2793,7 +2645,7 @@ bool engram_f16_pf_x_exact(const F16RowsView& v) {
     unsigned h = 1U;
     hipError_t e = hipMemset(flag, 0, sizeof(unsigned));
     if (e == hipSuccess) {
-        hipLaunchKernelGGL(engram_x_exact_scan, dim3(256), dim3(256), 0, nullptr, v, flag);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, engram_x_exact_scan, dim3(256), dim3(256), 0, nullptr, v, flag);
         e = hipGetLastError();
     }
     if (e == hipSuccess) e = hipMemcpy(&h, flag, sizeof(unsigned), hipMemcpyDeviceToHost);
@@ -2805,7 +2657,7 @@ bool engram_f16_pf_x_exact(const F16RowsView& v) {
 void enqueue_engram_f16_pf_fused_unchecked(const F16RowsView& v, void* stream) {
     require(engram_f16_pf_supported(v), "Engram F16 prefetch tile view");
     const unsigned row_tiles = (v.rows + 47U) / 48U, output_tiles = (v.count + 63U) / 64U;
-    hipLaunchKernelGGL((f16_tiled_pf_kernel<48, 64, 8, 6, true>), dim3(row_tiles * output_tiles), dim3(48U / 6U * (64U / 16U) * 32U),
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (f16_tiled_pf_kernel<48, 64, 8, 6, true>), dim3(row_tiles * output_tiles), dim3(48U / 6U * (64U / 16U) * 32U),
                        0, as_stream(stream), v, row_tiles, output_tiles, static_cast<const unsigned*>(nullptr));
     hip_check(hipGetLastError(), "Engram F16 fused launch");
 }
@@ -2900,12 +2752,12 @@ static bool enqueue_engram_f16_wmma(const F16RowsView& v, void* stream) {
     EngramWideFlag& w = engram_wide_flag(stream);
     const std::lock_guard<std::mutex> submit(w.submit);
     hip_check(hipMemsetAsync(w.p, 0, sizeof(unsigned), as_stream(stream)), "Engram FP16 scan reset");
-    hipLaunchKernelGGL(engram_x_f16_scan, dim3(256), dim3(256), 0, as_stream(stream), v, w.p);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, engram_x_f16_scan, dim3(256), dim3(256), 0, as_stream(stream), v, w.p);
     const EngramWmmaArgs a{v.x, reinterpret_cast<const _Float16*>(v.weight), v.out, v.width, v.rows, v.count, v.out_stride,
                            strix::core::f16_dense_tall::tail_policy() ? 1U : 0U, w.p};
-    hipLaunchKernelGGL(engram_wmma_kernel, dim3((v.rows + 127U) / 128U, v.count / 256U), dim3(256), 0, as_stream(stream), a);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, engram_wmma_kernel, dim3((v.rows + 127U) / 128U, v.count / 256U), dim3(256), 0, as_stream(stream), a);
     const unsigned row_tiles = (v.rows + 47U) / 48U, output_tiles = (v.count + 63U) / 64U;
-    hipLaunchKernelGGL((f16_tiled_pf_kernel<48, 64, 8, 6, false>), dim3(row_tiles * output_tiles), dim3(48U / 6U * (64U / 16U) * 32U),
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (f16_tiled_pf_kernel<48, 64, 8, 6, false>), dim3(row_tiles * output_tiles), dim3(48U / 6U * (64U / 16U) * 32U),
                        0, as_stream(stream), v, row_tiles, output_tiles, static_cast<const unsigned*>(w.p));
     hip_check(hipGetLastError(), "Engram FP16 WMMA launch");
     return true;
@@ -2913,7 +2765,7 @@ static bool enqueue_engram_f16_wmma(const F16RowsView& v, void* stream) {
 
 void enqueue_engram_f16_rows(const F16RowsView& v, void* stream, bool fast_engram) {
     // Read on every call (in-process A/B); =0 restores enqueue_f16_rows with all its controls.
-    const char* e = std::getenv("STRIX_DS41_ENGRAM_F16_PF");
+    const char* e = ::strix::levers::raw("STRIX_DS41_ENGRAM_F16_PF");
     if (fast_engram && !(e && e[0] == '0') && engram_f16_wmma_supported(v) && enqueue_engram_f16_wmma(v, stream)) return;
     if (!(e && e[0] == '0') && engram_f16_pf_admitted(v)) enqueue_engram_f16_pf(v, stream);
     else enqueue_f16_rows(v, stream);
@@ -2925,7 +2777,7 @@ void enqueue_engram_f16_rows(const F16RowsView& v, void* stream) {
 
 void enqueue_f16_rows_pair(const F16RowsView& a, const F16RowsView& b, void* stream) {
     // STRIX_DS41_F16_PAIR (on by default since P16, =0 off): one launch when both views take the lanes kernels (hip_ds41_f16_rows.hip)
-    static strix::lever_cache<bool> pair_cache{[] { return strix::envcfg::flag("STRIX_DS41_F16_PAIR", true); }};
+    static strix::lever_cache<bool> pair_cache{[] { return strix::ds41::f16_pair_default(); }};
     static strix::lever_cache<bool> lanes_cache{[] { return strix::envcfg::flag("STRIX_DS41_F16_LANES", true); }};
     if (pair_cache.get() && lanes_cache.get() && a.rows <= max_rows && f16_rows_pair_supported(a, b)) {
         enqueue_f16_rows_lanes_pair(a, b, stream);
@@ -2935,12 +2787,51 @@ void enqueue_f16_rows_pair(const F16RowsView& a, const F16RowsView& b, void* str
     enqueue_f16_rows(b, stream);
 }
 
+namespace {
+// Rows [first, first + rows) of a view (the weights and the outputs' columns are the view's own).
+F16RowsView f16_rows_part(const F16RowsView& v, std::uint32_t first, std::uint32_t rows) {
+    F16RowsView part = v;
+    part.rows = rows;
+    part.x = v.x + std::size_t{first} * v.x_stride;
+    part.out = v.out + std::size_t{first} * v.out_stride;
+    return part;
+}
+}  // namespace
+
+void enqueue_f16_step_rows(const F16RowsView& v, void* stream) {
+    if (v.rows <= site_part_rows) {
+        enqueue_f16_rows(v, stream);
+        return;
+    }
+    require((v.weight || v.weight_f8) && v.x && v.out && v.count && v.width, "F16 step rows view");
+    for (std::uint32_t first = 0; first < v.rows; first += site_part_rows)
+        enqueue_f16_rows(f16_rows_part(v, first, std::min(site_part_rows, v.rows - first)), stream);
+}
+
+void enqueue_f16_step_rows_pair(const F16RowsView& a, const F16RowsView& b, void* stream) {
+    if (a.rows != b.rows) {  // no common parts: each view alone
+        enqueue_f16_step_rows(a, stream);
+        enqueue_f16_step_rows(b, stream);
+        return;
+    }
+    if (a.rows <= site_part_rows) {
+        enqueue_f16_rows_pair(a, b, stream);
+        return;
+    }
+    require((a.weight || a.weight_f8) && a.x && a.out && a.count && a.width && (b.weight || b.weight_f8) && b.x && b.out && b.count && b.width,
+            "F16 step rows pair view");
+    for (std::uint32_t first = 0; first < a.rows; first += site_part_rows) {
+        const std::uint32_t rows = std::min(site_part_rows, a.rows - first);
+        enqueue_f16_rows_pair(f16_rows_part(a, first, rows), f16_rows_part(b, first, rows), stream);
+    }
+}
+
 void set_f16_rows_wide(bool on) { f16_rows_wide_enabled = on; }
 
 void enqueue_embedding(const std::uint16_t* table, const std::uint32_t* tokens, std::uint32_t rows, std::uint32_t hidden,
                        float* stream_out, void* stream) {
     const auto total = static_cast<unsigned long long>(rows) * hc_copies * hidden;
-    hipLaunchKernelGGL(embedding_kernel, dim3(blocks_for(total, 256)), dim3(256), 0, as_stream(stream), table, tokens, hidden,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, embedding_kernel, dim3(blocks_for(total, 256)), dim3(256), 0, as_stream(stream), table, tokens, hidden,
                        total, stream_out);
     hip_check(hipGetLastError(), "embedding launch");
 }
@@ -2951,30 +2842,30 @@ void enqueue_argmax(const float* logits, std::uint32_t rows, std::uint32_t count
                     ArgmaxCandidate* partial, ArgmaxCandidate* out, void* stream) {
     require(logits && partial && out && rows && count && stride >= count, "argmax view");
     const unsigned blocks = argmax_partial_blocks(count);
-    hipLaunchKernelGGL(argmax_partial_kernel, dim3(blocks, rows), dim3(argmax_threads), 0, as_stream(stream), logits, count,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, argmax_partial_kernel, dim3(blocks, rows), dim3(argmax_threads), 0, as_stream(stream), logits, count,
                        stride, first_index, blocks, partial);
-    hipLaunchKernelGGL(argmax_final_kernel, dim3(rows), dim3(argmax_threads), 0, as_stream(stream), partial, blocks, out);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, argmax_final_kernel, dim3(rows), dim3(argmax_threads), 0, as_stream(stream), partial, blocks, out);
     hip_check(hipGetLastError(), "argmax launch");
 }
 
 void enqueue_combine_argmax(const ArgmaxCandidate* a, const ArgmaxCandidate* b, std::uint32_t rows, ArgmaxCandidate* out,
                             void* stream) {
-    hipLaunchKernelGGL(combine_argmax_kernel, dim3((rows + 63U) / 64U), dim3(64), 0, as_stream(stream), a, b, rows, out);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, combine_argmax_kernel, dim3((rows + 63U) / 64U), dim3(64), 0, as_stream(stream), a, b, rows, out);
     hip_check(hipGetLastError(), "argmax combine launch");
 }
 
 void enqueue_engram_rows_bf16(const std::uint8_t* rows, std::uint32_t row_count, float* out, void* stream) {
     enqueue_decode_engram_rows(rows, row_count, out, stream);
     const auto total = static_cast<unsigned long long>(row_count) * engram_row_elements;
-    hipLaunchKernelGGL(round_bf16_kernel, dim3(blocks_for(total, 256)), dim3(256), 0, as_stream(stream), out, total);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, round_bf16_kernel, dim3(blocks_for(total, 256)), dim3(256), 0, as_stream(stream), out, total);
     hip_check(hipGetLastError(), "Engram bf16 launch");
 }
 
-PrefillRoutes prefill_site_routes(std::uint32_t rows, std::uint32_t groups, std::uint32_t batch_rows) {
+PrefillExpertAssignments prefill_site_routes(std::uint32_t rows, std::uint32_t groups, std::uint32_t batch_rows) {
     require(rows && groups, "prefill site routes");
     std::vector<std::uint32_t> ids(static_cast<std::size_t>(rows) * groups);
     for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<std::uint32_t>(i % groups);
-    return build_prefill_routes(ids, rows, groups, groups, groups, batch_rows);
+    return build_prefill_expert_assignments(ids, rows, groups, groups, groups, batch_rows);
 }
 
 void enqueue_q8_0_a8_prefill(const Q8A8PrefillView& v, void* stream) {
@@ -3023,7 +2914,7 @@ static bool enqueue_q8_0_a8_dense_prefill_core(const Q8A8DensePrefillView& v, vo
         return false;
     }
     static strix::lever_cache<unsigned> tall_env_cache{[] {
-        const char* e = std::getenv("STRIX_DS41_DENSE_TALL");
+        const char* e = ::strix::levers::raw("STRIX_DS41_DENSE_TALL");
         return e && std::strcmp(e, "auto") == 0 ? 1U : e ? unsigned(std::strtoul(e, nullptr, 10)) : 0U;
     }};
     const unsigned tall_env = tall_env_cache.get();
@@ -3038,7 +2929,7 @@ static bool enqueue_q8_0_a8_dense_prefill_core(const Q8A8DensePrefillView& v, vo
     }
     // STRIX_DS41_DENSE_STATS=1 (diagnostics): calls and rows per (form, width, count, row_width), printed at exit
     static strix::lever_cache<bool> stats_cache{[] {
-        const char* e = std::getenv("STRIX_DS41_DENSE_STATS");
+        const char* e = ::strix::levers::raw("STRIX_DS41_DENSE_STATS");
         return e != nullptr && e[0] == '1';
     }};
     const bool stats = stats_cache.get();
@@ -3363,8 +3254,8 @@ __global__ __launch_bounds__(32 * post_waves) void q8_0_a8_post_kernel(Q8A8Dense
                 const int4 w0 = *reinterpret_cast<const int4*>(&sw[k][o][0]), w1 = *reinterpret_cast<const int4*>(&sw[k][o][16]);
                 const v4i b0{w0.x, w0.y, w0.z, w0.w}, b1{w1.x, w1.y, w1.z, w1.w};
                 const float scale = ss[k][o];
-                v8i c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, magic, false);
-                c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, c, false);
+                v8i c = STRIX_HIP_WMMA_IU8(true, a0, true, b0, magic, false);
+                c = STRIX_HIP_WMMA_IU8(true, a1, true, b1, c, false);
 #pragma unroll
                 for (unsigned e = 0; e < 8; ++e)
                     term[t][e] = __fmul_rn(__fsub_rn(__int_as_float(c[e]), 0x1.8p23F), __fmul_rn(scale, rd[e]));
@@ -3503,7 +3394,7 @@ bool enqueue_q8_0_a8_dense_prefill(const Q8A8DensePrefillView& v, void* stream) 
                          strix::envcfg::flag("STRIX_DS41_DENSE_FORM", true);
         if (one) {
             const dim3 g((v.rows + 31U) / 32U, (v.count + 31U) / 32U);
-            hipLaunchKernelGGL((q8_0_a8_tall_kernel<2, 2, false, 4U, 2U>), g, dim3(32 * tall_waves), 0, as_stream(stream), v);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<2, 2, false, 4U, 2U>), g, dim3(32 * tall_waves), 0, as_stream(stream), v);
             hip_check(hipGetLastError(), "Q8_0 x A8 dense prefill launch");
             return false;
         }
@@ -3526,7 +3417,7 @@ bool enqueue_q8_0_a8_dense_prefill(const Q8A8DensePrefillView& v, void* stream) 
     // from the gfx1151 smoke (prefill measurements): >= 3072 rows, or 2048 rows and >= 1024 outputs: 1 x 4 (q_a / kv);
     // >= 256 rows with >= 4096 outputs and width >= 4096: 1 x 2 (wo_b halves); else the wide form. Every form: the same bits.
     static strix::lever_cache<unsigned> tall_env_cache{[] {
-        const char* e = std::getenv("STRIX_DS41_DENSE_TALL");
+        const char* e = ::strix::levers::raw("STRIX_DS41_DENSE_TALL");
         if (e != nullptr && std::string(e) == "auto") return 1U;
         return e ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 0U;
     }};
@@ -3540,17 +3431,12 @@ bool enqueue_q8_0_a8_dense_prefill(const Q8A8DensePrefillView& v, void* stream) 
         // buffer limit take the Lean 0 form of the same tile.
         const bool lean_ok = static_cast<std::size_t>(v.rows) * v.x_stride < 0x7fffffffULL &&
                              static_cast<std::size_t>(v.count) * ((v.row_width ? v.row_width : v.width) / 32U * 34U) < 0x7fffffffULL;
-        unsigned pick = 0U;
-        if (v.rows >= 256U) {
-            if (v.width == 5120U && v.count <= 1536U) pick = v.rows >= 6144U ? 914U : 814U;
-            else if (v.width <= 1536U && v.count >= 4096U) pick = 814U;
-            else if (v.width == 4096U && v.count == 1024U) pick = v.rows >= 512U ? 914U : 822U;
-            else if (v.row_width == 8192U && v.width == 4096U) pick = 822U;
-        }
+        unsigned pick = core::dense_sites::tall_lean_pick(dense_geometry::kGeometry, dense_geometry::kPolicy, v.rows, v.width,
+                                                          v.count, v.row_width);
         // STRIX_DS41_DENSE_TALL_ROTATE=1 (exactness gates only): every call takes the next of 814 / 914 / 822 in turn,
         // whatever its shape, so one --reference run covers the three selector forms on every site
         static strix::lever_cache<bool> rotate_cache{[] {
-            const char* e = std::getenv("STRIX_DS41_DENSE_TALL_ROTATE");
+            const char* e = ::strix::levers::raw("STRIX_DS41_DENSE_TALL_ROTATE");
             return e != nullptr && e[0] == '1';
         }};
         const bool rotate = rotate_cache.get();
@@ -3558,13 +3444,11 @@ bool enqueue_q8_0_a8_dense_prefill(const Q8A8DensePrefillView& v, void* stream) 
         if (rotate) pick = std::array<unsigned, 3>{814U, 914U, 822U}[turn.fetch_add(1U, std::memory_order_relaxed) % 3U];
         if (pick != 0U && !lean_ok) pick = pick == 914U ? 114U : pick == 822U ? 22U : 14U;
         tall = pick != 0U ? pick
-               : v.rows >= 3072U || (v.rows >= 2048U && v.count >= 1024U) ? 14U
-               : v.rows >= 256U && v.count >= 4096U && v.width >= 4096U  ? 12U
-                                                                          : 0U;
+               : core::dense_sites::tall_earlier_pick(dense_geometry::kPolicy, v.rows, v.width, v.count);
     }
     // STRIX_DS41_DENSE_STATS=1 (diagnostics): calls and rows per (form, width, count, row_width), printed at exit
     static strix::lever_cache<bool> stats_cache{[] {
-        const char* e = std::getenv("STRIX_DS41_DENSE_STATS");
+        const char* e = ::strix::levers::raw("STRIX_DS41_DENSE_STATS");
         return e != nullptr && e[0] == '1';
     }};
     const bool stats = stats_cache.get();
@@ -3590,67 +3474,67 @@ bool enqueue_q8_0_a8_dense_prefill(const Q8A8DensePrefillView& v, void* stream) 
     if (tall >= 96U && tall <= 99U) {  // post-order forms: 99 prefetch + direct, 98 direct, 97 prefetch, 96 neither
         require(v.width / 32U <= 256U, "Q8_0 x A8 dense post form: at most 256 groups");
         const dim3 pg((v.rows + 63U) / 64U, (v.count + 63U) / 64U), pb(32 * post_waves);
-        if (tall == 99U) hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_post_kernel<true, true>), pg, pb, 0, as_stream(stream), v);
-        else if (tall == 98U) hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_post_kernel<false, true>), pg, pb, 0, as_stream(stream), v);
-        else if (tall == 97U) hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_post_kernel<true, false>), pg, pb, 0, as_stream(stream), v);
-        else hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_post_kernel<false, false>), pg, pb, 0, as_stream(stream), v);
-    } else if (staged && tall == 22U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<2, 2>), tall_grid(2, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 41U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<4, 1>), tall_grid(4, 1), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 14U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
+        if (tall == 99U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_post_kernel<true, true>), pg, pb, 0, as_stream(stream), v);
+        else if (tall == 98U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_post_kernel<false, true>), pg, pb, 0, as_stream(stream), v);
+        else if (tall == 97U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_post_kernel<true, false>), pg, pb, 0, as_stream(stream), v);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_post_kernel<false, false>), pg, pb, 0, as_stream(stream), v);
+    } else if (staged && tall == 22U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<2, 2>), tall_grid(2, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 41U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<4, 1>), tall_grid(4, 1), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 14U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
     else if (staged && tall == 114U)
-        hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, true>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, true>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
     else if (staged && tall == 112U)
-        hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 2, true>), dim3(tall_grid(1, 2).y, tall_grid(1, 2).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 214U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, false, 1U>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 212U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 2, false, 1U>), tall_grid(1, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 2, true>), dim3(tall_grid(1, 2).y, tall_grid(1, 2).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 214U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, false, 1U>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 212U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 2, false, 1U>), tall_grid(1, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
     else if (staged && tall == 314U)
-        hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, true, 1U>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, true, 1U>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
     else if (staged && tall == 312U)
-        hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 2, true, 1U>), dim3(tall_grid(1, 2).y, tall_grid(1, 2).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 2, true, 1U>), dim3(tall_grid(1, 2).y, tall_grid(1, 2).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
     // Lean >= 2 forms address the activations / weights through raw buffers of at most 0x7fffffff bytes
     else if ((tall == 414U || tall == 412U || tall == 514U || tall == 614U || tall == 612U || tall == 714U || tall == 422U ||
               tall == 814U || tall == 812U || tall == 914U || tall == 822U || tall >= 1500U) &&
              (static_cast<std::size_t>(v.rows) * v.x_stride >= 0x7fffffffULL ||
               static_cast<std::size_t>(v.count) * ((v.row_width ? v.row_width : v.width) / 32U * 34U) >= 0x7fffffffULL))
         throw std::invalid_argument("Q8_0 x A8 dense prefill: lean buffer form beyond 2 GiB");
-    else if (staged && tall == 414U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, false, 2U>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 412U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 2, false, 2U>), tall_grid(1, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 414U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, false, 2U>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 412U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 2, false, 2U>), tall_grid(1, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
     else if (staged && tall == 514U)
-        hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, true, 2U>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 614U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, false, 3U>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 612U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 2, false, 3U>), tall_grid(1, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, true, 2U>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 614U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, false, 3U>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 612U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 2, false, 3U>), tall_grid(1, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
     else if (staged && tall == 714U)
-        hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, true, 3U>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 814U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, false, 4U>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 812U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 2, false, 4U>), tall_grid(1, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, true, 3U>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 814U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, false, 4U>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 812U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 2, false, 4U>), tall_grid(1, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
     else if (staged && tall == 914U)
-        hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, true, 4U>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 422U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<2, 2, false, 2U>), tall_grid(2, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 822U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<2, 2, false, 4U>), tall_grid(2, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 1514U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, false, 5U>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 1522U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<2, 2, false, 5U>), tall_grid(2, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, true, 4U>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 422U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<2, 2, false, 2U>), tall_grid(2, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 822U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<2, 2, false, 4U>), tall_grid(2, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 1514U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, false, 5U>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 1522U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<2, 2, false, 5U>), tall_grid(2, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
     else if (staged && tall == 1614U)
-        hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, true, 5U>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 1714U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, false, 6U>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 1722U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<2, 2, false, 6U>), tall_grid(2, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, true, 5U>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 1714U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, false, 6U>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 1722U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<2, 2, false, 6U>), tall_grid(2, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
     else if (staged && tall == 1814U)
-        hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, true, 6U>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 1914U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, false, 7U>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 1922U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<2, 2, false, 7U>), tall_grid(2, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, true, 6U>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 1914U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, false, 7U>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 1922U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<2, 2, false, 7U>), tall_grid(2, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
     else if (staged && tall == 2014U)
-        hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, true, 7U>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 2114U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, false, 8U>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 2122U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<2, 2, false, 8U>), tall_grid(2, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, true, 7U>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 2114U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, false, 8U>), tall_grid(1, 4), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 2122U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<2, 2, false, 8U>), tall_grid(2, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
     else if (staged && tall == 2214U)
-        hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 4, true, 8U>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 21U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<2, 1>), tall_grid(2, 1), dim3(32 * tall_waves), 0, as_stream(stream), v);
-    else if (staged && tall == 12U) hipLaunchKernelGGL((q8_0_a8_tall_kernel<1, 2>), tall_grid(1, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 4, true, 8U>), dim3(tall_grid(1, 4).y, tall_grid(1, 4).x), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 21U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<2, 1>), tall_grid(2, 1), dim3(32 * tall_waves), 0, as_stream(stream), v);
+    else if (staged && tall == 12U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (q8_0_a8_tall_kernel<1, 2>), tall_grid(1, 2), dim3(32 * tall_waves), 0, as_stream(stream), v);
     else if (outputs == 16U) {
-        if (staged) hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_wide_kernel<true, 1>), grid, dim3(32 * wide_waves), 0, as_stream(stream), v);
-        else hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_wide_kernel<false, 1>), grid, dim3(32 * wide_waves), 0, as_stream(stream), v);
+        if (staged) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_wide_kernel<true, 1>), grid, dim3(32 * wide_waves), 0, as_stream(stream), v);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_wide_kernel<false, 1>), grid, dim3(32 * wide_waves), 0, as_stream(stream), v);
     } else {
-        if (staged) hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_wide_kernel<true, 2>), grid, dim3(32 * wide_waves), 0, as_stream(stream), v);
-        else hipLaunchKernelGGL(HIP_KERNEL_NAME(q8_0_a8_wide_kernel<false, 2>), grid, dim3(32 * wide_waves), 0, as_stream(stream), v);
+        if (staged) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_wide_kernel<true, 2>), grid, dim3(32 * wide_waves), 0, as_stream(stream), v);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_0_a8_wide_kernel<false, 2>), grid, dim3(32 * wide_waves), 0, as_stream(stream), v);
     }
     hip_check(hipGetLastError(), "Q8_0 x A8 dense prefill launch");
     // the tall forms with an even OT wrote the outputs' A8 (the others ignore a8_codes)
@@ -3665,11 +3549,19 @@ bool enqueue_q8_0_a8_dense_prefill(const Q8A8DensePrefillView& v, void* stream) 
 void enqueue_engram_inject(float* hc_stream, const float* kv, const float* q_norm, const float* k_norm, std::uint32_t rows,
                            std::uint32_t hidden, float eps, void* stream, const std::uint8_t* gate_off) {
     require(hc_stream && kv && q_norm && k_norm && rows && hidden, "Engram injection view");
-    const float inv = static_cast<float>(1.0 / __builtin_sqrt(static_cast<double>(hidden)));
-    const unsigned chunks = (hidden + chunk - 1U) / chunk;
-    require(chunks * hc_copies <= 32U, "Engram injection hidden size");
-    hipLaunchKernelGGL(engram_inject_kernel, dim3(rows), dim3(wave * hc_copies * chunks), 0, as_stream(stream), hc_stream, kv, q_norm,
-                       k_norm, hidden, eps, inv, gate_off);
+    engram::InjectView v;
+    v.form = engram::InjectForm::folded;
+    v.stream = hc_stream;
+    v.kv = kv;
+    v.w0 = q_norm;
+    v.w1 = k_norm;
+    v.gate_off = gate_off;
+    v.rows = rows;
+    v.hidden = hidden;
+    v.copies = hc_copies;
+    v.eps = eps;
+    require(engram::inject_supported(v), "Engram injection hidden size");
+    engram::hip::enqueue_inject<engram::InjectForm::folded>(v, as_stream(stream));
     hip_check(hipGetLastError(), "Engram injection launch");
 }
 

@@ -1,0 +1,170 @@
+#pragma once
+
+#include "strix/device/decode_geometry.hpp"
+#include "attn_core/prepared_step.hpp"
+#include "core/short_convolution.hpp"
+#include "cuda/core/step_row_store.cuh"
+#include "cuda_program_recipe.hpp"
+#include "moe_core/microscaled_r1.hpp"
+
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+#include "moe_core/route_wave_kernel.hpp"
+#include "strix/device/runtime.hpp"
+
+#include <cstring>
+#endif
+
+namespace strix::exec::cuda_decode {
+
+namespace wr2_geometry = ::strix::device::decode_geometry;
+
+
+struct StepCheckedWaveRoute {
+    const StepBlock* step;
+    const float* logits;
+    const float* bias;
+    std::uint32_t* ids;
+    float* weights;
+    unsigned* failure;
+};
+
+template <bool GateUp>
+struct StepPackedProjection {
+    moe_core::microscaled_r1::StepArgs args;
+    weight::microscaled::MatrixFormat format;
+    unsigned top_k; // the bound model's moe top_k (cuda/core/moe_r1_bound.hpp StepTopK); others are refused
+};
+
+using StepPackedGateUp = StepPackedProjection<true>;
+using StepPackedDownCombine = StepPackedProjection<false>;
+
+[[nodiscard]] constexpr bool supports_wr2_width(unsigned rows) noexcept {
+    return rows <= 16U && session::is_step_replay_width(rows);
+}
+
+// WR2 uses typed recipe binding. D4 selection cannot supply the device
+// descriptor, stable state directory and policy-specific F3 thunk here.
+struct BoundStepLeaf {
+    KernelBinding binding;
+    unsigned rows;
+
+    void append_to(CudaProgramRecipe& recipe) && {
+        recipe.kernel(std::move(binding), false, rows);
+    }
+};
+
+[[nodiscard]] BoundStepLeaf bind_step(const StepPackedGateUp&, unsigned);
+[[nodiscard]] BoundStepLeaf bind_step(const StepPackedDownCombine&, unsigned);
+
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+namespace wr2_detail {
+
+template <class Select>
+BoundStepLeaf by_width(unsigned rows, const Select& select) {
+    switch (rows) {
+    case 1U: return select.template operator()<1>();
+    case 2U: return select.template operator()<2>();
+    case 4U: return select.template operator()<4>();
+    case 8U: return select.template operator()<8>();
+    case 16U: return select.template operator()<16>();
+    default: throw std::invalid_argument("unsupported WR2 width R=" + std::to_string(rows));
+    }
+}
+
+template <class Args, auto Enqueue>
+void launch(std::span<const std::byte> bytes, const Grid&, void* stream) {
+    static_assert(std::is_trivially_copyable_v<Args>);
+    if (bytes.size() != sizeof(Args)) throw std::invalid_argument("invalid WR2 recipe arguments");
+    Args args{};
+    std::memcpy(&args, bytes.data(), sizeof(args));
+    device::native::check(Enqueue(args, static_cast<cudaStream_t>(stream)), "enqueue WR2 CUDA leaf");
+}
+
+template <unsigned Rows, auto Enqueue, class Args>
+BoundStepLeaf bind(const Args& args, std::string_view family, Grid grid) {
+    KernelBinding binding;
+    binding.fn = launch<Args, Enqueue>;
+    binding.identity = std::string(family) + "-x3-r" + std::to_string(Rows) + "-v1";
+    binding.grid = grid;
+    binding.predicted.launches = 1U;
+    const auto bytes = std::as_bytes(std::span(&args, 1U));
+    binding.args.assign(bytes.begin(), bytes.end());
+    return {std::move(binding), Rows};
+}
+
+template <unsigned Rows, class Policy, class Math, class Traits>
+cudaError_t route(const StepCheckedWaveRoute& a, cudaStream_t stream) {
+    return moe_core::enqueue_route_wave_step<Rows, Policy, Math, Traits>(
+        a.logits, a.bias, a.ids, a.weights, a.failure, a.step, stream);
+}
+
+}  // namespace wr2_detail
+
+inline BoundStepLeaf bind_step(const attn_core::PreparedStepKv& a, unsigned rows) {
+    return wr2_detail::by_width(rows, [&]<unsigned R>() {
+        const auto form = a.cache.operands == attn_core::PreparedOperands::bf16
+            ? "cuda-sm120-kv-append-bf16" : "cuda-sm120-kv-append-fp16";
+        return wr2_detail::bind<R, cuda_core::prepared_step_kv<R>>(a, form,
+            wr2_geometry::prepared_kv(a.kv_heads, R, a.width));
+    });
+}
+
+inline BoundStepLeaf bind_step(const attn_core::PreparedStepFlash& a, unsigned rows) {
+    return wr2_detail::by_width(rows, [&]<unsigned R>() {
+        using Operands = attn_core::PreparedOperands;
+        const char* form = nullptr;
+        switch (a.cache.operands) {
+        case Operands::bf16: form = "cuda-sm120-prepared-attention-bf16-pad2"; break;
+        case Operands::fp16: form = "cuda-sm120-prepared-attention-fp16-pad2"; break;
+        case Operands::fp16_query_two: form = "cuda-sm120-prepared-attention-fp16-q2-pad2"; break;
+        }
+        if (!form) throw std::invalid_argument("invalid prepared attention operands");
+        return wr2_detail::bind<R, cuda_core::prepared_step_flash<R>>(a, form,
+            wr2_geometry::prepared_flash128(a.heads, R));
+    });
+}
+
+inline BoundStepLeaf bind_step(const attn_core::PreparedStepFinite& a, unsigned rows) {
+    if (!supports_wr2_width(rows) || a.rows.count != rows) throw std::invalid_argument("invalid WR2 finite width");
+    const auto scan = attn_core::prepared_finite_scan(rows, a.heads, a.width, a.relative_extent);
+    if (scan.elements == 0U) throw std::invalid_argument("invalid WR2 finite shape");
+    const auto geometry = wr2_geometry::pointwise(scan.elements);
+    return wr2_detail::by_width(rows, [&]<unsigned R>() {
+        return wr2_detail::bind<R, attn_core::enqueue_prepared_step_finite<R>>(a, "cuda-sm120-prepared-finite",
+            geometry);
+    });
+}
+
+inline BoundStepLeaf bind_step(const core::causal_conv::StepArgs& a, unsigned rows) {
+    using namespace core::causal_conv;
+    if (!core::valid_short_convolution_plan(a.plan)) throw std::invalid_argument("invalid WR2 convolution shape");
+    const auto grid = launch_plan(a.plan, {rows, a.input, a.static_weights, a.dynamic_weights, a.pending, a.output});
+    const Grid native = grid.step_geometry();
+    return wr2_detail::by_width(rows, [&]<unsigned R>() {
+        if (a.round_bf16) return wr2_detail::bind<R, enqueue_step<R, true>>(a, "cuda-sm120-causal-convolution-bf16", native);
+        return wr2_detail::bind<R, enqueue_step<R, false>>(a, "cuda-sm120-causal-convolution-f32", native);
+    });
+}
+
+// Position-indexed BF16 row store (drafter feature taps): one width-bound program per width, the positions
+// come from the step descriptor, so the R = 1 decode graph and every verify graph reuse their capture.
+inline BoundStepLeaf bind_step(const cuda::core::StepRowStoreBf16& a, unsigned rows) {
+    if (!cuda::core::valid_step_row_store(a)) throw std::invalid_argument("invalid step row store");
+    return wr2_detail::by_width(rows, [&]<unsigned R>() {
+        return wr2_detail::bind<R, cuda::core::enqueue_step_row_store_bf16<R>>(a, "cuda-sm120-step-row-store-bf16",
+            cuda::core::step_row_store_geometry(a.width, R));
+    });
+}
+
+template <class Policy, class Math, class Traits>
+BoundStepLeaf bind_step_route(const StepCheckedWaveRoute& a, unsigned rows, std::string_view policy_identity) {
+    if (policy_identity.empty()) throw std::invalid_argument("missing WR2 route policy identity");
+    return wr2_detail::by_width(rows, [&]<unsigned R>() {
+        return wr2_detail::bind<R, wr2_detail::route<R, Policy, Math, Traits>>(a, policy_identity,
+            moe_core::checked_route_launch(R));
+    });
+}
+
+#endif
+
+}  // namespace strix::exec::cuda_decode

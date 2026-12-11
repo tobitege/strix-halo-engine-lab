@@ -3,7 +3,7 @@
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/deepseek41_device_forward.hpp"
 #include "strix/deepseek41_prefill.hpp"
-#include "strix/dist/communicator.hpp"
+#include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/open_transport.hpp"
 
 #include <hip/hip_runtime.h>
@@ -179,6 +179,7 @@ RankResult run(const Args& a, const std::vector<std::uint32_t>& prompt, std::uin
                 memory_line(who, "prefill loaded");
             }
             if (have != 0U) pre.import_state(state);
+            else pre.set_prompt_rows(S);  // a fresh prompt cut into pieces: every piece runs the whole prompt's route pin
             barrier(comm, 1U);
             const std::uint32_t step = o.max_rows != 0U ? o.max_rows : S;
             double total_s = 0.0;

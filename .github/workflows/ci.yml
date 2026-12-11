@@ -1,45 +1,170 @@
 name: CI
 
+# Pull requests: a newer push to the same PR cancels its older run; other PRs are never cancelled.
+# main (push, nightly, manual): runs queue instead of cancelling, so the newest main commit always
+# finishes one FULL run (every job, every test) and refreshes the compiler cache that PRs restore.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
 
 jobs:
-  host-build:
+  # Which jobs a pull request can affect (tools/ci/ci_changes.py). Anything but a pull request runs everything.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+      hip: ${{ steps.classify.outputs.hip }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Classify changed paths
+        id: classify
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            # The checked-out merge commit's first parent is the base branch tip.
+            python3 -B tools/ci/ci_changes.py --base HEAD^1 --head HEAD | tee -a "$GITHUB_OUTPUT"
+          else
+            python3 -B tools/ci/ci_changes.py --all | tee -a "$GITHUB_OUTPUT"
+          fi
+
+  # Checks that need no build. Always run, including documentation-only pull requests.
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Benchmark completion-marker regression (CPU-only)
+        shell: bash
+        run: python3 scripts/bench/moe-grouped/test_buckets.py
 
       - name: Reject raw NUL bytes in sources
         shell: bash
         run: python3 tools/ci/check_source_bytes.py
 
-      # The option qualification kit tests (ctest) need numpy for the system python3.
+      # Common-core rule (AGENTS.md "Shared code first"): counts may only go down, see tools/ci/check_layering.py.
+      - name: Layering ratchet
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B tools/ci/test_check_layering.py
+          python3 -B tools/ci/check_layering.py
+
+      - name: Check generated assembly
+        shell: bash
+        run: python3 -I -B tools/ci/check_generated_asm.py
+
+      - name: CI helper tests
+        shell: bash
+        run: python3 -B tools/ci/test_ci_helpers.py
+
+      # Reads the documentation tree (also a ctest), so a documentation-only change is checked here.
+      - name: Environment switch census
+        shell: bash
+        run: python3 -B tools/env_switch_census.py --check --root .
+
+      - name: Check published tier throughput
+        shell: bash
+        run: |
+          python3 -B tools/ci/check_tier_monotonicity.py --base HEAD^1
+          python3 -B tools/ci/test_check_tier_monotonicity.py
+      - name: CLI and HTTP capture comparison
+        run: python3 -B tools/qualification/test_verify_profile_parity.py
+
+      - name: Profile receipts
+        run: |
+          set -euo pipefail
+          python3 -B tools/ci/check_profile_receipts.py
+          python3 -B tools/ci/test_check_promotion_manifest.py
+          python3 -B tools/ci/check_promotion_manifest.py --base HEAD^1
+
+      - name: Best-on-record ledger
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B tools/ci/test_check_best_on_record.py
+          python3 -B tools/ci/check_best_on_record.py --base HEAD^1
+
+      - name: No unrecorded lever declines
+        run: |
+          set -euo pipefail
+          python3 -B tools/ci/test_check_declines.py
+          python3 -B tools/ci/check_declines.py --base HEAD^1
+
       - name: Install Python test dependency
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends python3-numpy
+
+      - name: Logit gate unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B tools/strix-gate/test_tail_rule.py
+          python3 -B tools/strix-gate/test_gate_v2.py
+          python3 -B tools/strix-gate/test_promote.py
+
+  host-build:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    env:
+      CCACHE_DIR: /home/runner/.ccache-host
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPRESS: 'true'
+      CCACHE_MAXSIZE: 1G
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+    steps:
+      - uses: actions/checkout@v4
+
+      # The option qualification kit tests (ctest) need numpy for the system python3.
+      - name: Install ccache and Python test dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ccache python3-numpy
           python3 -c 'import numpy; print("numpy", numpy.__version__)'
+          ccache --version | head -1
+          ccache --zero-stats
+
+      # A pull request reads its own newest cache, else main's newest; its saves stay in its own scope.
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache-host
+          key: ccache-v1-host-${{ runner.os }}-gcc-relwithdebinfo-${{ github.sha }}
+          restore-keys: ccache-v1-host-${{ runner.os }}-gcc-relwithdebinfo-
 
       - name: Configure, build and test core
         shell: bash
         run: |
           set -euo pipefail
           {
-            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
-            cmake --build build
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSTRIX_BACKEND_CPU=ON \
+              -DPython3_EXECUTABLE="$(command -v python3)"
+            cmake --build build --parallel "$(nproc)"
             # Declare all registered names before execution; this inventory is
             # host coverage only, not native/model qualification.
             ctest --test-dir build --show-only=json-v1 > host-ctest-registered.json
             python3 -c 'import json; from pathlib import Path; data=json.loads(Path("host-ctest-registered.json").read_text()); Path("host-ctest-expected.json").write_text(json.dumps([row["name"] for row in data["tests"]])+"\n")'
-            ctest --test-dir build --output-on-failure --output-junit "$PWD/host-ctest-junit.xml"
+            ctest --test-dir build --parallel "$(nproc)" --output-on-failure --output-junit "$PWD/host-ctest-junit.xml"
           } 2>&1 | tee host-build.log
 
       - name: Preserve individual host test outcomes
@@ -57,20 +182,31 @@ jobs:
 
       # Host profile checks that the default host build does not contain: the MiniMax route-identity census
       # (STRIX_FAMILY_MINIMAX is OFF above), the generated optimization table and the other profile tests of
-      # tests/engine_profile_host. They are a gate. The MiniMax source receipt goes stale with any edit under
-      # MiniMax's source scope by design (it asks for a selector audit before a refresh), so its drift is
-      # reported as a warning annotation with the stale paths and does not fail the job.
-      - name: Host profile checks and MiniMax source receipt drift
+      # tests/engine_profile_host. Audit selectors before updating a stale MiniMax source receipt.
+      - name: Host profile checks and MiniMax source audit
         shell: bash
         run: |
           set -euo pipefail
           cmake -S tests/engine_profile_host -B build/engine-profile-host -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build/engine-profile-host
-          ctest --test-dir build/engine-profile-host --output-on-failure -E '^strix-minimax-route-source-audit$'
-          if ! build/engine-profile-host/strix-minimax-route-identity-tests --audit-sources > route-source-audit.log 2>&1; then
-            echo "::warning title=MiniMax source receipt drift::tests/minimax_route_identity_sources.inc does not match this tree. Audit the new selectors, update the registry, then refresh the receipt."
-            cat route-source-audit.log
-          fi
+          cmake --build build/engine-profile-host --parallel "$(nproc)"
+          ctest --test-dir build/engine-profile-host --parallel "$(nproc)" --output-on-failure
+
+      - name: Gemma serve and CLI parity with matched inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/gemma-profile-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRIX_FAMILY_GEMMA4=ON
+          cmake --build build/gemma-profile-host --parallel "$(nproc)" --target strix-serve-cli-parity-tests
+          ctest --test-dir build/gemma-profile-host --no-tests=error --output-on-failure -R '^strix-gemma4-strict-parity-tests$'
+
+      - name: Check the standalone weight-format contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S tests/wfmt -B build/wfmt-host -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/wfmt-host --parallel "$(nproc)" --target strix-wfmt-host-tests
+          ctest --test-dir build/wfmt-host --output-on-failure --no-tests=error \
+            -R '^wfmt\.(contracts|reference|admission|resolve|arithmetic)$'
 
       - name: Configure UMA host lab
         run: cmake -S lab/uma_residency -B build/uma-residency -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -121,6 +257,18 @@ jobs:
           cat client-stream.json
           cat server-stream.json
 
+      - name: Compiler cache statistics
+        if: always()
+        shell: bash
+        run: ccache --show-stats || true
+
+      - name: Save compiler cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache-host
+          key: ccache-v1-host-${{ runner.os }}-gcc-relwithdebinfo-${{ github.sha }}-${{ github.run_id }}
+
       - name: Upload host build log
         if: always()
         uses: actions/upload-artifact@v4
@@ -135,28 +283,79 @@ jobs:
             build/Testing/Temporary/LastTest.log
             build/Testing/Temporary/LastTestsFailed.log
           if-no-files-found: warn
+  windows-host-smoke:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and test host CPU dispatch with MSVC
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cmake -S . -B build/msvc -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRIX_BACKEND_CPU=ON || exit /b 1
+          cmake --build build/msvc --target strix-cpu-backend-host-tests strix-cpu-routed-expert-tests || exit /b 1
+          ctest --test-dir build/msvc --output-on-failure --no-tests=error -R "^strix-cpu-(backend-host|routed-expert)-tests$"
 
+  host-sanitizers:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    env:
+      ASAN_OPTIONS: halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check serving and cohort fixtures with ASan and UBSan
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/sanitizers -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined -no-pie"
+          targets=(strix-cohort-decode-tests strix-serve-config-tests strix-serve-json-constraint-tests)
+          cmake --build build/sanitizers --parallel 2 --target "${targets[@]}"
+          for target in "${targets[@]}"; do
+            ctest --test-dir build/sanitizers --output-on-failure --no-tests=error -R "^${target}$"
+          done
 
   hip-offline-build:
+    needs: changes
+    if: needs.changes.outputs.hip == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
+      # A pull request reads its own newest cache, else main's newest; its saves stay in its own scope.
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache-hip
+          key: ccache-v1-hip-rocm-noble-bdc8e610-${{ github.sha }}
+          restore-keys: ccache-v1-hip-rocm-noble-bdc8e610-
+
+      # The CMAKE_<LANG>_COMPILER_LAUNCHER environment variables put ccache in front of every C, C++ and HIP
+      # compile of every tree below; the second root tree (Q4K-A8) shares nearly all objects with the first.
       - name: Build gfx1151 HIP labs offline
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p "$HOME/.ccache-hip"
           {
             image='rocm/dev-ubuntu-24.04@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054'
             docker pull "$image"
             docker run --rm \
               -v "$PWD:/work" \
+              -v "$HOME/.ccache-hip:/ccache" \
+              -e CCACHE_DIR=/ccache -e CCACHE_BASEDIR=/work -e CCACHE_COMPRESS=true -e CCACHE_MAXSIZE=500M \
+              -e CMAKE_C_COMPILER_LAUNCHER=ccache -e CMAKE_CXX_COMPILER_LAUNCHER=ccache -e CMAKE_HIP_COMPILER_LAUNCHER=ccache \
               -w /work \
               "$image" \
               bash -lc '
                 set -euo pipefail
                 apt-get update
-                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake ninja-build hip-dev
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake ninja-build hip-dev ccache
+                ccache --zero-stats
                 cmake -S lab/basic_kernels -B build/basic-kernels-offline -G Ninja -DCMAKE_BUILD_TYPE=Release
                 cmake --build build/basic-kernels-offline
                 cmake -S lab/packed_projection -B build/packed-projection-offline -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -164,17 +363,69 @@ jobs:
                 cmake -S lab/uma_residency -B build/uma-residency-hip-offline -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRIX_UMA_ENABLE_HIP=ON
                 cmake --build build/uma-residency-hip-offline --target strix-uma-hip
 
-                cmake -S . -B build/root-hip-runtime-offline -G Ninja                   -DCMAKE_BUILD_TYPE=Release                   -DSTRIX_ENABLE_HIP_RUNTIME=ON                   -DBUILD_TESTING=ON
+                cmake -S . -B build/root-hip-runtime-offline -G Ninja \
+                  -DCMAKE_BUILD_TYPE=Release -DSTRIX_ENABLE_HIP_RUNTIME=ON -DBUILD_TESTING=ON \
+                  -DSTRIX_FAMILY_QWEN35_HIP=ON -DSTRIX_FAMILY_GLM5=ON -DSTRIX_FAMILY_MINIMAX=ON \
+                  -DSTRIX_FAMILY_GEMMA4=ON -DSTRIX_GEMMA4_DEVICE_BACKEND=ON \
+                  -DSTRIX_FAMILY_HY4=ON -DSTRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE=ON
                 cmake --build build/root-hip-runtime-offline                   --target strix_hip_runtime strix-hip-decode-token strix-hip-model-residency strix-hip-runtime-launchers-tests strix-hip-moe-route-launcher-tests strix-hip-embedding-launcher-tests strix-hip-hyper-mix-launcher-tests strix-hip-launcher-catalog-tests strix-hip-lm-head-launcher-tests strix-hip-shared-expert-launcher-tests strix-hip-moe-experts-launcher-tests strix-hip-gdn-launcher-tests strix-hip-ple-launcher-tests strix-hip-indexed-attention-launcher-tests strix-hip-model-residency-tests strix-hip-runtime-memory-init-tests
+                cmake --build build/root-hip-runtime-offline --target strix-hip-dense-iu4-cols-probe
+                cmake --build build/root-hip-runtime-offline --target \
+                  strix-hip-qwen35-decode strix-hip-qwen35-spec \
+                  strix-deepseek41-rank strix-deepseek41-serve strix-deepseek41-prefill \
+                  strix_glm5_kernels strix_minimax_msa_hip strix_minimax_moe_opt_hip \
+                  strix-gemma4-decode strix-gemma4-serve strix-hy4-rank strix-serve \
+                  strix-hip-token-sampling-device-tests
+                cmake --build build/root-hip-runtime-offline --target strix-inkling2-mini-hip strix-hip-inkling2-mini-attention-prepare-test strix-hip-inkling2-mini-dense-test strix-hip-inkling2-mini-residual-test strix-hip-inkling2-mini-attention-test strix-hip-inkling2-mini-short-conv-test strix-hip-inkling2-mini-grouped-test strix-hip-inkling2-mini-grouped-rows-test strix-hip-inkling2-mini-expert-activation-test strix-hip-inkling2-mini-moe-test
                 cmake -S . -B build/q4k-a8-offline -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRIX_ENABLE_HIP_RUNTIME=ON -DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON
                 cmake --build build/q4k-a8-offline --target strix_q4k_a8_hip_probe strix-hip-decode-token
+                ccache --show-stats
               '
           } 2>&1 | tee hip-offline-build.log
+
+      # Blocking. Kernels that already exceeded tools/kernel_scratch_allowance.txt when the baseline was recorded are
+      # listed in tools/kernel_scratch_known.txt (maximum over this image's compiler and the gfx1151 nodes' ROCm) and
+      # pass while they stay at or below their record; a new kernel over the allowance, or growth above a record,
+      # fails. On a pull request the known list may only shrink against the base branch. The verdict and every
+      # failure line go to the step summary; the per-kernel CSV is kept as an artifact. The binaries are the targets
+      # of tools/kernel_scratch_targets.txt (every model family this job builds, one summary line per family); a
+      # binary the base branch did not check yet brings its baseline once.
+      - name: Kernel scratch budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree=build/root-hip-runtime-offline
+          base_known=()
+          if [ -n "${GITHUB_BASE_REF:-}" ] && git fetch --no-tags --depth=1 origin "$GITHUB_BASE_REF" \
+              && git show FETCH_HEAD:tools/kernel_scratch_known.txt > kernel-scratch-known-base.txt 2>/dev/null; then
+            base_known=(--known-base kernel-scratch-known-base.txt)
+            # The sibling model binaries' records and the target list, where the base branch already has them.
+            if git show FETCH_HEAD:tools/kernel_scratch_known_models.txt > kernel-scratch-known-models-base.txt 2>/dev/null; then
+              base_known+=(--known-base kernel-scratch-known-models-base.txt)
+            fi
+            if git show FETCH_HEAD:tools/kernel_scratch_targets.txt > kernel-scratch-targets-base.txt 2>/dev/null; then
+              base_known+=(--targets-base kernel-scratch-targets-base.txt)
+            fi
+          fi
+          python3 -B tools/check_kernel_scratch.py --quiet --allowance tools/kernel_scratch_allowance.txt \
+            --known tools/kernel_scratch_known.txt --known tools/kernel_scratch_known_models.txt \
+            "${base_known[@]}" --summary "$GITHUB_STEP_SUMMARY" \
+            --csv kernel-scratch.csv \
+            --targets tools/kernel_scratch_targets.txt --tree "$tree"
+
+      - name: Save compiler cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache-hip
+          key: ccache-v1-hip-rocm-noble-bdc8e610-${{ github.sha }}-${{ github.run_id }}
 
       - name: Upload HIP offline build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: hip-offline-build-log
-          path: hip-offline-build.log
+          path: |
+            hip-offline-build.log
+            kernel-scratch.csv
           if-no-files-found: ignore

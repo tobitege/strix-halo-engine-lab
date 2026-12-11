@@ -20,8 +20,8 @@ def fixture(mode: str, elapsed: float) -> dict:
         "execution_identity": 100,
         "runtime_compatibility_identity": 200 if mode == "mapped" else 201,
         "context_tokens": 128,
-        "ple_lookup": lookup,
-        "ple_lookup_identity": identity,
+        "ple_embedding_lookup": lookup,
+        "ple_embedding_lookup_identity": identity,
         "tokens": [
             {
                 "input_token": 1,

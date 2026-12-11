@@ -114,6 +114,44 @@ void tile_tests() {
     }
     std::puts("prefill shared/prepared/reference tile equality PASS");
 }
+void packed_ple_tests() {
+    if (!pf::tiled_enabled()) return;
+    const ModelConfig config;
+    for (const auto format : {WeightFormat::q4_k, WeightFormat::q6_k}) {
+        for (const auto& [width, outputs, rows] : {std::tuple{config.hidden, config.layers * config.ple_dim, 17U},
+                                                   std::tuple{config.hidden, config.ple_dim, 129U},
+                                                   std::tuple{config.ple_dim, config.hidden, 128U}}) {
+            const auto packed = fixture::packed(format, outputs, width, width + 91U);
+            gpu::Buffer weights(packed.size()), input(std::size_t(rows) * width * sizeof(float));
+            gpu::Buffer output(std::size_t(rows) * outputs * sizeof(float));
+            gpu::Buffer scratch(std::size_t(rows) * width * sizeof(std::uint16_t));
+            gpu::Buffer failure(sizeof(unsigned)), maximum(sizeof(unsigned));
+            weights.upload(packed.data(), packed.size());
+            std::vector<float> x(std::size_t(rows) * width);
+            std::mt19937 rng(width + rows);
+            for (auto& value : x) value = float(int(rng() % 4095U) - 2047) * 0.0009765625F;
+            input.upload(x.data(), input.size());
+            const LinearView w{weights.as<std::uint8_t>(), outputs, width, packed_row_bytes(format, width), format};
+            const pf::PreparedLinear prepared(w);
+            const auto project = [&](bool use_packed) {
+                failure.zero(); maximum.zero();
+                pf::linear(w, input.as<float>(), rows, output.as<float>(), scratch.data(), failure.as<unsigned>(),
+                           maximum.as<unsigned>(), nullptr, true, use_packed ? nullptr : &prepared, nullptr, false,
+                           pf::LinearPrecision::fp16, use_packed);
+                gpu::synchronize();
+                unsigned flag = 0U;
+                failure.download(&flag, sizeof(flag)); CHECK(flag == 0U);
+                std::vector<float> result(std::size_t(rows) * outputs);
+                output.download(result.data(), output.size());
+                return result;
+            };
+            const auto reference = project(false);
+            const auto observed = project(true);
+            bytes(observed, reference);
+        }
+    }
+    std::puts("prefill PLE packed/prepared tile equality PASS");
+}
 ForwardResult decode(gpu::DeviceTarget& target, gpu::DeviceStream& stream, std::span<const unsigned> tokens) {
     auto tx = stream.begin();
     std::vector<RowPlan> rows;
@@ -197,7 +235,7 @@ void pinned_absent_taps_tests() {
     for (unsigned r = 0; r < tokens.size(); ++r) tokens[r] = (r * 3 + 1) % model.config.vocab;
     gpu::DeviceStream stream(model.config, 1024);
     auto tx = stream.begin();
-    const auto out = target.forward(*tx, tokens, false, true, false, true, true);
+    const auto out = target.forward(*tx, tokens, false, true, HiddenDemand::none, true, true);
     const auto taps = out.tap_rows();
     CHECK(taps.size() == tokens.size() * std::size_t(out.tap_width));
     const auto hidden = model.config.hidden;
@@ -220,17 +258,17 @@ void pinned_views_tests() {
     for (unsigned start = 0; start < tokens.size(); start += pf::chunk_rows) {
         const auto chunk = std::span(tokens).subspan(start, std::min<std::size_t>(pf::chunk_rows, tokens.size() - start));
         auto ta = plain.begin();
-        const auto a = target.forward(*ta, chunk, false, true, true, true, false);
+        const auto a = target.forward(*ta, chunk, false, true, HiddenDemand::all_rows, true, false);
         const auto a_taps = vec(a.tap_rows()), a_hidden = vec(a.hidden_rows());
         CHECK(a.pinned_taps.empty() && a_taps.size() == chunk.size() * a.tap_width && a_hidden.size() == chunk.size() * model.config.hidden);
         ta->commit(unsigned(chunk.size()));
         auto tb = views.begin();
-        const auto b = target.forward(*tb, chunk, false, true, true, true, true);
+        const auto b = target.forward(*tb, chunk, false, true, HiddenDemand::all_rows, true, true);
         CHECK(!b.pinned_taps.empty() && !b.pinned_hidden.empty());
         bytes(b.last_logits, a.last_logits); bytes(vec(b.tap_rows()), a_taps); bytes(vec(b.hidden_rows()), a_hidden);
         tb->commit(unsigned(chunk.size()));
         auto tc = untapped.begin();
-        const auto c = target.forward(*tc, chunk, false, true, true, false, true);
+        const auto c = target.forward(*tc, chunk, false, true, HiddenDemand::all_rows, false, true);
         CHECK(c.tap_rows().empty());
         bytes(c.last_logits, a.last_logits); bytes(vec(c.hidden_rows()), a_hidden);
         tc->commit(unsigned(chunk.size()));
@@ -262,7 +300,7 @@ void batch_tests() {
             gpu::DeviceStream stream(model.config, 1024);
             (void)target.run(stream, prefix);
             auto tx = stream.begin();
-            const auto out = target.forward(*tx, chunk, false, false, true, true, false);
+            const auto out = target.forward(*tx, chunk, false, false, HiddenDemand::all_rows, true, false);
             auto taps = vec(out.tap_rows()), hidden = vec(out.hidden_rows());
             tx->commit(unsigned(chunk.size()));
             return std::tuple(std::move(taps), std::move(hidden), stream.digest());
@@ -278,7 +316,7 @@ void batch_tests() {
                 std::vector<pf::PrefillSegment> segments;
                 if (offset) segments = {{to.get(), chunk_other}, {tm.get(), chunk_mine}};
                 else segments = {{tm.get(), chunk_mine}, {to.get(), chunk_other}};
-                const auto out = target.forward_batch(segments, true, true, views);
+                const auto out = target.forward_batch(segments, HiddenDemand::all_rows, true, views);
                 CHECK(out.size() == 2);
                 const auto& m = out[offset ? 1 : 0]; const auto& o = out[offset ? 0 : 1];
                 CHECK(m.rows == chunk_mine.size() && o.rows == chunk_other.size());
@@ -446,8 +484,8 @@ void v2_tests() {
                 for (const auto precision : {pf::LinearPrecision::hilo, pf::LinearPrecision::hilo_k128})
                     v2_case(format, width, rows, 83, precision);
     }
-    // Production routes: outputs > 1024 select hilo_direct (unblocked) and,
-    // with K >= 8192 blocked, staged_hilo; 256 x 2560 is all full tiles.
+    // Production shapes on the shared hi/lo tall GEMM (one launch form for every
+    // shape); 256 x 2560 is all full tiles.
     struct Shape { unsigned width, rows, outputs; };
     for (const auto& shape : {Shape{2560, 256, 2560}, Shape{2560, 130, 1040}, Shape{10240, 130, 1040}})
         for (const auto precision : {pf::LinearPrecision::hilo, pf::LinearPrecision::hilo_k128})
@@ -479,5 +517,5 @@ void v2_case(WeightFormat format, unsigned width, unsigned rows, unsigned output
     bytes(actual, pf::emulate_linear_v2(host_weights, x, rows, precision == pf::LinearPrecision::hilo_k128));
 }
 } // namespace
-int main() try { conversion_tests(); layout_tests(); tile_tests(); v2_tests(); v2_pair_tests(); pinned_absent_taps_tests(); split_tests(); pinned_views_tests(); batch_tests(); alias_tests(); c4_tests(); context_callback_tests(); overflow_test(); return 0; }
+int main() try { conversion_tests(); layout_tests(); tile_tests(); packed_ple_tests(); v2_tests(); v2_pair_tests(); pinned_absent_taps_tests(); split_tests(); pinned_views_tests(); batch_tests(); alias_tests(); c4_tests(); context_callback_tests(); overflow_test(); return 0; }
 catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

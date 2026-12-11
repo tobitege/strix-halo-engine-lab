@@ -1,3 +1,4 @@
+#include "strix/env_flags.hpp"
 #include "h3/te/te_pack_reader.hpp"
 
 #include "h3/te/te_sha256.hpp"
@@ -17,22 +18,6 @@
 namespace strix::h3::te {
 namespace {
 
-int seek(std::FILE* f, std::uint64_t off, int whence = SEEK_SET) {
-#ifdef _WIN32
-    return _fseeki64(f, static_cast<long long>(off), whence);
-#else
-    return fseeko(f, static_cast<off_t>(off), whence);
-#endif
-}
-
-std::uint64_t tell(std::FILE* f) {
-#ifdef _WIN32
-    return static_cast<std::uint64_t>(_ftelli64(f));
-#else
-    return static_cast<std::uint64_t>(ftello(f));
-#endif
-}
-
 std::string shape_text(const std::vector<std::int64_t>& s) {
     std::string out = "[";
     for (std::size_t i = 0; i < s.size(); ++i) out += (i ? "," : "") + std::to_string(s[i]);
@@ -41,12 +26,8 @@ std::string shape_text(const std::vector<std::int64_t>& s) {
 
 }  // namespace
 
-std::size_t dtype_size(const std::string& d) {
-    if (d == "U8" || d == "I8" || d == "BOOL" || d == "F8_E4M3" || d == "F8_E5M2") return 1;
-    if (d == "BF16" || d == "F16" || d == "I16" || d == "U16") return 2;
-    if (d == "F32" || d == "I32" || d == "U32") return 4;
-    if (d == "F64" || d == "I64" || d == "U64") return 8;
-    return 0;
+std::size_t dtype_size(const std::string& dtype) {
+    return static_cast<std::size_t>(weight::safetensors_dtype_bytes(dtype));
 }
 
 std::int64_t TensorInfo::elements() const {
@@ -62,63 +43,21 @@ float bf16_to_float(std::uint16_t bits) {
     return f;
 }
 
-SafetensorsFile::SafetensorsFile(const std::string& path) : path_(path), file_(std::fopen(path.c_str(), "rb")) {
-    if (!file_) throw PackError("te pack: cannot open " + path);
-    std::FILE* f = file_.get();
-    if (seek(f, 0, SEEK_END) != 0) throw PackError("te pack: seek failed " + path);
-    const std::uint64_t file_size = tell(f);
-    if (seek(f, 0) != 0) throw PackError("te pack: seek failed " + path);
-    unsigned char len[8];
-    if (file_size < 8 || std::fread(len, 1, 8, f) != 8) throw PackError("te pack: short header " + path);
-    std::uint64_t n = 0;
-    for (int i = 7; i >= 0; --i) n = (n << 8U) | len[i];
-    if (n == 0 || n > (64U << 20U) || 8U + n > file_size) throw PackError("te pack: bad header size " + path);
-    std::string header(n, '\0');
-    if (std::fread(header.data(), 1, n, f) != n) throw PackError("te pack: short header " + path);
-    data_offset_ = 8U + n;
-    const std::uint64_t data_size = file_size - data_offset_;
-    serve::Json doc;
-    try {
-        doc = serve::parse_json_unique(header);  // duplicate keys / invalid UTF-8 rejected
-    } catch (const std::exception& e) {
-        throw PackError("te pack: header JSON: " + std::string(e.what()) + " in " + path);
+SafetensorsFile::SafetensorsFile(const std::string& path) : path_(path) {
+    auto status = weight::open_source(path, source_);
+    if (!status) throw PackError("te pack: " + status.detail + " in " + path);
+
+    weight::TensorIndex index;
+    status = weight::index_safetensors(source_, index);
+    if (!status) throw PackError("te pack: " + status.detail + " in " + path);
+    for (const auto& tensor : index.tensors) {
+        TensorInfo info;
+        info.dtype = tensor.wire_dtype;
+        info.shape.assign(tensor.extents.begin(), tensor.extents.end());
+        info.begin = tensor.payload.range.offset;
+        info.end = info.begin + tensor.payload.range.bytes;
+        tensors_.emplace(tensor.name, std::move(info));
     }
-    if (!doc.is_object()) throw PackError("te pack: header is not an object in " + path);
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-    for (const auto& [name, v] : doc.as_object()) {
-        if (name == "__metadata__") continue;
-        const auto* dt = v.find("dtype");
-        const auto* sh = v.find("shape");
-        const auto* off = v.find("data_offsets");
-        if (!dt || !dt->is_string() || !sh || !sh->is_array() || !off || !off->is_array() || off->size() != 2)
-            throw PackError("te pack: malformed entry " + name + " in " + path);
-        TensorInfo t;
-        t.dtype = dt->as_string();
-        const std::size_t es = dtype_size(t.dtype);
-        if (es == 0) throw PackError("te pack: unknown dtype " + t.dtype + " of " + name);
-        std::uint64_t elems = 1;
-        for (const auto& d : sh->as_array()) {
-            if (!d.is_number() || d.as_int() < 0) throw PackError("te pack: bad shape of " + name);
-            const auto dim = static_cast<std::uint64_t>(d.as_int());
-            if (dim != 0 && elems > std::numeric_limits<std::uint64_t>::max() / dim) throw PackError("te pack: shape overflow " + name);
-            elems *= dim;
-            t.shape.push_back(d.as_int());
-        }
-        const auto b = off->as_array()[0], e = off->as_array()[1];
-        if (!b.is_number() || !e.is_number() || b.as_int() < 0 || e.as_int() < b.as_int())
-            throw PackError("te pack: bad offsets of " + name);
-        t.begin = static_cast<std::uint64_t>(b.as_int());
-        t.end = static_cast<std::uint64_t>(e.as_int());
-        if (t.end > data_size) throw PackError("te pack: " + name + " extends past the end of " + path);
-        if (elems > std::numeric_limits<std::uint64_t>::max() / es || t.bytes() != elems * es)
-            throw PackError("te pack: " + name + ": byte count " + std::to_string(t.bytes()) + " != shape " +
-                            shape_text(t.shape) + " x " + std::to_string(es));
-        ranges.emplace_back(t.begin, t.end);
-        if (!tensors_.emplace(name, std::move(t)).second) throw PackError("te pack: duplicate tensor " + name);
-    }
-    std::sort(ranges.begin(), ranges.end());
-    for (std::size_t i = 1; i < ranges.size(); ++i)
-        if (ranges[i].first < ranges[i - 1].second) throw PackError("te pack: overlapping tensors in " + path);
 }
 
 const TensorInfo& SafetensorsFile::info(const std::string& name) const {
@@ -139,8 +78,8 @@ const TensorInfo& SafetensorsFile::expect(const std::string& name, const std::st
 void SafetensorsFile::read(const std::string& name, void* dst, std::size_t capacity) const {
     const auto& t = info(name);
     if (capacity != t.bytes()) throw PackError("te pack: read of " + name + " with a buffer of the wrong size");
-    if (seek(file_.get(), data_offset_ + t.begin) != 0) throw PackError("te pack: seek failed " + name);
-    if (std::fread(dst, 1, t.bytes(), file_.get()) != t.bytes()) throw PackError("te pack: short read " + name);
+    const auto status = source_->read({t.begin, t.bytes()}, {static_cast<weight::Byte*>(dst), capacity});
+    if (!status) throw PackError("te pack: " + status.detail + " for " + name);
 }
 
 float SafetensorsFile::read_f32_scalar(const std::string& name) const {
@@ -236,7 +175,7 @@ PackManifest read_pack_manifest(const std::string& dir) {
 }
 
 bool pack_hash_verification_enabled() {
-    const char* v = std::getenv("STRIX_H3_TE_VERIFY");
+    const char* v = strix::envcfg::lookup_unrecorded("STRIX_H3_TE_VERIFY");
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 

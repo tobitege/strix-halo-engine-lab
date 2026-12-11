@@ -27,7 +27,9 @@ Ejecución recomendada: el comando simple selecciona los valores predeterminados
 Añada `--print-effective-config` para inspeccionar antes de la inicialización de HIP. Véase [Valores predeterminados e interruptores de desactivación](../../methodology.es.md#defaults-and-off-switches) para el alcance de la línea base.
 
 Los prompts de CLI simple que lo admiten seleccionan automáticamente el prefill por tiles con prefijo conocido (T8192 para prompts largos,
-T4096 a 4K), la unión de expertos, las filas del router y `fast-prefill-f16wmma-v1`. El contexto se dimensiona automáticamente;
+T4096 a 4K), la unión de expertos, las filas del router y la aritmética de prefill del nivel: `--profile fast` y `--profile turbo` ejecutan
+`fast-prefill-f16wmma-v1` con `hc_output_wmma`; `--profile exact` ejecuta el prefill de referencia dense-A8 bit-exacto
+con `hc_output_wmma` desactivado; sin `--profile` se resuelve el preset FAST (el `presets.default` del modelo, como hace `strix run`). EXACT es la referencia y cuesta unos +4,4 s a 32K y +66,9 s a 262K frente al default (verificación de la auditoría, no es una medición nueva). El contexto se dimensiona automáticamente;
 por encima de 8192 el resolutor añade `--unqualified-context`. La residencia registrada (`--residency register`)
 es la predeterminada en UMA; si falla el bloqueo automático, se avisa y se continúa sin bloqueo, como antes.
 La petición explícita `STRIX_MODEL_REGISTER_MLOCK=1` rechaza el arranque si falla el bloqueo; `STRIX_MODEL_REGISTER_MLOCK=0` lo desactiva, véase [Bloqueo de páginas registradas](../../operations/model-weight-residency.md#registered-page-lock). El prefill FP16 tiene su propia referencia exacta y no es idéntico bit a bit al prefill serial A8 denso.
@@ -172,6 +174,56 @@ las [comprobaciones de fidelidad en contexto largo](../../../tools/qualification
 <a id="how-fast"></a>
 
 ## Resultados medidos
+
+### Decode en Strix Halo
+
+Los nodos Strix Halo usados en estas pruebas tienen Radeon 8060S, 128 GB por nodo y límites de potencia
+de fábrica.
+
+Medido en `697e0a9296`, 2026-11-30. FAST con sus ajustes por defecto. Una petición HTTP (C1), hasta 256
+tokens de salida en modo voraz, tras el calentamiento. La tasa excluye el tiempo hasta el primer token
+(TTFT). Cada triplete sigue el orden de los tamaños de prompt.
+
+| Modelo | Hardware | Contenido | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| Qwen3.8-Flash-Next | 1 nodo | Código | MTP | 1,879 / 6,486 / 21,153 | 34.8 / 55.8 / 45.9 | — / — / — |
+| Qwen3.8-Flash-Next | 1 nodo | Prosa | MTP | 1,951 / 6,631 / 25,155 | 42.2 / 51.6 / 39.6 | — / — / — |
+| Qwen3.8-Flash-Next | 1 nodo | Chat | MTP | 1,921 / 7,000 / 25,835 | 37.8 / 37.0 / 37.3 | — / — / — |
+
+Medido en `697e0a9296`, 2026-11-30. CLI en FAST con sus ajustes por defecto, una petición y hasta 256
+tokens de salida. Prompts de prosa.
+
+| Modelo | Hardware | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| Qwen3.8-Flash-Next | 1 nodo | MTP | 2,048 / 8,192 / 32,500 | 40.6 / 48.0 / — | 23.3 / 23.8 / 23.6 |
+
+### Prefill en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto salvo donde figura TURBO. Los pares
+medidos usaron transporte USB4 host-only en la configuración 2bq. Las filas CLI de 32,500 tokens proceden
+de una sola ejecución. En HTTP se descartó el calentamiento.
+
+| Modelo | Hardware | Ruta | Perfil | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| Qwen3.8-Flash-Next | 1 nodo | CLI | FAST | 2,048 / 8,192 / 32,500 | 322.5 / 1,202.2 (variable) · 1,895.5 / 1,897.1 · 1,566.6 |
+| Qwen3.8-Flash-Next | 1 nodo | HTTP | FAST | 2,136 | 929.0 |
+
+La fila CLI de Qwen Flash muestra las repeticiones por longitud de prompt. A 2,048 tokens, la tasa varió
+según el estado de la caché de páginas. Para el par se requiere una medición con el despliegue admitido.
+
+### Cohortes HTTP en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto. C indica clientes concurrentes.
+Tasas agregadas en tok/s de pared, incluido TTFT, con hasta 128 tokens por petición tras el
+calentamiento. Se usaron prompts cortos y las plazas indicadas.
+
+| Modelo | Hardware | Servidor | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8-Flash-Next | 1 nodo | `--http-batch 8` | 31.8 | 45.7 | 62.1 | 75.7 | 59.9 |
+
+Las [mediciones de CUDA](rtx-serve.md#performance-measurements) cubren una RTX PRO 6000.
+
+### Mediciones anteriores
 
 Fuentes: [mediciones de prefill/valores predeterminados](../../performance.md#qwen-prefill-and-defaults) y [resultados de decode/servicio](../../performance.md).
 
@@ -326,12 +378,16 @@ los pares más rápidos. A 262K (YaRN factor 2, ruta en serie, `--profile defaul
 intercalados) el prefill pasó de **191.2 a 185.7 s (−2.9 %, 1,371 → 1,412 tok/s)**, cada ejecución fast más rápida
 que cada ejecución default; el decode no cambia. Véase el [catálogo](../../optimizations.md#qwen-moe-route-bf16).
 
-**Poda de rutas MoE: conmutador opcional, desactivado por defecto, fuera de todos los perfiles.**
+**Poda de rutas MoE: conmutador opcional; fila de banda TURBO en la CLI de prefill.**
 `STRIX_QPF2K_MOE_ROUTE_PRUNE=cap9` (o `--prefill-moe-route-prune cap9`) descarta el experto de menor peso de cada fila
 del prefill antes de construir el plan de rutas: alrededor de un 2 % menos de tiempo de prefill a 8,192 y 32,768
 tokens, dentro de la puerta FAST compuesta en ambas longitudes. `cap8` da un 4-5 % y sale de la puerta a 32,768 tokens.
 Cambia los logits y añade `+rp<spec>` a la identidad del prefill; para volver atrás, quite la variable y reinicie.
-Cifras y gramática: [moe-route-prune](../../engine/kernels/moe-route-prune.md).
+EXACT y FAST nunca lo aplican. `--profile turbo` aplica cap9 por ejecución en gfx1151 para prompts de 4,096-8,192 y
+8,193-32,768 tokens (recibos de banda: 8K 4,020.9 → 3,919.3 ms, 32K 16,140.4 → 15,846.1 ms frente a FAST; calidad
+medida solo a 8K: KL 0.00528, top-1 0.9707). Solo en la CLI: el servidor HTTP resuelve el régimen de arranque, no el
+prompt de cada petición, así que TURBO servido conserva las filas FAST. Cifras y gramática:
+[moe-route-prune](../../engine/kernels/moe-route-prune.md).
 
 **GDN por bloques en WMMA FP16 en el prefill: candidato opcional (opt-in), pendiente de cualificación.**
 `STRIX_QPF2K_GDN_FP16_CHUNK=1` (o `--gdn-fp16-chunk 1`) ejecuta la convolución, la recurrencia y la norma con puerta de
@@ -499,6 +555,12 @@ La desactivación debe preservar los logits de public-main y los siete component
 Los [comandos de la puerta de publicación nativa](../../engine/prefill/hc-output-wmma-qualification.md) cubren la restauración public-main/desactivado, la repetibilidad con activación, las exportaciones completas de estado, MTP, HTTP y la planificación anidada.
 
 ## Todos los valores predeterminados incorporados de Qwen
+
+Las palancas de decode de Qwen4 se admiten por capacidad del modelo y están activas por defecto según el nivel (la
+misma regla para todos los modelos Qwen): EXACT y quality toman solo las palancas bit a bit iguales a su ruta apagada;
+FAST toma el mismo conjunto EXACT hasta que conste su PASS de gate v2; TURBO añade el conjunto A8 enrutado (con
+pérdida). Qwen3.8 Flash Next sigue idéntico bit a bit. Interruptor de apagado: `STRIX_QWEN_LEVER_CAPABILITY=0`, leído una
+vez al arrancar (`exact` y `fast` fuerzan un conjunto; `fast` con `--profile exact` o `quality` se rechaza al arrancar).
 
 El registro de cambios de cada palanca de Qwen activada por defecto, con su ganancia medida, su evidencia de exactitud y
 su interruptor de desactivación, está en [ganancias medidas](../../measured-gains.es.md); el catálogo completo con

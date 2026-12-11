@@ -1,0 +1,6 @@
+if(TARGET strix_cohort_session AND TARGET strix_qwen35_cuda)
+    add_executable(strix-cuda-qwen35-serve apps/cuda_qwen35_serve_main.cpp)
+    target_link_libraries(strix-cuda-qwen35-serve PRIVATE strix_qwen35_cuda strix_cohort_session strix_spec strix_device)
+    target_include_directories(strix-cuda-qwen35-serve SYSTEM PRIVATE "${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}")
+    strix_target_warnings(strix-cuda-qwen35-serve)
+endif()

@@ -15,7 +15,11 @@ int main() try {
     for (const auto bits : {0U, 0x80000000U, 0x3f800000U, 0xbf800000U, 0x00010000U,
              0x7f800000U, 0xff800000U, 0x7fc10000U, 0xffc30000U, 0x7f810000U}) {
         const std::array values{bits};
-        require(router_bf16_exact(std::as_bytes(std::span(values))), "representable coefficient rejected");
+        const auto source = std::as_bytes(std::span(values));
+        require(router_bf16_exact(source), "representable coefficient rejected");
+        std::array<std::uint16_t, 1> image{};
+        weight::copy_bf16_storage(source, image);
+        require((std::uint32_t{image.front()} << 16U) == bits, "compact coefficient did not widen bitwise");
     }
     for (const auto bits : {1U, 0x80000001U, 0x3f800001U, 0x7f800001U, 0x7fc10001U, 0xffc30001U}) {
         // A single bad coefficient anywhere must decline the whole tensor.
@@ -26,6 +30,13 @@ int main() try {
     }
     const std::array<std::byte, 3> truncated{};
     require(!router_bf16_exact(truncated), "partial F32 accepted");
+    const std::array image_source{0x80000000U, 0x3f800000U, 0x7fc10000U, 0x00010000U};
+    std::array<std::uint16_t, image_source.size()> image{};
+    const auto image_bytes = std::as_bytes(std::span(image_source));
+    weight::copy_bf16_storage(image_bytes.first(4U), std::span(image).first(1U));
+    weight::copy_bf16_storage(image_bytes.subspan(4U), std::span(image).subspan(1U));
+    for (std::size_t i = 0; i < image.size(); ++i)
+        require((std::uint32_t{image[i]} << 16U) == image_source[i], "chunked compact image failed");
     ModelManifest manifest;
     for (unsigned layer = 0; layer < 48U; ++layer) {
         ManifestTensor t;
@@ -46,10 +57,34 @@ int main() try {
         for (const bool named : {false, true}) {
             RequestedOptions request; request.options.http_serve = http; request.options.context_tokens = context;
             auto config = initialize_prefill_config(request);
-            require(!config.options.qwen_router_bf16, "opt-in is on by default");
+            require(config.options.qwen_router_bf16, "exact default is off");
+            require(initialize_prefill_config(request, 2048U).options.qwen_router_bf16, "Qwen4 width default is off");
+            {   // Flash Next width 2560 keeps the copy opt-in (all_on.json decode loss); =1 still forces it on.
+                const auto flash = initialize_prefill_config(request, 2560U);
+                require(!flash.options.qwen_router_bf16, "Flash Next default changed");
+                require(serve::parse_json(effective_config_json(flash)).find("qwen_router_bf16")->find("reason")->as_string() ==
+                    "flash-next-width-opt-in", "Flash Next reason");
+                auto forced = request; forced.environment["STRIX_QWEN_ROUTER_BF16"] = "1";
+                require(initialize_prefill_config(forced, 2560U).options.qwen_router_bf16, "Flash Next =1 ignored");
+            }
+            {   // 262K long-prompt boundary: the default stays off (stored reason), =1 still forces it on.
+                auto longp = request; longp.environment.clear();
+                longp.options.tokens.resize(strix::qwen_allon::long_prompt_rows);
+                const auto at = initialize_prefill_config(longp, 2048U);
+                require(!at.options.qwen_router_bf16 && at.router_bf16_reason == "long-prompt-262k-opt-in", "262K default");
+                require(serve::parse_json(effective_config_json(at)).find("qwen_router_bf16")->find("reason")->as_string() ==
+                    "long-prompt-262k-opt-in", "262K reason");
+                longp.options.tokens.resize(strix::qwen_allon::long_prompt_rows - 1U);
+                require(initialize_prefill_config(longp, 2048U).options.qwen_router_bf16, "below 262K default");
+                longp.options.tokens.resize(strix::qwen_allon::long_prompt_rows);
+                longp.environment["STRIX_QWEN_ROUTER_BF16"] = "1";
+                require(initialize_prefill_config(longp, 2048U).options.qwen_router_bf16, "262K =1 ignored");
+            }
+            request.environment["STRIX_QWEN_ROUTER_BF16"] = "0";
+            require(!initialize_prefill_config(request).options.qwen_router_bf16, "opt-out ignored");
             request.environment["STRIX_QWEN_ROUTER_BF16"] = "1";
             config = initialize_prefill_config(request);
-            require(config.options.qwen_router_bf16, "opt-in not on");
+            require(config.options.qwen_router_bf16, "explicit on not on");
             const auto json = serve::parse_json(effective_config_json(config));
             require(json.find("qwen_router_bf16")->find("enabled")->as_bool(), "resolver report");
             PrefillRequirements r; r.runtime_payload = 100U; r.device_base = 200U;

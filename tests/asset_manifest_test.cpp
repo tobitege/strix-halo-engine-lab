@@ -1,6 +1,6 @@
 #include "strix/asset_manifest.hpp"
 #include "strix/model_content_hash.hpp"
-#include "strix/mtp_draft_profiles.hpp"
+#include "strix/qwen35/mtp/mtp_draft_profiles.hpp"
 #include "strix/serve/json.hpp"
 #include <algorithm>
 #include <random>
@@ -8,6 +8,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <iostream>
 #include <stdexcept>
 
@@ -25,7 +26,63 @@ template<class E = std::invalid_argument, class F> void rejects(F f) {
 }
 void write(const std::filesystem::path& p, const std::string& s) { std::ofstream(p, std::ios::binary) << s; }
 }
+// Per-backend draft min-p: HIP measured values, CUDA legacy 0.7 for every draft (no promotion).
+void draft_min_p_profiles() {
+    using B = strix::MtpDraftBackend;
+    const auto* base = strix::find_mtp_draft_profile("base");
+    check(base != nullptr && base->hip_min_probability == 0.85F && base->cuda_min_probability == 0.7F);
+    for (const auto& p : strix::mtp_draft_profiles) {
+        check(p.cuda_min_probability == 0.7F);
+        check(strix::mtp_draft_backend_min_probability(&p, B::hip) == p.hip_min_probability);
+    }
+    check(strix::find_mtp_draft_profile("distill-g")->hip_min_probability == 0.7F);
+    check(strix::mtp_draft_backend_min_probability(nullptr, B::hip) == 0.5F);
+    check(strix::mtp_draft_backend_min_probability(nullptr, B::cuda) == 0.7F);
+    auto r = strix::resolve_mtp_draft_min_probability(std::nullopt, base, B::cuda);
+    check(r.value == 0.7F && r.source == "profile");
+    r = strix::resolve_mtp_draft_min_probability(std::nullopt, nullptr, B::cuda);
+    check(r.value == 0.7F && r.source == "unprofiled");
+    r = strix::resolve_mtp_draft_min_probability(std::nullopt, base, B::hip);
+    check(r.value == 0.85F && r.source == "profile");
+    r = strix::resolve_mtp_draft_min_probability(0.0F, base, B::cuda);  // explicit 0 is a real value
+    check(r.value == 0.0F && r.source == "explicit");
+    r = strix::resolve_mtp_draft_min_probability(1.0F, nullptr, B::hip);
+    check(r.value == 1.0F && r.source == "explicit");
+    for (const float bad : {-0.01F, 1.01F, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        bool rejected = false;
+        try { (void)strix::resolve_mtp_draft_min_probability(bad, base, B::cuda); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected);
+    }
+}
+// Drafter discovery binds a registry draft only to the target it was trained for (architecture, layers, hidden).
+void draft_targets() {
+    unsigned flash_next = 0, qwen4 = 0;
+    for (const auto& p : strix::mtp_draft_profiles) {
+        // a draft binds exactly one target; Flash Next drafts never bind Qwen4-35B-A3B and the reverse
+        const bool fn = strix::mtp_draft_target_matches(p, "qwen4exp", 48, 2560);
+        const bool q4 = strix::mtp_draft_target_matches(p, "qwen4exp", 40, 2048);
+        check(fn != q4);
+        flash_next += fn ? 1U : 0U; qwen4 += q4 ? 1U : 0U;
+        check(!strix::mtp_draft_target_matches(p, "qwen4exp", 41, 2048));  // the Qwen4 draft sidecar's own layer count
+        check(!strix::mtp_draft_target_matches(p, "qwen4exp", 64, 5120));
+        check(!strix::mtp_draft_target_matches(p, "qwen35", 48, 2560));
+        check(!strix::mtp_draft_target_matches(p, "qwen4exp", 49, 2560));  // the draft sidecar's own layer count
+        check(!strix::mtp_draft_target_matches(p, "", 0, 0));               // unreadable model identity
+    }
+    check(flash_next == 3U && qwen4 == 1U);
+    const auto* q = strix::find_mtp_draft_profile("qwen4-1207");
+    check(q != nullptr && q->source_path == "MTP/" + std::string(q->logical_name) &&
+          strix::find_mtp_draft_profile_by_sha256(q->sidecar_sha256) == q &&
+          strix::mtp_draft_backend_min_probability(q, strix::MtpDraftBackend::hip) == 0.5F);
+    // both targets verify drafted rows in the batched window (Qwen4 through the capability prompt route)
+    check(strix::find_mtp_draft_profile("base")->target.batched_verify && q->target.batched_verify);
+    // both windows run the routed expert union (Qwen4: the exact grouped profile without A8)
+    check(strix::find_mtp_draft_profile("base")->target.window_expert_union && q->target.window_expert_union);
+}
 int main() try {
+    draft_min_p_profiles();
+    draft_targets();
     std::random_device random;
     std::filesystem::path root;
     for (unsigned attempt = 0; attempt < 100; ++attempt) {

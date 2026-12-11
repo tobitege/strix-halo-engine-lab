@@ -1,4 +1,5 @@
 #include "strix/ds41_file_reader.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -185,8 +186,8 @@ int main() try {
     write(path, data.data(), data.size());
     WeightReadOptions options;
     {
-        const char* old_dirs = std::getenv("STRIX_WEIGHT_DIRS");
-        const char* old_verify = std::getenv("STRIX_WEIGHT_VERIFY");
+        const char* old_dirs = ::strix::levers::raw("STRIX_WEIGHT_DIRS");
+        const char* old_verify = ::strix::levers::raw("STRIX_WEIGHT_VERIFY");
         const std::string saved_dirs = old_dirs ? old_dirs : "", saved_verify = old_verify ? old_verify : "";
         const auto env = [](const char* name, const char* value) {
 #ifdef _WIN32

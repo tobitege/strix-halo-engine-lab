@@ -1,14 +1,16 @@
 // Tests of src/cuda/models/qwen/qwen_moe.cu (CUDA routed-MoE prefill, A8 profile) against a literal host transcription of the HIP
-// kernels: prefill_prologue/quantize_row (src/hip_moe_q4k_a8_probe.hip:41-73, 159-173), build_prefill_csr
-// (src/hip_moe_q4k_a8_known_rows.hip:403-452, the serial builder the parallel one reproduces), project_prefill_wmma with
+// kernels: prefill_prologue/quantize_row (src/hip_moe_q4k_a8_probe.hip:41-73, 159-173), assemble_prefill_row_offsets
+// (src/hip_moe_q4k_a8_known_rows.hip:403-452, the serial builder the parallel one reproduces), project_quantized_prefill_wmma with
 // gate_up_chains (:791-909), down_prefill_wmma with down_chains (:957-1032), known_moe_prefill_merge/commit_kernel
 // (src/hip_moe_experts_launcher.hip:2660-2708). Every buffer the pipeline may write is pre-filled with the same sentinel on
 // both sides and compared byte for byte in full (so stray writes are detected too).
-//   qwen_moe_tests <tables dir> [bench|fastmma|fastmma-check|fastmma-bench]
+//   qwen_moe_tests <tables dir> [bench|fastmma|fastmma-check|fastmma-bench|expert-bench[=GATE,DOWN]]
 // Optional: STRIX_QWEN_GGUF (real expert weights, default path of qwen_gguf_host.hpp), qrtx-build\fx\d64.dump.
 #include <cuda_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -21,6 +23,9 @@
 #include <vector>
 
 #include "strix/cuda/qwen_moe.hpp"
+#include "../../src/cuda/weight/ggml_sources.cuh"
+#include "strix/iq4_nl.hpp"
+#include "strix/moe/h32.hpp"
 #include "strix/cuda/qwen_route_bf16.hpp"
 #include "strix/cuda/amd_math_tables.hpp"
 #include "qwen_fixture.hpp"
@@ -181,7 +186,7 @@ static void ref_prologue(State& s, u32 clear_words) {
     }
 }
 
-// build_prefill_csr (serial, known_rows.hip:403-452) with cap 16, plus the CUDA port's 64-assignment tiles.
+// assemble_prefill_row_offsets (serial, known_rows.hip:403-452) with cap 16, plus the CUDA port's 64-assignment tiles.
 static void ref_csr(State& s) {
     auto& c = s.csr;
     const u32 rows = s.T, count = rows * mo::top_k;
@@ -264,7 +269,7 @@ static float ref_gate_up_value(const u8* wrow, bool q5k, const i8* codes, const 
     return s01 + s23;
 }
 
-// project_prefill_wmma per HIP batch (cap 16): gate/up of every assignment, then the job loop (one 32-output group).
+// project_quantized_prefill_wmma per HIP batch (cap 16): gate/up of every assignment, then the job loop (one 32-output group).
 static void ref_project(State& s, const HostWeights& w, const HostExp& hx) {
     auto& c = s.csr;
     if ((c.summary[0] & ~mo::projection_nonfinite) != 0) return;
@@ -597,7 +602,7 @@ static std::vector<u8> read_experts(const strix::qwen_gguf::Model& m, const std:
     type = static_cast<u32>(t.ggml_type);
     const u64 per = t.byte_size / 512;
     std::vector<u8> v(static_cast<size_t>(per) * n);
-    const char* e = std::getenv("STRIX_QWEN_GGUF");
+    const char* e = ::strix::levers::raw("STRIX_QWEN_GGUF");
     const std::string path = e && *e ? e : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { std::printf("cannot open %s\n", path.c_str()); std::exit(2); }
@@ -640,7 +645,7 @@ static void fixture_replay(const am::Tables& tables) {
         const u64 gper = gti.byte_size / 512, dper = dti.byte_size / 512;
         w.gate_type = gt; w.down_type = dt; w.experts_alloc = static_cast<u32>(used.size());
         w.gate.resize(gper * used.size()); w.up.resize(gper * used.size()); w.down.resize(dper * used.size());
-        const char* ge = std::getenv("STRIX_QWEN_GGUF");
+        const char* ge = ::strix::levers::raw("STRIX_QWEN_GGUF");
         const std::string gpath = ge && *ge ? ge : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
         FILE* f = std::fopen(gpath.c_str(), "rb");
         for (size_t i = 0; i < used.size(); ++i) {
@@ -759,6 +764,124 @@ static std::vector<u8> snap(const Device& d, const State& s, int v) {
     CK(cudaMemcpy(h.data(), d.view[v], h.size(), cudaMemcpyDeviceToHost));
     return h;
 }
+// A sparse packed fixture makes both ends of each K range observable. The
+// direct Sylvester matrix below is independent of the staged shuffle.
+static void h32_tests(const am::Tables& tables) {
+    namespace h32 = strix::moe_core::h32;
+    namespace iq = strix::iq4_nl;
+    constexpr u32 experts = 4;
+    HostWeights w{h32::gguf_type, h32::gguf_type, experts, {}, {}, {}};
+    const auto fill = [](std::vector<u8>& image, u32 outputs, u32 k, unsigned seed) {
+        const size_t groups = k / h32::width;
+        image.resize(size_t(experts) * outputs * groups * iq::block_bytes);
+        for (size_t row = 0; row < size_t(experts) * outputs; ++row) {
+            for (const size_t group : {size_t{0}, groups - 1U}) {
+                auto* block = image.data() + (row * groups + group) * iq::block_bytes;
+                block[1] = 0x14U; // FP16 2^-10 in little endian
+                for (unsigned j = 0; j < 16U; ++j) {
+                    const auto code = (row + group + j * 3U + seed) % 16U;
+                    block[2U + j] = static_cast<u8>(code | (((code + seed + j) % 16U) << 4U));
+                }
+            }
+        }
+    };
+    fill(w.gate, mo::ffn, mo::hidden, 1U);
+    fill(w.up, mo::ffn, mo::hidden, 3U);
+    fill(w.down, mo::hidden, mo::ffn, 7U);
+    const auto rotate = [](const float* input, u32 k, float* output) {
+        for (const u32 start : {0U, k - h32::width}) {
+            for (unsigned i = 0; i < h32::width; ++i) {
+                double sum = 0.0;
+                for (unsigned j = 0; j < h32::width; ++j) {
+                    const bool minus = ((0x6a09e667U >> j) ^ static_cast<unsigned>(std::popcount(i & j))) & 1U;
+                    sum += minus ? -input[start + j] : input[start + j];
+                }
+                output[start + i] = static_cast<float>(sum * h32::norm);
+            }
+        }
+    };
+    const auto dot = [](const std::vector<u8>& image, size_t row, u32 k, const float* input) {
+        const size_t groups = k / h32::width;
+        double result = 0.0;
+        for (const size_t group : {size_t{0}, groups - 1U}) {
+            const auto* block = image.data() + (row * groups + group) * iq::block_bytes;
+            for (unsigned j = 0; j < h32::width; ++j) {
+                const auto code = (block[2U + j % 16U] >> (j >= 16U ? 4U : 0U)) & 15U;
+                result += double(input[group * h32::width + j]) * iq::codebook[code] * 0x1p-10;
+            }
+        }
+        return result;
+    };
+    Device d;
+    upload_weights(d, w);
+    d.weights.arithmetic = mo::ExpertArithmetic::h32_iq4_nl;
+    std::mt19937 rng(3201);
+    for (const u32 rows : {1U, 17U, 65U}) {
+        State s;
+        init_state(s, rows);
+        synthetic_inputs(s, experts, 1U | 2U | 4U, rng);
+        upload_state(d, s, true);
+        expect(!mo::enqueue(d.rows_view, rows, mo::hidden, d.weights, tables, d.record, nullptr),
+               "H32 uses the native grouped projection");
+        CK(cudaDeviceSynchronize());
+        const auto inter = snap(d, s, V_inter), raw = snap(d, s, V_raw);
+        u32 status = 0;
+        CK(cudaMemcpy(&status, d.summary, sizeof(status), cudaMemcpyDeviceToHost));
+        expect(status == 0U, "H32 grouped status");
+        ErrAcc project, down;
+        for (u32 row = 0; row < rows; ++row) {
+            const auto* got_h = reinterpret_cast<const float*>(inter.data() + size_t(row) * stride_of(V_inter));
+            const auto* got_d = reinterpret_cast<const float*>(raw.data() + size_t(row) * stride_of(V_raw));
+            std::vector<float> x(mo::hidden), rx(mo::hidden), h(mo::ffn), rh(mo::ffn);
+            for (u32 j = 0; j < mo::hidden; ++j) x[j] = f_of(u32(s.at<u16>(V_input, row)[j]) << 16U);
+            rotate(x.data(), mo::hidden, rx.data());
+            for (u32 slot = 0; slot < mo::top_k; ++slot) {
+                const auto expert = s.at<u32>(V_routes, row)[slot];
+                for (u32 j = 0; j < mo::ffn; ++j) {
+                    const auto column = size_t(expert) * mo::ffn + j;
+                    const double g = dot(w.gate, column, mo::hidden, rx.data());
+                    const double u = dot(w.up, column, mo::hidden, rx.data());
+                    h[j] = static_cast<float>(g / (1.0 + std::exp(-g)) * u);
+                    project.add(h[j], got_h[slot * 2U * mo::ffn + j]);
+                }
+                rotate(h.data(), mo::ffn, rh.data());
+                for (u32 j = 0; j < mo::hidden; ++j)
+                    down.add(dot(w.down, size_t(expert) * mo::hidden + j, mo::ffn, rh.data()), got_d[slot * mo::hidden + j]);
+            }
+        }
+        std::printf("H32 rows %u gate/up relL2 %.3e down relL2 %.3e\n", rows, project.rel(), down.rel());
+        expect(project.rel() < 5e-6 && down.rel() < 1e-5, "H32 vs direct signed matrix oracle");
+        g_checked += project.n + down.n;
+        free_state_buffers(d);
+    }
+    State invalid;
+    init_state(invalid, 1U);
+    synthetic_inputs(invalid, experts, 0U, rng);
+    invalid.at<u32>(V_routes, 0U)[0] = mo::experts;
+    upload_state(d, invalid, true);
+    (void)mo::enqueue(d.rows_view, 1U, mo::hidden, d.weights, tables, d.record, nullptr);
+    CK(cudaDeviceSynchronize());
+    u32 status = 0;
+    CK(cudaMemcpy(&status, d.summary, sizeof(status), cudaMemcpyDeviceToHost));
+    expect(status != 0U && snap(d, invalid, V_out) == invalid.view[V_out], "H32 invalid route publishes no output");
+    auto mixed = d.weights;
+    mixed.down_type = 20U;
+    bool refused = false;
+    try { (void)mo::enqueue(d.rows_view, 1U, mo::hidden, mixed, tables, d.record, nullptr); }
+    catch (const std::invalid_argument&) { refused = true; }
+    expect(refused, "H32 mixed storage rejected before dispatch");
+    free_state_buffers(d);
+
+    synthetic_inputs(invalid, experts, 0U, rng);
+    invalid.at<u16>(V_input, 0U)[0] = 0x7f80U;
+    upload_state(d, invalid, true);
+    (void)mo::enqueue(d.rows_view, 1U, mo::hidden, d.weights, tables, d.record, nullptr);
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(&status, d.summary, sizeof(status), cudaMemcpyDeviceToHost));
+    expect(status != 0U && snap(d, invalid, V_out) == invalid.view[V_out], "H32 nonfinite input publishes no output");
+    free_device(d);
+}
+
 static void fast_case(const std::string& name, u32 T, unsigned kind, const HostWeights& w, u32 NE, std::mt19937& rng, const am::Tables& tables) {
     State s; init_state(s, T); synthetic_inputs(s, NE, kind, rng);
     Device d; upload_weights(d, w); upload_state(d, s, true);
@@ -886,6 +1009,78 @@ static void fast_bench(const am::Tables& tables) {
     }
 }
 
+// expert-bench: the routed-expert call (CSR + gate/up + down, qwen_moe::enqueue_routed) by rows, FAST BF16 experts
+// (gsq-iq-bf16mma-cuda-v1) vs TURBO int8 experts (gsq-iq-i8mma-turbo-cuda-v1), on native GSQ storage (default gate IQ3_S 21,
+// down IQ4_NL 20; "expert-bench=GATE,DOWN" for others), 512 experts, top-10 uniform routes, synthetic codes (an integer or
+// BF16 MMA does the same work for any values). Per rows: best and median of 9 timed calls after 3 warm-ups (cudaEvent),
+// then the winner. The crossover of the TURBO expert regime (profile row expert_turbo_rows) is read from these lines.
+// Steps of <= 16 rows (decode windows) time four arms, each arithmetic in its tile form and its decode form (Weights::
+// decode_tile), print a B2 line, and check on the device that each decode form's rawdots equal its tile form's bit for bit
+// (B2 ... IDENTITY ok|DIFF); the B0 line of those rows compares the decode forms (what a window runs).
+static int expert_bench(const am::Tables& tables, u32 gt, u32 dt) {
+    std::mt19937 rng(11);
+    constexpr u32 NE = 512;
+    HostWeights w{gt, dt, NE, {}, {}, {}};
+    const auto fill = [&](std::vector<u8>& bytes, u32 type, u32 n, u32 k) {
+        const auto geo = strix::cuda::quant::geometry(type);
+        if (!geo.block_elements || k % geo.block_elements) throw std::invalid_argument("expert-bench: storage type");
+        bytes.resize(size_t(NE) * n * (k / geo.block_elements) * geo.block_bytes);
+        for (size_t i = 0; i + 4 <= bytes.size(); i += 4) { const u32 r = static_cast<u32>(rng()); std::memcpy(bytes.data() + i, &r, 4); }
+        const u16 d = half_of(0x1p-10F);  // small finite scales keep the arithmetic in range
+        for (size_t off = 0; off < bytes.size(); off += geo.block_bytes) std::memcpy(bytes.data() + off, &d, 2);
+    };
+    fill(w.gate, gt, mo::ffn, mo::hidden); fill(w.up, gt, mo::ffn, mo::hidden); fill(w.down, dt, mo::hidden, mo::ffn);
+    Device d; upload_weights(d, w);
+    std::printf("B0 expert-bench gate %u down %u experts %u top_k %u (ms per routed call; best / median of 9)\n", gt, dt, NE, mo::top_k);
+    int bad = 0;
+    for (const u32 T : {1U, 4U, 16U, 128U, 512U, 2048U, 8192U}) {
+        State s; init_state(s, T); synthetic_inputs(s, NE, 0, rng);
+        upload_state(d, s, true);
+        auto& rv = d.rows_view;
+        mo::enqueue_prologue(rv, T, mo::hidden, nullptr);
+        CK(cudaDeviceSynchronize());
+        cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        // arms: 0 bf16 tile, 1 bf16 decode, 2 int8 tile, 3 int8 decode (rows > 16: the decode flag selects nothing, 1 and 3 run)
+        const bool window = T <= 16U;
+        const size_t raw_bytes = s.view[V_raw].size();
+        std::vector<u8> raw[4];
+        float best[4] = {1e9F, 1e9F, 1e9F, 1e9F}, med[4] = {0, 0, 0, 0};
+        for (int a = window ? 0 : 1; a < 4; a += window ? 1 : 2) {
+            d.weights.arithmetic = a < 2 ? mo::ExpertArithmetic::gsq_bf16_mma : mo::ExpertArithmetic::gsq_i8_turbo;
+            d.weights.decode_tile = (a & 1) != 0;
+            std::vector<float> t;
+            for (int it = 0; it < 12; ++it) {
+                CK(cudaEventRecord(e0));
+                (void)mo::enqueue_routed(rv, T, d.weights, tables, nullptr, false);
+                CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+                float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+                if (it >= 3) t.push_back(ms);
+            }
+            std::sort(t.begin(), t.end());
+            best[a] = t.front(); med[a] = t[t.size() / 2];
+            if (window) { raw[a].resize(raw_bytes); CK(cudaMemcpy(raw[a].data(), d.view[V_raw], raw_bytes, cudaMemcpyDeviceToHost)); }
+        }
+        d.weights.decode_tile = true;
+        u32 summary = 0; CK(cudaMemcpy(&summary, d.summary, 4, cudaMemcpyDeviceToHost)); bad |= summary ? 1 : 0;
+        if (window) {
+            const bool same_bf16 = raw[0] == raw[1], same_i8 = raw[2] == raw[3];
+            bad |= same_bf16 && same_i8 ? 0 : 1;
+            std::printf("B2 rows %5u gate %u down %u bf16 tile/dec %.4f / %.4f int8 tile/dec %.4f / %.4f int8dec/bf16dec %.3f "
+                        "int8dec/int8tile %.3f IDENTITY bf16 %s int8 %s\n", T, gt, dt, med[0], med[1], med[2], med[3], med[3] / med[1],
+                        med[3] / med[2], same_bf16 ? "ok" : "DIFF", same_i8 ? "ok" : "DIFF");
+        }
+        std::printf("B0 rows %5u bf16 %.4f / %.4f int8 %.4f / %.4f ratio(int8/bf16, median) %.3f -> %s%s\n", T, best[1], med[1], best[3],
+                    med[3], med[3] / med[1], med[3] < med[1] ? "int8" : "bf16", summary ? " STATUS-FLAGS" : "");
+        std::fflush(stdout);
+        CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+        free_state_buffers(d);
+    }
+    (void)std::system("nvidia-smi --query-gpu=name,clocks.sm,clocks.max.sm,power.draw --format=csv,noheader");
+    free_device(d);
+    std::printf("B0 done%s\n", bad ? " STATUS-FLAGS" : "");
+    return bad;
+}
+
 // Dump of the FAST project + down outputs (all state views) for byte comparison between tile-variant builds.
 static void fast_dump_case(FILE* out, u32 T, unsigned kind, const HostWeights& w, u32 NE, std::mt19937& rng, const am::Tables& tables) {
     State s; init_state(s, T); synthetic_inputs(s, NE, kind, rng);
@@ -943,8 +1138,15 @@ int main(int argc, char** argv) {
     am::Tables tables = am::load_tables(argv[1]);
 #ifdef STRIX_WFMT_CAPTURE
     if (mode.rfind("wfmt-capture=", 0) == 0) { wfmt_capture(tables,mode.c_str()+13); am::free_tables(tables); return 0; }
+    if (mode == "turbo-probe") { const int rc = turbo_probe(tables); am::free_tables(tables); return rc; }
 #endif
     if (mode == "fixture") { fixture_replay(tables); std::printf("%s: %d failures, %llu bytes compared\n", g_fail ? "FAIL" : "PASS", g_fail, g_checked); return g_fail ? 1 : 0; }
+    if (mode == "h32") {
+        h32_tests(tables);
+        am::free_tables(tables);
+        std::printf("H32 %s: %d failures, %llu values compared\n", g_fail ? "FAIL" : "PASS", g_fail, g_checked);
+        return g_fail ? 1 : 0;
+    }
     if (mode == "fastmma" || mode == "fastmma-check") {
         fast_tests(tables);
         if (mode == "fastmma") fast_bench(tables);
@@ -952,6 +1154,13 @@ int main(int argc, char** argv) {
         return g_fail ? 1 : 0;
     }
     if (mode == "fastmma-bench") { fast_bench(tables); return 0; }
+    if (mode.rfind("expert-bench", 0) == 0) {
+        u32 gt = 21, dt = 20;
+        if (mode.size() > 13 && mode[12] == '=' && std::sscanf(mode.c_str() + 13, "%u,%u", &gt, &dt) != 2) return 2;
+        const int rc = expert_bench(tables, gt, dt);
+        am::free_tables(tables);
+        return rc;
+    }
     if (mode.rfind("fastdump=", 0) == 0) { fast_dump(tables, mode.c_str() + 9); return 0; }
     if (mode == "bench") {
         // T = 8192, 128 synthetic experts (VRAM < 2 GB), uniform routes, intermediates off.

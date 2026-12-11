@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -178,6 +179,33 @@ void test_two_ranks_agree() {
     expect(sa.bytes <= n * 3, "budget respected");
 }
 
+void test_intermediate_pressure() {
+    const auto n = one(1000, 4);
+    ConversationKeep k(n * 4);
+    const auto mark = [&](std::uint64_t id, KeepKind kind) {
+        return cand(id, seq(static_cast<std::uint32_t>(10 * id), 4), 4, 1000, kind);
+    };
+    expect(k.store(mark(1, KeepKind::prompt_end)) && k.store(mark(2, KeepKind::intermediate)) &&
+           k.store(mark(3, KeepKind::intermediate)) && k.store(mark(4, KeepKind::reply_end)), "fill both priority classes");
+    k.touch(2);
+    expect(k.reclaim_plan(n * 4) == (std::vector<std::uint64_t>{3, 2, 1, 4}), "intermediates first, LRU per class");
+    expect(k.acquire(3), "lease one intermediate");
+    expect(k.oldest() == 2 && k.reclaim_plan(n * 4) == (std::vector<std::uint64_t>{2, 1, 4}),
+           "pressure skips a leased intermediate");
+    std::vector<std::uint64_t> victims;
+    expect(k.prepare(mark(5, KeepKind::prompt_end)) && k.victims(victims) && victims == (std::vector<std::uint64_t>{2}),
+           "an endpoint can displace the unleased intermediate");
+    expect(!k.commit(false) && k.get(2) && !k.get(5) && k.bytes() == n * 4, "cancel leaves the ledger unchanged");
+    expect(k.store(mark(5, KeepKind::prompt_end)) && !k.get(2), "endpoint evicts the intermediate");
+    expect(k.prepare(mark(6, KeepKind::intermediate)) && !k.victims(victims) && victims.empty(),
+           "an intermediate cannot evict an endpoint");
+    expect(!k.commit(false), "dispose of refused candidate");
+    expect(!k.store(cand(7, seq(10, 4), 4, 1000, KeepKind::intermediate)) && k.get(1),
+           "an equal key cannot downgrade an endpoint");
+    k.release(3);
+    expect(k.store(mark(6, KeepKind::intermediate)) && !k.get(3), "intermediates can displace older intermediates");
+}
+
 void test_capacity() {
     CapacityPool pool{"MemAvailable", 100ULL << 20, 10ULL << 20, {20ULL << 20, 5ULL << 20}};
     const auto base = report_slot_capacity({pool});
@@ -205,6 +233,47 @@ void test_capacity() {
     expect(keep_budget_grant(unknown, 100) == 0, "unobserved pool grants nothing");
 }
 
+void test_room_plan() {
+    const auto n = one(1000, 4);
+    const KeepIdentity who{1, 0};
+    const auto hot = seq(1, 4), cold = seq(10, 4), next = seq(20, 4);
+    ConversationKeep k(n * 2, &weak_hash);
+    expect(k.room_plan(1000, who, next).empty() && k.can_stage(1000, 4), "empty keep: nothing to erase");
+    expect(k.store(cand(1, hot, 4)) && k.store(cand(2, cold, 4)), "two fit");
+    k.touch(1);  // LRU order is now 2, 1
+    expect(!k.can_stage(1000, 4), "full keep cannot stage");
+    expect(k.room_plan(1000, who, next) == std::vector<std::uint64_t>{2}, "one LRU entry makes room");
+    expect(k.room_plan(1000, who, hot) == std::vector<std::uint64_t>{1}, "replace hot equal key without losing an LRU entry");
+    expect(k.room_plan(1000 + n, who, hot) == (std::vector<std::uint64_t>{1, 2}), "replace before walking the LRU");
+    expect(k.room_plan(1000 + n, who, next) == (std::vector<std::uint64_t>{2, 1}), "a two-entry payload takes both");
+    expect(k.room_plan(1000 + 2 * n, who, next).empty(), "larger than the grant: no plan");
+    expect(k.room_plan(0, who, next).empty(), "zero bound: no plan");
+    expect(k.acquire(2), "lease 2");
+    expect(k.room_plan(1000, who, next) == std::vector<std::uint64_t>{1}, "plan skips the leased entry");
+    expect(k.room_plan(1000, who, cold).empty(), "leased equal key makes replacement impossible");
+    expect(k.room_plan(1000 + n, who, next).empty(), "leases leave too little: no partial plan");
+    k.release(2);
+    for (const auto id : k.room_plan(1000, who, next)) expect(k.erase(id), "erase planned victim");
+    expect(k.can_stage(1000, 4) && k.get(1) && !k.get(2), "after the plan the payload stages");
+    expect(k.stats().evictions == 1 && k.stats().pressure_evictions == 0, "room erasures count as ordinary evictions");
+
+    expect(k.prepare(cand(3, cold, 4)), "another owner is already staged");
+    expect(k.room_plan(1000, who, next) == std::vector<std::uint64_t>{1}, "staged bytes reduce room for the next snapshot");
+    expect(k.room_plan(1000 + n, who, next).empty(), "even an empty keep cannot make room beside the staged owner");
+    expect(k.pending_bytes() == n && k.bytes() == n, "planning changes neither owner");
+}
+
+void test_large_stage_charge() {
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    constexpr auto largest = max - ConversationKeep::kEntryOverhead;
+    ConversationKeep k(max);
+    expect(k.can_stage(largest, 0) && !k.can_stage(largest, 1), "only a representable charge fits the maximum grant");
+    expect(k.store(cand(1, seq(1, 4), 4)), "seed the ledger");
+    expect(k.room_plan(largest + 1, {1, 0}, {}).empty() && k.get(1), "overflow cannot evict an entry");
+    expect(!k.prepare(cand(2, {}, 0, largest + 1)), "overflow cannot be prepared");
+    expect(k.store(cand(2, {}, 0, largest)) && k.bytes() == max && !k.get(1), "the exact maximum evicts without wrapping");
+}
+
 }  // namespace
 
 int main() {
@@ -217,7 +286,10 @@ int main() {
     test_hash_collision();
     test_replacement_lru_budget();
     test_leases();
+    test_room_plan();
+    test_large_stage_charge();
     test_pressure();
+    test_intermediate_pressure();
     test_two_ranks_agree();
     test_capacity();
     if (failures) { std::cerr << failures << " conversation keep check(s) failed" << std::endl; return 1; }

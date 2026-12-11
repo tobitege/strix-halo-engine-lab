@@ -60,8 +60,8 @@ struct HcSiteView {
     const float* sub = nullptr;
     // Not null (both, with sub): the sublayer input is the canonical rank sum (sub[i] + sub_low[i]) + sub_high[i], the
     // expression and order of enqueue_canonical_sum, read where sub is read (no materialised sum); same bits. Row stride hidden.
-    // Only with collapse_out (the collapse site) or a view that runs the separate kernels (the other site kernels keep the
-    // stored-sub code: no runtime branch, no register cost).
+    // Non-collapse sites dispatch a compile-time canonical-input specialization; stored-input kernels
+    // retain their constant-null terms and have no runtime pointer branch.
     const float* sub_low = nullptr;
     const float* sub_high = nullptr;
     const float* residual = nullptr;
@@ -216,13 +216,20 @@ struct Q8A8View {
     const std::uint8_t* scales = nullptr;  // packed_native_fp8 only
 };
 inline constexpr std::uint32_t packed_native_fp8 = 8;
+// Rows of one launch of the row-capped decode sites (the sixteen-row Q8_0 x A8 and native FP8 x A8 products, the F16
+// and F8 rows of a decode step). A view of more rows launches in parts of at most this many, each part the launch a
+// view of only those rows makes: the same bits per row, one pass over the weights per part.
+inline constexpr std::uint32_t site_part_rows = 16;
+// Any row count (Q8_0, packed and native FP8 rows alike): above site_part_rows rows, in parts; an output A8 is then the
+// separate quantizer over all rows (enqueue_quantize_a8's bits, the declared same-bytes form).
 void enqueue_q8_0_a8(const Q8A8View& view, void* stream);
 // Optional coherent producer epilogue. Returns false WITHOUT launching when the
 // selected kernel has no epilogue; the caller retains its ordinary fallback.
 // No output A8/accumulation: stage.data == view.out, tightly packed GPU output.
 [[nodiscard]] bool enqueue_q8_0_a8_ready(const Q8A8View& view, dist::ProducerStage stage, void* stream);
 // Two sites over the same activation rows in one launch (e.g. q_a and kv on the attention input), every output
-// the bits of enqueue_q8_0_a8 for its own view; two launches when the views do not share one kernel form.
+// the bits of enqueue_q8_0_a8 for its own view; two launches when the views do not share one kernel form (always
+// above site_part_rows rows, where each view launches in its own parts).
 void enqueue_q8_0_a8_pair(const Q8A8View& a, const Q8A8View& b, void* stream);
 // Outputs per wave of the native FP8 site kernel (1, 2 or 4, at most 2 from 5 rows; every choice gives the same bits); 0
 // restores the default (STRIX_DS41_FP8_W=1|2|4, else 1 at 1-2 rows and 2 from 3 rows). For tests and A/B runs.
@@ -239,11 +246,11 @@ void enqueue_swiglu_a8(const float* gate, const float* up, std::uint32_t rows, s
 // the grouped attention output; x_stride = width for a dense site) and out[t * groups * per_group +
 // g * per_group + o]. Routes come from prefill_site_routes(rows, groups, batch_rows), uploaded by the
 // caller. width <= 5120 (the batch kernel's bound), per_group a multiple of 128.
-[[nodiscard]] PrefillRoutes prefill_site_routes(std::uint32_t rows, std::uint32_t groups, std::uint32_t batch_rows = 32);
+[[nodiscard]] PrefillExpertAssignments prefill_site_routes(std::uint32_t rows, std::uint32_t groups, std::uint32_t batch_rows = 32);
 struct Q8A8PrefillView {
     const std::uint8_t* weight = nullptr;
     std::uint32_t width = 0, groups = 1, per_group = 0;
-    PrefillRoutesView routes;
+    PrefillExpertAssignmentsView routes;
     const std::int8_t* codes = nullptr;
     const float* deltas = nullptr;
     float* out = nullptr;
@@ -323,6 +330,13 @@ struct F16RowsView {
     const std::uint8_t* weight_f8 = nullptr;
 };
 void enqueue_f16_rows(const F16RowsView& view, void* stream);
+// The F16 (or F8) rows of a decode step. Up to site_part_rows rows: enqueue_f16_rows itself. More: the rows in parts
+// of at most site_part_rows, each part the launch enqueue_f16_rows makes for a view of only those rows, so a wide step
+// keeps the decode kernels of a narrower step for every row. (enqueue_f16_rows alone would hand a plain F16 view above
+// sixteen rows to the prefill kernels: the same lane classes, another kernel.)
+void enqueue_f16_step_rows(const F16RowsView& view, void* stream);
+// The same for two views over the same rows: each part through enqueue_f16_rows_pair.
+void enqueue_f16_step_rows_pair(const F16RowsView& a, const F16RowsView& b, void* stream);
 // Engram prefill projection (F16 6144 -> 25600, first 0, 32..8192 rows (default admission below), 16-byte aligned x / weights, valid strides): a 48 x 64
 // LDS tile that prefetches the next slab into registers (the bits of enqueue_f16_rows for finite F16 weights; a NaN weight
 // gives NaN in both, possibly with another payload). Default on; STRIX_DS41_ENGRAM_F16_PF=0

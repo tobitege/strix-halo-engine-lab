@@ -1,9 +1,12 @@
 // Host-only deployment tests using the serving harness's recording writer and real ApiService.
 #include "strix/serve/api.hpp"
+#include "strix/serve/replica_router.hpp"
+#include <stdexcept>
 #include "strix/deepseek41_batch_forward.hpp"
 #include <map>
 #include <array>
 #include <iostream>
+#include <vector>
 using namespace strix::serve;
 namespace {
 int failures = 0;
@@ -121,9 +124,98 @@ void deployment_tests() {
     queue.shutdown(); plain_queue.shutdown();
 }
 
+// A worker that declares status_slots and binds the shared execution identity is admitted by the replica router.
+void worker_identity_tests() {
+    const auto text = worker_execution_identity("glm", "abc123", "fast", "kv=bf16|mtp=1");
+    check(text == "strix-worker-v1|glm|abc123|fast|kv=bf16|mtp=1", "worker identity text is the documented v1 form");
+    for (const auto bad : {std::array<const char*, 3>{"", "w", "t"}, {"f", "", "t"}, {"f", "w", ""}, {"f|x", "w", "t"},
+                           {"f", "w|x", "t"}, {"f", "w", "t|x"}}) {
+        bool threw = false;
+        try { (void)worker_execution_identity(bad[0], bad[1], bad[2], ""); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "empty or '|' in a fixed part is refused");
+    }
+    DeploymentCallbacks own;
+    own.execution_identity = [] { return std::string("engine-own"); };
+    bind_worker_execution_identity(own, "glm", "abc123", "fast", "");
+    check(own.execution_identity() == "engine-own", "an engine's own identity is kept");
+
+    GenerationQueue queue;
+    ApiConfig config;
+    config.status_slots = 2;  // http_slots stays 0: no slot headers, capacity still published
+    bind_worker_execution_identity(config.deployment, "hy4", "abc123", "exact", "slots=2");
+    ApiService api(config, {}, queue, 8192, false);
+    const auto body = get(api, "/api/status").body;
+    const auto state = replica_state_from_status(body);
+    check(state && state->healthy && state->capacity.slots_total == 2, "status_slots reaches the default status route");
+    check(state && state->execution_identity == "strix-worker-v1|hy4|abc123|exact|slots=2",
+          "bound identity reaches the router's status view");
+    queue.shutdown();
+}
+
+// The worker publishes the layout of its KV store beside the free amount, and a router that reserves KV per token
+// (strix-router --kv-bytes-per-token worker) reads exactly what the worker wrote.
+void published_kv_layout_tests() {
+    // 1000 pooled positions in 352500 bytes: 352.5 bytes per position, published rounded up.
+    const auto pooled = pooled_kv_capacity(4, 1, 2, 70000, 352500, 1000);
+    check(pooled.slots_total == 4 && pooled.slots_busy == 1 && pooled.queue_depth == 2 && pooled.kv_bytes_free == 70000U &&
+          pooled.kv_bytes_per_token == 353 && pooled.kv_bytes_total == 352500, "pool layout: bytes per position rounded up");
+    check(pooled_kv_capacity(4, 0, 0, 0, 352000, 1000).kv_bytes_per_token == 352, "an exact quotient is not rounded");
+    const auto empty = pooled_kv_capacity(4, 0, 0, 0, 0, 0);
+    check(empty.kv_bytes_free == 0U && empty.kv_bytes_per_token == 0 && empty.kv_bytes_total == 0,
+          "a pool without positions publishes no layout");
+
+    GenerationQueue queue;
+    ApiConfig config;
+    config.deployment.capacity_provider = [] { return pooled_kv_capacity(4, 1, 0, 70000, 352500, 1000); };
+    ApiService api(config, {}, queue, 8192, false);
+    const auto body = get(api, "/api/status").body;
+    const auto parsed = parse_json(body);
+    const auto& c = at(parsed, "capacity");
+    check(at(c, "kv_bytes_per_token").as_int() == 353 && at(c, "kv_bytes_total").as_int() == 352500 &&
+          at(c, "kv_bytes_free").as_int() == 70000, "the status capacity carries the KV layout");
+    const auto state = replica_state_from_status(body);
+    check(state && state->healthy && state->kv_bytes_per_token == 353 && state->kv_bytes_total == 352500 &&
+          state->capacity.kv_bytes_free == 70000U, "the router reads the published layout from the worker's own status");
+
+    // The router's credit from that status: 100 tokens fit the 70000 free bytes, 300 do not.
+    if (state) {
+        ReplicaRouter router(1);
+        const std::vector<ReplicaState> states{*state};
+        RouteRequest fits, too_large;
+        fits.estimated_tokens = 100;
+        fits.kv_bytes_required = fits.estimated_tokens * state->kv_bytes_per_token;
+        too_large.estimated_tokens = 300;
+        too_large.kv_bytes_required = too_large.estimated_tokens * state->kv_bytes_per_token;
+        check(router.place(too_large, states) == kNoReplica, "a request above the published free KV is not placed");
+        check(router.place(fits, states) == 0, "a request within it is");
+        check(router.place(fits, states) == kNoReplica, "and its reservation counts against the next one");
+    }
+
+    // A worker without a KV credit publishes no layout: a credit per token with nothing to spend it against would
+    // refuse every placement of a router that adopted it.
+    ApiConfig bare;
+    bare.deployment.capacity_provider = [] {
+        ServeCapacity capacity{4, 0, std::nullopt, 0};
+        capacity.kv_bytes_per_token = 353;
+        capacity.kv_bytes_total = 352500;
+        return capacity;
+    };
+    ApiService unpublished(bare, {}, queue, 8192, false);
+    const auto bare_status = parse_json(get(unpublished, "/api/status").body);
+    const auto& u = at(bare_status, "capacity");
+    check(at(u, "kv_bytes_free").is_null() && !u.find("kv_bytes_per_token") && !u.find("kv_bytes_total"),
+          "no layout without a free amount");
+    GenerationQueue plain_queue;
+    ApiService plain({}, {}, plain_queue, 8192, false);
+    const auto plain_status = parse_json(get(plain, "/api/status").body);
+    const auto& d = at(plain_status, "capacity");
+    check(!d.find("kv_bytes_per_token") && !d.find("kv_bytes_total"), "the default status is unchanged");
+    queue.shutdown(); plain_queue.shutdown();
+}
+
 } // namespace
 int main() try {
-    kv_pool_tests(); deployment_tests();
+    kv_pool_tests(); deployment_tests(); worker_identity_tests(); published_kv_layout_tests();
     std::cout << "deployment failures: " << failures << '\n';
     return failures ? 1 : 0;
 } catch (const std::exception& error) {

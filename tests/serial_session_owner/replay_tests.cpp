@@ -1,8 +1,10 @@
 #include "strix/serve/api.hpp"
 #include "strix/serve/health.hpp"
+#include "strix/serve/job_sampling.hpp"
 #ifndef SERIAL_ENTRY
 #include "strix/serve/serial_session_owner.hpp"
 #include "strix/serve/session_api.hpp"
+#include "strix/spec/lookup/mtp_frame_draft.hpp"
 #endif
 #include <atomic>
 #include <algorithm>
@@ -21,12 +23,17 @@ struct HttpConstraintRequests { std::shared_ptr<MtpConstraintRow> make(const std
 struct MtpServeRequest {
  serve::BackendProbeSlot* backend_probe=nullptr;
  std::shared_ptr<MtpConstraintRow> constraint;
+ std::shared_ptr<TokenSampler> sampler;
  std::function<void()> on_admitted;
- std::string session_id,session_operation,session_durability;
+ std::string session_id,session_operation,session_durability,cache_conversation;
  serve::CacheRetention cache_retention=serve::CacheRetention::server_policy;
  std::vector<std::uint32_t> prompt,stop_tokens;
+ std::uint32_t stable_prefix=0;
+ std::optional<std::uint64_t> prefix_intermediate_limit;
+ std::vector<std::uint32_t> message_starts;
  std::uint32_t max_tokens=0;
  std::optional<bool> ngram_draft;
+ std::optional<MtpFrameDraftConfig> frame_draft;
  std::function<bool(std::span<const std::uint32_t>)> on_tokens;
  std::function<void(serve::GenerationProgress)> on_progress;
 };
@@ -34,11 +41,13 @@ struct MtpServeResult {
  std::uint64_t restored_tokens=1,generated_tokens=2,cycles=3,proposed=4,accepted=2,ngram_rows=6,ngram_accepted=1,final_state_position=9;
  double prompt_ms=2,decode_ms=4;
  std::optional<serve::ConstraintVerdict> constraint;
- std::string finish="length",final_state_digest="final-state",final_target_state_digest,final_state_components="{\"all\":[1,2,3]}",prompt_state_digest="prompt-state",cache_refusal="native",session_json="{\"owner\":\"native\"}",rtx_import_json="{\"import\":true}",error;
+ std::string finish="length",final_state_digest="final-state",final_target_state_digest,final_state_components="{\"all\":[1,2,3]}",prompt_state_digest="prompt-state",cache_refusal="native",session_json="{\"owner\":\"native\"}",rtx_import_json="{\"import\":true}",error,capture_refusal;
 };
 using MtpServeRunner=std::function<MtpServeResult(const MtpServeRequest&)>;
 static void append_mtp_pool_receipt(serve::GenerationStats& s,const MtpServeResult&) {s.engine_extra.emplace_back("pool","7");}
-static void add_prefill_stats(serve::GenerationStats& s) {s.engine_extra.emplace_back("identity","\"0123456789abcdef\"");}
+static void add_prefill_stats(serve::GenerationStats& s,const MtpServeResult& = {}) {s.engine_extra.emplace_back("identity","\"0123456789abcdef\"");}
+// apps/hip_mtp_decode_bridge.hpp: sampled requests take tool drafts only on STRIX_BATCH_TOOL_DRAFT (unset here).
+static bool mtp_sampled_tool_draft_default() {return false;}
 #include "serial_bridge.inc"
 #ifndef SERIAL_ENTRY
 #include "serial_routes.inc"
@@ -121,14 +130,39 @@ static serve::Json bridge(unsigned mode) {
  using namespace decode_cli;serve::GenerationQueue queue;HttpConstraintRequests constraints;std::vector<std::string> events;
  MtpServeRunner native=[&](const MtpServeRequest& r) {
   events.push_back("native:"+r.session_id);CHECK(r.cache_retention==serve::CacheRetention::no_store && r.ngram_draft==false);
+  CHECK(r.cache_conversation=="history");
+#ifndef SERIAL_ENTRY
+  CHECK(r.prefix_intermediate_limit==32U);
+  CHECK(r.message_starts==std::vector<std::uint32_t>{0U});
+#endif
   if(mode==1)throw SessionApiError(409,"session_incompatible","incompatible");if(mode==2)throw std::runtime_error("native failure");if(mode==3)throw 17;
   if(r.on_admitted)r.on_admitted();if(r.on_progress)r.on_progress({serve::GenerationPhase::prefill,1,0,1});
   std::uint32_t ids[]={65,66};r.on_tokens(ids);return MtpServeResult{};
  };
- MtpBridgeEngine engine(native,64,constraints,true,true,true);serve::GenerationJob j;j.prompt={10};j.session_id="named";j.cache_retention=serve::CacheRetention::no_store;j.ngram_draft=false;
+ MtpBridgeEngine engine(native,64,constraints,true,true,true);serve::GenerationJob j;j.prompt={10};j.session_id="named";j.cache_conversation="history";j.cache_retention=serve::CacheRetention::no_store;j.ngram_draft=false;
+#ifndef SERIAL_ENTRY
+ j.prefix_intermediate_limit=32U;
+ j.message_starts={0U};
+#endif
  if(mode==4)j.constraint=std::make_shared<serve::ConstraintSpec>();
  auto a=queue.submit(j);auto b=queue.submit(j);unsigned count=0;execute(queue,engine,[&](const auto&){if(++count==2)queue.shutdown();});
  auto out=serve::Json::array();for(auto t:{a,b}){auto v=stats_json(t->stats());v.set("error",t->error());out.push(v);}out.push(engine.failed());return out;
+}
+static void bridge_sampling() {
+ using namespace decode_cli;
+ HttpConstraintRequests constraints;
+ const MtpServeRunner native=[](const MtpServeRequest& r) {
+  CHECK(r.sampler && r.sampler->coupled());
+  const auto& policy=r.sampler->policy();
+  CHECK(policy.temperature==0.6F && policy.top_k==4 && policy.top_p==0.9F && policy.min_p==0.1F && policy.seed==37);
+  return MtpServeResult{};
+ };
+ MtpBridgeEngine engine(native,64,constraints,false,false,false,nullptr,{},true,
+     TokenSamplerOptions{.acceptance=SampledAcceptance::coupled});
+ serve::GenerationJob job;
+ job.prompt={1,2};
+ job.sampling={0.6,0.9,4,0.1,37,true};
+ CHECK(engine.supports_sampling() && engine.generate(job).sampling=="sampling-v1");
 }
 struct ByteTokenizer final : strix::serve::ApiTokenizer {
     std::vector<std::uint32_t> encode(std::string_view s,bool) const override {return {s.begin(),s.end()};}
@@ -253,15 +287,31 @@ static void http_refusals() {
 }
 #endif
 
+// The owner declares the sampling filters exactly when the native engine samples (supports_sampling).
+void sampling_capabilities(){
+ struct Native final:serve::GenerationEngine {
+  bool samples;explicit Native(bool s):samples(s){}
+  std::uint64_t context_tokens()const override{return 64;}
+  bool supports_sampling()const override{return samples;}
+  serve::GenerationStats generate(serve::GenerationJob&)override{return {};}
+ };
+ for(bool samples:{false,true}){
+  serve::GenerationQueue q;Native e(samples);serve::SerialSessionOwner owner(q,e);const auto c=owner.runtime().capabilities();
+  CHECK(c.temperature==samples&&c.top_k==samples&&c.top_p==samples&&c.min_p==samples&&c.seed==samples);
+  CHECK(c.max_slots==1&&c.max_batch==1&&c.owner_control);q.shutdown();owner.runtime().run();
+ }
+}
+
 int main(int argc,char** argv)try {
  if(argc==2&&std::string(argv[1])=="--failure-probe")CHECK(argc==0);
  serve::GenerationQueue::test_now=clock_submit;
  submitted=std::chrono::steady_clock::now()-std::chrono::milliseconds(120);
  auto all=serve::Json::array();for(unsigned m=0;m<10;++m)for(bool observed:{false,true})all.push(scenario(m,observed));
  for(unsigned m=0;m<5;++m)all.push(bridge(m));for(unsigned m=0;m<3;++m)all.push(http(m));wake_and_throw();
+ bridge_sampling();
  auto bytes=all.dump()+"\n";
 #ifndef SERIAL_ENTRY
- leases_and_expiry();http_refusals();native_control_routes();native_policy_receipts();
+ leases_and_expiry();http_refusals();native_control_routes();native_policy_receipts();sampling_capabilities();
 #endif
  if(argc==3&&std::string(argv[1])=="--capture"){std::ofstream f(argv[2],std::ios::binary);CHECK(f);f<<bytes;}
  else if(argc==3&&std::string(argv[1])=="--compare"){std::ifstream f(argv[2],std::ios::binary);CHECK(f);std::string expected((std::istreambuf_iterator<char>(f)),{});CHECK(expected==bytes);}

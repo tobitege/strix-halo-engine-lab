@@ -48,6 +48,10 @@ int main() try {
     dispatcher.dispatch_kernel(head);
     require(delegate.head_calls == 2 && delegate.state_calls == 1 && delegate.runtime_calls == 1 &&
             dispatcher.omitted_heads() == 1, "state-only prefix prunes only its terminal head");
+    // The greedy-output receipt reads the count on every route; the known-prefix
+    // greedy route binds no dispatcher and must report zero, not dereference null.
+    require(strix::omitted_heads_or_zero(&dispatcher) == 1 && strix::omitted_heads_or_zero(nullptr) == 0,
+            "receipt count without a state-only dispatcher is zero");
     try {
         strix::GenerationOutputDispatcher::StateOnlyScope intent(dispatcher);
         delegate.fail = true;

@@ -2,21 +2,26 @@
 // the greedy verify protocol and a speculative decode simulation whose tokens must equal plain
 // greedy decoding for every window policy.
 
-#include "strix/ds41_dspark.hpp"
-#include "strix/ds41_dspark_vocab.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "ds41_dspark_model.hpp"
-#include "strix/ds41_dspark_driver.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
+#include "strix/session/stream_readback.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -29,6 +34,116 @@ void expect(bool condition, const std::string& message) {
         ++failures;
         std::cerr << "FAIL: " << message << '\n';
     }
+}
+
+struct FakeReadback {
+    using Stream = unsigned;
+    struct Copy {
+        void* dst;
+        const void* src;
+        std::size_t bytes;
+    };
+    static inline std::array<Copy, 2U> queued{};
+    static inline std::size_t count = 0U;
+    static inline unsigned pins = 0U, releases = 0U, waits = 0U;
+    static inline bool refuse_pin = false, reject_second_copy = false;
+
+    static void* try_pin(std::size_t bytes) {
+        ++pins;
+        return refuse_pin ? nullptr : ::operator new(bytes);
+    }
+    static void unpin(void* memory) {
+        ++releases;
+        ::operator delete(memory);
+    }
+    static void copy_to_host(void* dst, const void* src, std::size_t bytes, Stream stream, const char*) {
+        if (stream != 7U) throw std::logic_error("copy on the wrong stream");
+        if (reject_second_copy && count == 1U) throw std::runtime_error("copy submission failed");
+        queued.at(count) = {dst, src, bytes};
+        ++count;
+    }
+    static void wait(Stream stream, const char*) {
+        if (stream != 7U) throw std::logic_error("wait on the wrong stream");
+        ++waits;
+        (void)drain(stream);
+    }
+    static bool drain(Stream) noexcept {
+        for (std::size_t i = 0; i < queued.size(); ++i)  // copy_to_host bounds count (queued.at)
+            if (i < count) std::memcpy(queued[i].dst, queued[i].src, queued[i].bytes);
+        count = 0U;
+        return true;
+    }
+};
+
+void test_draft_readback() {
+    struct Reply {
+        decltype(Draft::tokens) tokens;
+        decltype(Draft::confidence) confidence;
+    };
+    const decltype(Draft::confidence) confidence{
+        1.0F, -3.0F, -0.0F, std::bit_cast<float>(0x7fc00011U), 0.625F};
+    auto tokens = decltype(Draft::tokens){7U, 5U, 3U, 0U, 99U, 1U};
+    for (const auto refuse_pin : {false, true}) {
+        FakeReadback::refuse_pin = refuse_pin;
+        const auto start_pins = FakeReadback::pins;
+        const auto start_releases = FakeReadback::releases;
+        const auto start_waits = FakeReadback::waits;
+        {
+            strix::session::StreamReadback<Reply, FakeReadback> staging;
+            const auto read = [&] {
+                return staging.receive(7U, [&](auto& reply, auto copy) {
+                    copy(std::span(reply.tokens), tokens.data(), "test token copy");
+                    copy(std::span(reply.confidence), confidence.data(), "test confidence copy");
+                }, "test reply completion");
+            };
+            const auto first = read();
+            expect(first.tokens == tokens, "readback preserves every token");
+            const auto saved_confidence = std::bit_cast<std::array<std::uint32_t, block_size>>(first.confidence);
+            expect(saved_confidence == std::bit_cast<std::array<std::uint32_t, block_size>>(confidence),
+                   "readback preserves every confidence bit");
+            const auto buffer = FakeReadback::queued[0].dst;
+            ++tokens[0];
+            const auto second = read();
+            expect(second.tokens == tokens && first.tokens[0] + 1U == second.tokens[0], "readback returns independent snapshots");
+            expect(buffer == FakeReadback::queued[0].dst, "readback reuses the same host slot");
+            expect(FakeReadback::waits == start_waits + 2U, "two replies use exactly two stream fences");
+            FakeReadback::reject_second_copy = true;
+            bool rejected = false;
+            try { (void)read(); }
+            catch (const std::runtime_error&) { rejected = true; }
+            FakeReadback::reject_second_copy = false;
+            expect(rejected && FakeReadback::count == 0U, "failed second submission retires the first copy");
+            expect(read().tokens == tokens, "readback can be reused after the failing reply retires");
+        }
+        expect(FakeReadback::pins == start_pins + 1U, "readback pins once at setup");
+        expect(FakeReadback::releases == start_releases + (refuse_pin ? 0U : 1U), "readback releases pinned storage once");
+    }
+}
+
+void test_pinned_reply_record() {
+    struct Reply { std::array<std::uint32_t, 2U> ids; };
+    const auto record = [](bool refuse_pin) {
+        FakeReadback::refuse_pin = refuse_pin;
+        strix::session::StreamReadback<Reply, FakeReadback> staging;
+        std::ostringstream out;
+        strix::session::record_pinned_reply(staging, out);
+        FakeReadback::refuse_pin = false;
+        return out.str();
+    };
+#ifdef _MSC_VER
+    (void)_putenv_s("STRIX_ALL_ON_LEVERS", "hip_pinned_replies:STRIX_HIP_PINNED_REPLIES");
+#else
+    (void)::setenv("STRIX_ALL_ON_LEVERS", "hip_pinned_replies:STRIX_HIP_PINNED_REPLIES", 1);
+#endif
+    expect(record(false).empty(), "a pinned reply prints no all-on line");
+    expect(record(true) == "all-on: lever hip_pinned_replies source=all-on applied=no reason=pinning was refused: "
+                           "pageable staging storage\n", "a refused pin prints the exact all-on line");
+#ifdef _MSC_VER
+    (void)_putenv_s("STRIX_ALL_ON_LEVERS", "");
+#else
+    (void)::unsetenv("STRIX_ALL_ON_LEVERS");
+#endif
+    expect(record(true).empty(), "a switch the user set by hand stays silent");
 }
 
 void test_f16() {
@@ -652,6 +767,8 @@ int main() {
     }
 
     test_f16();
+    test_draft_readback();
+    test_pinned_reply_record();
     test_e4m3();
     test_wave_sum();
     test_sinkhorn();
@@ -662,9 +779,9 @@ int main() {
     test_driver();
     test_controller();
     test_batch_controller();
-    const char* q2 = std::getenv("STRIX_DS41_Q2_GGUF");
-    const char* dspark = std::getenv("STRIX_DS41_DSPARK_GGUF");
-    const char* dir = std::getenv("STRIX_DS41_DSPARK_DUMP");
+    const char* q2 = ::strix::levers::raw("STRIX_DS41_Q2_GGUF");
+    const char* dspark = ::strix::levers::raw("STRIX_DS41_DSPARK_GGUF");
+    const char* dir = ::strix::levers::raw("STRIX_DS41_DSPARK_DUMP");
     if (q2 && *q2 && dspark && *dspark) run_real_host(q2, dspark, dir ? dir : "");
     if (failures) {
         std::cerr << failures << " failure(s)\n";

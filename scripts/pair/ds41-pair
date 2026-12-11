@@ -7,7 +7,7 @@ run, or run one by one (each shown first) only with an explicit --yes-root.
 
   ds41-pair init --rank 0 --peer user@node-b --model-dir /path/to/models    write this node's config
   ds41-pair check                     read-only preflight of this node (and the peer over SSH)
-  ds41-pair driver [--yes-root]       build the USB4 driver modules for the running kernel, then the root steps
+  ds41-pair driver [--yes-root]       configure installed USB4 streams or stage drivers, then print the root steps
   ds41-pair driver-verify [--link-test]   both cables, link speed, the four streams (and a live exchange)
   ds41-pair build                     build the trellis library and the engine with the production options
   ds41-pair fetch [--dry-run] [--from-peer] [--verify]   pinned weights, every SHA-256 checked, resumable
@@ -51,6 +51,8 @@ TRELLIS_GIT = 'https://github.com/hyukudan/strix-trellis.git'
 TRELLIS_COMMIT = 'a34516bf91b9c66166bf6d3678d10fc68d6c122c'
 DRIVER_GIT = 'https://github.com/hyukudan/strix-halo-usb4-driver.git'
 DRIVER_COMMIT = '4668b95451cddd613c1268a0c85eedf0c7ae2898'
+DRIVER_DIR = DRIVER_GIT.rsplit('/', 1)[1].removesuffix('.git')
+DKMS_PACKAGE = 'strix-usb4/0.1.0'
 LINUX_COMMIT = '72d3fcf802c45d00b300f25b848a93c3a2bd7c7e'  # the upstream tree the driver series applies to (7.3-rc5)
 LINUX_GIT = 'https://github.com/torvalds/linux.git'
 TTM_PAGES_LIMIT = 30720000  # 117 GiB GTT (driver NODE-SETUP section 4)
@@ -419,6 +421,23 @@ def free_bytes(path):
     return shutil.disk_usage(p).free
 
 
+def report_gpu_direct():
+    root = sysp('/sys/kernel/config/thunderbolt/stream')
+    streams = sorted(p.parent for p in root.glob('*/*/index'))
+    if not streams:
+        say('INFO', 'gpu_direct', 'no configfs channels to probe; run the stream setup and check again')
+        return
+    attributes = [stream / 'gpu_direct' for stream in streams]
+    enabled = sum(read(attr) == '1' for attr in attributes)
+    exposed = sum(attr.is_file() for attr in attributes)
+    if not exposed:
+        say('WARN', 'gpu_direct', 'attribute absent on all configfs channels; USB4 host transport is available '
+            'with a working stream layout (see docs/pair.md for GPU-direct options)')
+    else:
+        say('PASS' if exposed == len(streams) else 'WARN', 'gpu_direct',
+            f'attribute on {exposed}/{len(streams)} configfs channels, {enabled} enabled locally')
+
+
 def cmd_check(args):
     cfg = load_config(args)
     print(f'ds41-pair check: rank {cfg["RANK"]}, config {cfg["_path"]}')
@@ -513,6 +532,7 @@ def cmd_check(args):
             'no /dev/tbstream*: the stream service is not set up (ds41-pair driver prints the steps)')
     if not sysp('/run/usb4stream-layout.json').is_file() and module_loaded('thunderbolt_stream'):
         say('WARN', 'streams', '/run/usb4stream-layout.json missing: the usb4stream service has not run')
+    report_gpu_direct()
     # Storage
     need, present = model_files_status(cfg)
     free = free_bytes(cfg['MODEL_DIR'])
@@ -596,7 +616,7 @@ def linux_tree(deps):
     """The pinned upstream tree with the driver series applied (downloaded and verified once)."""
     tree = deps / f'linux-{LINUX_COMMIT[:12]}'
     stamp = tree / '.ds41-pair-series'
-    driver = deps / 'strix-halo-usb4-driver'
+    driver = deps / DRIVER_DIR
     series = [l.split('#')[0].strip() for l in (driver / 'patches' / 'series').read_text().splitlines()]
     series = [l for l in series if l]
     want = DRIVER_COMMIT + ' ' + ' '.join(series)
@@ -634,9 +654,10 @@ def linux_tree(deps):
 
 
 def stream_module_current():
-    """The loaded stream module has the newest configfs attributes of the pinned series (0048 batching budgets)."""
-    return module_loaded('thunderbolt_stream') and bool(
-        glob.glob(str(sysp('/sys/kernel/config/thunderbolt/stream')) + '/*/*/rx_repost_batch'))
+    """A channel exposes both GPU-direct and the pinned series' batching attribute."""
+    root = sysp('/sys/kernel/config/thunderbolt/stream')
+    return module_loaded('thunderbolt_stream') and any(
+        (attr.parent / 'gpu_direct').is_file() for attr in root.glob('*/*/rx_repost_batch'))
 
 
 def system_settings(staged):
@@ -671,7 +692,7 @@ def root_steps(args, steps, notes, then):
         for s in steps:
             print('\n+ sudo ' + shlex.join(map(str, s)), flush=True)
             if subprocess.run(['sudo'] + list(map(str, s))).returncode != 0:
-                die('root step failed; fix it and re-run ds41-pair driver --yes-root (the steps are idempotent)')
+                die('root step failed; fix it and re-run the same ds41-pair driver command')
         print('\nroot steps done.')
     print(then)
 
@@ -698,7 +719,7 @@ def cmd_driver(args):
     staged = deps / 'usb4-modules' / release
     staged.mkdir(parents=True, exist_ok=True)
     settings, notes = system_settings(staged)
-    if stream_module_current() and not (args.rebuild or args.kernel):
+    if not (args.rebuild or args.kernel or args.full or args.dkms) and stream_module_current():
         say('PASS', 'driver', 'the running kernel already has the series\' stream module (thunderbolt_stream srcversion '
             f'{read(sysp("/sys/module/thunderbolt_stream/srcversion"), "?")}): nothing to build (--rebuild forces it)')
         if settings:
@@ -706,13 +727,22 @@ def cmd_driver(args):
         else:
             print('Next: ds41-pair driver-verify (on both nodes)')
         return 0
+    if not (args.rebuild or args.kernel or args.full or args.dkms) and (
+            module_loaded('thunderbolt_stream') or out(['modinfo', '-n', 'thunderbolt_stream'])):
+        driver = git_checkout(DRIVER_GIT, DRIVER_COMMIT, deps / DRIVER_DIR)
+        say('PASS', 'driver', 'using the installed thunderbolt_stream and setting up host USB4 streams')
+        steps = pair_service_steps(driver, staged, settings)
+        root_steps(args, steps, notes, 'Then reboot and run ds41-pair driver-verify on both nodes.')
+        return 0
+    if args.dkms:
+        return driver_dkms(args, deps, release, staged, settings, notes)
     for tool in ('git', 'make', 'gcc', 'flex', 'bison', 'bc'):
         if not shutil.which(tool):
             die(f'{tool} is missing (kernel builds need: build-essential flex bison bc libelf-dev libssl-dev dwarves)')
     config_text, config_src = kernel_config()
     if not config_text:
         die(f'no configuration of the running kernel (/boot/config-{release} or /proc/config.gz)')
-    driver = git_checkout(DRIVER_GIT, DRIVER_COMMIT, deps / 'strix-halo-usb4-driver')
+    driver = git_checkout(DRIVER_GIT, DRIVER_COMMIT, deps / DRIVER_DIR)
     tree = linux_tree(deps)
     kver = out(['make', '-s', '-C', str(tree), 'kernelversion'], timeout=120)
     same = bool(kver) and (release == kver or release.startswith(kver + '-') or release.startswith(kver + '+'))
@@ -722,6 +752,47 @@ def cmd_driver(args):
                              settings, notes, same, builtin)
     return driver_modules(args, deps, driver, tree, kver, release, config_text, config_src, jobs, staged,
                           settings, notes)
+
+
+def driver_dkms(args, deps, release, staged, settings, notes):
+    if not shutil.which('dkms'):
+        die('dkms is missing; install DKMS and the headers for the running kernel (see docs/usb4-dkms.md)')
+    headers = sysp(f'/lib/modules/{release}/build')
+    if not (headers / 'Module.symvers').is_file():
+        die(f'{headers}/Module.symvers missing; install the matching kernel headers')
+    driver = git_checkout(DRIVER_GIT, DRIVER_COMMIT, deps / DRIVER_DIR)
+    status = out(['dkms', 'status', DKMS_PACKAGE, '-k', release]) or ''
+    if ': installed' in status:
+        if args.rebuild:
+            steps = [['dkms', action, '--force', '-k', release, DKMS_PACKAGE] for action in ('build', 'install')]
+        else:
+            say('PASS', 'driver', f'DKMS already installed {DKMS_PACKAGE} for {release}')
+            steps = []
+    else:
+        source = staged / DKMS_PACKAGE.replace('/', '-')
+        print(f'plan: build the pinned USB4 modules against {release} with DKMS')
+        if not args.dry_run:
+            stage_dkms_source(linux_tree(deps), source)
+        steps = [['dkms', 'install', '-k', release, source]]
+    secure_boot_note()
+    steps += pair_service_steps(driver, staged, settings)
+    notes = notes + ['refresh the initramfs if it includes USB4 modules; see docs/usb4-dkms.md for rollback']
+    root_steps(args, steps, notes, 'Then reboot and run ds41-pair driver-verify on both nodes.')
+    return 0
+
+
+def stage_dkms_source(tree, destination):
+    shutil.copytree(HERE / 'usb4-dkms', destination, dirs_exist_ok=True)
+    paths = ['include/linux/thunderbolt.h', 'include/uapi/linux/strix_gpu_stream.h',
+             'COPYING', 'LICENSES/preferred/GPL-2.0', 'LICENSES/exceptions/Linux-syscall-note']
+    for subdir in ('drivers/thunderbolt', 'drivers/net/thunderbolt'):
+        paths.append(f'{subdir}/Makefile')
+        paths.extend(p.relative_to(tree) for p in (tree / subdir).iterdir()
+                     if p.suffix in ('.c', '.h') and not p.name.endswith('.mod.c'))
+    for path in paths:
+        target = destination / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(tree / path, target)
 
 
 def driver_modules(args, deps, driver, tree, kver, release, config_text, config_src, jobs, staged, settings, notes):
@@ -760,6 +831,18 @@ def driver_modules(args, deps, driver, tree, kver, release, config_text, config_
     src = out(['modinfo', '-F', 'srcversion', str(staged / 'thunderbolt_stream.ko')])
     say('PASS', 'driver', f'modules staged in {staged} (vermagic {release}; thunderbolt_stream srcversion {src}; '
         'record it: driver-verify compares the loaded module with it)')
+    secure_boot_note()
+    mods = f'/lib/modules/{release}/updates/strix-usb4'
+    steps = [['install', '-D', '-m', '0644', staged / ko.name, f'{mods}/{ko.name}'] for ko in built]
+    steps += [['depmod', '-a', release]] + pair_service_steps(driver, staged, settings)
+    notes = notes + ['the initramfs must not carry thunderbolt_stream (lsinitramfs); if it does, rebuild it after '
+                     'depmod, or the boot loads the old copy']
+    root_steps(args, steps, notes, 'Then reboot (the new modules load at boot; a running module is never swapped), '
+               'and run ds41-pair driver-verify on both nodes.')
+    return 0
+
+
+def pair_service_steps(driver, staged, settings):
     group = out(['id', '-gn']) or 'render'
     (staged / '70-strix-tbstream.rules').write_text(
         '# USB4 stream devices of the DeepSeek pair: read/write for the group that runs the engine\n'
@@ -772,17 +855,10 @@ def driver_modules(args, deps, driver, tree, kver, release, config_text, config_
         'After=systemd-modules-load.service\n\n[Service]\nType=oneshot\n'
         'ExecStart=/usr/local/sbin/setup-usb4stream-lab\nRemainAfterExit=yes\nTimeoutStartSec=60\n\n'
         '[Install]\nWantedBy=multi-user.target\n')
-    secure_boot_note()
-    mods = f'/lib/modules/{release}/updates/strix-usb4'
-    steps = [['install', '-D', '-m', '0644', staged / ko.name, f'{mods}/{ko.name}'] for ko in built]
-    steps += [['depmod', '-a', release]] + lab_file_steps(driver, staged) + settings + [
+    return lab_file_steps(driver, staged) + settings + [
+        ['install', '-m', '0644', staged / 'strix-usb4.conf', '/etc/modprobe.d/strix-usb4.conf'],
         ['install', '-m', '0644', staged / 'usb4stream-pair.service', '/etc/systemd/system/usb4stream-pair.service'],
         ['systemctl', 'daemon-reload'], ['systemctl', 'enable', 'usb4stream-pair.service']]
-    notes = notes + ['the initramfs must not carry thunderbolt_stream (lsinitramfs); if it does, rebuild it after '
-                     'depmod, or the boot loads the old copy']
-    root_steps(args, steps, notes, 'Then reboot (the new modules load at boot; a running module is never swapped), '
-               'and run ds41-pair driver-verify on both nodes.')
-    return 0
 
 
 def driver_kernel(args, cfg, deps, driver, tree, kver, release, config_text, config_src, jobs, settings, notes,
@@ -797,7 +873,7 @@ def driver_kernel(args, cfg, deps, driver, tree, kver, release, config_text, con
         'to the current one (kept as the fallback boot entry); about 30-60 min of compiling, no root until the install.')
     if not args.kernel:
         print('Re-run as ds41-pair driver --kernel to build it (--dry-run shows the plan first), or follow the driver '
-              'repository BUILD.md by hand.')
+              'repository BUILD.md by hand. For modular distribution kernels, see driver --dkms (docs/usb4-dkms.md).')
         return 1
     deb = bool(shutil.which('dpkg-deb'))
     print(f'plan: .config from {config_src} + the driver fragment, LOCALVERSION={local!r}, olddefconfig, the driver\'s '
@@ -838,7 +914,7 @@ def lab_file_steps(driver, staged):
     lab = driver / 'tools' / 'lab'
     return [['install', '-m', '0644', staged / '70-strix-tbstream.rules', '/etc/udev/rules.d/70-strix-tbstream.rules'],
             ['install', '-m', '0755', lab / 'usb4stream_describe.py', '/usr/local/sbin/usb4stream-describe'],
-            ['install', '-m', '0755', lab / 'setup-usb4stream-lab', '/usr/local/sbin/setup-usb4stream-lab'],
+            ['install', '-m', '0755', HERE / 'setup-usb4stream-lab', '/usr/local/sbin/setup-usb4stream-lab'],
             ['udevadm', 'control', '--reload']]
 
 
@@ -866,9 +942,9 @@ def cmd_driver_verify(args):
         else:
             say('PASS', 'module', f'{mod} loaded (srcversion {src})')
     if module_loaded('thunderbolt_stream'):
-        say('PASS' if stream_module_current() else 'WARN', 'module', "stream module has the pinned series' newest "
-            'stream attributes' if stream_module_current() else 'stream module predates the pinned driver series '
-            '(ds41-pair driver builds the current one)')
+        say('INFO', 'module', 'pinned series attributes detected' if stream_module_current()
+            else 'pinned series attributes were not detected')
+    report_gpu_direct()
     if module_loaded('thunderbolt_net'):
         say('WARN', 'module', 'thunderbolt_net loaded: one ring pair per controller is lost to the streams')
     links = usb4_links()
@@ -998,7 +1074,7 @@ def cmd_build(args):
     run(['cmake', '-S', REPO, '-B', bd, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
          '-DCMAKE_HIP_ARCHITECTURES=gfx1151', f'-DCMAKE_HIP_COMPILER={hipc}', '-DSTRIX_ENABLE_HIP_RUNTIME=ON',
          f'-DSTRIX_USE_OPENSSL_SHA256={"ON" if openssl else "OFF"}', '-DSTRIX_FAMILY_DEEPSEEK41=ON',
-         '-DSTRIX_DS41_TRELLIS=ON', '-DSTRIX_DS41_TRELLIS_API=dense_r1', f'-DSTRIX_DS41_TRELLIS_LIBRARY={lib}',
+         '-DSTRIX_DS41_TRELLIS_API=dense_r1', f'-DSTRIX_DS41_TRELLIS_LIBRARY={lib}',
          f'-DSTRIX_DS41_TRELLIS_INCLUDE_DIR={trellis / "include"}', '-DBUILD_TESTING=OFF'], env=env, capture=True)
     run(['ninja', '-C', bd, '-j', jobs, *BINARIES], env=env)
     commit = out(['git', '-C', str(REPO), 'rev-parse', 'HEAD']) or 'unknown'
@@ -1562,14 +1638,16 @@ def main(argv=None):
     s.add_argument('--deps-dir')
     s.add_argument('--force', action='store_true')
     sub.add_parser('config', help='print the effective config')
-    s = sub.add_parser('check', help='read-only preflight')
+    s = sub.add_parser('check', aliases=['doctor'], help='read-only preflight')
     s.add_argument('--no-peer', action='store_true')
-    s = sub.add_parser('driver', help='build the USB4 driver modules for the running kernel; print the root steps')
+    s = sub.add_parser('driver', help='configure USB4 streams or stage drivers; print the root steps')
     s.add_argument('--yes-root', action='store_true', help='run the root steps with sudo, each shown first')
     s.add_argument('--rebuild', action='store_true')
     s.add_argument('--full', action='store_true', help='build the whole kernel tree (no linux-headers Module.symvers)')
     s.add_argument('--dry-run', action='store_true', help='sources, series and version check, plan and root steps; no compile')
-    s.add_argument('--kernel', action='store_true', help='build the whole patched kernel (another kernel version, or USB4 built in)')
+    route = s.add_mutually_exclusive_group()
+    route.add_argument('--kernel', action='store_true', help='build the whole patched kernel (another kernel version, or USB4 built in)')
+    route.add_argument('--dkms', action='store_true', help='stage the USB4 module set for DKMS on a modular distro kernel')
     s.add_argument('--localversion', help='LOCALVERSION of the new kernel (--kernel; must start with -strix-gpu-bosgame-)')
     s.add_argument('--jobs', type=int)
     s = sub.add_parser('driver-verify', help='modules, cables, link speed, four streams')
@@ -1609,7 +1687,7 @@ def main(argv=None):
     s.add_argument('rank', choices=['0', '1'])
     sub.add_parser('_serve-sha')
     a = p.parse_args(argv)
-    handler = {'init': cmd_init, 'config': cmd_config, 'check': cmd_check, 'driver': cmd_driver,
+    handler = {'init': cmd_init, 'config': cmd_config, 'check': cmd_check, 'doctor': cmd_check, 'driver': cmd_driver,
                'driver-verify': cmd_driver_verify, 'build': cmd_build, 'fetch': cmd_fetch, 'prepare': cmd_prepare,
                'run': cmd_run, 'stop': cmd_stop, 'status': cmd_status, 'logs': cmd_logs, 'unit': cmd_unit,
                'smoke': cmd_smoke, '_bench-rank': cmd_bench_rank, '_serve-sha': cmd_serve_sha}[a.cmd]

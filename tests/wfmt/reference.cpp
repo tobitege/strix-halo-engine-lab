@@ -1,13 +1,18 @@
 #include "fixture.hpp"
 #include "cases.hpp"
 #include "strix/ggml_dequant.hpp"
+#include "strix/q8_decode_layout.hpp"
+#include "strix/moe/h32.hpp"
 #include "strix/ds41_formats.hpp"
 #include "strix/ds41_packed.hpp"
 #include "strix/ds41_native_fp8.hpp"
 #include "strix/q6p_registry.hpp"
+#include "strix/weight/decoder.hpp"
+#include "strix/weight/formats/microscaled.hpp"
 #include "strix/cuda/core/nvfp4.hpp"
 #include "gemma4/exl3/format.hpp"
 #include "h3/gemm/operand.hpp"
+#include <bit>
 #include <filesystem>
 #include <cmath>
 bool wfmt_strides_test();
@@ -15,6 +20,8 @@ bool wfmt_arithmetic_test();
 bool wfmt_group_reads_test();
 namespace strix::weight::test {
 namespace {
+constexpr auto mxfp8 = decoder_format(DecoderFormat::mxfp8);
+
 std::vector<Byte> seeded(std::size_t count,std::uint32_t seed) {
  std::vector<Byte> result(count);
  for(auto& byte:result) { seed=seed*1664525u+1013904223u; byte=Byte(seed>>24); }
@@ -40,6 +47,8 @@ WeightView fixture(const FormatDescriptor& format,std::uint32_t seed) {
  Geometry g{}; if(!format.geometry(view.parameters,g)) throw std::runtime_error("fixture geometry"); view.geometry=g;
  auto width=std::uint64_t(g.block_elements),rows=std::uint64_t(1);
  if(name=="block.e4m3-e8m0.32x32") { width=32; rows=32; }
+  if(format.id==mxfp8.id) { width=2*mxfp8.group_elements; rows=2; }
+ if(format.id==kQ8Planes4WeightStorage) { width=96; rows=5; }
  if(name=="nvidia.nvfp4") width=64;
  if(name.starts_with("linear.")) { width=256; rows=2; view.parameters.transform="convrot256"; }
  if(name.starts_with("exl3.")) { width=128; rows=128; view.parameters.transform="hadamard128"; }
@@ -53,12 +62,22 @@ WeightView fixture(const FormatDescriptor& format,std::uint32_t seed) {
    if(g.block_bytes>4) { raw[offset+2]=Byte{0}; raw[offset+3]=Byte{0}; }
   }
  }
+ if(format.id==kQ8Planes4WeightStorage) {
+  const auto matrix=q8_decode::Matrix::from_shape(static_cast<std::uint32_t>(width),static_cast<std::uint32_t>(rows));
+  std::vector<std::uint8_t> scratch(matrix.staging_bytes());
+  q8_decode::repack_in_place(matrix,{reinterpret_cast<std::uint8_t*>(raw.data()),raw.size()},scratch,q8_decode::Layout::planes4);
+ }
  if(name=="plain.f32") raw=floats(rows*width,-0.0F);
  if(name=="plain.f16" || name=="plain.bf16") raw=halves(rows*width);
  if(name=="block.e4m3-e8m0.32x32") {
   for(auto& byte:raw) byte&=Byte{0x7e};
   view.sidecars.push_back(named("block_scales",Scalar::e8m0,matrix(rows/32,width/32),std::vector<Byte>(rows*width/1024,Byte{127})));
  }
+  if(format.id==mxfp8.id) {
+   for(auto& byte:raw) if((byte&Byte{0x7f})==Byte{0x7f}) byte^=Byte{1};
+   view.sidecars.push_back(named("block_scales",Scalar::e8m0,matrix(rows,width/mxfp8.group_elements),
+       {Byte{126},Byte{127},Byte{130},Byte{128}}));
+  }
  if(name=="image.cb4") {
   std::vector<Byte> table(16); for(unsigned i=0;i<16;++i) table[i]=Byte(static_cast<unsigned char>(int(i)-8));
   view.sidecars.push_back(named("codebook",Scalar::s8,{{16,0,0,0},1},std::move(table)));
@@ -88,8 +107,52 @@ bool legacy_decode(const WeightView& view,std::vector<float>& out) {
  const auto rows=view.shape.dims[0],width=view.shape.dims[1]; out.resize(rows*width);
  const auto* bytes=reinterpret_cast<const std::uint8_t*>(raw.data());
  const auto type=gguf_type(view.storage);
+ if(view.storage==kQ8Planes4WeightStorage) {
+  const auto blocks=width/32;
+  std::vector<Byte> canonical(raw.size());
+  for(std::size_t first=0;first<rows;first+=4) {
+   const auto active=std::min<std::size_t>(4,rows-first);
+   const auto base=first*blocks*34;
+   for(std::size_t row=0;row<active;++row) for(std::size_t block=0;block<blocks;++block) {
+    const auto slot=block*active+row;
+    const auto target=base+(row*blocks+block)*34;
+    std::memcpy(canonical.data()+target,raw.data()+base+32*blocks*active+2*slot,2);
+    std::memcpy(canonical.data()+target+2,raw.data()+base+32*slot,32);
+   }
+  }
+  ggml_dequant::dequantize_row(8,canonical,out);
+  return true;
+ }
+ if(type==moe_core::h32::gguf_type) {
+  // IQ4_NL blocks in the H32 pack basis: the semantic weight is the normalized Sylvester Hadamard as an explicit
+  // matrix (H[j][k]=(-1)^popcount(j&k)), then the sign mask. Unit-scale fixture values keep every partial sum exact.
+  namespace h32=moe_core::h32;
+  std::vector<float> packed(out.size());
+  ggml_dequant::dequantize_row(static_cast<std::uint32_t>(ggml_dequant::Type::iq4_nl),raw,packed);
+  for(std::size_t base=0;base+h32::width<=out.size();base+=h32::width)
+   for(unsigned j=0;j<h32::width;++j) {
+    float sum=0.0F;
+    for(unsigned k=0;k<h32::width;++k) sum+=(std::popcount(j&k)&1U)?-packed[base+k]:packed[base+k];
+    out[base+j]=(((h32::sign_mask>>j)&1U)?-1.0F:1.0F)*(sum*h32::norm);
+   }
+  return true;
+ }
  if(type!=UINT32_MAX && ggml_dequant::supported(type)) {
   ggml_dequant::dequantize_row(type,raw,out); return true;
+ }
+ if(type==moe_core::h32::gguf_type) {
+  // h32-iq4-nl-v1 oracle from the expert operand's own transform (strix/moe/h32.hpp butterfly_fragment, whole K32
+  // block in one fragment, so no lane exchange): the pack holds x = H S w, so w = S H x = S (H S)(S x). Sign flips
+  // are exact, hence the result must be bitwise the semantic decoder's S H IQ4_NL(x).
+  namespace h32=strix::moe_core::h32;
+  ggml_dequant::dequantize_row(static_cast<std::uint32_t>(ggml_dequant::Type::iq4_nl),raw,out);
+  for(std::size_t base=0;base+h32::width<=out.size();base+=h32::width) {
+   float lanes[h32::width];
+   for(unsigned j=0;j<h32::width;++j) lanes[j]=h32::sign(out[base+j],j);
+   h32::butterfly_fragment<h32::width>(lanes,0U,[](float,unsigned) { return 0.0F; });
+   for(unsigned j=0;j<h32::width;++j) out[base+j]=h32::sign(lanes[j],j);
+  }
+  return true;
  }
  if(name=="gguf.iq2_xxs") {
   for(std::size_t block=0;block<out.size()/256;++block) ds41::decode_iq2_xxs(std::span<const std::uint8_t,66>(bytes+66*block,66),std::span<float,256>(out.data()+256*block,256)); return true;
@@ -122,6 +185,14 @@ bool legacy_decode(const WeightView& view,std::vector<float>& out) {
   for(std::size_t row=0;row<rows;++row) for(std::size_t k=0;k<width;++k) out[row*width+k]=ds41::fp8_weight(joined.data(),rows,width,row,k);
   return true;
  }
+  if(view.storage==mxfp8.id) {
+   const auto scales=source_bytes(view.sidecars[0].data);
+   const auto groups=width/mxfp8.group_elements;
+   const auto* scale_bytes=reinterpret_cast<const std::uint8_t*>(scales.data());
+   for(std::size_t row=0;row<rows;++row) microscaled::decode_mxfp8_row({bytes+row*width,width},
+       {scale_bytes+row*groups,groups},std::span(out).subspan(row*width,width));
+   return true;
+  }
  if(name.starts_with("exl3.")) {
   std::vector<std::uint8_t> transport(2*(rows+width)+rows*width*view.parameters.bits/8);
   if(name=="exl3.gemma.transport") std::memcpy(transport.data(),raw.data(),raw.size());

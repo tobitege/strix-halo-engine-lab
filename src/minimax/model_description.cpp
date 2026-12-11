@@ -1,14 +1,17 @@
 #include "strix/minimax/model_description.hpp"
 #include "engine/mm_common.hpp"
+#include "strix/model/a4_policy_value.hpp"
 #include "strix/serve/json.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
+#include "strix/levers.hpp"
 
 namespace strix::minimax::description {
 namespace {
@@ -151,6 +154,10 @@ std::uint64_t uint(const serve::Json& value, const std::string& field) {
     }
     throw std::runtime_error(field + ": expected nonnegative uint64 integer, actual " + value.dump());
 }
+const std::map<std::string, std::uint64_t, std::less<>> kDtypeWidths{
+    {"BOOL", 1}, {"U8", 1}, {"I8", 1}, {"I16", 2}, {"U16", 2}, {"BF16", 2},
+    {"F16", 2}, {"F32", 4}, {"I32", 4}, {"U32", 4}, {"I64", 8}, {"U64", 8}, {"F64", 8},
+};
 } // namespace
 void validate(const Model& model) {
     Check check;
@@ -172,12 +179,42 @@ void validate(const Model& model) {
     string("name", "minimax-m3.1-flash");
     string("graph.template", "minimax-m3.1-flash");
     string("attention.kind", "msa");
+    // Older deployment descriptions predate these optional declarations.
+    if (model.find("attention.rotary_dim"))
+        integer("attention.rotary_dim", static_cast<std::uint64_t>(c::toml::attention::rotary_dim));
+    if (const auto* theta = model.find("attention.rope_theta")) {
+        fields.insert("attention.rope_theta");
+        const auto* d = std::get_if<double>(&theta->data);
+        if (!d || *d != c::toml::attention::rope_theta)
+            check.errors.push_back("attention.rope_theta: expected " + std::to_string(c::toml::attention::rope_theta) +
+                                   ", actual " + repr(theta));
+    }
     integer("dims.hidden", c::kHidden); integer("dims.q", c::kQ); integer("dims.kv", c::kKV);
     integer("dims.index_q", c::kIdxQ); integer("dims.layers", c::kLayers); integer("dims.intermediate", c::kDense);
     integer("dims.head_dim", 128); integer("dims.n_heads", c::kQ / 128); integer("dims.n_kv_heads", c::kKV / 128);
     integer("dims.index_heads", c::kIdxQ / 128); integer("dims.vocab", c::kVocab); integer("dims.vocab_rank_pad", c::kVocabPad);
     integer("moe.first_layer", c::kFirstMoe); integer("moe.experts", c::kExperts); integer("moe.top_k", c::kTopE);
     integer("moe.intermediate", c::kExpertI);
+    // Older packs omit the operand bands. When present, they describe the same
+    // qualification data as the compiled model and must match it exactly.
+    constexpr auto* operand_bands_key = "moe.prefill_operands";
+    if (const auto* actual = model.find(operand_bands_key)) {
+        fields.insert(operand_bands_key);
+        namespace rows = c::toml::moe::prefill_operands;
+        Value::Array bands;
+        for (std::size_t i = 0; i < rows::count; ++i) {
+            bands.push_back(Value{Value::Table{
+                {"id", Value{std::string(rows::id[i])}},
+                {"device", Value{std::string(rows::device[i])}},
+                {"operand", Value{std::string(rows::operand[i])}},
+                {"first", Value{rows::first[i]}},
+                {"last", Value{rows::last[i]}},
+            }});
+        }
+        const Value expected{std::move(bands)};
+        if (*actual != expected)
+            check.errors.push_back(std::string(operand_bands_key) + ": expected " + repr(&expected) + ", actual " + repr(actual));
+    }
     for (const auto& [key, expected] : std::vector<std::pair<std::string, float>>{
              {"math.eps", c::kEps}, {"math.alpha", c::kAlpha}, {"math.limit", c::kLimit}}) {
         fields.insert(key);
@@ -205,9 +242,25 @@ void validate(const Model& model) {
             check.errors.push_back(key + ": expected " + list + "], actual " + repr(v));
         }
     }
+    // W4A4 expert recipe (strix/lowprec/a4_policy.hpp): when present it must equal the compiled copy.
+    constexpr auto* a4_policy_key = "moe.a4_policy";
+    if (model.find(a4_policy_key)) {
+        const auto expected = STRIX_A4_POLICY_VALUE(c::toml::moe);
+        for (const auto& [key, leaf] : std::get<Value::Table>(expected.data)) {
+            const auto path = std::string(a4_policy_key) + "." + key;
+            fields.insert(path);
+            const auto* actual = model.find(path);
+            if (!actual || *actual != leaf)
+                check.errors.push_back(path + ": expected " + repr(&leaf) + ", actual " + repr(actual));
+        }
+    }
     const auto unknown = [&](const auto& self, const Value::Table& table, const std::string& prefix) -> void {
         for (const auto& [key, v] : table) {
+            if (prefix.empty() && model_description::is_launch_metadata(key)) continue;
             const auto path = prefix + key;
+            // [moe.route] and [pair] are bound by typed code from the generated constants (moe::route_policy_named,
+            // pair::state::pieces_of), which rejects a wrong word or width at compile time; not part of this contract.
+            if (path == "pair" || path.starts_with("pair.") || path == "moe.route" || path.starts_with("moe.route.")) continue;
             if (const auto* child = std::get_if<Value::Table>(&v.data); child && !child->empty()) self(self, *child, path + '.');
             else if (!fields.contains(path)) check.errors.push_back(path + ": expected supported adapter field, actual " + repr(&v));
         }
@@ -245,10 +298,8 @@ std::vector<HeaderTensor> header(std::string_view json, bool semantic) {
                 elements *= dim;
                 t.shape.push_back(dim);
             }
-            const std::map<std::string, std::uint64_t> widths{{"BOOL",1},{"U8",1},{"I8",1},{"I16",2},{"U16",2},
-                {"BF16",2},{"F16",2},{"F32",4},{"I32",4},{"U32",4},{"I64",8},{"U64",8},{"F64",8}};
-            const auto w = widths.find(t.dtype);
-            if (w == widths.end()) throw std::runtime_error(name + ".dtype: expected supported safetensors dtype, actual " + t.dtype);
+            const auto w = kDtypeWidths.find(t.dtype);
+            if (w == kDtypeWidths.end()) throw std::runtime_error(name + ".dtype: expected supported safetensors dtype, actual " + t.dtype);
             if (elements > std::numeric_limits<std::uint64_t>::max() / w->second) throw std::runtime_error(name + ".shape: byte count overflow");
             const auto bytes = elements * w->second;
             if (t.end < t.begin || t.end - t.begin != bytes)
@@ -268,6 +319,16 @@ std::vector<HeaderTensor> header(std::string_view json, bool semantic) {
     check.finish();
     return out;
 }
+void validate_index(const weight::TensorIndex& index, bool semantic) {
+    Check check;
+    for (const auto& raw : index.tensors) {
+        if (!kDtypeWidths.contains(raw.wire_dtype))
+            check.errors.push_back(raw.name + ".dtype: expected supported safetensors dtype, actual " + raw.wire_dtype);
+        else if (semantic)
+            tensor(check, {raw.name, raw.wire_dtype, raw.extents});
+    }
+    check.finish();
+}
 bool check_enabled() {
 #ifdef _MSC_VER
     char* value = nullptr;
@@ -277,7 +338,7 @@ bool check_enabled() {
     std::free(value);
     return !off;
 #else
-    const char* value = std::getenv("STRIX_MM_MODEL_DESCRIPTION_CHECK");
+    const char* value = ::strix::levers::raw("STRIX_MM_MODEL_DESCRIPTION_CHECK");
     return value == nullptr || std::string_view(value) != "0";
 #endif
 }

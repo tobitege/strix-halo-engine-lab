@@ -52,6 +52,31 @@ int main() try {
         b.prefill_exact_fp16 && a.prefill_exact_fp16 == b.prefill_exact_fp16 && a.prefill_disabled != 0U && a.prefill_disabled == b.prefill_disabled,
         "argv and TOML resolve to the same effective options");
 #endif
+    const auto pair_file = cf::expand_text("pair_form = \"layer-pair-serve\"\ncontext = 8192\n[http]\nserve = true\n",
+        "/cfg/serve.toml", {"decoder", "model.gguf", "--profile", "exact"}, table);
+    check(join(pair_file.argv).find("--pair-form layer-pair-serve ") != std::string::npos,
+          "server pair_form expands to the same parser option as the CLI");
+    const auto mode_file = cf::expand_text("pair_mode = \"replica\"\n", "/cfg/serve.toml",
+        {"decoder", "model.gguf", "1", "--no-mtp"}, table);
+    check(join(mode_file.argv).find("--pair-mode replica ") != std::string::npos,
+          "server pair_mode expands to the shared startup flag");
+#if !defined(STRIX_TEST_CONFIG_EXPANSION_ONLY)
+    const auto pair_cli = parse({"decoder", "model.gguf", "1", "--profile", "exact", "--context", "8192",
+                                  "--pair-form=layer-pair-serve"});
+    const auto pair_server = parse(pair_file.argv);
+    check(resident_layer_pair(pair_cli) && resident_layer_pair(pair_server) && pair_server.http_serve &&
+          pair_cli.context_tokens == pair_server.context_tokens && !pair_server.mtp.enabled && pair_server.http_batch == 0,
+          "real decoder options bind the same resident form for CLI and server startup");
+    const auto auto_cli = parse({"decoder", "model.gguf", "1", "--pair-form=auto"});
+    check(auto_cli.pair_form == strix::deploy::resident::Form::automatic, "explicit auto remains available");
+    bool bad_pair = false;
+    try { (void)parse({"decoder", "model.gguf", "1", "--pair-form"}); }
+    catch (const std::invalid_argument&) { bad_pair = true; }
+    check(bad_pair, "missing pair form rejected by startup parser");
+    const auto mode_cli = parse({"decoder", "model.gguf", "1", "--no-mtp", "--pair-mode=replica"});
+    check(mode_cli.pair_mode == strix::pair::StartupMode::replica && mode_cli.pair_mode == parse(mode_file.argv).pair_mode,
+          "CLI and server configuration resolve the same startup mode");
+#endif
     // 2. the command line wins, and a list given on the command line replaces the file's whole list
     const auto cli = cf::expand_text("http.port = 1\nprefill.disable = [\"hc_output_wmma\"]\n", "/cfg/serve.toml",
         {"decoder", "model.gguf", "--http-port", "2", "--prefill-disable=x"}, table);
@@ -68,6 +93,14 @@ int main() try {
     check(refusal("prefill.exact_fp16 = true\n", {"d", "m", "--config", "p.toml"}, table).find("--config") != std::string::npos,
         "prefill settings in both the file and --config refused (no silent collision)");
     check(refusal("prefill.disable = \"x\"\n", {"d"}, table).find("expects an array") != std::string::npos, "list type checked");
+    // shared KV precision key: `kv` is --kv; the legacy --attention-kv-storage on the command line conflicts with it
+    const auto kv_file = cf::expand_text("kv = \"int8\"\n", "/cfg/serve.toml", {"decoder", "model.gguf", "1"}, table);
+    check(join(kv_file.argv) == "decoder model.gguf 1 --kv int8 ", "kv key expands to --kv");
+    check(refusal("kv = \"int8\"\n", {"d", "m", "--attention-kv-storage", "bf16"}, table).find("--attention-kv-storage") !=
+        std::string::npos, "kv in the file and the legacy KV option on the command line refused");
+#if !defined(STRIX_TEST_CONFIG_EXPANSION_ONLY)
+    check(parse(kv_file.argv).attention_kv_storage == strix::AttentionKvStorage::int8_token, "kv = int8 selects kv-int8-tok-v1");
+#endif
     static constexpr cf::Option secret_table[] = {{"api_key", "--api-key", cf::Kind::secret}, {"port", "--port", cf::Kind::value}};
     const auto redacted = cf::expand_text("port = 1\n", "/cfg/s.toml", {"srv", "--api-key", "sk-live-9"}, secret_table);
     check(redacted.effective.find("sk-live-9") == std::string::npos && redacted.effective.find("<redacted>") != std::string::npos,

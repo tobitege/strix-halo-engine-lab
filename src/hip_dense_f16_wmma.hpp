@@ -11,10 +11,19 @@
 //     block into LDS by the projection itself; no FP16 weight copy exists in memory.
 // A block owns BM rows x BN outputs (8 waves of WM x WN); per 64-feature stage (one Q8 block pair)
 // the rows' FP16 values and the dequantized weights sit in LDS; operands of the next stage are
-// prefetched into registers while the current one is multiplied.
+// prefetched into registers while the current one is multiplied. The BF16 code
+// form stages RNE BF16 activations and integer codes instead. Each K32 block
+// applies its own FP32 scale to the dot before updating the output accumulator.
+
+namespace q8_wmma = ::strix::core::q8_wmma;
+using q8_wmma::OperandForm;
+constexpr OperandForm prefill_operand_form(bool bf16) noexcept {
+    return bf16 ? OperandForm::Bf16CodeScaleK32 : OperandForm::F16Product;
+}
 
 typedef _Float16 dense_f16_v16h __attribute__((ext_vector_type(16)));
 typedef float dense_f16_v8f __attribute__((ext_vector_type(8)));
+typedef unsigned dense_f16_u32x4 __attribute__((ext_vector_type(4)));
 constexpr unsigned kDenseF16Pitch = 72U;  // halves per LDS row of one 64-feature stage (144 bytes)
 
 inline unsigned* dense_f16_overflow_counter() {
@@ -63,7 +72,7 @@ inline _Float16* dense_f16_big_slot() {
     return pool + (turn.fetch_add(1U, std::memory_order_relaxed) & 1U) * slot_halves;
 }
 
-template <class Site>
+template <class Site, OperandForm Form = OperandForm::F16Product>
 __global__ __launch_bounds__(kThreads) void dense_f16_convert_kernel(Site site, _Float16* __restrict__ a16, unsigned* __restrict__ overflow) {
     const std::uint32_t width = site.width, groups = width / 8U;
     const std::uint32_t item = blockIdx.x * kThreads + threadIdx.x;
@@ -76,8 +85,8 @@ __global__ __launch_bounds__(kThreads) void dense_f16_convert_kernel(Site site, 
     bool bad = false;
 #pragma unroll
     for (unsigned k = 0; k < 8U; ++k) {
-        h[k] = static_cast<_Float16>(x[k]);
-        bad |= isfinite(x[k]) && !(fabsf(x[k]) <= 65504.0F);
+        h[k] = q8_wmma::operand<Form>(x[k]);
+        if constexpr (Form == OperandForm::F16Product) bad |= isfinite(x[k]) && !(fabsf(x[k]) <= 65504.0F);
     }
     uint4 word;
     __builtin_memcpy(&word, h, 16U);
@@ -101,8 +110,22 @@ __device__ __forceinline__ dense_f16_v16h dense_f16_pair(const _Float16* row, un
     return v;
 }
 
+// Operand form of the dense kernel, a trait of the site: F16 products unless the site is a DenseQ8Bf16Site.
+template <class Site> constexpr OperandForm dense_operand_form() noexcept {
+    if constexpr (requires { Site::dense_operand_form; }) return Site::dense_operand_form;
+    else return OperandForm::F16Product;
+}
+// The BF16 code form of `Base` (same layout and stores): the dense kernel binds Bf16CodeScaleK32 operands.
+template <class Base> struct DenseQ8Bf16Site : Base {
+    static constexpr OperandForm dense_operand_form = OperandForm::Bf16CodeScaleK32;
+};
+
+// The body stays in the kernel: the site is read from the kernel argument segment. Forwarding the by-value
+// site to a helper passes the address of the kernel's argument copy, which then stays a private copy of the
+// whole site (the pointer arrays [Rows] are indexed per lane): KBs of scratch per lane.
 template <class Site, unsigned BM, unsigned BN, unsigned WM, unsigned WN, unsigned Tune = 0U>
 __global__ __launch_bounds__(256) void project_rows_dense_f16_wmma_kernel(Site site, const _Float16* __restrict__ a16) {
+    constexpr OperandForm Form = dense_operand_form<Site>();
     constexpr unsigned Rows = Site::rows, WC = BN / WN, TM = WM / 16U, TN = WN / 16U;
     constexpr unsigned Pitch = (Tune & 1U) ? 64U : kDenseF16Pitch;  // halves per LDS row (see dense_f16_lds)
     static_assert((BM / WM) * WC == 8U && Rows % BM == 0U && WM % 16U == 0U && WN % 16U == 0U);
@@ -111,6 +134,8 @@ __global__ __launch_bounds__(256) void project_rows_dense_f16_wmma_kernel(Site s
     static_assert(ALoads >= 1U && BItems <= 256U);
     __shared__ __align__(16) _Float16 as[BM * Pitch];
     __shared__ __align__(16) _Float16 bs[BN * Pitch];
+    constexpr bool scaled = Form == OperandForm::Bf16CodeScaleK32;
+    __shared__ float scales[scaled ? BN * 2U : 1U];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U, wr = wave / WC, wc = wave % WC;
     const std::uint32_t width = site.width, outputs = site.outputs, stages = width / 64U;
     const unsigned ntiles = (outputs + BN - 1U) / BN;
@@ -131,11 +156,13 @@ __global__ __launch_bounds__(256) void project_rows_dense_f16_wmma_kernel(Site s
         unsigned seg; std::uint32_t row;
         wrow = segment_row(site.segments, min(n0 + bo, outputs - 1U), width, seg, row);
     }
-    uint4 areg[ALoads];
+    // A staging in clang vectors: as HIP uint4 (a struct over a union) the array stayed an alloca, stored to scratch
+    // after the load and reloaded after the barrier (48 B private per lane at BM 64).
+    dense_f16_u32x4 areg[ALoads];
     unsigned breg[9];
     const auto load = [&](std::uint32_t stage) {
 #pragma unroll
-        for (unsigned m = 0; m < ALoads; ++m) areg[m] = *reinterpret_cast<const uint4*>(asrc[m] + stage * 64U);
+        for (unsigned m = 0; m < ALoads; ++m) areg[m] = *reinterpret_cast<const dense_f16_u32x4*>(asrc[m] + stage * 64U);
         if (loads_b) {
             const unsigned char* p = wrow + 68U * stage + (odd ? 32U : 0U);
             const auto lo = reinterpret_cast<const uint4*>(p)[0], hi = reinterpret_cast<const uint4*>(p)[1];
@@ -148,11 +175,12 @@ __global__ __launch_bounds__(256) void project_rows_dense_f16_wmma_kernel(Site s
 #pragma unroll
         for (unsigned m = 0; m < ALoads; ++m) {
             const unsigned i = threadIdx.x + 256U * m;
-            *reinterpret_cast<uint4*>(&as[dense_f16_lds<Tune>(i / 8U, (i % 8U) * 8U)]) = areg[m];
+            *reinterpret_cast<dense_f16_u32x4*>(&as[dense_f16_lds<Tune>(i / 8U, (i % 8U) * 8U)]) = areg[m];
         }
         if (loads_b) {
             // Even block: dwords from its scale (codes two bytes in); odd block: from two bytes before its scale.
             const float scale = __half2float(__ushort_as_half(static_cast<unsigned short>(odd ? breg[0] >> 16U : breg[0] & 0xffffU)));
+            if constexpr (scaled) scales[odd * BN + bo] = scale;
 #pragma unroll
             for (unsigned q = 0; q < 4U; ++q) {
                 _Float16 h[8];
@@ -162,7 +190,7 @@ __global__ __launch_bounds__(256) void project_rows_dense_f16_wmma_kernel(Site s
                     const unsigned word = odd ? breg[k + 1U] : __builtin_amdgcn_alignbyte(breg[k + 1U], breg[k], 2U);
 #pragma unroll
                     for (unsigned j = 0; j < 4U; ++j)
-                        h[4U * half + j] = static_cast<_Float16>(scale * static_cast<float>(static_cast<signed char>((word >> (8U * j)) & 255U)));
+                        h[4U * half + j] = q8_wmma::weight<Form>(scale, static_cast<signed char>((word >> (8U * j)) & 255U));
                 }
                 uint4 v;
                 __builtin_memcpy(&v, h, 16U);
@@ -180,20 +208,43 @@ __global__ __launch_bounds__(256) void project_rows_dense_f16_wmma_kernel(Site s
         store();
         __syncthreads();
         if (stage + 1U < stages) load(stage + 1U);
+        if constexpr (scaled) {
+            const unsigned key = (Tune & 1U) ? (lane % 8U) * 8U : 0U;
 #pragma unroll
-        for (unsigned k = 0; k < 4U; ++k) {
-            // Fragment rows are 16-aligned bases + lane % 16, so the XOR key of dense_f16_lds is lane % 8:
-            // one pair of chunk offsets per k, the 16-row tiles at constant offsets.
-            const unsigned key = (Tune & 1U) ? lane % 8U * 8U : 0U;
-            const unsigned lo = (Tune & 1U) ? (16U * k) ^ key : 16U * k, hi = (Tune & 1U) ? (16U * k + 8U) ^ key : 16U * k + 8U;
-            dense_f16_v16h b[TN];
+            for (unsigned block = 0; block < 2U; ++block) {
 #pragma unroll
-            for (unsigned u = 0; u < TN; ++u) b[u] = dense_f16_pair(bs + (wc * WN + 16U * u + lane % 16U) * Pitch, lo, hi);
+                for (unsigned u = 0; u < TN; ++u) {
+                    const unsigned col = wc * WN + 16U * u + lane % 16U;
+                    const float scale = scales[block * BN + col];
+                    const unsigned k = 32U * block;
+                    const auto* b = bs + col * Pitch;
+                    const auto b0 = dense_f16_pair(b, k ^ key, (k + 8U) ^ key);
+                    const auto b1 = dense_f16_pair(b, (k + 16U) ^ key, (k + 24U) ^ key);
 #pragma unroll
-            for (unsigned t = 0; t < TM; ++t) {
-                const dense_f16_v16h a = dense_f16_pair(as + (wr * WM + 16U * t + lane % 16U) * Pitch, lo, hi);
+                    for (unsigned t = 0; t < TM; ++t) {
+                        const auto* a = as + (wr * WM + 16U * t + lane % 16U) * Pitch;
+                        auto partial = q8_wmma::dot<Form>(dense_f16_pair(a, k ^ key, (k + 8U) ^ key), b0, {});
+                        partial = q8_wmma::dot<Form>(dense_f16_pair(a, (k + 16U) ^ key, (k + 24U) ^ key), b1, partial);
+                        acc[t][u] = q8_wmma::scale_k32(scale, partial, acc[t][u]);
+                    }
+                }
+            }
+        } else {
 #pragma unroll
-                for (unsigned u = 0; u < TN; ++u) acc[t][u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b[u], acc[t][u]);
+            for (unsigned k = 0; k < 4U; ++k) {
+                // Fragment rows are 16-aligned bases + lane % 16, so the XOR key of dense_f16_lds is lane % 8:
+                // one pair of chunk offsets per k, the 16-row tiles at constant offsets.
+                const unsigned key = (Tune & 1U) ? lane % 8U * 8U : 0U;
+                const unsigned lo = (Tune & 1U) ? (16U * k) ^ key : 16U * k, hi = (Tune & 1U) ? (16U * k + 8U) ^ key : 16U * k + 8U;
+                dense_f16_v16h b[TN];
+#pragma unroll
+                for (unsigned u = 0; u < TN; ++u) b[u] = dense_f16_pair(bs + (wc * WN + 16U * u + lane % 16U) * Pitch, lo, hi);
+#pragma unroll
+                for (unsigned t = 0; t < TM; ++t) {
+                    const dense_f16_v16h a = dense_f16_pair(as + (wr * WM + 16U * t + lane % 16U) * Pitch, lo, hi);
+#pragma unroll
+                    for (unsigned u = 0; u < TN; ++u) acc[t][u] = STRIX_HIP_WMMA_F16(a, b[u], acc[t][u]);
+                }
             }
         }
         __syncthreads();
@@ -215,7 +266,6 @@ __global__ __launch_bounds__(256) void project_rows_dense_f16_wmma_kernel(Site s
 //   - one LDS image, barriers only around its rewrite; no private arrays (the base spills 80 bytes to scratch).
 // Bits 0 and 1 keep their meaning (XOR-swizzled 64-half rows, outputs-first block order).
 __device__ __forceinline__ void dense_f16_lds_barrier() { __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory"); }
-typedef unsigned dense_f16_u32x4 __attribute__((ext_vector_type(4)));
 __device__ __forceinline__ uint4 dense_f16_global16(const void* p) {
     const dense_f16_u32x4 v = *reinterpret_cast<const __attribute__((address_space(1))) dense_f16_u32x4*>(reinterpret_cast<std::uintptr_t>(p));
     return uint4{v.x, v.y, v.z, v.w};
@@ -303,7 +353,7 @@ __global__ __launch_bounds__(256) void project_rows_dense_f16_wmma2_kernel(Site 
             for (unsigned t = 0; t < TM; ++t) {
                 const dense_f16_v16h a = dense_f16_pair(as + (wr * WM + 16U * t + lane % 16U) * Pitch, lo, hi);
 #pragma unroll
-                for (unsigned u = 0; u < TN; ++u) acc[t][u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b[u], acc[t][u]);
+                for (unsigned u = 0; u < TN; ++u) acc[t][u] = STRIX_HIP_WMMA_F16(a, b[u], acc[t][u]);
             }
         }
     };
@@ -338,7 +388,8 @@ __global__ __launch_bounds__(256) void project_rows_dense_f16_wmma2_kernel(Site 
 
 // STRIX_DENSE_F16_TILE = 1 (BM 256, BN 128), 2 (128 x 128), 3 (128 x 64), 4 (64 x 64), 5 (64 x 128): forces
 // a block shape where the rows allow it (tuning). Default: 128 x 128 when it gives >= 40 blocks, else the next smaller shape.
-template <class Site> void launch_dense_f16(const Site& site, hipStream_t stream, bool any_order) {
+template <class Site> void launch_dense_f16(const Site& site, hipStream_t stream, bool any_order,
+    OperandForm form = OperandForm::F16Product) {
     static_assert(Site::rows % 32U == 0U && Site::rows <= kDenseF16BigRows);
     if (!dense_a8_width(site.width))
         throw std::invalid_argument("q8_rows: dense FP16 requires a width that is a positive multiple of 64, at most 8192");
@@ -348,10 +399,19 @@ template <class Site> void launch_dense_f16(const Site& site, hipStream_t stream
     auto* a16 = Site::rows > kDenseA8WideRows ? dense_f16_big_slot() : dense_f16_slot(a8_family_of<Site>());
     const auto items = Site::rows * (site.width / 8U);
     const dim3 convert_blocks((items + kThreads - 1U) / kThreads);
+    if (form == OperandForm::Bf16CodeScaleK32) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(dense_f16_convert_kernel<Site, OperandForm::Bf16CodeScaleK32>),
+            convert_blocks, dim3(kThreads), 0, stream, site, a16, nullptr);
+        constexpr unsigned BM = Site::rows % 64U == 0U ? 64U : 32U;
+        const unsigned blocks = Site::rows / BM * ((site.outputs + 63U) / 64U);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_dense_f16_wmma_kernel<DenseQ8Bf16Site<Site>, BM, 64U, BM / 2U, 16U, 1U>),
+            dim3(blocks), dim3(256U), 0, stream, DenseQ8Bf16Site<Site>{site}, a16);
+        return;
+    }
     if (any_order)
-        hipExtLaunchKernelGGL(dense_f16_convert_kernel<Site>, convert_blocks, dim3(kThreads), 0, stream, nullptr, nullptr,
+        STRIX_HIP_EXT_LAUNCH_GGL(Rdna3Layout, dense_f16_convert_kernel<Site>, convert_blocks, dim3(kThreads), 0, stream, nullptr, nullptr,
             hipExtAnyOrderLaunch, site, a16, dense_f16_overflow_counter());
-    else hipLaunchKernelGGL(dense_f16_convert_kernel<Site>, convert_blocks, dim3(kThreads), 0, stream, site, a16, dense_f16_overflow_counter());
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, dense_f16_convert_kernel<Site>, convert_blocks, dim3(kThreads), 0, stream, site, a16, dense_f16_overflow_counter());
     const auto run = [&]<unsigned BM, unsigned BN, unsigned WM, unsigned WN>() {
         if constexpr (Site::rows % BM == 0U) {
             const unsigned blocks = Site::rows / BM * ((site.outputs + BN - 1U) / BN);
@@ -359,9 +419,9 @@ template <class Site> void launch_dense_f16(const Site& site, hipStream_t stream
             const auto launch = [&]<unsigned T>() {
                 // Bit 2 covers tiles of up to 128 rows (the 256-row tile keeps the base pipeline).
                 if constexpr ((T & 4U) != 0U && BM <= 128U)
-                    hipLaunchKernelGGL(HIP_KERNEL_NAME(project_rows_dense_f16_wmma2_kernel<Site, BM, BN, WM, WN, T>),
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_dense_f16_wmma2_kernel<Site, BM, BN, WM, WN, T>),
                         dim3(blocks), dim3(256U), 0, stream, site, a16);
-                else hipLaunchKernelGGL(HIP_KERNEL_NAME(project_rows_dense_f16_wmma_kernel<Site, BM, BN, WM, WN, (T & 3U)>),
+                else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_dense_f16_wmma_kernel<Site, BM, BN, WM, WN, (T & 3U)>),
                     dim3(blocks), dim3(256U), 0, stream, site, a16);
             };
             [&]<unsigned... T>(std::integer_sequence<unsigned, T...>) {
@@ -450,7 +510,7 @@ __global__ __launch_bounds__(256) void project_rows_dense_f16_gsq_kernel(Site si
             for (unsigned u = 0; u < TN; ++u) b[u] = dense_f16_pair(bs + (wc * WN + 16U * u + lane % 16U) * kDenseF16Pitch, 16U * k, 16U * k + 8U);
             const dense_f16_v16h a = dense_f16_pair(as + (wr * WM + lane % 16U) * kDenseF16Pitch, 16U * k, 16U * k + 8U);
 #pragma unroll
-            for (unsigned u = 0; u < TN; ++u) acc[u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b[u], acc[u]);
+            for (unsigned u = 0; u < TN; ++u) acc[u] = STRIX_HIP_WMMA_F16(a, b[u], acc[u]);
         }
         __syncthreads();
     }
@@ -467,17 +527,29 @@ template <class Site> void launch_dense_f16_gsq(const Site& site, hipStream_t st
     constexpr unsigned BM = Site::rows % 32U == 0U ? 32U : 16U;
     auto* a16 = dense_f16_slot(a8_family_of<Site>());
     const auto items = Site::rows * (site.width / 8U);
-    hipLaunchKernelGGL(dense_f16_convert_kernel<Site>, dim3((items + kThreads - 1U) / kThreads), dim3(kThreads), 0, stream, site, a16,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, dense_f16_convert_kernel<Site>, dim3((items + kThreads - 1U) / kThreads), dim3(kThreads), 0, stream, site, a16,
         dense_f16_overflow_counter());
     const unsigned blocks = Site::rows / BM * ((site.outputs + 127U) / 128U);
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(project_rows_dense_f16_gsq_kernel<Site, BM>), dim3(blocks), dim3(256U), 0, stream, site, a16);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_dense_f16_gsq_kernel<Site, BM>), dim3(blocks), dim3(256U), 0, stream, site, a16);
 }
 
+// Masked prompt tail (prompt_tail::Policy::masked32, tail-mask32-v1): a launch of 8, 16 or 24 rows runs launch_dense_f16
+// on the nominal 32-row layout (GSQ-RCO typed segments: launch_dense_f16_gsq on that layout). PaddedRows is the row
+// mask: rows Site::rows..31 read the last valid row again and are never stored, so each stored row keeps its own dot
+// products. The overflow counter also counts those re-read rows (diagnostic only).
+template <class Site> void launch_dense_f16_masked_tail(const Site& site, hipStream_t stream, bool any_order, OperandForm form) {
+    static_assert(prompt_tail::masked_rows(Site::rows));
+    PaddedRows<Site, prompt_tail::kNominalRows> padded{};
+    static_cast<Site&>(padded) = site;
+    if (gsq_segments(site.segments)) launch_dense_f16_gsq(padded, stream);
+    else launch_dense_f16(padded, stream, any_order, form);
+}
 // Prompt launch of a dense site: with f16 (fast-prefill-f16wmma-v1 prefill launchers) 32..256-row launches
 // run launch_dense_f16; otherwise (and for other row counts) the dense A8 form over 64 rows and
 // launch(site, a8) up to 64 rows, as the prefill sites did before.
 // g64 (component dense8): 64..256-row launches (a multiple of 64) run launch_dense_g64 instead.
-template <class Site> void launch_prefill(const Site& site, bool a8, bool f16, hipStream_t stream, bool any_order = false, bool g64 = false) {
+template <class Site> void launch_prefill(const Site& site, bool a8, bool f16, hipStream_t stream, bool any_order = false, bool g64 = false,
+    OperandForm form = OperandForm::F16Product) {
     // GSQ-RCO typed segments: the GSQ FP16 WMMA form for 32..256-row prompt launches; 1..8 rows take the dense A8 GSQ form.
     if (gsq_segments(site.segments)) {
         if constexpr (Site::rows >= 16U && Site::rows % 16U == 0U && Site::rows <= kDenseA8WideRows) {
@@ -491,9 +563,22 @@ template <class Site> void launch_prefill(const Site& site, bool a8, bool f16, h
     // Only where dense A8 takes its LDS-staged 4 x 2 form (>= 40 blocks of 8 waves): narrower launches (QSA output of
     // 64 rows, shared gate/up) were slower in G64 than in the 4 x 1 A8 form and keep dense A8 (fixture, gfx1151).
     if constexpr (Site::rows >= 64U && Site::rows % 64U == 0U && Site::rows <= kDenseA8WideRows)
-        if (g64 && Site::rows / 64U * ((site.outputs + 255U) / 256U) >= 40U) { launch_dense_g64(site, stream, any_order); return; }
+        if (g64 && form == OperandForm::F16Product && Site::rows / 64U * ((site.outputs + 255U) / 256U) >= 40U) { launch_dense_g64(site, stream, any_order); return; }
     if constexpr (Site::rows >= 32U && Site::rows % 32U == 0U && Site::rows <= kDenseA8WideRows)
-        if (f16) { launch_dense_f16(site, stream, any_order); return; }
+        if (f16) { launch_dense_f16(site, stream, any_order, form); return; }
     if constexpr (Site::rows > 64U) launch_dense_a8(site, stream, any_order);
     else launch(site, a8, stream, any_order);
+}
+
+// Prompt launch under a tail policy (the launchers that walk prompt_tail::next): with f16 and Policy::masked32, an 8-,
+// 16- or 24-row launch runs launch_dense_f16_masked_tail; everything else is launch_prefill, unchanged. 24-row launches
+// exist only as masked tails, so their exact-rows forms are never instantiated.
+template <class Site> void launch_prefill_tail(const Site& site, bool a8, bool f16, hipStream_t stream, bool any_order, bool g64,
+    OperandForm form, prompt_tail::Policy tail) {
+    if constexpr (prompt_tail::masked_rows(Site::rows)) {
+        if (f16 && tail == prompt_tail::Policy::masked32) { launch_dense_f16_masked_tail(site, stream, any_order, form); return; }
+        if constexpr (prompt_tail::masked_only_rows(Site::rows))
+            throw std::invalid_argument("q8_rows: a 24-row prompt launch runs only as a masked FP16 WMMA tail");
+        else launch_prefill(site, a8, f16, stream, any_order, g64, form);
+    } else launch_prefill(site, a8, f16, stream, any_order, g64, form);
 }

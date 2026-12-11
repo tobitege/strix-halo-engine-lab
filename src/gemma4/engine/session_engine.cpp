@@ -1,3 +1,4 @@
+#include "strix/env_flags.hpp"
 #include "session_engine.hpp"
 #include <algorithm>
 #include <set>
@@ -15,16 +16,20 @@ public:
     ForwardResult forward_rows(std::span<const RowPlan> rows) override {
         ForwardPlan plan(*this,rows); execute(plan); return std::move(plan.result);
     }
-    PrefillRows prefill_rows(KvTxn& tx,std::span<const std::uint32_t> tokens,bool export_hidden,bool taps) override {
+    PrefillRows prefill_rows(KvTxn& tx,std::span<const std::uint32_t> tokens,HiddenDemand export_hidden,bool taps) override {
         const PrefillItem item{&tx,tokens}; PrefillPlan plan(*this,{&item,1},export_hidden,taps,false);
         execute(plan); return std::move(plan.result.at(0));
     }
-    std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items,bool export_hidden,bool taps) override {
+    std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items,HiddenDemand export_hidden,bool taps) override {
         PrefillPlan plan(*this,items,export_hidden,taps,true);execute(plan);return std::move(plan.result);
     }
     std::size_t prefill_chunk_rows() const override {return target_.prefill_chunk_rows();}
     bool prefill_matches_decode() const override {return target_.prefill_matches_decode();}
+    bool defer_prefill_draft_hidden() const override {return target_.defer_prefill_draft_hidden();}
     bool prefill_batch_supported() const override {return target_.prefill_batch_supported();}
+    std::uint32_t prefill_batch_class(std::size_t rows, HiddenDemand hidden) const override {
+        return target_.prefill_batch_class(rows, hidden);
+    }
     bool input_continuation_supported() const override {return target_.input_continuation_supported();}
     std::optional<std::uint64_t> native_turn_work_bound() const override {return target_.native_turn_work_bound();}
     std::unique_ptr<StreamState> create_stream() override {return target_.create_stream();}
@@ -89,15 +94,19 @@ struct SessionEngine::Impl {
         }
         ~Guard(){flag.clear();}
     };
-    const bool continuation, has_drafts;
+    // continuation: input lanes (append / resume), which take no drafter. turns: terminal commit and complete-turn
+    // snapshots, which a bound drafter does not prevent (the finished request's drafter is released at the commit and
+    // a restored follow-up seeds a fresh one).
+    const bool continuation, has_drafts, turns;
     const bool decode_states;
     const std::size_t chunk;
     // Destroy the store first: its release hooks still need lanes and compute.
     std::unique_ptr<session::KvStore> kv;
     Impl(engine::Backend& b,DraftFactory d,std::shared_ptr<CostModel> costs,std::mutex& m,
          std::size_t slots,std::size_t limit,std::size_t budget)
-        : backend(b),compute(backend,d,std::move(costs)),mutex(m),lanes(slots),continuation(b.input_continuation_supported() && !d),has_drafts(bool(d)),decode_states(b.prefill_matches_decode()),chunk(b.prefill_chunk_rows()) {
-        require(slots>0 && slots<=8,"Gemma4 slot count exceeds grouped planner capacity");
+        : backend(b),compute(backend,d,std::move(costs)),mutex(m),lanes(slots),continuation(b.input_continuation_supported() && !d),has_drafts(bool(d)),turns(b.input_continuation_supported()),decode_states(b.prefill_matches_decode()),chunk(b.prefill_chunk_rows()) {
+        require(slots > 0 && slots <= (continuation ? kDecodePassRows : coordinator_slots()),
+                "Gemma4 slot count exceeds grouped planner capacity");
         compute.set_prefill_limit(limit);compute.set_prefill_budget(budget);
         session::Hooks hooks;
         hooks.partial_restore_supported=true;
@@ -133,8 +142,9 @@ struct SessionEngine::Impl {
                 prefix->tokens.size()>=l.request.prompt.size() || !prefix->state ||
                 prefix->state->frontier()!=prefix->tokens.size() ||
                 !std::equal(prefix->tokens.begin(),prefix->tokens.end(),l.request.prompt.begin())) return false;
-            if(prefix->purpose==PrefixSnapshot::Purpose::complete_turn) {
-                const auto* forced=std::getenv("STRIX_G4_DFLASH");
+            // "DFlash on" needs a drafter to seed at the restored frontier; with none bound the request cannot run.
+            if(prefix->purpose==PrefixSnapshot::Purpose::complete_turn && !has_drafts) {
+                const auto* forced=strix::envcfg::lookup_unrecorded("STRIX_G4_DFLASH");
                 if(l.request.dflash==DraftMode::on || (l.request.dflash==DraftMode::automatic &&
                     forced && std::string_view(forced)=="on")) return false;
             }
@@ -156,11 +166,12 @@ struct SessionEngine::Impl {
             const std::uint64_t width=std::uint64_t(c.kv_heads)*c.layer[i].head_dim;
             const auto rows=c.layer[i].attention==AttentionKind::global?positions:c.window;
             total+=rows*(2*width*sizeof(float)+sizeof(std::uint64_t));
-        }return total;
+        }
+        return total;
     }
     bool reusable(const PrefixSnapshot& p) const {
         if(p.purpose==PrefixSnapshot::Purpose::complete_turn)
-            return continuation && backend.input_continuation_supported() &&
+            return turns && backend.input_continuation_supported() &&
                 p.identity==backend.identity().dump() && bool(p.retained_bytes());
         return decode_states || (p.prefill_written && chunk && p.tokens.size()%chunk==0);
     }
@@ -176,16 +187,14 @@ struct SessionEngine::Impl {
     }
     Sampling validate_sampler(const Lane& l, const session::SamplerState& s) const {
         require(!l.cancellation.stop_requested() || l.resumed || s.cancellation==l.cancellation,"cancelled source requires explicit resume");
-        require(!s.constraint && s.parameters.min_p==0 && s.parameters.seeded,"input continuation needs explicit supported sampling policy");
-        require(std::isfinite(s.parameters.temperature) && s.parameters.temperature>=0 &&
-            std::isfinite(s.parameters.top_p) && s.parameters.top_p>0 && s.parameters.top_p<=1,"invalid continuation sampling parameters");
-        Sampling sampling{float(s.parameters.temperature),float(s.parameters.top_p),s.parameters.top_k,s.parameters.seed,s.rng_draws};
+        require(!s.constraint && s.parameters.seeded,"input continuation needs explicit supported sampling policy");
+        const auto sampling = sampling_from_request(s.parameters,s.rng_draws);
         sampling.validate();
         for(auto id:s.stop_tokens) require(id<backend.config().vocab,"stop token outside vocabulary");
         if(l.sampler_initialized) {
             const auto& old=l.request.sampling;
             require(s.rng_draws==compute.result(l.handle.slot).rng_draws && sampling.seed==old.seed &&
-                sampling.temperature==old.temperature && sampling.top_p==old.top_p && sampling.top_k==old.top_k &&
+                sampling.temperature==old.temperature && sampling.top_p==old.top_p && sampling.top_k==old.top_k && sampling.min_p==old.min_p &&
                 (l.new_turn || std::equal(s.stop_tokens.begin(),s.stop_tokens.end(),l.request.stop_ids.begin(),l.request.stop_ids.end())),"continuation sampler cursor/policy mismatch");
         }
         return sampling;
@@ -223,8 +232,8 @@ bool SessionEngine::cache_candidate(session::KvHandle h){Impl::Guard guard(impl_
 void SessionEngine::commit_pending(session::KvHandle& h) {
     Impl::Guard guard(impl_->in_flight);auto& l=impl_->lane(h);
     (void)impl_->kv->consumed(h); // rejects quarantined handles before physical inspection
-    require(impl_->continuation && impl_->backend.input_continuation_supported(),
-        "Gemma4 terminal commit unsupported for configured backend/drafter");
+    require(impl_->turns && impl_->backend.input_continuation_supported(),
+        "Gemma4 terminal commit unsupported for configured backend");
     require(l.started && !l.cancellation.stop_requested(),"terminal commit requires uncancelled admitted lane");
     impl_->check_frontier(l);std::lock_guard lock(impl_->mutex);
     const auto& result=impl_->compute.result(h.slot);
@@ -233,6 +242,8 @@ void SessionEngine::commit_pending(session::KvHandle& h) {
     if(impl_->compute.sealed_turn(h.slot)) {impl_->compute.commit_pending(h.slot);return;}
     const auto anchor=impl_->kv->pending(h);
     impl_->kv->reserve_consumed(h,std::size_t(anchor.has_value()));
+    // The finished request's drafter goes first: it has no place in the rollback checkpoint or in the kept turn.
+    impl_->compute.retire_draft(h.slot);
     const auto before=l;const auto checkpoint=impl_->compute.capture_lane(h.slot);
     try {
         impl_->compute.commit_pending(h.slot);
@@ -246,7 +257,7 @@ void SessionEngine::commit_pending(session::KvHandle& h) {
 }
 bool SessionEngine::turn_cache_candidate(session::KvHandle h) {
     Impl::Guard guard(impl_->in_flight);auto& l=impl_->lane(h);(void)impl_->kv->consumed(h);
-    if(!impl_->continuation || !impl_->backend.input_continuation_supported() || !l.started ||
+    if(!impl_->turns || !impl_->backend.input_continuation_supported() || !l.started ||
         l.cancellation.stop_requested()) return false;
     impl_->check_frontier(l);std::lock_guard lock(impl_->mutex);
     if(!impl_->compute.sealed_turn(h.slot)) return false;
@@ -257,13 +268,13 @@ bool SessionEngine::turn_cache_candidate(session::KvHandle h) {
 std::optional<std::uint64_t> SessionEngine::turn_retained_bound(session::KvHandle h) const {
     require(!impl_->in_flight.test(),"in-flight turn sizing");
     const auto& l=impl_->lane(h);
-    if(!impl_->continuation || !impl_->backend.input_continuation_supported() || !l.started ||
+    if(!impl_->turns || !impl_->backend.input_continuation_supported() || !l.started ||
         l.cancellation.stop_requested()) return {};
     impl_->check_frontier(l);std::lock_guard lock(impl_->mutex);
     return impl_->compute.turn_retained_bound(h.slot);
 }
 std::optional<std::uint64_t> SessionEngine::turn_work_bound() const {
-    if(impl_->in_flight.test() || !impl_->continuation || !impl_->backend.input_continuation_supported()) return {};
+    if(impl_->in_flight.test() || !impl_->turns || !impl_->backend.input_continuation_supported()) return {};
     std::lock_guard lock(impl_->mutex); // native capacity is mutable between passes
     return impl_->compute.turn_work_bound();
 }
@@ -345,7 +356,7 @@ std::vector<session::AdvanceResult> SessionEngine::advance(std::span<const sessi
             } else {
                 require(!impl_->compute.input_remaining(item.state.slot),"decode before suffix completion");
             }
-        } else require(s.rng_draws==r.rng_draws && !s.constraint && s.parameters.min_p==0 &&
+        } else require(s.rng_draws==r.rng_draws && !s.constraint && float(s.parameters.min_p)==l.request.sampling.min_p &&
             float(s.parameters.temperature)==l.request.sampling.temperature && float(s.parameters.top_p)==l.request.sampling.top_p &&
             s.parameters.top_k==l.request.sampling.top_k && s.parameters.seed==l.request.sampling.seed &&
             s.max_tokens==l.request.max_tokens-r.ids.size() &&
@@ -429,12 +440,13 @@ std::vector<session::AdvanceResult> SessionEngine::advance(std::span<const sessi
         o.after={impl_->kv->consumed(l.handle),impl_->kv->pending(l.handle)};
     }return out;
 }
+bool SessionEngine::supports_sampling() const noexcept { return true; }
 session::Capabilities SessionEngine::caps() const {session::Capabilities c;c.max_context=impl_->backend.config().max_positions;
     c.max_slots=std::uint32_t(impl_->lanes.size());c.max_batch=c.max_slots;
     c.prefix_cache=impl_->decode_states || impl_->chunk!=0;c.mixed_advance=true;
     c.external_append=c.lane_resume=impl_->continuation;
-    c.turn_commit=impl_->continuation && impl_->backend.input_continuation_supported();
-    c.lane_cancellation=true;c.temperature=c.top_p=c.top_k=c.seed=true;c.speculative=impl_->has_drafts;return c;}
+    c.turn_commit=impl_->turns && impl_->backend.input_continuation_supported();
+    c.lane_cancellation=true;c.temperature=c.top_p=c.top_k=c.min_p=c.seed=supports_sampling();c.speculative=impl_->has_drafts;return c;}
 void SessionEngine::cancel_lane(session::KvHandle& h){Impl::Guard guard(impl_->in_flight);(void)impl_->kv->consumed(h);require(impl_->lane(h).started,"unstarted lane cancellation");
     std::lock_guard lock(impl_->mutex);impl_->compute.cancel(h.slot);}
 strix::profile::ExecutionReceipt SessionEngine::receipt() const {

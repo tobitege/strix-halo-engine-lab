@@ -12,6 +12,8 @@
 #pragma once
 
 #include "strix/env_flags.hpp"
+#include "strix/fnv.hpp"
+#include "strix/spec/round_receipt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,10 +23,13 @@
 #include <cstdio>
 #include <iomanip>
 #include <limits>
+#include <locale>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strix::serve {
@@ -44,6 +49,18 @@ inline constexpr std::size_t kCycleSoloReasons = static_cast<std::size_t>(CycleS
     static_assert(std::size(names) == kCycleSoloReasons);
     return i < kCycleSoloReasons ? names[i] : "unknown";
 }
+
+struct CohortVerifyWork {
+    std::uint32_t physical_rows = 0, passes = 0;
+    std::uint32_t captures = 0, replays = 0, eager = 0;
+    std::uint64_t h2d_bytes = 0, d2h_bytes = 0, d2d_bytes = 0;
+    std::uint32_t max_pass_rows = 0;
+    std::uint32_t round_readbacks = 0, round_draft_lanes = 0;
+    bool round_foreground = false;
+    bool round_frontier_miss = false;
+    const char* wide_result = nullptr;
+    std::optional<spec::RoundDeviceTimes> round_device{};
+};
 
 struct CycleReceipt {
     // lanes: requests that decoded in this cycle. physical_rows: verify rows the forward ran;
@@ -66,6 +83,26 @@ struct CycleReceipt {
     bool prompt_unit_ran = false;
     // Optional monotonic clock stamps of the cycle (0 when the engine does not record them).
     std::int64_t begin_ns = 0, end_ns = 0;
+    // Completed decode lanes in scheduler order. Optional RNG digest folds the cumulative target
+    // draw traces of sampled lanes with their slots. Both are schedule witnesses.
+    std::optional<std::uint64_t> slot_digest, rng_digest;
+
+    // A slot observation is (slot, committed frontier, emitted length, emitted IDs), in scheduler order.
+    // RNG coverage follows the same order using (slot, cumulative target draw digest).
+    void record_slot(std::uint32_t slot, std::uint64_t position, std::span<const std::uint32_t> ids,
+                     std::optional<std::uint64_t> rng = {}) noexcept {
+        auto hash = host_fnv::word(slot_digest.value_or(host_fnv::offset64), slot);
+        hash = host_fnv::word(host_fnv::word(hash, position), ids.size());
+        for (const auto id : ids) hash = host_fnv::word(hash, id);
+        slot_digest = hash;
+        if (rng)
+            rng_digest = host_fnv::word(host_fnv::word(rng_digest.value_or(host_fnv::offset64), slot), *rng);
+    }
+
+    [[nodiscard]] std::optional<double> tokens_per_pass() const noexcept {
+        if (forwards == 0) return std::nullopt;
+        return static_cast<double>(emitted) / static_cast<double>(forwards);
+    }
 
     [[nodiscard]] bool consistent() const noexcept {
         return static_cast<std::uint64_t>(useful_rows) + padding_rows == physical_rows && std::isfinite(total_ms) &&
@@ -88,6 +125,71 @@ struct CycleReceipt {
     return on;
 }
 
+// Keep sink writes out of most decode cycles, including when stderr is a pipe or a mounted file.
+// The decoder owns the buffer and flushes it before the summary of each busy window.
+class CycleReceiptLog {
+public:
+    static constexpr std::size_t batch_bytes = 64U * 1024U;
+
+    explicit CycleReceiptLog(std::FILE* sink = stderr) noexcept : sink_(sink) {}
+
+    // A call without arguments is a literal line: route it through "%s" (-Wformat-security).
+    void append(const char* text) { append("%s", text); }
+
+    template <class... Args>
+    void append(const char* format, Args... args) {
+        std::array<char, 2048> line;
+        const int length = std::snprintf(line.data(), line.size(), format, args...);
+        if (length <= 0) return;
+        const auto size = static_cast<std::size_t>(length);
+        if (size >= line.size()) {
+            flush();
+            std::fprintf(sink_, format, args...);
+            return;
+        }
+        if (pending_.size() + size > batch_bytes) flush();
+        pending_.append(line.data(), size);
+    }
+
+    void flush() noexcept {
+        if (pending_.empty()) return;
+        std::fwrite(pending_.data(), 1, pending_.size(), sink_);
+        std::fflush(sink_);
+        pending_.clear();
+    }
+
+private:
+    std::FILE* sink_;
+    std::string pending_;
+};
+
+// Host wall within a single request's target verification, bucketed by the
+// verifier's choice. Row 1 denotes serial selection.
+struct VerifyWallByRows {
+    struct Bucket { std::uint64_t cycles = 0; double ms = 0.0; };
+    std::array<Bucket, kCycleDraftDepths + 1> buckets{};
+
+    void observe(std::uint32_t rows, double ms) noexcept {
+        auto& bucket = buckets[std::clamp<std::size_t>(rows, 1, buckets.size() - 1)];
+        ++bucket.cycles;
+        bucket.ms += ms;
+    }
+
+    [[nodiscard]] std::string json() const {
+        std::ostringstream out;
+        out << '{';
+        bool first = true;
+        for (std::size_t rows = 1; rows < buckets.size(); ++rows) {
+            const auto& bucket = buckets[rows];
+            if (!bucket.cycles) continue;
+            out << (first ? "" : ",") << '"' << rows << "\":{\"cycles\":" << bucket.cycles << ",\"ms\":" << bucket.ms << '}';
+            first = false;
+        }
+        out << '}';
+        return out.str();
+    }
+};
+
 // One log line per cycle; tools/serve_bench.py reads it back ("serve cycle key=value ...").
 [[nodiscard]] inline std::string format_cycle_receipt(const CycleReceipt& r, std::uint64_t sequence = 0) {
     std::ostringstream o;
@@ -99,6 +201,9 @@ struct CycleReceipt {
       << " begin_ns=" << r.begin_ns << " end_ns=" << r.end_ns << " admitted=" << r.admitted << " forwards="
       << r.forwards << " solo=";
     for (std::size_t i = 0; i < kCycleSoloReasons; ++i) o << (i ? "/" : "") << r.solo[i];
+    if (const auto rate = r.tokens_per_pass()) o << " tokens_per_pass=" << *rate;
+    if (r.slot_digest) o << " slot_digest=" << std::hex << std::setw(16) << std::setfill('0') << *r.slot_digest;
+    if (r.rng_digest) o << " rng_digest=" << std::hex << std::setw(16) << std::setfill('0') << *r.rng_digest;
     return o.str();
 }
 
@@ -122,6 +227,7 @@ public:
     // Cycles with this many lanes in which no prompt unit ran.
     struct LaneBucket {
         std::uint64_t cycles = 0, physical_rows = 0, useful_rows = 0, emitted = 0;
+        std::uint64_t passes = 0, pass_cycles = 0, pass_emitted = 0;
         double total_ms = 0.0;
     };
     // Raw sums of the fit, so two snapshots can be subtracted and refitted (a load test's own window).
@@ -161,6 +267,11 @@ public:
             b.physical_rows += r.physical_rows;
             b.useful_rows += r.useful_rows;
             b.emitted += r.emitted;
+            if (r.forwards != 0) {
+                b.passes += r.forwards;
+                ++b.pass_cycles;
+                b.pass_emitted += r.emitted;
+            }
             b.total_ms += r.total_ms;
         }
         if (r.lanes != 0) {
@@ -273,7 +384,8 @@ public:
             if (b.cycles == 0) continue;
             o << (first ? "" : ",") << "{\"lanes\":" << lanes << ",\"cycles\":" << b.cycles << ",\"physical_rows\":"
               << b.physical_rows << ",\"useful_rows\":" << b.useful_rows << ",\"emitted\":" << b.emitted
-              << ",\"total_ms\":" << b.total_ms << '}';
+              << ",\"passes\":" << b.passes << ",\"pass_cycles\":" << b.pass_cycles
+              << ",\"pass_emitted\":" << b.pass_emitted << ",\"total_ms\":" << b.total_ms << '}';
             first = false;
         }
         o << "],\"recent\":[";
@@ -288,6 +400,11 @@ public:
               << ",\"begin_ns\":" << r.begin_ns << ",\"end_ns\":" << r.end_ns << ",\"admitted\":" << r.admitted
               << ",\"forwards\":" << r.forwards << ",\"solo\":";
             write_array(o, r.solo);
+            if (const auto rate = r.tokens_per_pass()) o << ",\"tokens_per_pass\":" << *rate;
+            if (r.slot_digest) o << ",\"slot_digest\":\"" << std::hex << std::setw(16) << std::setfill('0')
+                                 << *r.slot_digest << std::dec << '"';
+            if (r.rng_digest) o << ",\"rng_digest\":\"" << std::hex << std::setw(16) << std::setfill('0')
+                                << *r.rng_digest << std::dec << '"';
             o << '}';
             first = false;
         }
@@ -345,11 +462,28 @@ inline void dump_cycle_ledger(std::FILE* out) {
 //   host_control  planning, the control exchange and the work between two steps that the scheduler timed
 //   hold          decode steps skipped while prompts were served first (a count: their time is admission)
 // A step with zero emitted tokens (every proposal held or rolled back) still counts its time in its class.
+// Capture split: a step that recorded at least one device graph (RunStepWork::captures) also counts in its class's
+// capture_* fields (a part of the class, never extra time), so the non-steady time a capture carries is named per
+// class and steady_nocap_tok_s is the full-cohort rate without the steps that captured.
 struct RunReceipt {
     struct Class {
         std::uint64_t steps = 0, outputs = 0, rows = 0;
         std::int64_t ns = 0;
-        void add(const Class& o) noexcept { steps += o.steps, outputs += o.outputs, rows += o.rows, ns += o.ns; }
+        std::uint64_t capture_steps = 0, capture_outputs = 0, captures = 0;
+        std::int64_t capture_ns = 0;
+        void add(const Class& o) noexcept {
+            steps += o.steps, outputs += o.outputs, rows += o.rows, ns += o.ns;
+            capture_steps += o.capture_steps, capture_outputs += o.capture_outputs, captures += o.captures;
+            capture_ns += o.capture_ns;
+        }
+        // One step of `ns` that emitted `emitted` tokens and recorded `graphs` device graphs.
+        [[nodiscard]] static Class one(std::uint64_t emitted, std::uint64_t step_rows, std::int64_t step_ns,
+                                       std::uint32_t graphs) noexcept {
+            Class c;
+            c.steps = 1, c.outputs = emitted, c.rows = step_rows, c.ns = step_ns;
+            if (graphs != 0U) c.capture_steps = 1, c.capture_outputs = emitted, c.captures = graphs, c.capture_ns = step_ns;
+            return c;
+        }
     };
     std::int64_t begin_ns = 0, end_ns = 0;
     std::int64_t first_output_ns = 0;   // the first token of the window
@@ -360,7 +494,13 @@ struct RunReceipt {
     std::uint64_t prompt_units = 0, prompt_tokens = 0, admission_outputs = 0, holds = 0;
     std::int64_t admission_ns = 0, host_control_ns = 0;
     Class ramp, full, partial, mixed;
+    // Prompt-only units that recorded a device graph (a part of admission_ns).
+    std::uint64_t admission_capture_steps = 0, admission_captures = 0;
+    std::int64_t admission_capture_ns = 0;
     std::uint64_t digest = 1469598103934665603ULL;  // FNV-1a of (lane, token) in commit order
+    // What a step interval covers: "forward_only" (the default binding) or "step_wall" (the whole scheduler step,
+    // drafting, verify, commit and host work, as the cohort decoder binds it).
+    const char* steady_basis = "forward_only";
 
     [[nodiscard]] std::uint64_t outputs() const noexcept { return admission_outputs + ramp.outputs + full.outputs + partial.outputs + mixed.outputs; }
     [[nodiscard]] std::int64_t wall_ns() const noexcept { return end_ns - begin_ns; }
@@ -375,11 +515,49 @@ struct RunReceipt {
     [[nodiscard]] double steady_rate() const noexcept {
         return full.ns > 0 ? static_cast<double>(full.outputs) * 1e9 / static_cast<double>(full.ns) : 0.0;
     }
+    // The full-cohort rate over the steps that recorded no device graph.
+    [[nodiscard]] double steady_nocap_rate() const noexcept {
+        const auto ns = full.ns - full.capture_ns;
+        return ns > 0 ? static_cast<double>(full.outputs - full.capture_outputs) * 1e9 / static_cast<double>(ns) : 0.0;
+    }
+    [[nodiscard]] std::uint64_t capture_steps() const noexcept {
+        return admission_capture_steps + ramp.capture_steps + full.capture_steps + partial.capture_steps + mixed.capture_steps;
+    }
+    [[nodiscard]] std::uint64_t captures() const noexcept {
+        return admission_captures + ramp.captures + full.captures + partial.captures + mixed.captures;
+    }
+    [[nodiscard]] std::int64_t capture_ns() const noexcept {
+        return admission_capture_ns + ramp.capture_ns + full.capture_ns + partial.capture_ns + mixed.capture_ns;
+    }
+    // Rate of the smaller steps after the peak cohort (lanes left): the tail of a burst.
+    [[nodiscard]] double tail_rate() const noexcept {
+        return partial.ns > 0 ? static_cast<double>(partial.outputs) * 1e9 / static_cast<double>(partial.ns) : 0.0;
+    }
+    [[nodiscard]] double tail_share() const noexcept {
+        return wall_ns() > 0 ? static_cast<double>(tail_ns()) / static_cast<double>(wall_ns()) : 0.0;
+    }
     [[nodiscard]] bool consistent() const noexcept {
         return end_ns >= begin_ns && admission_ns >= 0 && host_control_ns >= 0 && ramp.ns >= 0 && full.ns >= 0 &&
             partial.ns >= 0 && mixed.ns >= 0 && other_ns() >= 0;
     }
 };
+
+// The request's final output is independent of slot assignment, step boundaries and other requests.
+[[nodiscard]] inline std::string format_request_receipt(std::uint64_t request_id, std::string_view finish,
+                                                        std::span<const std::uint32_t> ids) {
+    std::ostringstream o;
+    o.imbue(std::locale::classic());
+    o << "{\"request_id\":" << request_id << ",\"finish\":\"" << finish << "\",\"generated_ids\":[";
+    auto digest = host_fnv::offset64;
+    const char* separator = "";
+    for (const auto id : ids) {
+        o << separator << id;
+        separator = ",";
+        digest = host_fnv::word(digest, id);
+    }
+    o << "],\"ids_digest\":\"" << std::hex << std::setw(16) << std::setfill('0') << digest << "\"}";
+    return o.str();
+}
 
 // Publication and accounting use the same bounds, including the stop token itself.
 [[nodiscard]] inline std::size_t retained_output_end(std::span<const std::uint32_t> tokens, std::size_t published,
@@ -392,6 +570,7 @@ struct RunReceipt {
 
 struct RunStepWork {
     std::uint32_t rows = 0, prompt_rows = 0, decode_lanes = 0;
+    std::uint32_t captures = 0;  // device graphs the step recorded (0: replays and eager passes only)
 };
 
 // Capture BEFORE executing a plan: owners index the input sequences, not the running cohort.
@@ -423,12 +602,18 @@ public:
         if (open_) ++r_.holds;
     }
     // One prompt unit (a prefill or a piece of one); `emitted` tokens became visible with it.
-    void admission(std::int64_t begin_ns, std::int64_t end_ns, std::uint64_t tokens, std::uint64_t emitted) noexcept {
+    void admission(std::int64_t begin_ns, std::int64_t end_ns, std::uint64_t tokens, std::uint64_t emitted,
+                   std::uint32_t captures = 0U) noexcept {
         if (!open_ || end_ns < begin_ns) return;
         ++r_.prompt_units;
         r_.prompt_tokens += tokens;
         r_.admission_ns += end_ns - begin_ns;
         r_.admission_outputs += emitted;
+        if (captures != 0U) {
+            ++r_.admission_capture_steps;
+            r_.admission_captures += captures;
+            r_.admission_capture_ns += end_ns - begin_ns;
+        }
         output(end_ns, emitted);
     }
     void host_control(std::int64_t ns) noexcept {
@@ -442,20 +627,21 @@ public:
     }
     void planned_step(std::int64_t begin_ns, std::int64_t end_ns, const RunStepWork& work, std::uint64_t emitted) noexcept {
         if (!open_ || end_ns < begin_ns) return;
-        if (work.prompt_rows == 0) step(begin_ns, end_ns, work.decode_lanes, work.rows, emitted);
-        else if (work.decode_lanes == 0) admission(begin_ns, end_ns, work.prompt_rows, emitted);
+        if (work.prompt_rows == 0) step(begin_ns, end_ns, work.decode_lanes, work.rows, emitted, work.captures);
+        else if (work.decode_lanes == 0) admission(begin_ns, end_ns, work.prompt_rows, emitted, work.captures);
         else {
             ++r_.prompt_units;
             r_.prompt_tokens += work.prompt_rows;
-            r_.mixed.add({1, emitted, work.rows, end_ns - begin_ns});
+            r_.mixed.add(RunReceipt::Class::one(emitted, work.rows, end_ns - begin_ns, work.captures));
             output(end_ns, emitted);
         }
     }
     // One decode step of `lanes` requests over `rows` physical rows; `emitted` tokens were committed (0 is valid).
-    void step(std::int64_t begin_ns, std::int64_t end_ns, std::uint32_t lanes, std::uint32_t rows, std::uint64_t emitted) noexcept {
+    // `captures`: device graphs the step recorded (its whole interval is also counted as capture time of its class).
+    void step(std::int64_t begin_ns, std::int64_t end_ns, std::uint32_t lanes, std::uint32_t rows, std::uint64_t emitted,
+              std::uint32_t captures = 0U) noexcept {
         if (!open_ || end_ns < begin_ns || lanes == 0) return;
-        RunReceipt::Class c;
-        c.steps = 1, c.outputs = emitted, c.rows = rows, c.ns = end_ns - begin_ns;
+        const auto c = RunReceipt::Class::one(emitted, rows, end_ns - begin_ns, captures);
         if (lanes > r_.peak_lanes) {  // a larger cohort: everything before it was the ramp
             r_.ramp.add(r_.full), r_.ramp.add(r_.partial);
             r_.full = r_.partial = RunReceipt::Class{};
@@ -516,10 +702,17 @@ struct RunTokenCursor {
       << " steady_tok_s=" << r.steady_rate() << " prompt_units=" << r.prompt_units << " prompt_tokens=" << r.prompt_tokens
       << " admission_outputs=" << r.admission_outputs << " admission_ms=" << ms(r.admission_ns) << " holds=" << r.holds;
     cls("ramp", r.ramp), cls("full", r.full), cls("partial", r.partial), cls("mixed", r.mixed);
-    o << " steady_basis=forward_only";
+    o << " steady_basis=" << (r.steady_basis ? r.steady_basis : "forward_only");
     o << " host_control_ms=" << ms(r.host_control_ns) << " other_ms=" << ms(r.other_ns()) << " tail_ms=" << ms(r.tail_ns())
+      << " tail_tok_s=" << r.tail_rate() << " tail_share=" << r.tail_share()
       << " first_output_at=" << at(r.first_output_ns) << " cohort_at=" << at(r.cohort_ns) << " last_full_at=" << at(r.last_full_ns)
       << " last_output_at=" << at(r.last_output_ns) << " digest=" << std::hex << r.digest << std::dec;
+    // Capture split (parts of the classes above, not extra time).
+    o << " capture_steps=" << r.capture_steps() << " captures=" << r.captures() << " capture_ms=" << ms(r.capture_ns())
+      << " admission_capture_ms=" << ms(r.admission_capture_ns) << " ramp_capture_ms=" << ms(r.ramp.capture_ns)
+      << " full_capture_steps=" << r.full.capture_steps << " full_capture_ms=" << ms(r.full.capture_ns)
+      << " partial_capture_ms=" << ms(r.partial.capture_ns) << " mixed_capture_ms=" << ms(r.mixed.capture_ns)
+      << " steady_nocap_tok_s=" << r.steady_nocap_rate();
     if (!identity.empty()) o << ' ' << identity;
     return o.str();
 }

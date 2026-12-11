@@ -1,5 +1,7 @@
 #pragma once
 // HIP-free speculative wire layout and rank-ordered host merge.
+#include "strix/spec/verify/pair_verify.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -10,10 +12,7 @@ inline constexpr std::uint32_t kEligibilityMerge = 0x53504543U;
 inline constexpr std::uint32_t kConfigurationMismatchMerge = 0x53504544U;
 
 
-struct MergeRow {
-    float value = 0;
-    std::uint32_t id = 0, flag = 0;
-};
+using MergeRow = strix::spec::PairVerifyRow;
 struct MergeCtl {
     std::uint32_t cycle = 0, step = 0, kind = 0, replay_flag = 0;
     std::uint32_t table_version = 0;
@@ -27,7 +26,7 @@ static_assert(offsetof(MergeCtl, replay_flag) == 12 && offsetof(MergeCtl, table_
 static_assert(offsetof(MergeCtl, table) == 20 && offsetof(MergeCtl, mtp_max) == 64 && offsetof(MergeCtl, mtp_sum) == 68);
 static_assert(std::is_trivially_copyable_v<MergeRow> && std::is_trivially_copyable_v<MergeCtl>);
 static_assert(std::is_standard_layout_v<MergeRow> && std::is_standard_layout_v<MergeCtl>);
-inline constexpr std::size_t kMergeBytes = sizeof(MergeCtl) + 8 * sizeof(MergeRow);
+inline constexpr std::size_t kMergeBytes = strix::spec::pair_verify_bytes<MergeCtl>(8U);
 static_assert(kMergeBytes == 168);
 
 // Candidates are NaN-free (the head's C5 checkpoint owns non-finite detection).

@@ -160,8 +160,14 @@ struct PipeOptions {
     // CRC mismatch; with this on the sender names it instead. Costs one CPU CRC pass per frame on the
     // progress thread.
     bool recheck_sent = false;
+    // The transport under send/receive verifies every byte it delivers (dist::Transport::verifies_delivery(): the
+    // usb4 integrity links CRC32C each unit and resend or fail): a host-routed piece is then not CRC'd a second time
+    // here. The 4-byte CRC slot stays on the wire (0 from a sender that skips), so frames keep their size. Ranks
+    // that disagree fail closed: a checking receiver sees 0 != its CRC (a piece CRC mismatch), never a silent pass.
+    // Device-checked pieces keep their device CRC; recheck_sent keeps the sender's CRC (it needs the value).
+    bool delivery_verified = false;
     // Optional STRIX_PAIR_TIMING spans: the engine owns the timeline and its column names and maps the
-    // pipe's own waits onto its columns (step = chunk sequence).
+    // pipe's own waits onto its columns (step = chunk sequence; wire v4: 2q outgoing, 2q + 1 incoming).
     dist::PipelineTimeline* timeline = nullptr;
     struct TimingColumns {
         std::size_t d2h_wait = 0, crc = 0, wire = 0, ack_wait = 0, header_wait = 0, h2d_wait = 0;
@@ -232,8 +238,14 @@ private:
     Checksum checksum_;
     TransferPiece transfer_piece_;
     dist::PipelineTimeline* timeline_ = nullptr;
+    // Timeline row of a frame. Interleaved stages (wire v4, stage_map.hpp StagePipes) run an outgoing and an
+    // incoming pipe on one rank with their own sequences: their rows are 2q (outgoing) and 2q + 1 (incoming), so the
+    // two never add into one row. The engine keys its own seam spans of that frame the same way.
+    std::uint64_t timeline_row(std::uint64_t sequence) const noexcept {
+        return options_.wire_version >= 4U ? 2U * sequence + rank_ : sequence;
+    }
     template<class F> decltype(auto) timed(std::uint64_t step, std::size_t column, F&& operation) {
-        if (timeline_) return timeline_->measure(step, column, std::forward<F>(operation));
+        if (timeline_) return timeline_->measure(timeline_row(step), column, std::forward<F>(operation));
         return operation();
     }
     std::uint32_t piece_crc(std::span<const std::byte> bytes) const {
@@ -286,7 +298,8 @@ private:
                 if (device) crc = timed(sequence, column.crc, [&] { return frame.staging->device_crc(offset, piece.size(), false); });
                 else {
                     if (frame.staging) timed(sequence, column.d2h_wait, [&] { frame.staging->await_piece(offset); });
-                    crc = timed(sequence, column.crc, [&] { return piece_crc(piece); });
+                    if (!options_.delivery_verified || options_.recheck_sent)
+                        crc = timed(sequence, column.crc, [&] { return piece_crc(piece); });
                 }
                 whole.append(crc, piece.size());
                 timed(sequence, column.wire, [&] {
@@ -309,7 +322,9 @@ private:
                     return routed_piece;
                 });
                 if (device && !routed) throw std::logic_error("pair prefill device-checked piece was not moved by the transport");
-                const auto got = timed(sequence, column.crc, [&] {
+                // Host piece over a verifying transport: the transport already checked these bytes.
+                const bool host_checked = !device && options_.delivery_verified;
+                const auto got = host_checked ? crc : timed(sequence, column.crc, [&] {
                     return device ? frame.staging->device_crc(offset, piece.size(), true) : piece_crc(piece); });
                 if (crc != got)
                     throw std::runtime_error(piece_error(device ? "device-routed" : "host-routed", sequence, offset,

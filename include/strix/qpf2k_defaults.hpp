@@ -1,10 +1,15 @@
 #pragma once
 
 #include "strix/engine_profile.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/gsq_a8_groups.hpp"
 #include "strix/model_manifest.hpp"
+#include "strix/levers.hpp"
+
+#include "strix/profile/all_on_engaged.hpp"
 
 #include <array>
+#include <iostream>
 #include <cstdlib>
 #include <cstdint>
 #include <string>
@@ -19,7 +24,7 @@ enum class Item : unsigned {
     moe_xor64, hc_lowband,
 };
 // The common policy row carries values; Qwen retains per-owner admission and
-// injection provenance. name remains the historical environment/receipt key.
+// default provenance. name remains the historical environment/receipt key.
 struct Default : ::strix::profile::DefaultItem {
     Item item;
     constexpr Default(Item key, const char* environment_name, const char* default_value)
@@ -59,11 +64,9 @@ inline constexpr std::array defaults{
 static_assert(defaults.size() < 32U);
 constexpr unsigned bit(Item item) noexcept { return 1U << static_cast<unsigned>(item); }
 
-// Only injected values are excluded from GSQ execution. Keep parsed environment values
+// Only automatic values are excluded from GSQ execution. Keep parsed environment values
 // immutable, and filter AFTER their lazy cache: owners/threads may alternate models.
 inline unsigned defaulted_items = 0U;
-inline unsigned pre_injected = 0U;
-inline bool pre_injected_moe_marker = false;
 inline bool baseline = false;
 inline thread_local bool gsq_model = false;
 inline bool suppressed(Item item, bool gsq = gsq_model) noexcept {
@@ -89,8 +92,8 @@ inline bool cli_sched_defers(bool prefix_cache) noexcept {
 inline const char* long_context_item_suppression(const char* name, bool gsq = gsq_model) noexcept {
     if (baseline) return "baseline";
     if (gsq) return "gsq";
-    if (const char* d = std::getenv("STRIX_QPF2K_DEFAULTS"); d && d[0] == '0') return "STRIX_QPF2K_DEFAULTS=0";
-    if (const char* v = std::getenv(name); v && v[0] == '0') return "explicit-off";
+    if (const char* d = ::strix::levers::raw("STRIX_QPF2K_DEFAULTS"); d && d[0] == '0') return "STRIX_QPF2K_DEFAULTS=0";
+    if (const char* v = strix::envcfg::lookup_unrecorded(name); v && v[0] == '0') return "explicit-off";
     return nullptr;
 }
 inline bool long_context_item_enabled(const char* name, bool gsq = gsq_model) noexcept {
@@ -109,7 +112,42 @@ inline const char* decode_fuse_suppression(Get get, bool base, bool gsq) noexcep
     return nullptr;
 }
 inline bool decode_fuse_enabled() noexcept {
-    return !decode_fuse_suppression([](const char* name) { return std::getenv(name); }, baseline, gsq_model);
+    const char* why = decode_fuse_suppression([](const char* name) { return strix::envcfg::lookup_unrecorded(name); }, baseline, gsq_model);
+    // All-on record: the first suppression of the process is reported once.
+    if (why != nullptr) {
+        static const bool noted = [why] {
+            strix::profile::all_on::engaged("STRIX_QWEN_DECODE_FUSE", false, why, std::cerr);
+            return true;
+        }();
+        (void)noted;
+    }
+    return why == nullptr;
+}
+// GDN one-row decode step, F9 trait `wave` (src/ops/recur/gated_delta_lane_tree.hpp): the two key trees in registers
+// and a residue butterfly instead of the LDS halving tree and its 17 barriers; same pairs, grouping and rounding, so the
+// same state and core bits (EXACT schedule change). Code default ON: the same-build no-model device check
+// (scripts/bench/gdn/gdn_step_bench.hip, gfx1151, 32 value / 16 key heads) gave bitwise equal state and core over 8
+// chained steps and 30.94 -> 29.24 us per call over 30 DRAM-resident states (8 interleaved rounds, no overlap),
+// 12.49 -> 11.07 us cache-resident. STRIX_GDN_STEP_WAVE=0 keeps the block form; baseline and STRIX_QPF2K_DEFAULTS=0 too.
+inline constexpr bool kGdnStepWaveDefault = true;
+template<class Get>
+inline const char* gdn_step_wave_suppression(Get get, bool base, bool code_default = kGdnStepWaveDefault) noexcept {
+    if (base || (get("STRIX_BASELINE") && std::string_view(get("STRIX_BASELINE")) == "1")) return "baseline";
+    if (const char* v = get("STRIX_QPF2K_DEFAULTS"); v && v[0] == '0') return "STRIX_QPF2K_DEFAULTS=0";
+    if (const char* v = get("STRIX_GDN_STEP_WAVE"); v && !v[1] && (v[0] == '0' || v[0] == '1'))
+        return v[0] == '0' ? "explicit-off" : nullptr;
+    return code_default ? nullptr : "code-default-off";
+}
+inline bool gdn_step_wave_enabled() noexcept {
+    const char* why = gdn_step_wave_suppression([](const char* name) { return strix::envcfg::lookup_unrecorded(name); }, baseline);
+    if (why != nullptr && std::string_view(why) != "code-default-off") {
+        static const bool noted = [why] {
+            strix::profile::all_on::engaged("STRIX_GDN_STEP_WAVE", false, why, std::cerr);
+            return true;
+        }();
+        (void)noted;
+    }
+    return why == nullptr;
 }
 // Exact cross-group projection batching adds no rotary arithmetic.
 template<class Get>
@@ -123,9 +161,31 @@ inline bool index_batch_enabled(Get get, bool base, bool gsq) {
         if (const char* value = get(name); value && value[0] == '0') return false;
     return true;
 }
+inline const char* raw(const char* name) noexcept;
 inline bool index_batch_enabled() {
-    return index_batch_enabled([](const char* name) { return std::getenv(name); }, baseline, gsq_model);
+    return index_batch_enabled(raw, baseline, gsq_model);
 }
+// Once-read launch policy for verify scoring, PLE warming and HC norm storage.
+inline bool window_attn_v2_switch(const char* setting, const char* master, bool base) {
+    const auto off = [](const char* v) {
+        return v && (std::string_view(v) == "0" || std::string_view(v) == "off" || std::string_view(v) == "false");
+    };
+    return !base && !off(setting) && !(master && master[0] == '0');
+}
+
+inline bool ple_window_warm_switch(const char* setting, const char* master, const char* base) {
+    if (setting != nullptr) return std::string_view(setting) != "0";
+    return !(master && master[0] == '0') && !(base && std::string_view(base) == "1");
+}
+
+constexpr unsigned hc_recompute_norm_mode(const char* setting) noexcept {
+    return !setting || !setting[0] ? 2U : setting[0] != '0' ? 1U : 0U;
+}
+
+constexpr bool hc_recompute_norm_enabled(unsigned mode, bool wmma_output) noexcept {
+    return mode == 1U || (mode == 2U && wmma_output);
+}
+
 class ModelScope {
 public:
     explicit ModelScope(bool gsq) noexcept : previous_(gsq_model) { gsq_model = gsq; }
@@ -208,25 +268,50 @@ bool prepare_first_block_admission(bool early_setup, PrefillConstruction constru
         return false;
     auto setup_session = live;
     hand_off(setup_session);
-    owner.prepare_prefill_geometry(setup_session);
-    return true;
+    return owner.prepare_prefill_geometry(setup_session);
+}
+// The single-request owner's startup first-block admission (CLI, before the generation request timer): which request
+// takes it and, when declined, the first condition that keeps the admission inside the first block. The first prompt
+// dispatch pays three cold costs: code-object loading (eager by default: strix/device/eager_code_load.hpp), the row
+// pools (reserved when the tiled owner is built, every route) and this immutable admission. The tiled capability prompt
+// route takes the same owner as the qualified route, so this one rule covers both. No kernel is launched and no
+// memory is reserved by the admission; it runs at most once per owner (prepare_first_block_admission).
+struct StartupFirstBlockRequest {
+    bool early_setup = false;            // options.early_setup (STRIX_QPF2K_EARLY_SETUP / --no-early-setup)
+    bool tiled_owner = false;            // a compiled tiled prefill plan and its owner exist
+    bool mtp = false, http_serve = false, session_cache = false, prefix_state = false, rtx_state = false;
+    bool request_timing = false;         // the generation request is timed (no recording / oracle mode)
+    std::uint64_t prompt_rows = 0, tile_rows = 0, next_position = 0;
+};
+// Empty when the startup admission is taken; else the reason it stays in the first block.
+constexpr std::string_view startup_first_block_decline(const StartupFirstBlockRequest& r) noexcept {
+    if (!r.early_setup) return "early-setup-off";
+    if (!r.tiled_owner) return "no-tiled-owner";
+    if (r.mtp) return "mtp";
+    if (r.http_serve) return "http-serve";
+    if (r.session_cache) return "session-cache";
+    if (r.prefix_state) return "prefix-state";
+    if (r.rtx_state) return "rtx-state";
+    if (r.prompt_rows < r.tile_rows) return "prompt-shorter-than-tile";
+    if (r.next_position != 0U) return "session-not-at-start";
+    if (!r.request_timing) return "untimed-request";
+    return {};
 }
 enum class PrefillOwner : unsigned { single_request, resident_server };
 struct Organization {
     unsigned items = 0U;      // defaults this owner may take
     unsigned pipe_mask = ~0U; // bits of the default row-pipeline mask this owner takes
 };
-// The single-request owner also takes its reclamation and decoding items; a resident server keeps its own
-// (historical items at startup, decode organisation from its own admission) and adds only the organisation.
-constexpr Organization admitted_organization(PrefillOwner owner) noexcept {
+// Resident reclamation is admitted through the paged file owner.
+constexpr Organization admitted_organization(PrefillOwner owner, bool paged_reclaim = false) noexcept {
     return owner == PrefillOwner::single_request ? Organization{~0U, ~0U}
-        : Organization{prefill_organization_items, serving_pipe_mask};
+        : Organization{prefill_organization_items | (paged_reclaim ? bit(Item::ple_reclaim) : 0U), serving_pipe_mask};
 }
 // Every default the single-request owner takes and the resident server does not, with the reason serving requires
 // it. An item without a reason here is an unexplained difference: the parity host test fails on it.
 constexpr const char* serving_exclusion_reason(Item item) noexcept {
     switch (item) {
-    case Item::ple_reclaim: return "resident weights stay registered; reclamation keeps its own route admission";
+    case Item::ple_reclaim: return "resident reclamation requires explicit paging admission";
     case Item::cohort_lean: case Item::rows_lean: case Item::dispatch_fuse:
         return "decode organisation belongs to the batch runner's own admission";
     default: return nullptr;
@@ -242,59 +327,88 @@ unsigned apply_organization(const Organization& policy, Get get, Put put) {
         return mask != 0U && put(name, std::to_string(mask).c_str());
     }, policy.items);
 }
-// Startup injection writes into the real environment, so a process that re-executes itself before
-// undo_pre_injected (eager code loading restarts the image) hands its injected values to the new image, which
-// would find them set and treat them as user values. This marker carries the injected set (items, plus
-// pre_injected_marker_moe for STRIX_QPF2K_MOE_DEFAULTED) across execv, like STRIX_QPF2K_MOE_DEFAULTED carries
-// the MoE provenance; the new image restores provenance only for items whose value still equals the default.
-// Internal provenance, not an execution control: identities and environment sweeps skip it, and
-// undo_pre_injected erases it with the values.
-inline constexpr const char* pre_injected_env = "STRIX_QPF2K_PRE_INJECTED";
-inline constexpr unsigned pre_injected_marker_moe = 1U << 31;
-static_assert(defaults.size() < 31U);
-template<class Get>
-unsigned carried_pre_injected(Get get, unsigned allowed) {
-    const char* text = get(pre_injected_env);
-    if (!text || !*text) return 0U;
-    char* end = nullptr;
-    // unsigned long long: 64 bits on every platform, so "-1" and overflow exceed the 32-bit range
-    // here as they do with Linux's 64-bit unsigned long (Windows' is 32 bits and would wrap to it).
-    const auto value = std::strtoull(text, &end, 10);
-    if (!end || *end || value > 0xffffffffULL) return 0U;
-    unsigned carried = 0U;
-    for (const auto& entry : defaults) {
-        if (!(value & bit(entry.item)) || !(allowed & bit(entry.item))) continue;
-        const char* current = get(entry.name);
-        if (current && std::string_view(current) == entry.on) carried |= bit(entry.item);
-    }
-    if ((value & pre_injected_marker_moe) && get("STRIX_QPF2K_MOE_DEFAULTED")) carried |= pre_injected_marker_moe;
-    return carried;
-}
-template<class Get, class Put>
-void initialize_before_main(Get get, Put put) {
-    const bool had_marker = get("STRIX_QPF2K_MOE_DEFAULTED") != nullptr;
-    // Read before initialize: a marker counts only where defaults are enabled (initialize returns early otherwise).
-    const unsigned carried = carried_pre_injected(get, startup_items);
-    pre_injected = initialize(get, put, startup_items);
-    pre_injected_moe_marker = !had_marker && get("STRIX_QPF2K_MOE_DEFAULTED");
-    const bool enabled = !baseline && !(get("STRIX_BASELINE") && std::string_view(get("STRIX_BASELINE")) == "1") &&
-        !(get("STRIX_QPF2K_DEFAULTS") && get("STRIX_QPF2K_DEFAULTS")[0] == '0');
-    if (enabled) {
-        pre_injected |= carried & ~pre_injected_marker_moe;
-        pre_injected_moe_marker = pre_injected_moe_marker || (carried & pre_injected_marker_moe) != 0U;
-    }
-    defaulted_items |= pre_injected;
-    if (pre_injected || pre_injected_moe_marker)
-        put(pre_injected_env, std::to_string(pre_injected | (pre_injected_moe_marker ? pre_injected_marker_moe : 0U)).c_str());
-}
-template<class Erase>
-void undo_pre_injected(Erase erase) {
+// The startup and effective-config resolvers bind the selected values for the
+// runtime owner. Callers still use the public environment switches as inputs.
+inline constexpr std::string_view moe_defaulted_name = "STRIX_QPF2K_MOE_DEFAULTED";
+
+struct ResolvedLevers {
+    ::strix::levers::LeverSet values;
+    unsigned defaulted = 0U;
+    bool baseline = false;
+};
+
+inline bool owns_setting(std::string_view name) noexcept {
+    if (name == moe_defaulted_name) return true;
     for (const auto& entry : defaults)
-        if (pre_injected & bit(entry.item)) erase(entry.name);
-    if (pre_injected_moe_marker) erase("STRIX_QPF2K_MOE_DEFAULTED");
-    erase(pre_injected_env);
-    pre_injected = defaulted_items = 0U;
-    pre_injected_moe_marker = false;
-    baseline = true;
+        if (name == entry.name) return true;
+    return false;
 }
+
+template <class Get>
+ResolvedLevers resolve_startup(Get get) {
+    ResolvedLevers selected;
+    for (const auto& entry : defaults)
+        if (const char* value = get(entry.name))
+            selected.values.set(entry.name, value, ::strix::levers::Source::environment);
+    if (const char* value = get(moe_defaulted_name.data()))
+        selected.values.set(std::string(moe_defaulted_name), value, ::strix::levers::Source::environment);
+    selected.defaulted = initialize(get, [&](const char* name, const char* value) {
+        selected.values.set(name, value, ::strix::levers::Source::adapter);
+        return true;
+    }, startup_items);
+    return selected;
+}
+
+// The binding is installed during startup before worker threads exist.
+// A serial retry restores the previous binding after the request owner drains.
+inline const ResolvedLevers* resolved_levers = nullptr;
+
+class ResolvedLeversScope {
+public:
+    explicit ResolvedLeversScope(const ResolvedLevers& selected) noexcept
+        : previous_(resolved_levers), old_defaulted_(defaulted_items), old_baseline_(baseline) {
+        resolved_levers = &selected;
+        defaulted_items = selected.defaulted;
+        baseline = selected.baseline;
+    }
+    ~ResolvedLeversScope() {
+        resolved_levers = previous_;
+        defaulted_items = old_defaulted_;
+        baseline = old_baseline_;
+    }
+    ResolvedLeversScope(const ResolvedLeversScope&) = delete;
+    ResolvedLeversScope& operator=(const ResolvedLeversScope&) = delete;
+
+private:
+    const ResolvedLevers* previous_;
+    unsigned old_defaulted_;
+    bool old_baseline_;
+};
+
+inline const char* raw(const char* name) noexcept {
+    if (const auto* request_value = ::strix::levers::request_raw(name)) return request_value;
+    if (resolved_levers)
+        if (const auto* entry = resolved_levers->values.get(name))
+            return entry->value.c_str();
+    return ::strix::levers::raw(name);
+}
+
+inline void record(const char* name, std::string value) {
+    const char* requested = ::strix::envcfg::lookup_unrecorded(name);
+    ::strix::envcfg::record(name, requested, std::move(value));
+}
+
+inline bool flag(const char* name, bool fallback, EnvFlagMatch match = EnvFlagMatch::first_character) {
+    const bool enabled = ::strix::envcfg::parse_flag(raw(name), fallback, match);
+    record(name, enabled ? "1" : "0");
+    return enabled;
+}
+
+inline int integer(const char* name, int fallback) {
+    const char* value = raw(name);
+    const int selected = value ? std::atoi(value) : fallback;
+    record(name, std::to_string(selected));
+    return selected;
+}
+
 } // namespace strix::qpf2k

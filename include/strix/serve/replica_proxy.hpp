@@ -1,8 +1,10 @@
 #pragma once
 
 // Front end glue of the two-replica router: reads each replica's status route, asks ReplicaRouter where a request
-// goes and passes the request and its response through unchanged. Model-agnostic: it never parses a response body.
+// goes and passes the request and its response through unchanged. Model-agnostic: response bytes are never changed.
+// With the priced policy it reads the SSE framing of generation streams to time their token events.
 
+#include "strix/serve/http_client.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/serve/replica_router.hpp"
@@ -21,8 +23,10 @@ struct ReplicaEndpoint {
     std::string host;
     std::uint16_t port = 0;
 };
-// "host:port" or "http://host:port[/]". nullopt when malformed.
+// "host:port" or "http://host:port[/]". URI IPv6 zones use "%25"; bare socket hosts use "%".
 [[nodiscard]] std::optional<ReplicaEndpoint> parse_replica_endpoint(std::string_view text);
+// Reject unresolved endpoints and overlaps between their resolved TCP destinations.
+void require_distinct_replicas(const std::vector<ReplicaEndpoint>& replicas);
 
 struct ReplicaProxyConfig {
     std::vector<ReplicaEndpoint> replicas;
@@ -33,11 +37,45 @@ struct ReplicaProxyConfig {
     int idle_timeout_ms = 0;
     std::size_t affinity_entries = 4096;
     std::size_t block_bytes = 1024;
+    // count (default) = requests in flight; tokens = outstanding token estimates; priced = milliseconds from the
+    // prefill and decode ledgers and the live speed estimators. priced, the idle-peer guard and the slot cap are
+    // opt-in until a device run qualifies them.
+    WorkPolicy work = WorkPolicy::count;
+    bool pair = false;  // use the pair capacity tie-break and report the active serving form
+    // KV bytes reserved per estimated token at placement. 0 (default) = no KV is reserved, unless
+    // kv_from_workers adopts the value the workers publish in their status capacity (`kv_bytes_per_token`).
+    std::uint64_t kv_bytes_per_token = 0;
+    bool kv_from_workers = false;  // opt-in; a non-zero kv_bytes_per_token wins over the published value
+    bool idle_peer_guard = false;  // an idle replica takes a request from a busy replica that holds its prefix
+    bool slot_cap = false;         // never forward more generation requests to a worker than its slots_total
+    // Idle-peer guard: shortest matched prefix (estimated tokens) a busy holder keeps. 0 = by block size: one block
+    // with the priced policy, whose cost comparison decides; 16 blocks with the others, which have no other test.
+    std::uint64_t guard_min_prefix_tokens = ReplicaRouterOptions::kGuardPrefixAuto;
+    // Priced policy: the holder keeps the request while what it costs there beyond the decode both replicas would
+    // pay (prefill ahead of it, its unmatched prompt, the cohort term) is below this times the idle peer's.
+    double guard_cost_ratio = 0.85;
+    // Decode slowdown per request already decoding on a replica (priced policy). A device property: 0 unless the
+    // deployment states it.
+    double cohort_dilation = 0.0;
+    std::uint32_t estimator_warmup_samples = 1;     // samples discarded after a start, a replacement, a recovery
+    std::uint32_t estimator_stale_placements = 32;  // placements after which an unsampled estimate is retried; 0 = never
+    // Requests that may wait for a slot when every worker is at its cap. kAutoMaxQueued = four times the healthy
+    // workers' slots; 0 = no queue (a saturated placement is answered 503 at once).
+    static constexpr std::size_t kAutoMaxQueued = static_cast<std::size_t>(-1);
+    std::size_t max_queued = kAutoMaxQueued;
+    int queue_timeout_ms = 30000;      // longest wait for a slot; then 503 with Retry-After
+    // Shortest prompt first; each waited ms counts as this many fewer tokens. A short prompt's head start is bounded
+    // by half of queue_timeout_ms.
+    double queue_aging_tokens_per_ms = 8.0;
 };
 
 class ReplicaProxy {
 public:
     explicit ReplicaProxy(ReplicaProxyConfig config);
+
+    // Before serving a policy-validated placement, verify a distinct worker instance per endpoint and
+    // pin the socket address that reported it. Throws if any endpoint cannot establish its own identity.
+    void admit_distinct_workers();
 
     // Reads every replica's status route once (blocking, at most status_timeout_ms each). A replica that stops
     // answering, or reports failed/draining, is skipped until a later refresh sees it healthy again; a replica that
@@ -45,23 +83,63 @@ public:
     void refresh();
 
     // HttpHandler body. Routes owned by the router: GET /router/status, GET /health and /v1/health.
-    // Everything else is forwarded to one replica. A request is sent again to another replica only when no byte of
-    // it left this host (connection refused); after that a failure is answered with 502, never with a second attempt.
+    // A session delete (DELETE /v1/sessions/<id>) is sent to every healthy replica: a session that moved while its
+    // holder was away, or that an earlier router placed elsewhere, can exist on more than one worker. The answer
+    // relayed is a success when any replica deleted it (the holder's first), else the holder's, else the first;
+    // `X-Strix-Fanout` carries the number of replicas that answered. A session command a replica answers with
+    // success binds the session to it; no other control request binds or moves a session.
+    // Everything else is forwarded to one replica. Only generation requests hold a worker slot: with the slot cap on
+    // and every worker at its cap a generation waits for a completion (bounded by max_queued and queue_timeout_ms,
+    // then 503 with Retry-After), behind the requests already waiting; control requests are forwarded at once. A
+    // request is sent again to another replica only when no byte of it left this host (connection refused); after
+    // that a failure is answered with 502, never with a second attempt. With the priced policy the first token event
+    // of an SSE generation stream moves its request from the router's prefill ledger to decode and feeds the
+    // time-to-first-token estimator, and a completed stream feeds the per-event estimator. Comment frames and the
+    // events a worker sends before prefill ends are not token events. A generation that is not an SSE stream holds
+    // its slot, stays in the prefill ledger until it completes and gives no sample (`unmeasured_generations`).
     void handle(const HttpRequest& request, HttpResponseWriter& response);
 
     [[nodiscard]] std::vector<ReplicaState> states() const;
     [[nodiscard]] Json status() const;
 
 private:
-    struct Counters { std::uint64_t forwarded = 0, failed = 0, by_session = 0, by_prefix = 0, by_load = 0; };
+    struct Counters {
+        std::uint64_t forwarded = 0, failed = 0, by_session = 0, by_prefix = 0, by_load = 0, refused = 0, unverified = 0;
+        std::uint64_t by_fanout = 0;   // session deletes sent here as one of every healthy replica
+    };
+    struct Placed {
+        std::size_t replica = kNoReplica;
+        std::uint64_t generation = 0;
+        RouteReason reason = RouteReason::none;
+        std::string expect_worker;
+        bool stale = false;   // a queued attempt whose turn ended before it could place (capacity changed)
+    };
     void forward(const HttpRequest& request, HttpResponseWriter& response);
+    void delete_session(const HttpRequest& request, HttpResponseWriter& response, std::string_view session);
+    // The request as it leaves for `replica`: hop-by-hop headers dropped, dispatch-time admission headers added.
+    [[nodiscard]] HttpClientRequest outgoing(const HttpRequest& request, std::size_t replica,
+        const std::string& expect_worker) const;
+    // A worker that refused or did not verify a placement, or failed after the request left: out of rotation until
+    // the next status sweep admits it again. No-op when the slot's worker or health changed since `generation`.
+    // Caller holds mutex_; returns whether the quarantine was applied.
+    bool quarantine(std::size_t replica, std::uint64_t generation);
+    // `turn`: the admission queue's turn of a waiting request. Its placement happens only while that turn is current.
+    Placed place(const RouteRequest& route, std::uint64_t excluded, std::optional<std::uint64_t> turn = {});
+    void capacity_changed();  // caller holds mutex_: wakes the admission queue in step with the change
+    [[nodiscard]] std::uint64_t kv_bytes_per_token() const;  // caller holds mutex_
+    ReplicaState probe(std::size_t replica, const std::string& connect_host) const;
 
     ReplicaProxyConfig config_;
     ReplicaRouter router_;
     mutable std::mutex mutex_;
+    std::vector<std::string> connect_hosts_; // populated once by policy admission, before serving
+    std::string admitted_execution_;         // the workers' common execution_identity (empty: not published)
     std::vector<ReplicaState> states_;
+    std::vector<std::uint64_t> generations_; // advances when a slot's worker or availability changes
     std::vector<Counters> counters_;
-    std::atomic<std::uint64_t> retried_{0}, unplaced_{0};
+    AdmissionQueue queue_;
+    std::atomic<std::uint64_t> retried_{0}, unplaced_{0}, queued_total_{0}, queue_timeouts_{0}, queue_rejected_{0},
+        unmeasured_{0};
 };
 
 } // namespace strix::serve

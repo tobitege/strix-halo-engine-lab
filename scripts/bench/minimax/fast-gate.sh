@@ -47,6 +47,8 @@ run)
     d=$out/$name
     [[ -e $d-r0 ]] && kit_die "run dir $d-r0 exists (never reused)"
     peer_out=${KIT_PEER_OUT:-$out}
+    # The peer's dump prefix lives in $peer_out/$name-r1, which seal reads; the pair runner's own peer directory differs.
+    ((rows > 0)) && { kit_peer "mkdir -p $(printf %q "$peer_out/$name-r1")" || kit_die 'peer dump directory'; }
     q=(STRIX_SESSION_CACHE=0 STRIX_MM_STATE_FNV=1) q1=() q0=()
     if ((rows > 0)); then
         q+=(STRIX_MM_QUALITY_ROWS=$rows STRIX_MM_QUALITY_SELECT=1)
@@ -58,8 +60,12 @@ run)
         --slots 1 --capacity "$cap" --max-rows 4096 "${SA[@]}" "${A[@]}")
     export KIT_TAG=$name KIT_ARM=$name KIT_ROUND=0 KIT_TOKENS=0 KIT_EXPECTED=0
     export KIT_RECEIPT_ARGS='--need-prefill --family minimax --require ranks.AGREE'
+    # Rank 1 prints its first "rank 1" line only after its transport to rank 0 is up, and rank 0 starts only after
+    # this wait, so the generic 120 s default only idles the ticket. A short head start for rank 1 is enough.
+    # Its early kv / strix-kv line is the ready signal (printed before the transport waits for rank 0).
+    export KIT_PEER_WAIT=${KIT_PEER_WAIT:-30}
     printf '%s\n' "${E[@]}" >"$out/$name.env"
-    kit_pair_arm "$d" "$(($(kit_left) - 3))" 'rank 1|what\(\)' p1 p0 ;;
+    kit_pair_arm "$d" "$(($(kit_left) - 3))" '^kv=|^strix-kv:|rank 1|what\(\)' p1 p0 ;;
 seal)
     [[ -n $name && -n $bin ]] || kit_die 'seal needs --arm and --bin'
     EA=(); while read -r e; do [[ -n $e ]] && EA+=(--env "$e"); done <"$out/$name.env"

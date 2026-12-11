@@ -15,6 +15,7 @@
 #include "strix/gguf_reader.hpp"
 
 #include <cuda_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -401,15 +402,15 @@ int main() {
             }
         }
 
-        if (const char* path = std::getenv("STRIX_DS41_EXPERTS_GGUF")) {
+        if (const char* path = ::strix::levers::raw("STRIX_DS41_EXPERTS_GGUF")) {
             const auto file = strix::gguf::read_file(path);
             const auto find = [&](const std::string& name) -> const strix::gguf::TensorInfo& {
                 for (const auto& t : file.tensors)
                     if (t.name == name) return t;
                 throw std::runtime_error("missing tensor " + name);
             };
-            const char* layers_env = std::getenv("STRIX_DS41_LAYERS");
-            const char* routes_path = std::getenv("STRIX_DS41_ROUTES");
+            const char* layers_env = ::strix::levers::raw("STRIX_DS41_LAYERS");
+            const char* routes_path = ::strix::levers::raw("STRIX_DS41_ROUTES");
             std::istringstream ls(layers_env ? layers_env : "2,20");
             std::string item;
             while (std::getline(ls, item, ',')) {

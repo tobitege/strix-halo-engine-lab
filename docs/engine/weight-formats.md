@@ -5,6 +5,16 @@ its operand image, backend and arithmetic identity. A container parser recognisi
 a type does not make that type executable. The initial implementation preserves
 all existing production choices and numerical contracts.
 
+The shared container readers live in [`src/weight/readers/`](../../src/weight/readers/)
+and return an index for GGUF, safetensors and Strix packs. `weight::validate_binding`
+checks format, role and shape. Storage semantics live under
+[`include/strix/weight/formats/`](../../include/strix/weight/formats/). The
+[low-precision capability table](../../include/strix/lowprec/capability.hpp) defines the
+instruction classes available on each architecture. The backend catalogue still
+requires a compatible operation binding for the selected format and numerical
+identity. A reader migration can preserve a family's existing loaded views and execution
+path. [Español](shared-cores.es.md#ejecución-y-admisión-de-pesos)
+
 The [binding census](../../tests/wfmt/bindings.json) records the audited source
 revision, every recognised GGUF geometry, typed-only and parse-only entries,
 legacy consumer sites and the owned migration work items P02–P14. Safetensors
@@ -34,7 +44,7 @@ its arithmetic or qualification status.
 The current descriptors are an inventory, not complete arithmetic specifications.
 Before migration, freeze unspecified rounding, reduction, tiny-input, accumulation
 and transform boundaries and qualify them with operation-specific byte captures.
-Registry/source entrypoints are declarations at this stage, not a usable weight API.
+The shared weight API indexes containers, validates bindings and exposes the admitted tensor views.
 Borrowed strings/spans require stable backing storage that outlives every copy;
 strings remain immutable, while spans permit mutation according to their types.
 Dynamic registries must own stable storage for them.

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the production MiniMax source census against disposable scoped trees."""
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -11,26 +12,14 @@ scratch = pathlib.Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else pathlib.
 binary = pathlib.Path(sys.argv[1]).resolve()
 
 def copy_scope(dest):
-    for rel in ("src/minimax", "src/cuda/models/minimax", "src/moe_core", "src/dspark_common", "src/xport",
-                "include/strix/minimax", "include/strix/session", "src/session"):
-        shutil.copytree(root / rel, dest / rel)
-    (dest / "include/strix/serve").mkdir(parents=True)
-    shutil.copy2(root / "include/strix/serve/session_runtime.hpp", dest / "include/strix/serve/session_runtime.hpp")
-    for rel in ("src/hip/weight/trellis_sources.hpp", "CMakeLists.txt", "cmake/StrixSession.cmake", "src/serve/engine.cpp",
-                "src/serve/session_runtime.cpp", "include/strix/serve/engine.hpp",
-                "include/strix/prefill_headless.hpp", "include/strix/pinned_host.hpp",
-                "include/strix/lever.hpp", "src/dist_communicator.cpp"):
-        target = dest / rel
+    # Build the reviewed snapshot from the same receipt the audit executable uses.
+    receipt = (root / "tests/minimax_route_identity_sources.inc").read_text(encoding="utf-8")
+    for relative in re.findall(r'^\{"([^\"]+)", 0x[0-9a-fA-F]+ULL\},$', receipt, re.M):
+        source = root / relative
+        target = dest / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(root / rel, target)
-    for base, prefix in (("apps", "minimax_"), ("src", "minimax_"), ("src", "hip_minimax_"),
-                         ("include/strix", "minimax_"), ("include/strix", "hip_minimax_"),
-                         ("src", "bp_codec."), ("include/strix", "bp_codec.")):
-        target_dir = dest / base
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for path in (root / base).iterdir():
-            if path.is_file() and path.name.startswith(prefix):
-                shutil.copy2(path, target_dir / path.name)
+        if source.is_file():
+            shutil.copy2(source, target)
 
 def audit(tree):
     return subprocess.run([str(binary), "--audit-sources", str(tree)], text=True,
@@ -112,7 +101,8 @@ with tempfile.TemporaryDirectory(prefix="queue-owner-", dir=scratch) as temp:
 
 print("PASS receipted Git snapshot and source audit negatives; current source gate retains seven unresolved rows")
 
-for relative in ("include/strix/pinned_host.hpp", "include/strix/lever.hpp", "src/dist_communicator.cpp"):
+for relative in ("include/strix/pinned_host.hpp", "include/strix/lever.hpp", "src/dist_communicator.cpp",
+                 "src/minimax/serve/serve_runtime.cpp", "src/serve/cohort_decode.cpp"):
     with tempfile.TemporaryDirectory(prefix="host-pin-", dir=scratch) as temp:
         tree = pathlib.Path(temp) / "tree"
         copy_scope(tree)

@@ -2,7 +2,7 @@
 // Q8_0 only. Keep GSQ and Q6P32 adapters outside this component.
 inline bool dense_a8_small_enabled() {
     static const bool enabled = [] {
-        const char* v = std::getenv("STRIX_DENSE_A8_WMMA_SMALL");
+        const char* v = ::strix::levers::raw("STRIX_DENSE_A8_WMMA_SMALL");
         return v && std::strcmp(v, "1") == 0;
     }();
     return enabled && !known_window_cohort_feature_off("densesmall"); // in-process A/B: STRIX_COHORT_AB_OFF=densesmall
@@ -11,6 +11,37 @@ inline bool dense_a8_small_enabled() {
 inline void dense_a8_small_note_active(unsigned rows) {
     static const bool once = [rows] {
         std::fprintf(stderr, "lever active: STRIX_DENSE_A8_WMMA_SMALL (first launch: %u rows)\n", rows);
+        return true;
+    }();
+    static_cast<void>(once);
+}
+
+// Small-row plan of the 16-row tile form (project_rows_dense_a8_wmma_kernel with 2..15 real rows):
+// one quantizer launch into the family slot, then one pass over the weights with every row in the
+// tile. Per row the bits of the 1..8-row dot4 form (same codes, deltas and ascending block chain).
+// Default is DATA: a Site may define `static constexpr unsigned a8_row_tile_rows`, a mask with bit r set
+// when the tile won over dot4 at r rows (measured warm fixture, gfx1151); no member = never.
+// STRIX_DENSE_A8_ROW_TILE overrides every site: 0 = never, N >= 2 = windows of at least N rows.
+// In-process A/B: STRIX_COHORT_AB_OFF=densetile.
+template <class Site> constexpr unsigned a8_row_tile_mask() {
+    if constexpr (requires { Site::a8_row_tile_rows; }) return Site::a8_row_tile_rows;
+    else return 0U;
+}
+constexpr bool a8_row_tile_mask_has(unsigned mask, unsigned rows) { return rows < 32U && ((mask >> rows) & 1U) != 0U; }
+static_assert(!a8_row_tile_mask_has(0U, 8U) && a8_row_tile_mask_has(0x130U, 4U) && !a8_row_tile_mask_has(0x130U, 6U));
+inline int dense_a8_row_tile_override() {
+    static const int from = strix::envcfg::integer("STRIX_DENSE_A8_ROW_TILE", -1);
+    return from;
+}
+template <class Site> inline bool dense_a8_row_tile() {
+    if (known_window_cohort_feature_off("densetile")) return false;
+    const int from = dense_a8_row_tile_override();
+    if (from >= 0) return from >= 2 && Site::rows >= static_cast<unsigned>(from);
+    return a8_row_tile_mask_has(a8_row_tile_mask<Site>(), Site::rows);
+}
+inline void dense_a8_row_tile_note_active(unsigned rows) {
+    static const bool once = [rows] {
+        std::fprintf(stderr, "lever active: dense A8 row tile (first launch: %u rows)\n", rows);
         return true;
     }();
     static_cast<void>(once);
@@ -73,8 +104,8 @@ __global__ __launch_bounds__(128) void project_rows_dense_a8_small_kernel(
                     }
                     da = r == j ? d : da;
                 }
-                auto c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, magic, false);
-                c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, c, false);
+                auto c = STRIX_HIP_WMMA_IU8(true, a0, true, b0, magic, false);
+                c = STRIX_HIP_WMMA_IU8(true, a1, true, b1, c, false);
 #pragma unroll
                 for (unsigned e = 0; e < 8U; ++e) {
                     float scale = __shfl(dw, static_cast<int>(dense_a8_small::scale_lane(lane, e)), 32);
@@ -100,5 +131,5 @@ void launch_dense_a8_small(const Site& site, const DenseA8Slot& slot, hipStream_
     if (!site.outputs) return;
     dense_a8_small_note_active(Site::rows);
     const unsigned blocks = std::min((site.outputs + 63U) / 64U, resident_blocks<kernel, 128U>(0U));
-    hipLaunchKernelGGL(kernel, dim3(blocks), dim3(128U), 0, stream, site, slot.codes, slot.deltas);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(blocks), dim3(128U), 0, stream, site, slot.codes, slot.deltas);
 }

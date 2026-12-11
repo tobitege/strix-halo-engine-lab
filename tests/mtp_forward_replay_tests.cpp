@@ -1,4 +1,4 @@
-#include "strix/mtp_forward_replay.hpp"
+#include "strix/spec/mtp/mtp_forward_replay.hpp"
 
 #include <iostream>
 #include <limits>

@@ -5,7 +5,9 @@
 // [K/16][N/16][column within tile][K within tile / 2], FP16 scale per column and K64 group at [n][K/64]); N is padded
 // to a multiple of 64 (one wave of the W4A16 core covers 64 columns); pad columns hold zero nibbles and scale 0.
 #include "core/iu4.hpp"
+#include "strix/numeric/f16_bits.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -27,43 +29,9 @@ constexpr std::size_t copy_bytes(std::size_t n, std::size_t k) { return packed_b
 // Q8_0 source: rows of K/32 blocks of 34 bytes (f16 d, 32 int8).
 constexpr std::size_t q8_row_bytes(std::size_t k) { return k / 32U * 34U; }
 
-// Software IEEE binary16 (round to nearest even), identical on host and device.
-STRIX_ONFLY_HD inline std::uint16_t f32_to_f16_bits(float f) {
-    std::uint32_t x;
-    __builtin_memcpy(&x, &f, 4);
-    const std::uint32_t sign = (x >> 16U) & 0x8000U, e = (x >> 23U) & 0xffU, m = x & 0x7fffffU;
-    if (e == 0xffU) return static_cast<std::uint16_t>(sign | 0x7c00U | (m ? 0x200U : 0U));
-    const int exp = static_cast<int>(e) - 112;
-    if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7c00U);
-    if (exp <= 0) {
-        if (exp < -10) return static_cast<std::uint16_t>(sign);
-        const std::uint32_t full = m | 0x800000U, shift = static_cast<std::uint32_t>(14 - exp);
-        std::uint32_t half = full >> shift;
-        const std::uint32_t rem = full & ((1U << shift) - 1U), mid = 1U << (shift - 1U);
-        if (rem > mid || (rem == mid && (half & 1U))) ++half;
-        return static_cast<std::uint16_t>(sign | half);
-    }
-    std::uint32_t half = (static_cast<std::uint32_t>(exp) << 10U) | (m >> 13U);
-    const std::uint32_t rem = m & 0x1fffU;
-    if (rem > 0x1000U || (rem == 0x1000U && (half & 1U))) ++half;
-    return static_cast<std::uint16_t>(sign | half);
-}
-STRIX_ONFLY_HD inline float f16_bits_to_f32(std::uint16_t h) {
-    const std::uint32_t sign = (static_cast<std::uint32_t>(h) & 0x8000U) << 16U, e = (h >> 10U) & 0x1fU, m = h & 0x3ffU;
-    std::uint32_t x;
-    if (e == 0U) {
-        if (m == 0U) x = sign;
-        else {  // subnormal: m * 2^-24, exact in F32
-            float v = static_cast<float>(m) * 0x1p-24f;
-            __builtin_memcpy(&x, &v, 4);
-            x |= sign;
-        }
-    } else if (e == 31U) x = sign | 0x7f800000U | (m << 13U);
-    else x = sign | ((e + 112U) << 23U) | (m << 13U);
-    float f;
-    __builtin_memcpy(&f, &x, 4);
-    return f;
-}
+// Software IEEE binary16 (round to nearest even), identical on host and device: the shared strix/numeric/f16_bits.hpp.
+using ::strix::numeric::f16_bits::f16_bits_to_f32;
+using ::strix::numeric::f16_bits::f32_to_f16_bits;
 
 // 64 dequantised weights of one column / group -> nibbles q[0..63] (RNE, [-7,7] legacy or [-8,7] fast full range)
 // and the FP16 scale bits; the stored (FP16) scale is the one used for quantisation.
@@ -112,6 +80,38 @@ STRIX_ONFLY_HD inline void dequant_q8_group(const std::uint8_t* row, unsigned g,
         for (unsigned j = 0; j < 32U; ++j) w[32U * b + j] = d * static_cast<float>(static_cast<std::int8_t>(blk[2U + j]));
     }
 }
+STRIX_ONFLY_HD inline float bf16_bits_to_f32(std::uint16_t b) {
+    const std::uint32_t x = static_cast<std::uint32_t>(b) << 16U;
+    float f;
+    std::memcpy(&f, &x, 4);
+    return f;
+}
+// One 32-weight Q8_0 block by ggml's quantize_row_q8_0_ref rule: d = amax / 127 stored as FP16 (RNE), q = round half away
+// from zero of x * (1 / d) with the F32 d (not the stored FP16). The load-time BF16 -> Q8_0 transcode
+// (core::convert_bf16_q8_0) and its host reference run this one function. Finite inputs.
+STRIX_ONFLY_HD inline void quantise_q8_0_block(const float* x, std::uint8_t* blk) {
+    float amax = 0.0f;
+    for (unsigned j = 0; j < 32U; ++j) {
+        const float a = x[j] < 0.0f ? -x[j] : x[j];
+        amax = a > amax ? a : amax;
+    }
+    const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+    const std::uint16_t h = f32_to_f16_bits(d);
+    blk[0] = static_cast<std::uint8_t>(h & 0xffU);
+    blk[1] = static_cast<std::uint8_t>(h >> 8U);
+    for (unsigned j = 0; j < 32U; ++j) blk[2U + j] = static_cast<std::uint8_t>(static_cast<std::int8_t>(roundf(x[j] * id)));
+}
+// Host reference of convert_bf16_q8_0: N rows of K BF16 weights (K % 32 == 0) -> N x K/32 blocks of 34 bytes.
+inline std::vector<std::uint8_t> bf16_to_q8_0_host(const std::uint16_t* w, std::size_t n, std::size_t k) {
+    if (!w || !n || !k || k % 32U) throw std::invalid_argument("bf16 -> q8_0: K % 32 == 0");
+    std::vector<std::uint8_t> out(n * q8_row_bytes(k));
+    float x[32];
+    for (std::size_t b = 0; b < n * (k / 32U); ++b) {
+        for (unsigned j = 0; j < 32U; ++j) x[j] = bf16_bits_to_f32(w[b * 32U + j]);
+        quantise_q8_0_block(x, out.data() + b * 34U);
+    }
+    return out;
+}
 
 struct HostCopy {
     std::vector<std::uint8_t> packed;     // packed_bytes(padded, K)
@@ -137,5 +137,26 @@ inline HostCopy convert_q8_0_host(const std::uint8_t* q8, std::size_t n, std::si
             }
         }
     return out;
+}
+// A strix.q4_g64 matrix (strix/weight/host_lowbit.hpp: each row a run of 128-weight superblocks, 64 code bytes with the
+// even element in the low nibble, then the FP16 scales of elements [0, 64) and [64, 128)) holds the values of an IU4
+// g64 copy (signed nibbles [-8, 7] times one FP16 scale per output and K64 group) in another byte order: a calibrated
+// pack is read by the same kernels after this relayout (no requantisation). `copy`: copy_bytes(n, k) bytes, packed
+// tiles then the scales [padded][K/64]; pad columns stay zero.
+inline void q4_g64_to_copy(const std::uint8_t* q4, std::size_t n, std::size_t k, std::uint8_t* copy) {
+    if (!q4 || !copy || !n || !k || k % 128U) throw std::invalid_argument("q4_g64 relayout: N > 0, K % 128 == 0");
+    const std::size_t padded = padded_outputs(n), groups = k / 64U, row_bytes = k / 128U * 68U;
+    std::memset(copy, 0, copy_bytes(n, k));
+    std::uint8_t* scales = copy + packed_bytes(padded, k);
+    for (std::size_t c = 0; c < n; ++c)
+        for (std::size_t sb = 0; sb < k / 128U; ++sb) {
+            const std::uint8_t* block = q4 + c * row_bytes + sb * 68U;
+            for (std::size_t i = 0; i < 64U; ++i)
+                copy[iu4_weight_byte(static_cast<int>(sb * 128U + 2U * i), static_cast<int>(c), static_cast<int>(padded))] = block[i];
+            for (std::size_t h = 0; h < 2U; ++h) {
+                scales[(c * groups + sb * 2U + h) * 2U] = block[64U + 2U * h];
+                scales[(c * groups + sb * 2U + h) * 2U + 1U] = block[65U + 2U * h];
+            }
+        }
 }
 }  // namespace strix::core::onfly

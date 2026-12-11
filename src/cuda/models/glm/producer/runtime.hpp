@@ -1,5 +1,5 @@
 #pragma once
-#include "../row_r2.hpp"
+#include "cuda/core/few_row_schedule.hpp"
 #include "strix/block_summary_state.hpp"
 #include <cstddef>
 #include <functional>
@@ -11,6 +11,14 @@
 #include <stdexcept>
 #include "verified_manifest.hpp"
 #include "disk_queue.hpp"
+namespace strix::glm::rtxpf {
+using strix::cuda::core::trellis_ops::r2_all;
+using strix::cuda::core::trellis_ops::r2_dense;
+using strix::cuda::core::trellis_ops::r2_hc;
+using strix::cuda::core::trellis_ops::r2_idx;
+using strix::cuda::core::trellis_ops::r2_par;
+using strix::cuda::core::trellis_ops::r2_pre;
+}
 namespace strix::glm::rtxpf::producer {
 // Decode expert-tier selection and tierstream startup budget (decode only).
 struct DecodeOptions {
@@ -69,11 +77,15 @@ struct DecodeOptions {
     bool skip_empty_expert_groups=false,persistent_dense_fp16=false;
     // Exact one-row decode kernels (profile row decode_row_kernels, pending until a window shows equal
     // digests): routed/shared/dense MoE as register-decoded MMA chains (row_moe), the hyper-connection
-    // mix chains from shared memory (row_hc), the router over 9 CTAs + a parallel top 8 (row_router),
+    // mix chains from shared memory (row_hc), row_router (kept for the lever spelling; the router logits are the shared serial route projection at every row count, then a parallel top 8),
     // the KDA qkv/out and DSA kva/qb/out trellis projections as the same MMA chains (row_kda, row_dsa).
     bool row_moe=false,row_hc=false,row_router=false,row_kda=false,row_dsa=false;
     // Exact removal of dead index-query work in one-row short-context DSA, including MTP.
     bool dsa_short_skip=true;
+    // HC pre-site projection (profile row hc_projection): serial = one ascending FMA chain per mix (identity v1);
+    // packed = the shared CUDA packed projection in the node engine's R1b order (identity v2: the HC mix bits change,
+    // decode == fresh prefill by construction because prefill, verify and decode rows run the same form).
+    bool hc_packed=false;
     // Round 2 of those kernels (opt-in, same values), RowR2 bits: r2pre A loads before the weight decode, r2dense
     // dense FP16 ordinary strips, r2idx FP32 index row chains, r2hc 4-wide hc reads, r2par parallel prefix/compaction.
     unsigned row_r2=0;
@@ -103,6 +115,11 @@ struct DecodeOptions {
 // bits), r2pre, r2dense, r2idx, r2hc, r2par (round-2 tokens alone change nothing: they select round 2 of the listed
 // kernels), e.g. 1+r2dense. moe+hc+router+kda+dsa is round one exactly.
 inline constexpr const char* row_kernel_keys[]={"moe","hc","router","kda","dsa"};
+inline void set_hc_projection_value(DecodeOptions& d,const std::string& v){
+    if(v!="serial"&&v!="packed")throw std::runtime_error("--hc-projection serial|packed");
+    d.hc_packed=v=="packed";
+}
+inline const char* hc_projection_name(const DecodeOptions& d){return d.hc_packed?"packed":"serial";}
 inline void set_dsa_short_skip_value(DecodeOptions& d,const std::string& v){
     if(v!="0"&&v!="1")throw std::runtime_error("--dsa-short-skip 0|1");
     d.dsa_short_skip=v=="1";
@@ -160,6 +177,8 @@ public:
     std::string row_kernels()const;
     void set_dsa_short_skip(bool on); // between commands, no session work in flight
     bool dsa_short_skip()const;
+    void set_hc_projection(bool packed); // between commands, no session work in flight (a session keeps the form it was built with)
+    bool hc_packed()const;
     // Writes the cache residency (most recent first) to the residency file; "" when off. Between requests.
     std::string save_residency();
     std::string model_sha256()const;

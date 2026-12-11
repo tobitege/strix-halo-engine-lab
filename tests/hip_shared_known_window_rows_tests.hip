@@ -6,11 +6,14 @@
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/hip_shared_expert_launcher.hpp"
 
+#include "shared_pre_case_select.hpp"
+
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -149,7 +152,9 @@ struct Fixture {
             auto& c = contexts[r];
             c.execution_identity = memory.execution_identity; c.step_id = step.id; c.op = step.op; c.layer = step.layer;
             c.kernel_id = serial_id; c.reads = row_io.reads; c.writes = row_io.writes; c.temporaries = row_io.temporaries;
-            c.arena = &window.row_view[r]; c.memory = &memory; c.resources = &resources[r];
+            c.arena = &window.row_view[r]; c.memory = &memory;
+            // Prefill contexts borrow the same owner. Small windows also exercise distinct resource wrappers.
+            c.resources = rows >= 16U ? &resources.front() : &resources[r];
             c.position = 17U + r; c.input_token_id = 101U + r;
             c.reads_state = step.reads_state; c.writes_state = step.writes_state;
             input[r] = resolve_dispatch_read(c, 0); output[r] = resolve_dispatch_write(c, 0); temporary[r] = resolve_dispatch_temporary(c, 0);
@@ -213,7 +218,7 @@ struct Fixture {
     }
     // poison: the output and temporary views start from this byte (the rest of the arena from the seed), so a store
     // missing in both routes cannot hide behind a common initial value (compare two poisons, see written_equal).
-    // Explicit producers ignore inherited form/pair settings: 0 pre-kernel, 1 paired form 4, 2 paired form 0.
+    // Explicit producers: 0 pre-kernel, 1 paired form 4, 2 paired form 0, 3 paired form 4 with wave gate.
     PreResult run_pre(bool pre, const float* injection, hipStream_t stream, bool admitted = true, int poison = -1, int pair = 1,
         SharedPreFallback fallback = SharedPreFallback::none) {
         auto start = seed;
@@ -236,6 +241,8 @@ struct Fixture {
             : !admitted ? fallback : pair == 0 ? SharedPreFallback::pair_disabled : SharedPreFallback::none;
         require(route.producer == expected_producer, "shared pre producer was not exercised");
         require(route.fallback == expected_fallback, "shared pre fallback reason changed");
+        require(route.wave_gate == (expected_producer == SharedPreProducer::paired && pair == 3),
+            "shared pre wave gate was not exercised");
         require(route.form == (expected_producer == SharedPreProducer::paired ? requested_form : ~0U),
             "shared pre effective paired form was not exercised");
         check(hipStreamSynchronize(stream), "complete shared pre fixture");
@@ -405,7 +412,10 @@ void shared_pre_bench(Fixture& f) {
     }
     check(hipEventDestroy(stop), "destroy shared pre stop"); check(hipEventDestroy(start), "destroy shared pre start");
 }
-void shared_pre_fixtures(bool bench) {
+// rows: the selected matrix rows (tests/shared_pre_case_select.hpp). One SHARED_PRE_CASE line per (rows, kind, stream)
+// with its elapsed seconds; a case over case_seconds fails by name (a case that never returns is the one after the last
+// line printed before the ctest TIMEOUT).
+void shared_pre_fixtures(bool bench, const std::vector<unsigned>& selected, double case_seconds) {
     fixture_environment("STRIX_QPF2K_DENSE", "1");
     fixture_environment("STRIX_QPF2K_DENSE_SITES", "48");
     fixture_environment("STRIX_QPF2K_DENSE_MIN_ROWS", "32");
@@ -415,7 +425,7 @@ void shared_pre_fixtures(bool bench) {
         const auto b = short_rows.run_pre(true, nullptr, short_rows.owner.stream, false, -1, 1, SharedPreFallback::short_rows);
         require(a.arena == b.arena && a.overflow == b.overflow, "shared pre changed a short path");
     }
-    for (unsigned rows : {32U, 40U, 48U, 56U, 64U, 256U, 288U, 512U, 1000U, 1024U, 8192U}) {
+    for (const unsigned rows : selected) {
         Fixture f(rows, false); f.config.dense_f16_prefill = true; f.prepare(0, false);
         const auto injection = f.owner.allocate(static_cast<std::uint64_t>(rows) * 1280U * sizeof(float));
         hipStream_t side = nullptr;
@@ -426,13 +436,16 @@ void shared_pre_fixtures(bool bench) {
                 write(injection, bytes_of(values));
                 const auto* device = kind ? reinterpret_cast<const float*>(injection.address) : nullptr;
                 for (const auto stream : {f.owner.stream, side}) {
+                    const auto case_start = std::chrono::steady_clock::now();
+                    std::cout << "SHARED_PRE_CASE rows=" << rows << " kind=" << kind << " stream="
+                              << (stream == f.owner.stream ? "owner" : "side") << " start" << std::endl;
                     const unsigned pre_rows = rows / 32U * 32U;
                     const auto dead = [&](const std::vector<std::byte>& arena) { return f.mask_dead(arena, pre_rows); };
                     const auto a = f.run_pre(false, device, stream), b = f.run_pre(true, device, stream);
                     require(dead(a.arena) == dead(b.arena), "shared pre BF16 / complete FP32 temporary / guard bytes differ");
                     // Producers of the preimage: paired form 4, the activation pre-kernel, paired form 0. Same
                     // FP16 bytes, gate, outputs and counter.
-                    for (const int pair : {0, 2}) {
+                    for (const int pair : {0, 2, 3}) {
                         const auto c = f.run_pre(true, device, stream, true, -1, pair);
                         require(dead(c.arena) == dead(b.arena), "paired gate|up changed output / gate / tail bytes");
                         if (c.a16 != b.a16) {
@@ -503,6 +516,10 @@ void shared_pre_fixtures(bool bench) {
                     require(dead(read(f.scratch)) == dead(a.arena), "queued shared pre bytes differ");
                     require(shared_expert_shared_pre_fixture_overflow_count() - queued_before == 3U * a.overflow,
                         "queued shared pre counter deltas differ");
+                    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - case_start).count();
+                    std::cout << "SHARED_PRE_CASE rows=" << rows << " kind=" << kind << " stream="
+                              << (stream == f.owner.stream ? "owner" : "side") << " seconds=" << seconds << " PASS" << std::endl;
+                    require(seconds <= case_seconds, "shared pre case exceeded its time budget (see the SHARED_PRE_CASE line above)");
                 }
             }
             // Owner suppression must defeat even the explicit opt-in seam, without changing fallback bytes.
@@ -525,7 +542,15 @@ int main(int argc, char** argv) {
     try {
         const bool fixtures_only = fixture_flag("STRIX_SHARED_PRE_FIXTURES_ONLY");
         const bool bench = fixture_flag("STRIX_SHARED_PRE_BENCH");
-        if (fixtures_only || bench) { shared_pre_fixtures(bench); return 0; }
+        if (fixtures_only || bench) {
+            // Optional arguments: a case selection (all | subset name | comma list of matrix rows) and the per-case
+            // budget in seconds (default 60).
+            const auto selected = test::shared_pre_cases::select_rows(argc > 1 ? std::string_view(argv[1]) : std::string_view{});
+            const double case_seconds = argc > 2 ? std::stod(argv[2]) : 60.0;
+            require(case_seconds > 0.0, "shared pre case budget must be positive");
+            shared_pre_fixtures(bench, selected, case_seconds);
+            return 0;
+        }
         require(argc >= 2 && argc <= 3, "usage: shared-known-window-rows ROWS [PREFETCH0OR1]");
         const auto rows = static_cast<unsigned>(std::stoul(argv[1]));
         require(rows == 4 || rows == 8, "fixture requires R4 or R8");

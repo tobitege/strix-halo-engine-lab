@@ -235,7 +235,7 @@ Open, nonblocking gates:
 
 - Native comparison of all seven committed state payloads.
 - T16384 at 262K and its memory-pressure fallback.
-- Staged PLE versus `STRIX_PLE_STAGE_PREFETCH=0` gathered-byte comparison,
+- Staged PLE versus `STRIX_PLE_PREPARED_ROWS_PREFETCH=0` gathered-byte comparison,
   including the real file-mapped/reclaimed staging matrix below.
 
 Admission under the priced native pools (`--print-effective-config`): at 131,072
@@ -293,7 +293,7 @@ inspection precedes execution; CPU success does not qualify this bundle.
    measure the 96 MiB/T8192 saving. Only physical arena execution hashes differ.
 
 7. PLE acceptance fix: compare staged gather ON against the existing unstaged
-   copy route (`STRIX_PLE_STAGE_PREFETCH=0`), including successful independent
+   copy route (`STRIX_PLE_PREPARED_ROWS_PREFETCH=0`), including successful independent
    row-0 prefetch, no row-0 prefetch, short tails, mismatched IDs, worker failure
    and alternating staging slots. Confirm complete gathered bytes, full logits,
    tokens and seven state payloads bitwise, no extra accepted rows on rejection,

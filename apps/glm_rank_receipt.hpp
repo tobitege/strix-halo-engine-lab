@@ -2,7 +2,8 @@
 // Host-only receipt adapter. This is a partial description of the resolved defaults,
 // not a complete execution receipt or evidence of numerical compatibility. Callers
 // must add verified asset, state, build, device and workload digests when available.
-#include "glm_rank_defaults.hpp"
+#include "glm/load/glm_rank_defaults.hpp"
+#include "strix/levers.hpp"
 
 namespace strix::glm::rank_defaults {
 
@@ -16,7 +17,7 @@ inline strix::profile::NumericalIdentity numerical_identity(const Effective& e) 
                                    "R2 lane-strided fmaf partials with pairwise halving tree";
     identity.reduction_plan = e.identity.value;
     identity.prefill_lineage = e.prefill;
-    if (const char* f = std::getenv("STRIX_GLM_MODEL_FORMAT"); f != nullptr && std::string(f) == "fast_i4") {
+    if (const char* f = ::strix::levers::raw("STRIX_GLM_MODEL_FORMAT"); f != nullptr && std::string(f) == "fast_i4") {
         identity.reduction_plan += ";model-format=fast_i4;stored-int4-g64-v1;all-routed;exl3-routed=absent";
         identity.arithmetic_contract += "; glm-fast-i4: routed experts IU4 g64 (EXL3 mul1 decode -> per-column K64 FP16 absmax/7 scale, RNE "
                                         "nibbles), prefill W4A4 grouped IU4 (activations per row K64), decode W4A16 (F32 dot2 per group, fmaf scale)";

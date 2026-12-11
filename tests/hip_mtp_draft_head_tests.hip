@@ -1,7 +1,8 @@
 // MTP draft head fixture: subset rows are bit-identical to the full Q8 head,
 // device argmax follows the full selector order, plus a per-draft micro-benchmark
 // (--bench) of the full head + host selector against the sync-free subset chain.
-#include "strix/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/hip_mtp_draft_head.hpp"
+#include "strix/q8_0_rule.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
 #include "strix/hip_setup_quiescence.hpp"
@@ -22,7 +23,7 @@
 #include <string>
 #include <vector>
 namespace {
-using strix::HipMtpDraftHead;using strix::HipMtpDraftHeadConfig;
+using strix::HipMtpDraftHead;using strix::HipMtpDraftHeadConfig;using strix::HipMtpDraftHeadSource;
 void require(bool x,const std::string& m){if(!x)throw std::runtime_error(m);}
 void check(hipError_t e){if(e!=hipSuccess)throw std::runtime_error(hipGetErrorString(e));}
 template<class T> struct Device {
@@ -195,6 +196,48 @@ void q4_subset() {
     std::printf("q4 subset: max |gpu-host|/sum|w x| %.3g, top-1 agreement with Q8 %u/%u\n",worst,agree,trials);
     case_named("Q4 subset logits match host Q4_0 requantization",worst<2e-3);
 }
+// K-quant target head (HipMtpDraftHeadSource::ggml, IQ4_NL rows): the compact copy decodes each element with the
+// shared decoder and applies the Q8_0 rule, so it equals the rows of a Q8_0 head the host built from the same decoded
+// values with the same rule. Both draft heads (Q8_0 rows and the Q4_0 copy) must give bitwise equal logits and ids.
+void ggml_source() {
+    constexpr std::uint32_t h=512,v=6000;constexpr std::uint32_t blocks=h/32U;
+    static constexpr std::int8_t kv[16]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+    std::mt19937 g(31);
+    std::vector<std::uint8_t> nl(static_cast<std::size_t>(v)*blocks*18U),q8(static_cast<std::size_t>(v)*blocks*34U);
+    for(std::size_t b=0;b<static_cast<std::size_t>(v)*blocks;++b) {
+        auto* x=nl.data()+b*18U;
+        const __half d=__float2half(std::ldexp(1.0F+static_cast<float>(g()%1024U)/1024.0F,-9-static_cast<int>(g()%4U)));
+        std::memcpy(x,&d,2);for(unsigned i=0;i<16;++i) x[2+i]=static_cast<std::uint8_t>(g());
+        float values[32];const float df=__half2float(d);
+        for(unsigned e=0;e<32;++e) {const auto byte=x[2U+e%16U];values[e]=df*static_cast<float>(kv[e<16U?(byte&0xFU):(byte>>4U)]);}
+        const auto q=strix::q8_0::quantize_group(values);
+        auto* y=q8.data()+b*34U;const __half qd=__float2half_rn(q.d);std::memcpy(y,&qd,2);
+        for(unsigned i=0;i<32;++i) y[2+i]=static_cast<std::uint8_t>(q.q[i]);
+    }
+    Device<std::uint8_t> nl_d(nl.size()),q8_d(q8.size());Stream stream;
+    check(hipMemcpy(nl_d.p,nl.data(),nl.size(),hipMemcpyHostToDevice));check(hipMemcpy(q8_d.p,q8.data(),q8.size(),hipMemcpyHostToDevice));
+    std::vector<std::uint32_t> base(1500);for(auto& x:base) x=g()%v;
+    std::sort(base.begin(),base.end());base.erase(std::unique(base.begin(),base.end()),base.end());std::shuffle(base.begin(),base.end(),g);
+    bool equal=true;
+    for(const bool q4:{false,true}) {
+        HipMtpDraftHeadConfig reference{h,v,1,false,base,0,q4},kquant=reference;
+        kquant.source=HipMtpDraftHeadSource::ggml;kquant.source_type=20U;
+        HipMtpDraftHead a(q8_d.p,reference,stream.s),b(nl_d.p,kquant,stream.s);
+        Device<std::uint16_t> hidden(h);
+        for(std::uint32_t t=0;t<4;++t) {
+            const auto x=hidden_values(h,300+t);check(hipMemcpy(hidden.p,x.data(),h*2U,hipMemcpyHostToDevice));
+            a.begin_chain();b.begin_chain();a.launch(hidden.p,0,stream.s);b.launch(hidden.p,0,stream.s);check(hipStreamSynchronize(stream.s));
+            std::vector<float> la(base.size()),lb(base.size());
+            check(hipMemcpy(la.data(),a.logits(),base.size()*4U,hipMemcpyDeviceToHost));
+            check(hipMemcpy(lb.data(),b.logits(),base.size()*4U,hipMemcpyDeviceToHost));
+            equal=equal && std::memcmp(la.data(),lb.data(),la.size()*4U)==0 && a.read(1)[0]==b.read(1)[0];
+        }
+    }
+    bool refused=false;
+    try {HipMtpDraftHeadConfig bad{h,v,1,false,base,0};bad.source=HipMtpDraftHeadSource::ggml;bad.source_type=2U;
+        HipMtpDraftHead c(nl_d.p,bad,stream.s);} catch(const std::invalid_argument&) {refused=true;}
+    case_named("K-quant (IQ4_NL) head gathers the Q8_0-rule copy bitwise; ungathered types refused",equal && refused);
+}
 double median(std::vector<double> v){std::sort(v.begin(),v.end());return v[v.size()/2];}
 void bench(std::uint32_t base_rows,std::uint32_t context_rows) {
     constexpr std::uint32_t h=2560,v=248320,depth=3;constexpr int runs=30;
@@ -289,6 +332,7 @@ int main(int argc,char** argv) {
         exactness(32,300,250,8,4,14);
         ties_and_nonfinite();
         q4_subset();
+        ggml_source();
         std::cout<<"passed "<<passed<<"\n";return 0;
     } catch(const std::exception& e) {std::cerr<<e.what()<<"\n";return 1;}
 }

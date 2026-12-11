@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include "strix/levers.hpp"
 
 namespace strix::ds41 {
 
@@ -31,11 +32,11 @@ struct WeightReadOptions {
 
     void environment(bool dirs_given, bool verify_given, const std::filesystem::path& primary = {}) {
         if (!dirs_given)
-            if (const char* v = std::getenv("STRIX_WEIGHT_DIRS")) weight_dirs = v;
+            if (const char* v = ::strix::levers::raw("STRIX_WEIGHT_DIRS")) weight_dirs = v;
         if (!verify_given) {
             weight_verify = "cached";
             if (has_secondary(primary))
-                if (const char* v = std::getenv("STRIX_WEIGHT_VERIFY")) weight_verify = v;
+                if (const char* v = ::strix::levers::raw("STRIX_WEIGHT_VERIFY")) weight_verify = v;
         }
         if (weight_verify != "cached" && weight_verify != "always")
             throw std::invalid_argument("--weight-verify must be cached or always");

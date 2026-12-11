@@ -12,6 +12,10 @@ Contexto: [engine/session-layer.es.md](engine/session-layer.es.md) (contratos),
 [engine/backends.md](engine/backends.md) (frontera Backend),
 [models/model-families.md](models/model-families.md) (reglas de estructura).
 
+Empieza por la especificación TOML y enlaza las etapas al catálogo de ejecución
+compartido. El ejemplo cubre el adaptador de sesión y HTTP que envuelve esa ejecución.
+[Especificación del modelo](model-specification.es.md)
+
 ## El ejemplo
 
 `examples/skeleton_engine/skeleton_engine.hpp` es una familia en un solo fichero.
@@ -108,7 +112,7 @@ Lo aportan las capas de sesión y servicio cuando existen las piezas anteriores:
 Bibliotecas compartidas que una familia llama en lugar de copiar (véase «Shared
 code first» en `AGENTS.md`):
 
-- **Canalizaciones de dos nodos y transportes**: `include/strix/pair` (enlace,
+- **Planificación de particiones y transportes**: `include/strix/pair` (enlace,
   lockstep, pipe, balance) e `include/strix/dist` (selección de transporte, copia
   directa entre GPU y copia por host).
 - **Núcleos**: `src/core` (planes lineales, enteros y empaquetados), `src/moe_core`
@@ -132,30 +136,25 @@ que sigue este patrón no necesita ninguna cabecera de acelerador en su adaptado
 `backend_hip.hpp` no expone ningún tipo de HIP; el runtime de HIP solo lo incluye
 `src/session/backend_hip.cpp`.
 
-### Qué se filtra todavía
+### Enlaces de ejecución
 
-La frontera cubre búferes, colas, eventos, copias, presupuesto de memoria y despacho
-de operaciones. Hoy es la frontera de almacenamiento y planificación, todavía no la
-de los núcleos:
+`session::Backend` es la interfaz de búferes, eventos y despacho de los adaptadores
+de sesión. El catálogo de ejecución define el contrato de etapas para HIP y CUDA.
+Las rutas enlazadas usan formas de operación compartidas y lanzadores nativos en
+`src/exec` y en los directorios de kernels compartidos. Las rutas compiladas
+existentes pueden conservar sus enlaces de dispositivo tipados. Cada backend nuevo
+requiere una entrada del catálogo, un lanzador y admisión para todas las operaciones
+del modelo. El backend CPU cubre el contrato de host para los enlaces de referencia.
+[Responsables de ejecución y pesos](engine/shared-cores.es.md#ejecución-y-admisión-de-pesos)
 
-- Los núcleos de producción de todas las familias son unidades de traducción HIP
-  (`.hip`) que reciben directamente flujos y punteros de dispositivo de HIP. Sus
-  operaciones aún no están en el registro de operaciones del Backend, así que una
-  familia no puede ejecutar su pasada real en otro backend cambiando el backend
-  construido.
-- Los núcleos compartidos (`src/core`, `src/moe_core`, `src/attn_core`) y los
-  transportes directos entre GPU incluyen directamente el runtime de HIP.
-- Los adaptadores de sesión de las familias migradas usan `session::Backend` para
-  el estado de sesión, mientras que sus motores conservan tipos de HIP para ejecutar
-  el modelo.
-- El camino CUDA es un conjunto de fuentes aparte (`src/cuda`,
-  `cmake/QwenCuda.cmake`) que todavía no implementa `session::Backend`;
-  `engine/backends.md` lo describe.
-- Las familias no migradas tienen su propio bucle de peticiones y sus cachés y no
-  usan la frontera.
+## Palancas e interruptores
 
-El backend de CPU es una referencia de corrección para los contratos y las pruebas
-de host. No es un camino de inferencia de producción.
+Declara la identidad, el valor por tier, el régimen, los recibos y el interruptor de
+desactivación de cada opción gobernada. Lee los valores mediante `strix::levers` o
+los accesores de `envcfg`. El registro generado en `docs/levers/` enumera las
+variables. La CLI y el servidor comparten la resolución de valores. Comprueba los
+valores efectivos con `--print-effective-config`.
+[Registro de palancas](toggles.es.md#registro-de-palancas)
 
 ## Lista de comprobación
 

@@ -5,12 +5,13 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
 get_filename_component(STRIX_ROOT "../.." ABSOLUTE)
 add_subdirectory(../ds41_step_digest_host step_profile)
-set(COMM "${STRIX_ROOT}/include/strix/dist/communicator.hpp")
+set(COMM "${STRIX_ROOT}/include/strix/dist/communicator_hip.hpp")
 set(FORWARD "${STRIX_ROOT}/src/hip_deepseek41_batch_forward.hip")
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/admission.inc" "${CMAKE_CURRENT_BINARY_DIR}/startup.inc"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/source_contract.py"
             "${COMM}" "${FORWARD}" "${CMAKE_CURRENT_BINARY_DIR}"
-    DEPENDS "${COMM}" "${FORWARD}" source_contract.py VERBATIM)
+    DEPENDS "${COMM}" "${FORWARD}"
+            "${STRIX_ROOT}/src/deepseek41/serve/batch_forward_load.hip" source_contract.py VERBATIM)
 add_executable(pr583_admission_tests admission_tests.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/admission.inc" "${CMAKE_CURRENT_BINARY_DIR}/startup.inc")
 target_include_directories(pr583_admission_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

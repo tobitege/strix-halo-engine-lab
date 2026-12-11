@@ -1,7 +1,10 @@
 #include "strix/execution_runtime.hpp"
 #include "strix/execution_telemetry.hpp"
+#include "strix/step_fold.hpp"
 
+#include <algorithm>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -339,13 +342,26 @@ EagerExecutionResult execute_serial_eager(
         session_state_layout, session_state_memory, resources);
 
     EagerExecutionResult result;
+    ExecutionSharedGate shared_gate;
+    ExecutionRouteValidation route_validation;
     result.state = request.state;
     result.completion_order.reserve(plan.steps.size());
 
     std::vector<bool> completed(
         plan.steps.size(), false);
+    const std::span<const ExecutionStep> all_steps(plan.steps);
+    const auto kernel_step = [&](std::size_t i) {
+        const auto& b = binding_for(bindings, all_steps[i].id);
+        return !b.host_or_runtime_step && b.kernel_id.has_value();
+    };
+    bool folded_into_previous = false;
 
     for (const auto& step : plan.steps) {
+        if (folded_into_previous) {
+            // Completed by the pair dispatch of the previous step.
+            folded_into_previous = false;
+            continue;
+        }
         for (const auto dependency : step.dependencies) {
             if (!completed[dependency]) {
                 throw std::logic_error(
@@ -386,8 +402,45 @@ EagerExecutionResult execute_serial_eager(
             request.input_token_id;
         context.input_tokens =
             request.input_tokens;
+        context.shared_gate = &shared_gate;
+        context.route_validation = &route_validation;
         context.position =
             request.position;
+
+        // An admitted one-row pair (strix/step_fold.hpp): two stateless kernel steps; the second may depend
+        // only on completed steps and this one. Observed runs keep one record per step.
+        const auto index = static_cast<std::size_t>(&step - plan.steps.data());
+        if (!current_execution_telemetry() &&
+            step_fold::inject_mix_pair(all_steps, index, request.logical_rows, kernel_step)) {
+            const auto& next = all_steps[index + 1U];
+            const bool ready = std::ranges::all_of(next.dependencies,
+                [&](std::uint32_t d) { return d == step.id || completed[d]; });
+            if (ready) {
+                const auto& next_io = io_plan.steps[next.id];
+                auto second = context;
+                second.step_id = next.id;
+                second.op = next.op;
+                second.layer = next.layer;
+                second.reads = next_io.reads;
+                second.writes = next_io.writes;
+                second.temporaries = next_io.temporaries;
+                second.reads_state = next.reads_state;
+                second.writes_state = next.writes_state;
+                context.kernel_id = std::string_view(*binding.kernel_id);
+                second.kernel_id = std::string_view(*binding_for(bindings, next.id).kernel_id);
+                if (dispatcher.dispatch_kernel_pair(context, second)) {
+                    for (const auto* done : {&step, &next}) {
+                        completed[done->id] = true;
+                        result.completion_order.push_back(done->id);
+                    }
+                    result.kernel_steps += 2U;
+                    result.completed_steps += 2U;
+                    folded_into_previous = true;
+                    continue;
+                }
+                context.kernel_id.reset();
+            }
+        }
 
         std::optional<ExecutionCorrelationScope> activity_scope;
         if (current_execution_telemetry()) {

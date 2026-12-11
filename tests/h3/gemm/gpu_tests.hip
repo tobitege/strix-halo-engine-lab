@@ -4,8 +4,11 @@
 //     invariance (rows of a short call equal the same rows inside a long call);
 //   dumps (argv[1] or STRIX_H3_GEMM_DUMPS): every step vs the python chain's files (B_* exact-rotation chain);
 //   timing (--bench): quantizer + GEMM for qkv / out / fc1 (+swiglu) / fc2 at M = 19000 and 38000.
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "h3/gemm/api.hpp"
 #include "g1_gate.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -677,7 +680,7 @@ void bench(unsigned reps, unsigned bn_sel, unsigned raster, const char* dumps) {
 int main(int argc, char** argv) {
     bool do_bench = false, qualify = false;
     unsigned reps = 5, bn = 0, raster = 8;
-    const char* dumps = std::getenv("STRIX_H3_GEMM_DUMPS");
+    const char* dumps = ::strix::levers::raw("STRIX_H3_GEMM_DUMPS");
     for (int i = 1; i < argc; ++i) {
         const std::string s = argv[i];
         if (s == "--bench") do_bench = true;
@@ -687,7 +690,7 @@ int main(int argc, char** argv) {
         else if (s.rfind("--raster=", 0) == 0) raster = static_cast<unsigned>(std::atoi(s.c_str() + 9));
         else dumps = argv[i];
     }
-    const char* qs = std::getenv("STRIX_H3_QUANT_SET");
+    const char* qs = ::strix::levers::raw("STRIX_H3_QUANT_SET");
     const char* ckpt = std::getenv("H3_CKPT");
     const auto t0 = std::chrono::steady_clock::now();
     test_packed_operand<128U>();

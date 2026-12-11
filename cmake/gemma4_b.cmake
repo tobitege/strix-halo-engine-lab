@@ -12,7 +12,7 @@ if(NOT STRIX_ENABLE_HIP_RUNTIME AND TARGET strix_gemma4_ref)
     # Compile public device headers, CLI and test host code with the native host compiler.
     # This object-only target deliberately neither links nor invokes the device runtime.
     add_library(strix_gemma4_device_host_compile OBJECT EXCLUDE_FROM_ALL
-        src/gemma4/kernels/bench_main.cpp tests/gemma4_gpu/rows.cpp tests/gemma4_a8/device.cpp
+        tools/bench/gemma4/kernels/bench_main.cpp tests/gemma4_gpu/rows.cpp tests/gemma4_a8/device.cpp
         src/gemma4/kernels/a8_teacher_main.cpp)
     target_link_libraries(strix_gemma4_device_host_compile PRIVATE strix_gemma4_b_contracts strix_gemma4_ref)
     strix_target_warnings(strix_gemma4_device_host_compile)
@@ -38,13 +38,13 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         src/gemma4/kernels/a8.hip src/gemma4/kernels/attention_fast_decode.hip
         src/gemma4/kv/transactions.hip src/gemma4/kv/fp16_mirror.hip)
     target_link_libraries(strix_gemma4_device_primitives PUBLIC strix_gemma4_b_contracts "${STRIX_HIP_RUNTIME_LIBRARY}")
-    target_include_directories(strix_gemma4_device_primitives PUBLIC "${STRIX_HIP_INCLUDE_DIR}")
+    target_include_directories(strix_gemma4_device_primitives SYSTEM PUBLIC "${STRIX_HIP_INCLUDE_DIR}")
     set(gemma4_b_hip_targets strix_gemma4_device_primitives)
     if(TARGET strix_gemma4_ref)
         add_library(strix_gemma4_device STATIC src/gemma4/kernels/target.hip)
         target_link_libraries(strix_gemma4_device PUBLIC strix_gemma4_device_primitives strix_gemma4_ref)
         list(APPEND gemma4_b_hip_targets strix_gemma4_device)
-        add_executable(strix-gemma4-bench src/gemma4/kernels/bench_main.cpp)
+        add_executable(strix-gemma4-bench tools/bench/gemma4/kernels/bench_main.cpp)
         target_link_libraries(strix-gemma4-bench PRIVATE strix_gemma4_device)
         strix_target_warnings(strix-gemma4-bench)
         # g4-a8-v1 teacher-forced fidelity receipts (explicit full-model CLI, not a ctest).
@@ -103,6 +103,12 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             list(APPEND gemma4_b_hip_targets strix-gemma4-device-attention-shared-tests)
             add_test(NAME strix-gemma4-device-attention-shared-tests COMMAND strix-gemma4-device-attention-shared-tests)
             set_tests_properties(strix-gemma4-device-attention-shared-tests PROPERTIES TIMEOUT 120 LABELS "gpu;gemma4")
+            # KV commit publication: (row, producer) grid against the ordered loop (bytes + tags; --bench: times).
+            add_executable(strix-gemma4-device-publish-grid-tests tests/gemma4_gpu/publish_grid.hip)
+            target_link_libraries(strix-gemma4-device-publish-grid-tests PRIVATE strix_gemma4_device)
+            list(APPEND gemma4_b_hip_targets strix-gemma4-device-publish-grid-tests)
+            add_test(NAME strix-gemma4-device-publish-grid-tests COMMAND strix-gemma4-device-publish-grid-tests)
+            set_tests_properties(strix-gemma4-device-publish-grid-tests PROPERTIES TIMEOUT 60 LABELS "gpu;gemma4")
             add_executable(strix-gemma4-device-rows-tests tests/gemma4_gpu/rows.cpp)
             target_link_libraries(strix-gemma4-device-rows-tests PRIVATE strix_gemma4_device)
             strix_target_warnings(strix-gemma4-device-rows-tests)
@@ -230,7 +236,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     endif()
     foreach(t IN LISTS gemma4_b_hip_targets)
         set_target_properties(${t} PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-        target_compile_options(${t} PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-mno-wavefrontsize64;-fno-fast-math;-ffp-contract=off;-fhip-fp32-correctly-rounded-divide-sqrt;-fdenormal-fp-math=ieee;-fno-gpu-flush-denormals-to-zero>)
+        target_compile_options(${t} PRIVATE $<$<COMPILE_LANGUAGE:HIP>:${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fhip-fp32-correctly-rounded-divide-sqrt;-fdenormal-fp-math=ieee;-fno-gpu-flush-denormals-to-zero>)
         # The shared host interface requests dynamic rounding modes. Device arithmetic is fixed RNE;
         # dynamic modes are unsupported by this ISA. Preserve all strict/no-contraction options.
         get_target_property(g4_sources ${t} SOURCES)

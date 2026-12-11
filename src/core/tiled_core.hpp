@@ -133,6 +133,11 @@ struct NoAdapter {
     static constexpr bool kActive = false, kTiles = false;
     struct Tile {};
 };
+// Chain trait kPlainOut (optional, default false): the fused epilogue hands the raw FP32 totals of each 128-column
+// group to chain.store (no hadamard128, no per-column scale; col_scale is not read). A chain without the member keeps
+// the transformed epilogue, token for token.
+template<class C, class = void> struct chain_plain_out : std::false_type {};
+template<class C> struct chain_plain_out<C, std::void_t<decltype(C::kPlainOut)>> : std::bool_constant<C::kPlainOut> {};
 // Probe (benchmark builds only, timing decomposition, wrong outputs):
 // 1 = no Q decode/LDS store, 2 = no WMMA, 3 = WMMA + fragment reads only.
 template<class Contract> constexpr unsigned core_waves_per_eu() {
@@ -214,7 +219,7 @@ __attribute__((amdgpu_waves_per_eu(core_waves_per_eu<Contract>()))) void tiled_c
         first_col = int(blockIdx.x % nb) * BN;
         packed += size_t(expert) * (gp.w_expert_bytes / 4U);
         w_scale += size_t(expert) * gp.w_scale_expert;
-        if constexpr (Fused) scales = gp.col_scale[expert];
+        if constexpr (Fused && !chain_plain_out<Chain>::value) scales = gp.col_scale[expert];
         if constexpr (Chain::kActive) chain.bind(expert, chain_pass, packed, w_scale, scales);
         (void)raster_m;
     } else if constexpr (!Adapter::kTiles) {
@@ -587,9 +592,9 @@ __attribute__((amdgpu_waves_per_eu(core_waves_per_eu<Contract>()))) void tiled_c
                             acc[mt][nt][0] += float(x[0] + x[1] + x[2] + x[3] + x[4] + x[5] + x[6] + x[7] +
                                                     x[8] + x[9] + x[10] + x[11] + x[12] + x[13] + x[14] + x[15]);
                         }
-                        else if constexpr (Fold > 0) fold_acc[mt][nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                        else if constexpr (Fold > 0) fold_acc[mt][nt] = STRIX_HIP_WMMA_F16(
                             __builtin_bit_cast(Half16, left), __builtin_bit_cast(Half16, right[nt]), fold_acc[mt][nt]);
-                        else acc[mt][nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                        else acc[mt][nt] = STRIX_HIP_WMMA_F16(
                             __builtin_bit_cast(Half16, left), __builtin_bit_cast(Half16, right[nt]), acc[mt][nt]);
                     }
                 }
@@ -666,6 +671,11 @@ __attribute__((amdgpu_waves_per_eu(core_waves_per_eu<Contract>()))) void tiled_c
                     }
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) values[j] += f[slice_row * FSTRIDE + col_group * 128 + lane + 32 * j];
+                    if constexpr (Chain::kActive && chain_plain_out<Chain>::value) {
+                        chain.store(map_first + uint32_t(row), uint32_t(begin_col), chain_pass,
+                            mt * chain_groups + gi, values, chain_saved);
+                        return;
+                    }
                     hadamard128(values);
                     if constexpr (Chain::kActive) {
                         #pragma unroll

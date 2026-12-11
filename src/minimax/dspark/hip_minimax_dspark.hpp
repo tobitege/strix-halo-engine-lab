@@ -11,7 +11,7 @@
 //   append(slot, taps, n, pos0)                     committed target rows (taps [n][30720] f32, device)
 //   forward_block(slot, anchor_row, noise_row, P)           y() = the block's final-norm rows [7][6144]
 //   head(y) -> base logits of this rank's vocabulary range (the caller's resident head)
-//   for k in 0..6: markov_step(prev, base + k * stride, v0, v1) -> candidate; exchange; combine -> prev
+//   for k in 0..6: apply_transition_bias(prev, base + k * stride, v0, v1) -> candidate; exchange; combine -> prev
 //   confidence(tokens t_0..t_6)                     per-row survival estimates
 // Everything is enqueued on the given stream; only sample() and the candidate reads synchronize.
 
@@ -25,6 +25,8 @@ typedef struct ihipStream_t* hipStream_t;
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <memory>
+#include <span>
 #include <vector>
 
 namespace strix::minimax::dspark {
@@ -36,6 +38,12 @@ struct ContextSnapshot {
 
 class DeviceDrafter {
 public:
+    static constexpr std::size_t kBatchBlocks = kPackedBlocks;
+    struct BlockInput {
+        std::uint32_t slot;
+        const std::uint16_t* anchor_row;
+        std::uint64_t position;
+    };
     struct Options {
         std::uint32_t slots = 1;          // independent sequences, one context ring each
         std::uint64_t capacity = 8256;    // highest position + block (RoPE table size)
@@ -49,6 +57,7 @@ public:
         // default 2: measurement (K4fc, ABA x3) B/A 0.96-0.97 / 0.92 / 0.82 at ctx 300 / 1000 / 4095, never slower, T3 bitwise;
         // 3: one ctx-300 triplet 1.004 -> not default
         std::uint32_t attn_variant = 2;
+        bool packed_blocks = false;      // four independent seven-row blocks in one 32-row projection
     };
     DeviceDrafter(const Weights& host, Options options);
 
@@ -90,13 +99,22 @@ public:
     // The block pass from the anchor at `position`; anchor_row / noise_row = the target's BF16 embedding rows.
     void forward_block(std::uint32_t slot, const std::uint16_t* anchor_row, const std::uint16_t* noise_row, std::uint64_t position,
                hipStream_t stream);
+    void forward_blocks(std::span<const BlockInput> lanes, const std::uint16_t* noise_row, hipStream_t stream);
     [[nodiscard]] const float* y() const noexcept { return y_; }
+    [[nodiscard]] bool packed_blocks() const noexcept { return opt_.packed_blocks; }
+    [[nodiscard]] float* packed_logits() const noexcept { return batch_logits_; }
+    void save_block_logits(std::size_t index, const float* logits, std::size_t width, hipStream_t stream);
+    [[nodiscard]] const float* block_logits_row(std::size_t index, std::size_t row, std::size_t width) const;
     // argmax over [v0, v1) of base[v - v0] + W2[v] . W1[prev] into `out` (device, 8 bytes: value, id).
-    void markov_step(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, Candidate* out, hipStream_t stream);
+    void apply_transition_bias(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, Candidate* out, hipStream_t stream);
     // Confidence of the 7 block rows given t_0..t_6 (host values) into out (device [7] f32).
     void confidence(const std::array<std::uint32_t, block>& prev, float* out, hipStream_t stream);
-    // markov_step into the drafter's own buffer, read back to the host (synchronizes).
-    Candidate markov_step_host(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, hipStream_t stream);
+    // apply_transition_bias into the drafter's own buffer, read back to the host (synchronizes).
+    Candidate apply_transition_bias_host(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, hipStream_t stream);
+    // One Markov reduction and vocabulary-shard reply per active block at this depth, with a single readback fence.
+    void apply_packed_transition_bias(std::uint32_t depth, std::uint32_t active,
+                                     std::span<const std::uint32_t> prev, std::span<Candidate> out,
+                                     std::uint32_t v0, std::uint32_t v1, hipStream_t stream);
     // confidence() read back to the host (synchronizes).
     std::array<float, block> confidence_host(const std::array<std::uint32_t, block>& prev, hipStream_t stream);
     // One-rank chain over the full vocabulary: base [7][vocab] (device). Synchronizes.
@@ -123,7 +141,7 @@ public:
     void bf16_linear(const Bf16Matrix& w_device, const float* x, std::size_t rows, float* out, hipStream_t stream) const;
     void rms_norm(const float* x, const std::uint16_t* weight, std::size_t rows, float* out, hipStream_t stream) const;
     // Per-head norm + RoPE of `rows` rows of `count` heads (row stride count * 128), row r at position pos0 + r.
-    void head_norm_rope(float* x, std::size_t rows, std::uint32_t count, const std::uint16_t* weight, std::uint64_t pos0,
+    void normalize_and_rotate_heads(float* x, std::size_t rows, std::uint32_t count, const std::uint16_t* weight, std::uint64_t pos0,
                         hipStream_t stream) const;
     [[nodiscard]] const Weights& device_weights() const noexcept { return dev_; }
 
@@ -153,12 +171,14 @@ private:
     std::vector<std::vector<std::int64_t>> ring_pos_;  // host copy of the positions each slot holds
     // activations
     float *r_ = nullptr, *x_ = nullptr, *q_ = nullptr, *kb_ = nullptr, *vb_ = nullptr, *att_ = nullptr, *o_ = nullptr,
-          *gate_ = nullptr, *up_ = nullptr, *y_ = nullptr, *ctx_fc_ = nullptr, *ctx_c_ = nullptr, *ctx_k_ = nullptr,
+          *gate_ = nullptr, *up_ = nullptr, *y_ = nullptr, *batch_logits_ = nullptr, *ctx_fc_ = nullptr, *ctx_c_ = nullptr, *ctx_k_ = nullptr,
           *ctx_v_ = nullptr;
     std::uint16_t *kb16_ = nullptr, *vb16_ = nullptr;  // block K/V as BF16 [7][512]
     float *att_s_ = nullptr, *att_po_ = nullptr, *att_ps_ = nullptr;  // chunked attention: scores, partial o, partial sums
     Candidate* cand_ = nullptr;                     // per-block Markov candidates
     Candidate* pick_ = nullptr;                     // sample()'s step result
+    struct PackedReply;
+    std::unique_ptr<PackedReply> packed_reply_;
     float* conf_ = nullptr;
     std::uint32_t* prev_dev_ = nullptr;
     template <class T>

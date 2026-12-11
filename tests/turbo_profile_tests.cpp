@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -34,18 +36,31 @@ bool throws(F&& f) {
 constexpr p::Lever kRows[] = {
     {.name = "flash", .env = "T_FLASH", .option = "--flash", .value = {"", "1", "", ""}, .builtin = "0",
      .kind = p::Kind::bit_changing, .ready = {true, true, true, false}, .runnable = {true, true, true, true},
-     .target = "", .off = "0", .source = "fixture"},
+     .target = "", .off = "0", .source = "fixture", .identity = {{{"0", "v1"}, {"1", "v1"}}}},
     {.name = "replay", .env = "T_REPLAY", .option = "", .value = {"", "", "", "128"}, .builtin = "256",
      .kind = p::Kind::bit_changing, .ready = {true, true, true, false}, .runnable = {true, true, true, true},
-     .target = "", .off = "256", .source = "fixture", .provisional = {false, false, false, true}},
+     .target = "", .off = "256", .source = "fixture", .provisional = {false, false, false, true}, .identity = {{{"256", "v1"}, {"128", "v1"}}}},
     {.name = "dense", .env = "T_DENSE", .option = "", .value = {"", "1", "", "0"}, .builtin = "0",
      .kind = p::Kind::bit_changing, .ready = {true, true, true, true}, .runnable = {true, true, true, true},
-     .target = "", .off = "0", .source = "fixture"},
+     .target = "", .off = "0", .source = "fixture", .identity = {{{"0", "v1"}, {"1", "v1"}}}},
     {.name = "head", .env = "", .option = "--head", .value = {"", "", "", "fp16"}, .builtin = "default",
      .kind = p::Kind::bit_changing, .ready = {true, true, true, false}, .runnable = {true, true, true, false},
-     .target = "fp16 head", .off = "off", .source = "pending fixture"},
+     .target = "fp16 head", .off = "off", .source = "pending fixture", .identity = {{{"default", "v1"}, {"fp16", "v1"}, {"off", "v1"}}}},
 };
-const p::Engine kEngine{"turbo-fixture", "", kRows, false, "fixture-turbo-v1"};
+constexpr p::Regime kRegime{p::Phase::prefill, 8, 1, "fixture", "fixture-exec"};
+constexpr p::LadderRow kTiming[] = {
+    // Every row names the execution it was measured over (LadderRow::over): the levers before it at its tier (cells of
+    // one tier compose in table order), itself and the later levers at the tier below.
+    {"flash", "1", p::Name::fast, kRegime.phase, kRegime.device, 8, 8, 1, 1, 1.1, 0.01, "fixture", false, {}, {},
+     "ladder-arm/v4;fixture-exec;flash=0{v1},replay=256{v1},dense=0{v1},head=default{v1};candidate=flash=1{v1};tier=fast"},
+    {"replay", "128", p::Name::turbo, kRegime.phase, kRegime.device, 8, 8, 1, 1, 1.1, 0.01, "fixture", false, {}, {},
+     "ladder-arm/v4;fixture-exec;flash=1{v1},replay=256{v1},dense=1{v1},head=default{v1};candidate=replay=128{v1};tier=turbo"},
+    {"dense", "1", p::Name::fast, kRegime.phase, kRegime.device, 8, 8, 1, 1, 1.1, 0.01, "fixture", false, {}, {},
+     "ladder-arm/v4;fixture-exec;flash=1{v1},replay=256{v1},dense=0{v1},head=default{v1};candidate=dense=1{v1};tier=fast"},
+    {"dense", "0", p::Name::turbo, kRegime.phase, kRegime.device, 8, 8, 1, 1, 1.1, 0.01, "fixture", false, {}, {},
+     "ladder-arm/v4;fixture-exec;flash=1{v1},replay=128{v1},dense=1{v1},head=default{v1};candidate=dense=0{v1};tier=turbo"},
+};
+const p::Engine kEngine{"turbo-fixture", "", kRows, false, "fixture-turbo-v1", {}, {}, kTiming};
 const p::Engine kNoTurbo{"no-turbo-fixture", "", kRows, false};
 
 p::Lookup env_of(const std::map<std::string, std::string>& vars) {
@@ -63,6 +78,7 @@ const p::Entry& entry(const p::Resolution& r, const char* name) {
 p::Resolution through(std::vector<std::string> args, const std::map<std::string, std::string>& vars) {
     p::Inputs in;
     in.env = env_of(vars);
+    in.regime = kRegime;
     p::take_options(kEngine, args, in);
     return p::resolve(kEngine, in);
 }
@@ -94,7 +110,8 @@ void turbo_column() {
     const auto r = through({"--profile", "turbo"}, vars);
     require(entry(r, "flash").value == "1" && entry(r, "flash").status == p::Status::set, "empty turbo cell takes the fast cell");
     require(entry(r, "replay").value == "128" && entry(r, "replay").status == p::Status::provisional, "turbo-only provisional lever runs");
-    require(entry(r, "dense").value == "0" && entry(r, "dense").status == p::Status::builtin, "turbo cell = off keeps a FAST lever out");
+    require(entry(r, "dense").value == "0" && entry(r, "dense").status == p::Status::builtin,
+            "measured TURBO can select the builtin over FAST (stamped builtin, as resolve() does)");
     require(entry(r, "head").status == p::Status::pending && entry(r, "head").value == "default", "unrunnable turbo cell is pending");
     require(r.describe().find("profile version fixture-turbo-v1") != std::string::npos, "describe prints the versioned name");
     require(r.describe().find("requested fp16") != std::string::npos, "describe prints requested beside effective");
@@ -177,7 +194,15 @@ void weights_toggle() {
     w = t::resolve_weights(true, {std::string("onfly"), std::string("3"), {}}, env0, pq::kCudaWeightCaps);
     require(!w.honoured() && w.reason.find("incompatible: 3-bit") != std::string::npos, "CUDA onfly is 4-bit only");
     w = t::resolve_weights(true, {std::string("converted"), {}, std::string("/packs/x")}, env0, pq::kCudaWeightCaps);
-    require(!w.honoured() && w.reason.find("owner") != std::string::npos, "CUDA converted stays pending (owner's OK)");
+    if constexpr (pq::kCudaConvertedPack) {   // described-shape build (Qwen4-35B-A3B)
+        require(w.honoured() && w.identity() == "converted-nvfp4" && w.pack == "/packs/x",
+                "CUDA converted reads the nvfp4-a8 pack (identity names the nvfp element)");
+        w = t::resolve_weights(true, {std::string("converted"), {}, {}}, env0, pq::kCudaWeightCaps);
+        require(!w.honoured() && w.reason.find("--turbo-weights-pack") != std::string::npos, "CUDA converted needs its pack");
+    } else {                                   // Flash Next build: unchanged from main
+        require(!w.honoured() && w.reason.find("not implemented") != std::string::npos,
+                "Flash Next CUDA has no converted pack loader");
+    }
     pq::Inputs cuda_inputs;
     cuda_inputs.weights.source = "onfly";
     cuda_inputs.caps = &pq::kCudaWeightCaps;
@@ -264,8 +289,10 @@ void qwen_adapter() {
     const auto def = q::resolve(p::Name::standard, in);
     require(!turbo.cache_namespace().empty() && def.cache_namespace().empty(), "qwen turbo has its own cache space");
     require(turbo.cache_namespace().find("turbo=qwen-turbo-v1") == 0, "qwen namespace names qwen-turbo-v1");
+    const auto fast = q::resolve(p::Name::fast, in);
     const auto* qsa = turbo.find("qsa_budget");
-    require(qsa != nullptr && qsa->value == "1536", "qwen turbo inherits the FAST lever cells");
+    require(qsa && qsa->value == fast.find("qsa_budget")->value && qsa->value == "1536",
+            "qwen turbo inherits the FAST lever cells (incumbent grant)");
     // Every Qwen lever off: still a turbo namespace, never the default's.
     std::map<std::string, std::string> off;
     for (const auto& row : q::levers()) if (!row.env.empty() && !row.off.empty()) off[std::string(row.env)] = std::string(row.off);
@@ -303,9 +330,68 @@ void qwen_adapter() {
     require(!throws([&] { strix::decode_cli::validate_onfly_i4_routes(route); }), "onfly HTTP single runner admitted");
     opts.weights.source = "converted";
     opts.weights.pack = "model-int4.pack";
+    const auto converted = q::resolve(p::Name::turbo, opts);
+    require(converted.weights.honoured() && converted.weights.identity() == "converted-int4" &&
+            converted.weights.pack == "model-int4.pack", "qwen HIP loads converted 4-bit packs");
+    opts.weights.pack.reset();
     const auto refused = q::resolve(p::Name::turbo, opts);
     require(!refused.weights.honoured() && throws([&] { q::apply(refused, [](const char*, const char*) { return true; }); }),
-            "qwen refuses converted weights until its loader is in the build");
+            "qwen refuses converted weights without their pack");
+}
+
+// The preset's resident pack (kProfilePackOption) is a TURBO default, never a request: present -> converted with origin
+// profile; absent or not loadable by the build -> native, honoured, with a note; anything explicit wins; never outside
+// TURBO.
+void profile_pack_default() {
+    namespace pq = strix::qwen::profile;
+    t::WeightCaps loads{};
+    loads.source = {true, true, true};
+    loads.bits[4] = true;
+    const auto env0 = [](const char*) -> const char* { return nullptr; };
+    const auto dir = std::filesystem::temp_directory_path() / "strix-turbo-profile-pack-test";
+    std::filesystem::create_directories(dir);
+    const auto present = (dir / "model.lowbit-pack").string();
+    { std::ofstream(present) << "pack"; }
+    const auto absent = (dir / "absent.lowbit-pack").string();
+    t::WeightsRequest r{};
+    r.profile_pack = present;
+    auto w = t::resolve_weights(true, r, env0, loads);
+    require(w.honoured() && w.effective == t::Source::converted && w.pack == present && w.origin == "profile" &&
+                w.identity() == "converted-int4" && w.note.empty(), "turbo preset pack present: converted, origin profile");
+    w = t::resolve_weights(false, r, env0, loads);
+    require(w.honoured() && w.identity() == "native" && w.note.empty(), "the preset pack never applies outside turbo");
+    r.source = "native";
+    w = t::resolve_weights(true, r, env0, loads);
+    require(w.honoured() && w.identity() == "native" && w.origin == "cli", "an explicit source wins over the preset pack");
+    r.source.reset();
+    r.pack = "/explicit/x.lowbit-pack";
+    w = t::resolve_weights(true, r, env0, loads);
+    require(!w.honoured() && w.reason.find("converted only") != std::string::npos,
+            "an explicit pack is a request: it never borrows the preset's converted default");
+    r.pack.reset();
+    r.profile_pack = absent;
+    w = t::resolve_weights(true, r, env0, loads);
+    require(w.honoured() && w.identity() == "native" && w.note.find("absent") != std::string::npos &&
+                w.describe().find("absent") != std::string::npos, "absent preset pack: native with a printed note");
+    r.profile_pack = present;
+    w = t::resolve_weights(true, r, env0, pq::kCudaWeightCaps);
+    require(w.honoured() && w.identity() == "native" && w.note.find("not loaded") != std::string::npos,
+            "a build without the converted loader keeps native with a note");
+    pq::Inputs inputs;
+    char a0[] = "x", a1[] = "--turbo-weights-profile-pack", a2[] = "m.lowbit-pack";
+    char* argv[] = {a0, a1, a2};
+    int i = 1;
+    std::optional<pq::Name> profile;
+    require(pq::take_option(3, argv, i, profile, inputs) && i == 2 && inputs.weights.profile_pack == "m.lowbit-pack" &&
+                !inputs.weights.source, "the Qwen intake reads the preset pack as a default, not a source");
+    require(strix::session::speculation_neutral_value_option("--turbo-weights-profile-pack"),
+            "the preset pack is speculation-neutral like every weight-format switch");
+    require(strix::session::speculation_neutral_value_option("--turbo-onfly-groups") &&
+                strix::session::speculation_neutral_value_option("--turbo-onfly-keep-layers") &&
+                strix::session::speculation_neutral_inline_option("--turbo-onfly-keep-layers=0-15") &&
+                !strix::session::speculation_neutral_value_option("--turbo-onfly"),
+            "the pack's selection switches (projected beside the preset pack) are speculation-neutral too");
+    std::filesystem::remove_all(dir);
 }
 
 }  // namespace
@@ -321,6 +407,7 @@ int main() {
         turbo_column();
         off_recovers_reference();
         weights_toggle();
+        profile_pack_default();
         cache_keys();
         rank_agreement_and_one_resolution();
         qwen_adapter();

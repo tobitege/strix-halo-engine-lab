@@ -310,6 +310,7 @@ std::string_view name(StorageEncoding encoding) {
     case StorageEncoding::q4_0: return "q4_0";
     case StorageEncoding::iq4_nl: return "iq4_nl";
     case StorageEncoding::iq4_xs: return "iq4_xs";
+        default: break;
     }
     throw std::invalid_argument("unsupported storage encoding");
 }

@@ -7,6 +7,7 @@
 #include "strix/ds41_packed.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -159,7 +160,7 @@ void run_f8(std::mt19937& rng, const Shape& s, bool bench) {
 
 int main() {
     setenv("STRIX_DS41_F16_LANES", "0", 1);   // enqueue_f16_rows = the site kernel, for the comparison
-    const bool bench = std::getenv("STRIX_DS41_F16_BENCH") != nullptr;
+    const bool bench = ::strix::levers::raw("STRIX_DS41_F16_BENCH") != nullptr;
     std::mt19937 rng(41016);
     const Shape shapes[] = {{"engram kv 6144->25600", 6144, 25600}, {"compressor 5120->512", 5120, 512},
                             {"indexer q_b 1536->4096", 1536, 4096}, {"indexer proj 5120->32", 5120, 32},

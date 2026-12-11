@@ -22,6 +22,8 @@
 // exactly one RESULT (or ERROR, which ends the session). Requests may be pipelined (several in flight; answers in
 // order).
 
+#include "strix/dist/stream_socket.hpp"
+
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -291,17 +293,14 @@ public:
     Header receive_into(std::vector<std::uint8_t>& payload, std::uint64_t max_bytes = kMaxMessageBytes);
     // Busy-poll: the socket becomes non-blocking and reads/writes spin (no sleep in the kernel) within the timeout.
     void set_busy_poll(bool on);
-    [[nodiscard]] std::string peer() const { return peer_; }
+    [[nodiscard]] std::string peer() const { return sock_.peer(); }
     [[nodiscard]] std::uint64_t bytes_sent() const noexcept { return sent_; }
     [[nodiscard]] std::uint64_t bytes_received() const noexcept { return received_; }
 
 private:
     void write_gather(std::span<const std::span<const std::uint8_t>> parts);
     void read_all(std::uint8_t* p, std::size_t n);
-    std::intptr_t fd_ = -1;
-    std::chrono::milliseconds timeout_{0};
-    bool busy_poll_ = false;
-    std::string peer_;
+    dist::StreamSocket sock_;  // the shared stream socket home (strix/dist/stream_socket.hpp)
     std::uint64_t sent_ = 0, received_ = 0;
 };
 
@@ -312,17 +311,16 @@ public:
     Listener(const Listener&) = delete;
     Listener& operator=(const Listener&) = delete;
     [[nodiscard]] std::unique_ptr<Connection> accept(std::chrono::milliseconds wait, std::chrono::milliseconds io_timeout);
-    [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
+    [[nodiscard]] std::uint16_t port() const noexcept { return listener_.port(); }
 
 private:
-    std::intptr_t fd_ = -1;
-    std::uint16_t port_ = 0;
+    dist::StreamListener listener_;
 };
 
 // "HOST:PORT"; retries until `wait` elapses (the server may still be loading).
 [[nodiscard]] std::unique_ptr<Connection> connect(const std::string& host_port, std::chrono::milliseconds wait,
                                                   std::chrono::milliseconds io_timeout);
-[[nodiscard]] std::pair<std::string, std::uint16_t> split_host_port(const std::string& s);
+using dist::split_host_port;
 
 // ---- client ----
 

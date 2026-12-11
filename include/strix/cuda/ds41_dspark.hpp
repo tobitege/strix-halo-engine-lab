@@ -12,7 +12,7 @@
 
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/cuda/ds41_core.hpp"
-#include "strix/ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark.hpp"
 
 #include <cstdint>
 #include <memory>

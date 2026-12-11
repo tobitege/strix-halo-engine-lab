@@ -1,5 +1,5 @@
 // --drafter auto|on|off: the selection (strix/ds41_rtx_drafter_select.hpp), CPU only.
-#include "strix/ds41_rtx_drafter_select.hpp"
+#include "strix/deepseek41/dspark/ds41_rtx_drafter_select.hpp"
 
 #include <cstdio>
 #include <cstdlib>

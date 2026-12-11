@@ -39,6 +39,19 @@ struct PromptCompilerRequests {
     ExecutionBufferRequest buffers;
     HipLauncherCatalogConfig catalog;
 };
+
+inline void bind_prompt_capability(HipLauncherCatalogConfig& catalog, const Options& options) {
+    catalog.fast_prefill_components |= capability_prompt_components(options);
+    if (options.prompt_moe_wmma) catalog.fast_prefill_components |= prompt_moe_w4a4_components(options);
+    catalog.qsa_fast_int8 = options.qsa_fast_int8;
+    catalog.capability_prefill_f16 = options.capability_prompt_f16 & kFastPrefillCapWmma;
+    const auto tier = lever_tier(options.product_profile.profile);
+    catalog.product_tier_fast = !options.baseline && (tier == qwen_lever::Tier::fast || tier == qwen_lever::Tier::turbo);
+    catalog.prefill_hc_recompute_default = !options.baseline &&
+        options.product_profile.profile == profile::Name::turbo &&
+        (catalog.capability_prefill_f16 & kFastPrefillCapHcInjectNorm) != 0U;
+}
+
 // Host plan construction only: no launcher objects, registration or HIP calls.
 inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     const ModelContract& model, const ModelManifest& manifest) {
@@ -82,13 +95,23 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     catalog_config.prefetch_typed_hyper_rows = options.prefetch_typed_hyper_rows;
     catalog_config.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
     catalog_config.numerical_profile = options.numerical_profile;
-    catalog_config.splitk_hyper_projection = hc_splitk_f32;
+    bind_prompt_capability(catalog_config, options);
+    // The HC split-K numerical profiles, or the FAST capability lever (eager only: the split-K launcher is not graph safe).
+    const bool hc_splitk_projection = hc_splitk_f32 || (options.hc_splitk_capability && !graph_mode);
+    catalog_config.splitk_hyper_projection = hc_splitk_projection;
+    catalog_config.splitk_hyper_rows_eager = options.hc_splitk_capability && !graph_mode;
     catalog_config.splitk_deferred_norm = hc_deferred_norm;
     catalog_config.splitk_hyper_projection_fp64 = false;
     catalog_config.arithmetic_stats = nullptr;
     binding_request.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
     catalog_config.prefetch_q8_hyper_output = options.prefetch_q8_hyper_output;
     catalog_config.lane_chain_hyper_output=options.lane_chain_hyper_output;
+    catalog_config.hc_q8_injection = options.hc_q8_injection;
+    catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection && !hc_splitk_projection;
+    catalog_config.moe_wave_rows = options.moe_wave_rows;
+    catalog_config.moe_decode_dot2 = options.moe_decode_dot2;
+    catalog_config.moe_wave_pair = options.moe_wave_pair;
+    catalog_config.moe_h32_stage = options.moe_h32_stage;
     binding_request.lane_chain_hyper_output=options.lane_chain_hyper_output;
     binding_request.lane_chain_hyper_output_eligible_steps=lane_chain_steps;
     catalog_config.virtual_q8_lm_head = options.virtual_q8_lm_head;
@@ -110,7 +133,7 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     catalog_config.grouped_exact_q51_down = options.grouped_exact_q51_down;
     catalog_config.q51_slot_parallel_down = options.q51_slot_parallel_down;
     catalog_config.qsa_hierarchical_selection = options.qsa_hierarchical_selection;
-    catalog_config.qsa_selection_stats = nullptr;
+    catalog_config.sparse_key_selection_stats = nullptr;
     catalog_config.qsa_gqa_heads_per_block = binding_request.qsa_gqa_heads_per_block = options.qsa_gqa_heads_per_block;
     catalog_config.qsa_gqa_stats = nullptr;
     binding_request.qsa_hierarchical_selection = options.qsa_hierarchical_selection;
@@ -152,6 +175,7 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     buffer_request.parallel_moe_router = options.parallel_moe_router;
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
+    buffer_request.moe_wave_rows = options.moe_wave_rows;
     buffer_request.q51_slot_parallel_down = options.q51_slot_parallel_down;
     buffer_request.a8_down_q51 = a8_down_q51;
     buffer_request.a8_down_q80 = a8_down_q80;
@@ -159,6 +183,7 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     buffer_request.dense_a8 = dense_a8;
     buffer_request.qsa_hierarchical_selection = options.qsa_hierarchical_selection;
     buffer_request.qsa_gqa_heads_per_block = options.qsa_gqa_heads_per_block;
+    buffer_request.qsa_split_partials = options.qsa_decode_split_k;
     buffer_request.activation_element_bytes =
         2;
     buffer_request.control_element_bytes =

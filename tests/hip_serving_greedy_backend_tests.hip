@@ -144,9 +144,9 @@ struct SessionOwner {
     strix::AllocationGenerationSource generations;
     std::shared_ptr<strix::HipRuntimeAllocator> allocator=std::make_shared<strix::HipRuntimeAllocator>();
     std::shared_ptr<strix::RuntimeExecutionMemoryOwner> memory;
-    strix::FileMappedPleLookupBackend ple;
-    strix::PleHashContract ple_hash;
-    strix::PleLookupPrefetchState prefetch;
+    strix::FileMappedPleEmbeddingLookupBackend ple;
+    strix::PleHistoryHashContract ple_history_hash;
+    strix::PleEmbeddingLookupPrefetchState prefetch;
     strix::ExecutionRuntimeResources resources;
     strix::SerialSessionContext session;
     strix::HipLaunchContext scope;
@@ -162,9 +162,9 @@ void initialize_session(const std::shared_ptr<SessionOwner>& owner) {
     const auto& model=owner->model;
     owner->memory=std::make_shared<strix::RuntimeExecutionMemoryOwner>(strix::RuntimeExecutionMemoryOwner::allocate(
         model->compiled,model->layout,*owner->allocator,owner->generations));
-    owner->ple_hash=strix::build_ple_hash_contract(model->model);
+    owner->ple_history_hash=strix::build_ple_history_hash_contract(model->model);
     owner->resources={&owner->memory->scratch(),&model->manifest,&model->weights->binding(),&model->access,
-        &model->layout,&owner->memory->state(),&owner->ple,&owner->ple_hash,&owner->prefetch};
+        &model->layout,&owner->memory->state(),&owner->ple,&owner->ple_history_hash,&owner->prefetch};
     owner->scope.deferred_moe_status={model->compiled.execution_identity,
         owner->allocator->allocate_device(sizeof(strix::DeferredMoeFirstError),8),sizeof(strix::DeferredMoeFirstError),owner->generations.next()};
     model->guard->run([&] {

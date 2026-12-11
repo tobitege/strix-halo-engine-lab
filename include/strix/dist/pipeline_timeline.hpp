@@ -12,10 +12,11 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "strix/levers.hpp"
 
 namespace strix::dist {
 inline bool pipeline_timing_enabled() {
-    const char* value = std::getenv("STRIX_PAIR_TIMING");
+    const char* value = ::strix::levers::raw("STRIX_PAIR_TIMING");
     return value && std::string_view(value) == "1";
 }
 class PipelineTimeline {

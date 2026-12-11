@@ -90,20 +90,20 @@ static void validate_resources_impl(
         *resources.session_state_memory);
     }
 
-    if (resources.ple_lookup != nullptr &&
-        resources.ple_lookup->implementation_identity() == 0) {
+    if (resources.ple_embedding_lookup != nullptr &&
+        resources.ple_embedding_lookup->implementation_identity() == 0) {
         throw std::invalid_argument(
             "PLE lookup backend identity must be non-zero");
     }
-    if ((resources.ple_hash_contract != nullptr ||
+    if ((resources.ple_history_hash_contract != nullptr ||
          resources.ple_prefetch != nullptr) &&
-        resources.ple_lookup == nullptr) {
+        resources.ple_embedding_lookup == nullptr) {
         throw std::invalid_argument(
             "PLE prefetch resources require lookup backend");
     }
-    if (resources.ple_hash_contract != nullptr &&
-        ple_hash_contract_identity(
-            *resources.ple_hash_contract) == 0) {
+    if (resources.ple_history_hash_contract != nullptr &&
+        ple_history_hash_contract_identity(
+            *resources.ple_history_hash_contract) == 0) {
         throw std::invalid_argument(
             "PLE hash contract identity must be non-zero");
     }
@@ -154,14 +154,14 @@ build_identities_impl(
         resources.session_state_layout->layout_identity);
     hash_u64(
         compatibility,
-        resources.ple_lookup != nullptr
-            ? resources.ple_lookup->implementation_identity()
+        resources.ple_embedding_lookup != nullptr
+            ? resources.ple_embedding_lookup->implementation_identity()
             : 0ULL);
     hash_u64(
         compatibility,
-        resources.ple_hash_contract != nullptr
-            ? ple_hash_contract_identity(
-                  *resources.ple_hash_contract)
+        resources.ple_history_hash_contract != nullptr
+            ? ple_history_hash_contract_identity(
+                  *resources.ple_history_hash_contract)
             : 0ULL);
 
     if(scoped) hash_u64(compatibility,resources.distributed_stage->identity());

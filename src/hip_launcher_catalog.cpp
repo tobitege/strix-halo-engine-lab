@@ -1,9 +1,15 @@
 #include "strix/hip_launcher_catalog.hpp"
 
 #include "strix/runtime_launchers.hpp"
+#include "strix/exec/catalog.hpp"
+#include "strix/levers.hpp"
 #include "strix/hip_integer_projection_runtime.hpp"
 #include "strix/execution_tensor_access.hpp"
 #include "strix/lane_chain_hyper_output.hpp"
+#include "strix/model/bind.hpp"
+#include "hip_hc_geometries.hpp"
+#include "strix/moe_q4k_a8_contract.hpp"
+#include "strix/q51_grouped_down_contract.hpp"
 
 #include <limits>
 #include <stdexcept>
@@ -58,7 +64,8 @@ indexed_attention_config(
     bool wave8_output = false, bool hierarchical_selection = false,
     std::shared_ptr<QsaHierarchicalSelectionStats> selection_stats = {},
     std::uint32_t gqa_heads = 1, std::shared_ptr<QsaHierarchicalSelectionStats> gqa_stats = {}, bool dense_a8 = false,
-    bool dense_f16 = false, bool dense_trellis = false, bool decode_pool = false, bool decode_pool_bf16 = false) {
+    bool dense_f16 = false, bool dense_trellis = false, bool decode_pool = false, bool decode_pool_bf16 = false,
+    std::shared_ptr<const weight::TensorLaunchPlans> qsa_output_weight_plans = {}, bool decode_split_k = false) {
     HipIndexedAttentionLauncherConfig config;
     config.model = model;
     config.activation = activation;
@@ -67,6 +74,7 @@ indexed_attention_config(
     config.prefetch_eligible_layers=std::move(layers);
     config.prefetch_stats=std::move(stats);
     config.wave8_q8_output = wave8_output;
+    config.qsa_decode_split_k = decode_split_k;
     config.qsa_hierarchical_selection = hierarchical_selection;
     config.selection_stats = std::move(selection_stats);
     config.qsa_gqa_heads_per_block = gqa_heads;
@@ -75,6 +83,7 @@ indexed_attention_config(
     config.dense_f16_prefill = dense_f16;
     config.dense_trellis_projections = dense_trellis;
     if (decode_pool) config.decode_pool = make_hip_qsa_decode_pool(decode_pool_bf16);
+    config.qsa_output_weight_plans = std::move(qsa_output_weight_plans);
     return config;
 }
 
@@ -87,6 +96,9 @@ ple_config(
     config.activation =
         activation;
     config.enable_resident_graph = graph;
+    // Device PLE mode (STRIX_PLE_DEVICE, default off): the captured path owns its device gather.
+    config.enable_device_gather = graph && ple_device_mode_enabled();
+    config.device_hot_cache_bytes = ple_device_hot_cache_bytes();
     return config;
 }
 
@@ -154,6 +166,10 @@ hyper_mix_config(
     config.prefetch_rows = prefetch_rows;
     config.prefetch_q8_output = prefetch_output;
     config.lane_chain_output = lane_chain;
+    // splitk: hc_geometries::splitk_launcher of the catalog config (callers). The split-K FP32 bodies of the HC routes
+    // are compiled for the fast-path geometries; a prompt-only WMMA geometry admitted under a split-K profile
+    // (validate_numerical_catalog_config) keeps its HC launcher on the non-split route and takes the split-K profile's
+    // prefill HC through the WMMA rows (fast_prefill), unless the eager split-K rows lever admits its geometry.
     config.splitk_projection = splitk;
     config.splitk_deferred_norm = deferred_norm;
     config.splitk_projection_fp64 = splitk_fp64;
@@ -246,6 +262,35 @@ moe_experts_config(
     return config;
 }
 
+// STRIX_QWEN_LEVER_EXT (qwen_lever::Extensions): one place applies the catalog's extension flags to the launcher
+// configs, for the registered variants and for the bundles alike (same kernel ids, same implementation identities).
+// HipResidualPrecision: the stream storage goes to every launcher that reads or writes the HC streams (mixers, expand,
+// inject, PLE); the router input copy to the mixers (the MLP mixer stores it) and to the router (reads it). The canonical
+// precision leaves every field unset, so the launchers, their identities and their bytes are the BF16 ones.
+template <class Config>
+Config with_residual_streams(Config launcher, const HipLauncherCatalogConfig& catalog) {
+    if (catalog.residual_precision.streams != catalog.activation)
+        launcher.stream_activation = catalog.residual_precision.streams;
+    return launcher;
+}
+HipActivationStorage router_input_storage(const HipLauncherCatalogConfig& catalog) noexcept {
+    return catalog.residual_precision.fp32_router_input ? HipActivationStorage::fp32 : catalog.activation;
+}
+HipHyperMixLauncherConfig with_ext(HipHyperMixLauncherConfig hyper, const HipLauncherCatalogConfig& catalog) {
+    hyper.q8_injection = catalog.hc_q8_injection;
+    hyper.lane_chain_projection = catalog.hc_lane_chain_projection;
+    hyper = with_residual_streams(hyper, catalog);
+    hyper.fp32_router_copy = catalog.residual_precision.fp32_router_input;
+    return hyper;
+}
+HipMoeExpertsLauncherConfig with_ext(HipMoeExpertsLauncherConfig experts, const HipLauncherCatalogConfig& catalog) {
+    experts.wave_rows = catalog.moe_wave_rows;
+    experts.decode_bf16_dot2 = catalog.moe_decode_dot2;
+    experts.wave_pair = catalog.moe_wave_rows && catalog.moe_wave_pair;
+    experts.h32_stage = catalog.moe_h32_stage;
+    return experts;
+}
+
 HipMoeRouteLauncherConfig
 moe_route_config(
     const ModelContract& model,
@@ -279,7 +324,10 @@ moe_route_config(
 // Metadata-only admission. Physical ranges and generations are checked by
 // the HC bundle before publishing its first launcher or enqueueing any work.
 void validate_deferred_hc_catalog_model(const CompiledSerialExecution& compiled,
-    const ExecutionRuntimeResources* resources) {
+    const ExecutionRuntimeResources* resources, const hc_tile::Geometry& geometry) {
+    if (!hc_geometries::fast(geometry.hidden, geometry.streams, geometry.rank))
+        throw std::invalid_argument(
+            "HC deferred normalization requires the HC tile geometry its kernels are built for");
     if (!resources || !resources->model_manifest || !resources->tensor_access ||
         compiled.logical_rows != 1U || compiled.request_concurrency != 1U || compiled.device_graph_inputs ||
         compiled.bindings.bindings.size() != compiled.execution.steps.size() ||
@@ -305,13 +353,41 @@ void validate_deferred_hc_catalog_model(const CompiledSerialExecution& compiled,
             return resources->model_manifest->tensors[access->tensor_indices.front()];
         };
         const auto& norm = tensor(0U);const auto& up = tensor(2U);
-        if (norm.ggml_type != 0U || norm.dimensions != std::vector<std::uint64_t>{10240U} ||
-            norm.byte_size != 40960U || !lane_chain_hyper_output_eligible(up,2560U,4U,320U,0U))
+        if (norm.ggml_type != 0U || norm.dimensions != std::vector<std::uint64_t>{geometry.width()} ||
+            norm.byte_size != geometry.normalized_bytes() ||
+            !lane_chain_hyper_output_eligible(up,geometry.hidden,geometry.streams,geometry.rank,0U))
             throw std::invalid_argument("HC deferred normalization requires F32 wide norm and eligible Q8 up for every mixer");
         ++count;
     }
-    if (count != 97U)
-        throw std::invalid_argument("HC deferred normalization requires all 97 canonical mixers without fallback");
+    if (count != geometry.mixers())
+        throw std::invalid_argument("HC deferred normalization requires every canonical mixer without fallback");
+}
+
+// Wide HC geometries the HC kernels are instantiated for: the lists the HIP hyper-mix launcher compiles
+// (hip_hc_geometries.hpp, bound from models/<model>.toml).
+
+// A contract value wider than 32 bits saturates, so it fails every 32-bit envelope below.
+constexpr std::uint32_t dim32(std::uint64_t value) {
+    return value > std::numeric_limits<std::uint32_t>::max() ? std::numeric_limits<std::uint32_t>::max()
+                                                            : static_cast<std::uint32_t>(value);
+}
+
+// HipResidualPrecision admission. The FP32 streams are read by the HC normalisation and written by expand / inject /
+// PLE in FP32; the kernels that read the raw BF16 streams themselves (split-K deferred normalisation, the next-tile
+// projection prefetch) and the prefill/window organizations keep the canonical layout and refuse it.
+void validate_residual_precision(const ModelContract& model, const HipLauncherCatalogConfig& config) {
+    const auto& precision = config.residual_precision;
+    if (precision.canonical(config.activation)) return;
+    if (precision.streams != HipActivationStorage::bf16 && precision.streams != HipActivationStorage::fp32)
+        throw std::invalid_argument("HIP catalog residual stream storage is unsupported");
+    if (model.hc_count <= 1U || config.activation != HipActivationStorage::bf16 ||
+        static_cast<std::uint32_t>(precision.streams) < static_cast<std::uint32_t>(config.activation))
+        throw std::invalid_argument("HIP catalog residual precision widens the BF16 streams of a hyper-connection model");
+    if (config.splitk_deferred_norm || config.prefetch_hc_projection_next_tile || config.fast_prefill_components != 0U)
+        throw std::invalid_argument("HIP catalog residual precision refuses the deferred HC normalisation, the HC "
+                                    "next-tile prefetch and fast prefill");
+    if (precision.fp32_router_input && !config.parallel_hyper_mix)
+        throw std::invalid_argument("HIP catalog FP32 router input requires the parallel HC mixer");
 }
 
 void validate_numerical_catalog_config(const ModelContract& model, const HipLauncherCatalogConfig& config) {
@@ -325,9 +401,20 @@ void validate_numerical_catalog_config(const ModelContract& model, const HipLaun
         throw std::invalid_argument("HIP catalog Q5K or HC deferred recipe differs from typed numerical profile");
     if (config.dense_a8 != numerical_profile_dense_a8(config.numerical_profile))
         throw std::invalid_argument("HIP catalog dense A8 recipe differs from typed numerical profile");
-    if ((config.fast_prefill_components != 0U) != numerical_profile_fast_prefill(config.numerical_profile) ||
-        (config.fast_prefill_components & ~kFastPrefillKnown) != 0U)
+    const std::uint32_t fast_profile_components =
+        config.fast_prefill_components & ~(kFastPrefillCapabilityMoe | kFastPrefillQsaEightHeads | kFastPrefillMoeW4a4);
+    if (!fast_prefill_moe_w4a4_admitted(config.fast_prefill_components))
+        throw std::invalid_argument("HIP catalog W4A4 prompt MoE requires the grouped WMMA prompt MoE or the fast-prefill MoE, one form and at most one arm");
+    if (!moe_kquant_prefill_components_admitted(config.fast_prefill_components) ||
+        (fast_profile_components != 0U) != numerical_profile_fast_prefill(config.numerical_profile) ||
+        (fast_profile_components & ~kFastPrefillKnown) != 0U)
         throw std::invalid_argument("HIP catalog fast prefill components differ from typed numerical profile");
+    if ((config.fast_prefill_components & kFastPrefillMoeBf16Code) != 0U &&
+        (config.fast_prefill_components & kFastPrefillMoeKQuant) == 0U)
+        throw std::invalid_argument("HIP catalog BF16 code operands require the K-quant prompt envelope");
+    if ((config.fast_prefill_components & kFastPrefillMoeKQuantBF16) &&
+        !(config.fast_prefill_components & kFastPrefillMoeKQuant))
+        throw std::invalid_argument("HIP catalog BF16 K-quant slot dots require K-quant prompt MoE");
     if (config.dense_a8 && (!config.wave8_q8_gdn_input || !config.wave8_q8_gdn_output || !config.wave8_q8_qsa_output ||
                             !config.prefetch_q8_qsa_input || !config.prefetch_q8_shared_expert))
         throw std::invalid_argument("HIP catalog dense A8 requires the wave8/prefetch Q8 organizations it replaces");
@@ -336,11 +423,27 @@ void validate_numerical_catalog_config(const ModelContract& model, const HipLaun
     if (config.numerical_profile == DecodeNumericalProfile::exact_v5) return;
     if (config.splitk_hyper_projection != numerical_profile_hc_splitk(config.numerical_profile) ||
         config.splitk_hyper_projection_fp64 || config.enable_device_graph_inputs ||
-        config.activation != HipActivationStorage::bf16 || !config.deferred_moe_status ||
-        model.hidden_size != 2560 || model.hc_count != 4 || model.hc_lowrank != 320 ||
-        model.moe_intermediate_size != 640 || model.num_experts != 512 ||
-        model.num_experts_per_token != 10 || model.hidden_layers != 48)
+        config.activation != HipActivationStorage::bf16 || !config.deferred_moe_status || model.hidden_layers == 0U)
         throw std::invalid_argument("HIP catalog numerical profile requires matching canonical eager BF16 arithmetic");
+    // Each requested component is admitted against the model's own shape. The HC split-K/deferred kernels are
+    // compiled for the wide HC geometry of a model description; the routed A8 recipes take runtime H/I/E/K inside
+    // the shared C1 A8 and Q5_1 grouped-down contracts (their weight content is admitted at load and launch).
+    // Split-K / deferred RMS: the fast-path geometries. A fast prefill profile (split-K FP32 HC decode sibling) also
+    // admits a prompt-only WMMA HC geometry: its prompt HC runs the WMMA rows and its HC launcher stays on the
+    // non-split route (hyper_mix_config), so no split-K body runs on a geometry it is not compiled for.
+    const bool hc_fast = hc_geometries::fast(model.hidden_size, model.hc_count, model.hc_lowrank);
+    const bool hc_prompt_wmma = numerical_profile_fast_prefill(config.numerical_profile) &&
+        (config.fast_prefill_components & kFastPrefillHc) != 0U &&
+        hc_geometries::prompt_wmma(model.hidden_size, model.hc_count, model.hc_lowrank);
+    if ((config.splitk_deferred_norm && !hc_fast) || (config.splitk_hyper_projection && !hc_fast && !hc_prompt_wmma))
+        throw std::invalid_argument("HIP catalog HC split-K profile requires the compiled wide HC geometry");
+    if (config.a8_down_q51 || config.a8_down_q80 || config.q5k_a8g32_gate_up) {
+        const auto h = dim32(model.hidden_size), i = dim32(model.moe_intermediate_size),
+                   e = dim32(model.num_experts), k = dim32(model.num_experts_per_token);
+        if (!moe_q4k_a8::fits_c1({h, i, e, k}))
+            throw std::invalid_argument("HIP catalog routed A8 profile requires a geometry inside the C1 A8 envelope");
+        (void)q51_grouped_down::required_bytes({h, i, e, k});
+    }
 }
 
 }  // namespace
@@ -431,8 +534,7 @@ void register_complete_hip_kernel_catalog(
         (!config.parallel_hyper_mix || !config.staged_hyper_projections || !config.fused_staged_hyper_mix ||
          !config.typed_hyper_projection || !config.prefetch_typed_hyper_rows ||
          config.splitk_hyper_projection || config.splitk_hyper_projection_fp64 ||
-         config.activation != HipActivationStorage::bf16 || model.hidden_size != 2560 ||
-         model.hc_count != 4 || model.hc_lowrank != 320 || model.hidden_layers != 48 ||
+         config.activation != HipActivationStorage::bf16 || !hc_tile::kernel_admits(hc_tile::of(model)) ||
          model.bytes_bf16 != 2 || model.bytes_fp32 != 4 ||
          config.enable_device_graph_inputs || request.device_graph_inputs || request.require_graph_safe ||
          request.logical_rows != 1 || request.request_concurrency != 1))
@@ -467,6 +569,7 @@ void register_complete_hip_kernel_catalog(
         throw std::invalid_argument(
             "complete HIP kernel catalog currently targets canonical BF16 activation mode");
     }
+    validate_residual_precision(model, config);
     if (request.minimum_qualification !=
         kernels::QualificationStatus::experimental) {
         throw std::invalid_argument(
@@ -477,9 +580,7 @@ void register_complete_hip_kernel_catalog(
         kernels::QualificationStatus::experimental;
 
     const auto elementwise =
-        elementwise_config(
-            model,
-            config.activation);
+        with_residual_streams(elementwise_config(model, config.activation), config);
     register_hip_elementwise_kernel_variants(
         model,
         request,
@@ -488,9 +589,7 @@ void register_complete_hip_kernel_catalog(
         qualification);
 
     const auto ple =
-        ple_config(
-            model,
-            config.activation, config.enable_device_graph_inputs);
+        with_residual_streams(ple_config(model, config.activation, config.enable_device_graph_inputs), config);
     register_hip_ple_kernel_variant(
         model,
         request,
@@ -507,10 +606,11 @@ void register_complete_hip_kernel_catalog(
         registry,
         qualification);
 
-    const auto indexed =
+    auto indexed =
         indexed_attention_config(
             model,
-            config.activation, config.enable_device_graph_inputs, config.prefetch_q8_qsa_input, config.qsa_input_prefetch_layers, config.qsa_input_prefetch_stats, config.wave8_q8_qsa_output, config.qsa_hierarchical_selection, config.qsa_selection_stats, config.qsa_gqa_heads_per_block, config.qsa_gqa_stats, config.dense_a8, false, numerical_profile_dense_trellis(config.numerical_profile));
+            config.activation, config.enable_device_graph_inputs, config.prefetch_q8_qsa_input, config.qsa_input_prefetch_layers, config.qsa_input_prefetch_stats, config.wave8_q8_qsa_output, config.qsa_hierarchical_selection, config.sparse_key_selection_stats, config.qsa_gqa_heads_per_block, config.qsa_gqa_stats, config.dense_a8, false, numerical_profile_dense_trellis(config.numerical_profile));
+    indexed.qsa_decode_split_k = config.qsa_decode_split_k;
     if(config.prefetch_q8_qsa_input){auto base=indexed;base.prefetch_q8_input=false;base.prefetch_eligible_layers.clear();auto base_request=request;base_request.prefetch_q8_qsa_input=false;base_request.qsa_input_prefetch_layers.clear();register_hip_indexed_attention_kernel_variant(model,base_request,base,registry,qualification);}
     register_hip_indexed_attention_kernel_variant(
         model,
@@ -534,7 +634,9 @@ void register_complete_hip_kernel_catalog(
         hyper_mix_config(
             model,
             config.activation, config.parallel_hyper_mix, config.staged_hyper_projections, config.fused_staged_hyper_mix, config.typed_hyper_projection, config.prefetch_typed_hyper_rows, config.prefetch_q8_hyper_output, config.lane_chain_hyper_output,
-            config.splitk_hyper_projection, config.splitk_hyper_projection_fp64, config.prefetch_hc_projection_next_tile, config.arithmetic_stats, config.splitk_deferred_norm);
+            hc_geometries::splitk_launcher(config.splitk_hyper_projection, config.splitk_hyper_rows_eager, model.hidden_size,
+                model.hc_count, model.hc_lowrank), config.splitk_hyper_projection_fp64, config.prefetch_hc_projection_next_tile, config.arithmetic_stats, config.splitk_deferred_norm);
+    hyper_mix = with_ext(hyper_mix, config);
     register_hip_hyper_mix_kernel_variant(
         model,
         request,
@@ -543,10 +645,11 @@ void register_complete_hip_kernel_catalog(
         qualification);
     if(config.lane_chain_hyper_output && !config.splitk_deferred_norm){hyper_mix.lane_chain_output=false;register_hip_hyper_mix_kernel_variant(model,request,hyper_mix,registry,qualification);}
 
-    const auto moe_route =
+    auto moe_route =
         moe_route_config(
             model,
-            config.activation, config.parallel_moe_router, config.ranked_moe_router_topk, config.wave_moe_router_topk, config.wave_router_manifest_admission, config.staged_moe_router_logits);
+            router_input_storage(config), config.parallel_moe_router, config.ranked_moe_router_topk, config.wave_moe_router_topk, config.wave_router_manifest_admission, config.staged_moe_router_logits);
+    moe_route.shared_router_gate = config.shared_router_gate;
     register_hip_moe_route_kernel_variant(
         model,
         request,
@@ -554,10 +657,11 @@ void register_complete_hip_kernel_catalog(
         registry,
         qualification);
 
-    const auto moe_experts =
+    auto moe_experts =
         moe_experts_config(
             model,
             config.activation, config.q4k_a8g32_gate_up, config.q4k_a8_stats, config.grouped_exact_q51_down, config.deferred_moe_status, config.batched_moe_activation, config.q51_slot_parallel_down, config.a8_down_q51, config.a8_down_q80, config.q5k_a8g32_gate_up);
+    moe_experts = with_ext(moe_experts, config);
     register_hip_moe_experts_kernel_variant(
         model,
         request,
@@ -596,14 +700,10 @@ HipLauncherCatalog::HipLauncherCatalog(
     const ModelContract& model,
     HipLauncherCatalogConfig config,
     std::shared_ptr<integer_projection::HipIntegerProjectionRuntimeBundle> alternate_lm_head)
-    : device_graph_inputs_(config.enable_device_graph_inputs), deferred_moe_status_(config.deferred_moe_status), splitk_deferred_norm_(config.splitk_deferred_norm), alternate_lm_head_(std::move(alternate_lm_head)), elementwise_(
-          elementwise_config(
-              model,
-              config.activation)),
+    : device_graph_inputs_(config.enable_device_graph_inputs), deferred_moe_status_(config.deferred_moe_status), splitk_deferred_norm_(config.splitk_deferred_norm), hc_geometry_(hc_tile::of(model)), alternate_lm_head_(std::move(alternate_lm_head)), elementwise_(
+          with_residual_streams(elementwise_config(model, config.activation), config)),
       ple_(
-          ple_config(
-              model,
-              config.activation, config.enable_device_graph_inputs)),
+          with_residual_streams(ple_config(model, config.activation, config.enable_device_graph_inputs), config)),
       gdn_config_(
           make_gdn_config(model, config.activation,
               config.enable_device_graph_inputs, config.virtual_q8_gdn_input, config.prefetch_q8_gdn_input, config.virtual_q8_gdn_output, config.wave8_q8_gdn_input, config.wave8_q8_gdn_output, config.gdn_recurrent_layout, config.gdn_recurrent_storage, config.dense_a8,
@@ -612,27 +712,29 @@ HipLauncherCatalog::HipLauncherCatalog(
       indexed_attention_(
           indexed_attention_config(
               model,
-              config.activation, config.enable_device_graph_inputs, config.prefetch_q8_qsa_input, config.qsa_input_prefetch_layers, config.qsa_input_prefetch_stats, config.wave8_q8_qsa_output, config.qsa_hierarchical_selection, config.qsa_selection_stats, config.qsa_gqa_heads_per_block, config.qsa_gqa_stats, config.dense_a8,
+              config.activation, config.enable_device_graph_inputs, config.prefetch_q8_qsa_input, config.qsa_input_prefetch_layers, config.qsa_input_prefetch_stats, config.wave8_q8_qsa_output, config.qsa_hierarchical_selection, config.sparse_key_selection_stats, config.qsa_gqa_heads_per_block, config.qsa_gqa_stats, config.dense_a8,
               (config.fast_prefill_components & kFastPrefillDense) != 0U, numerical_profile_dense_trellis(config.numerical_profile),
-              config.qsa_decode_pool && !config.enable_device_graph_inputs, config.qsa_decode_pool_bf16)),
+              config.qsa_decode_pool && !config.enable_device_graph_inputs, config.qsa_decode_pool_bf16,
+              config.qsa_output_weight_plans, config.qsa_decode_split_k)),
       embedding_(
           embedding_config(
               model,
               config.activation, config.enable_device_graph_inputs)),
-      hyper_mix_(
+      hyper_mix_(with_ext(
           hyper_mix_config(
               model,
               config.activation, config.parallel_hyper_mix, config.staged_hyper_projections, config.fused_staged_hyper_mix, config.typed_hyper_projection, config.prefetch_typed_hyper_rows, config.prefetch_q8_hyper_output, config.lane_chain_hyper_output,
-              config.splitk_hyper_projection, config.splitk_hyper_projection_fp64, config.prefetch_hc_projection_next_tile, config.arithmetic_stats, config.splitk_deferred_norm,
-              (config.fast_prefill_components & kFastPrefillHc) != 0U)),
+              hc_geometries::splitk_launcher(config.splitk_hyper_projection, config.splitk_hyper_rows_eager, model.hidden_size,
+                model.hc_count, model.hc_lowrank), config.splitk_hyper_projection_fp64, config.prefetch_hc_projection_next_tile, config.arithmetic_stats, config.splitk_deferred_norm,
+              (config.fast_prefill_components & kFastPrefillHc) != 0U), config)),
       moe_route_(
           moe_route_config(
               model,
-              config.activation, config.parallel_moe_router, config.ranked_moe_router_topk, config.wave_moe_router_topk, config.wave_router_manifest_admission, config.staged_moe_router_logits)),
-      moe_experts_(
+              router_input_storage(config), config.parallel_moe_router, config.ranked_moe_router_topk, config.wave_moe_router_topk, config.wave_router_manifest_admission, config.staged_moe_router_logits)),
+      moe_experts_(with_ext(
           moe_experts_config(
               model,
-              config.activation, config.q4k_a8g32_gate_up, config.q4k_a8_stats, config.grouped_exact_q51_down, config.deferred_moe_status, config.batched_moe_activation, config.q51_slot_parallel_down, config.a8_down_q51, config.a8_down_q80, config.q5k_a8g32_gate_up)),
+              config.activation, config.q4k_a8g32_gate_up, config.q4k_a8_stats, config.grouped_exact_q51_down, config.deferred_moe_status, config.batched_moe_activation, config.q51_slot_parallel_down, config.a8_down_q51, config.a8_down_q80, config.q5k_a8g32_gate_up), config)),
       lm_head_(
           lm_head_config(
               model,
@@ -685,7 +787,7 @@ register_for_compiled_execution(
     ExecutionLauncherRegistry& registry,
     const ExecutionRuntimeResources* resources,
     std::shared_ptr<HipGdnIslands> gdn_islands, bool perform_device_setup) {
-    if (splitk_deferred_norm_) validate_deferred_hc_catalog_model(compiled,resources);
+    if (splitk_deferred_norm_) validate_deferred_hc_catalog_model(compiled,resources,hc_geometry_);
     if (gdn_islands && (device_graph_inputs_ || alternate_lm_head_ || !deferred_moe_status_ || !resources ||
         (gdn_config_.wave8_q8_input_projections != gdn_config_.wave8_q8_output_projection) ||
         !gdn_island_recurrent_layout_admitted(gdn_config_.recurrent_layout)))
@@ -734,6 +836,14 @@ register_for_compiled_execution(
         register_for_compiled_execution(
             compiled,
             registry);
+}
+
+CompiledLaunchPlan HipLauncherCatalog::compile_resident_step(
+    const CompiledSerialExecution& compiled, const ExecutionLauncherRegistry& registry) {
+    // The shared catalogue hands back the same retained launcher at every width.
+    const auto* setting = levers::process_raw("STRIX_HIP_CATALOGUE_STEP");
+    const bool catalogue = setting && std::string_view(setting) == "1";
+    return compile_launch_plan(compiled, registry, catalogue ? exec::bind_hip_serial_stage : nullptr);
 }
 
 LauncherCoverage

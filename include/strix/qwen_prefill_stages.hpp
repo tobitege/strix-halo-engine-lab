@@ -1,20 +1,24 @@
 #pragma once
 // Qwen pair interleaved virtual stages (MMPIPE-PLAN PR-3; design option C from main, 16-11 11:30).
-// One session and one chunk cursor per rank stay. Each advance runs one (stage, layer range, chunk) step; the
-// layer range is passed in the step (qwen_pp::pipe_context.step), not read from a process static. The frontier is
+// One session and one chunk cursor per rank stay. Each advance runs one (stage, layer range, chunk) step of the shared
+// executor (pair::layers::prefill / prefill_local, StageOps::step); the layer range is published in qwen_pp::pipe_step. The frontier is
 // a per-stage position vector inside the same session (StageFrontier, swapped in around each step), the lineage
 // is chained per stage, and the session lineage is the fold of the stage lineages in stage order, so v = 1 (one
-// stage per rank) is exactly today's chain. Home: specific (Qwen adapter); the shared layer (pair/stage_map.hpp,
-// pair/regime.hpp) stays generic.
+// stage per rank) is exactly today's chain. Home: specific (Qwen adapter: cursor view / frontier swap and the
+// pipe_step publication); the step loop, the seam frames and their order are the shared executor's
+// (pair/layer_pipeline.hpp prefill / prefill_local over pair/stage_map.hpp), the one Hy4 binds too.
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "strix/arithmetic_lineage.hpp"
+#include "strix/pair/layer_pipeline.hpp"
 #include "strix/pair/stage_map.hpp"
+#include "strix/qwen_prefill_pair.hpp"
 #include "strix/qwen_prefill_pipeline.hpp"
 
 namespace strix::qwen_pp {
@@ -44,25 +48,65 @@ inline ArithmeticLineage fold_stage_lineages(std::span<const StageFrontier> stag
     return out;
 }
 
-// One-node order of every stage (the identity emulation): groups of stage_group_chunks chunks, stage-major inside a
-// group. It is the merge of both ranks' StagePipes orders and respects (s-1, c) -> (s, c) and (s, c-1) -> (s, c).
-inline std::vector<pair::StageStep> local_order(std::uint32_t stages, std::uint64_t chunks) {
-    std::vector<pair::StageStep> order;
-    for (std::uint64_t base = 0; base < chunks; base += pair::stage_group_chunks)
-        for (std::uint32_t s = 0; s < stages; ++s)
-            for (std::uint64_t c = base; c < std::min<std::uint64_t>(chunks, base + pair::stage_group_chunks); ++c)
-                order.push_back({s, c});
-    return order;
+// Qwen's StageOps for the shared interleaved executor (pair::layers::prefill on a pair rank, prefill_local for the
+// one-node identity emulation): StageOps::step with inline seams. One cursor and one session: before each step the
+// stage's cursor view and frontier are swapped in and the step's layer range, seam port and map are published
+// (pipe_step, pipe_context.seams / stage_map); pp_seam meets the stage boundary inside cursor.advance() and moves its
+// rows through the port, which owns the frames and their order. After the step both are swapped out and `after(step)`
+// runs. `slot(stage)`: the stage's index in `views` / `frontiers` (every stage on one node, or this rank's stages of a
+// pair). A one-stage map runs the whole model (the unsplit step loop). Everything captured must outlive the ops.
+template <class Cursor, class View, class Session, class Slot>
+pair::layers::StageOps stage_ops(Cursor& cursor, Session& session, std::vector<View>& views, std::vector<StageFrontier>& frontiers,
+    const pair::StageMap& map, Slot slot, std::function<void(const pair::StageStep&)> after = {}) {
+    pair::layers::StageOps ops;
+    ops.step = [&cursor, &session, &views, &frontiers, &map, slot, hook = std::move(after)](const pair::StageStep& step,
+        const pair::layers::Window&, bool, const pair::layers::StageSeamPort& port) {
+        const auto index = static_cast<std::size_t>(slot(step.stage));
+        const auto swap = [&] {
+            cursor.swap_stage(views.at(index));
+            auto& front = frontiers.at(index);
+            std::swap(session.next_position, front.next_position);
+            std::swap(session.committed_tokens, front.committed_tokens);
+            std::swap(session.arithmetic_lineage, front.lineage);
+        };
+        struct Published {
+            ~Published() { pipe_step = {}; pipe_context.seams = nullptr; pipe_context.stage_map = nullptr; }
+        };
+        // The stage's view and frontier are swapped back on every exit, including an exception from advance():
+        // a failed step must not leave the cursor and session holding another stage's state.
+        struct Restore {
+            const decltype(swap)& again;
+            ~Restore() { again(); }
+        };
+        bool ran = false;
+        {
+            swap();
+            const Restore restore{swap};
+            const Published published;
+            const auto stages = map.stages();
+            pipe_step = {true, step.stage, stages, step.chunk,
+                stages == 1U ? LayerRange{0U, map.layers(), false} : stage_range(map, step.stage)};
+            pipe_context.seams = &port;
+            pipe_context.stage_map = &map;
+            ran = cursor.advance();
+        }
+        if (!ran) throw std::runtime_error("qwen stage steps: cursor ended before its planned units");
+        if (hook) hook(step);
+    };
+    return ops;
 }
 
-// Even map of 2v stages over `layers` whole layers (identity emulation and the v > 1 default before a measured table).
-inline pair::StageMap even_map(std::uint32_t v, std::uint32_t layers) {
-    if (v == 0U || v > layers / 2U) throw std::invalid_argument("qwen stage map: bad virtual stage count");  // no 2v wrap
-    pair::StageMap map;
-    const std::uint64_t stages = 2ULL * v;
-    for (std::uint64_t s = 0; s <= stages; ++s) map.cuts.push_back(pair::StageCut(static_cast<std::uint32_t>(s * layers / stages)));
-    map.validate(layers);
-    return map;
+// The cursor plan's units as the executor's windows (prompt-relative rows, in prompt order).
+template <class Unit>
+std::vector<pair::layers::Window> stage_windows(std::span<const Unit> units) {
+    std::vector<pair::layers::Window> out;
+    out.reserve(units.size());
+    for (const auto& unit : units) {
+        if (unit.end <= unit.begin || unit.end > 0xFFFFFFFFULL || (!out.empty() && unit.begin != out.back().start + out.back().rows))
+            throw std::invalid_argument("qwen stage windows: the cursor plan is not contiguous prompt rows");
+        out.push_back({static_cast<std::uint32_t>(unit.begin), static_cast<std::uint32_t>(unit.end - unit.begin)});
+    }
+    return out;
 }
 
 // A serial row has no seam (the pair path refuses such a plan too): with more than one stage, every stage step would

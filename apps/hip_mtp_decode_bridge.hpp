@@ -1,8 +1,13 @@
 #include "strix/env_flags.hpp"
+#include "strix/spec/mtp/mtp_defer.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/startup_markers.hpp"
 #pragma once
 #include "qwen_pair_transport.hpp"
+#include "strix/pair/chain_topology.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/pair/stage_map.hpp"
+#include "strix/pair/wire_mode.hpp"
 #include "rtx_state_import_routes.hpp"
 #include "qwen_yarn_memory.hpp"
 #include "mtp_asset_verification.hpp"
@@ -11,8 +16,12 @@
 #include "strix/qwen_prefill_balance.hpp"
 #include "strix/dist/communicator.hpp"
 #include "qwen_tiled_prompt_plan.hpp"
+#include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/process_environment.hpp"
+#include "strix/serve/prefix_join.hpp"
+#include "strix/serve/prefill_group.hpp"
+#include "strix/serve/group_member_outcomes.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/serve/health.hpp"
@@ -21,43 +30,51 @@
 #include "mtp_prompt_phase.hpp"
 #include "strix/execution_telemetry.hpp"
 #include "strix/known_prefill_limits.hpp"
+#include "strix/levers.hpp"
+#include "strix/profile/decline.hpp"
 #include "hip_decode_experiment.hpp"
 #include "hip_decode_options.hpp"
 #include "http_slot_capacity.hpp"
 #include "hip_decode_receipt_json.hpp"
 #include "mtp_window_memory_reservation.hpp"
-#include "strix/mtp_payload_geometry.hpp"
+#include "strix/spec/mtp/mtp_payload_geometry.hpp"
 #include "hip_prefix_state_cache.hpp"
-#include "hip_mtp_wide_copy.hpp"
+#include "../src/hip_mtp_wide_copy.hpp"
 #include "strix/moe_q4k_a8_runtime.hpp"
 #include "strix/dispatch_resources.hpp"
 #include "strix/hip_known_prefix_window.hpp"
 #include "strix/hip_known_prompt_backend.hpp"
+#include "strix/hip_image_prompt.hpp"
 #include "strix/hip_launch_context.hpp"
-#include "strix/hip_mtp_asset_loader.hpp"
+#include "strix/hip_setup_quiescence.hpp"
+#include "strix/qwen35/mtp/hip_mtp_asset_loader.hpp"
 #include "strix/hip_launcher_catalog.hpp"
-#include "strix/hip_mtp_forward_replay.hpp"
+#include "strix/spec/mtp/hip_mtp_forward_replay.hpp"
 #include "strix/q6p_registry.hpp"
 #include <optional>
-#include "strix/mtp_forward_golden_file.hpp"
-#include "strix/hip_mtp_greedy_runtime.hpp"
+#include "strix/spec/mtp/mtp_forward_golden_file.hpp"
+#include "strix/spec/mtp/hip_mtp_forward_replay.hpp"
+#include "strix/spec/mtp/hip_mtp_greedy_runtime.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/serve/prompt_join.hpp"
-#include "strix/mtp_batch_window_controller.hpp"
+#include "strix/spec/mtp/mtp_batch_window_controller.hpp"
 #include "hip_session_store.hpp"
 #include <mutex>
-#include "strix/hip_mtp_window_verifier.hpp"
+#include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
-#include "strix/mtp_draft_activation.hpp"
-#include "strix/mtp_draft_qualification.hpp"
+#include "strix/spec/mtp/mtp_draft_activation.hpp"
+#include "strix/spec/mtp/mtp_draft_qualification.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/linux_uma_observation.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/session_executor_handoff.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <future>
 #include <iostream>
 #include <memory>
@@ -74,6 +91,7 @@
 #include <stdexcept>
 #include <utility>
 #include <cstdlib>
+#include "strix/levers.hpp"
 
 namespace strix::decode_cli {
 // Serving (--http-serve): after the calibration replay the bridge hands a request runner to the
@@ -81,17 +99,43 @@ namespace strix::decode_cli {
 // Each request starts from a fresh target state (restored from the prefix state cache when a
 // cached block boundary matches) and decodes greedily with MTP verification.
 using MtpConstraintRow = serve::ConstraintRowSelection;
+// Strict tool-call frame proposals for a sampled request: off unless STRIX_BATCH_TOOL_DRAFT is set (and not 0); greedy
+// requests default on (the cohort's tool_draft_default). One default (true) for the switch, so the census sees one.
+inline bool mtp_sampled_tool_draft_default() {
+    return strix::envcfg::text("STRIX_BATCH_TOOL_DRAFT") && strix::envcfg::flag("STRIX_BATCH_TOOL_DRAFT",true);
+}
+inline std::optional<MtpFrameDraftConfig> mtp_tool_frame_config(std::uint32_t open,std::uint32_t close) {
+    if(open==UINT32_MAX || close==UINT32_MAX || open==close) return std::nullopt;
+    MtpFrameDraftConfig frame;
+    frame.open=open;
+    frame.close=close;
+    if(const char* v=envcfg::text("STRIX_TOOL_DRAFT_SINGLE_PRIOR")) {
+        const double p=std::atof(v);
+        if(p>0.0 && p<1.0) frame.single_prior=p;
+    }
+    frame.prefix_gate=parse_frame_draft_prefix_gate(envcfg::text("STRIX_TOOL_DRAFT_PREFIX_GATE"));
+    return frame;
+}
+inline std::optional<MtpFrameDraftConfig> mtp_tool_frame_config(const serve::BpeTokenizer& tokenizer) {
+    return mtp_tool_frame_config(tokenizer.find("<tool_call>"),tokenizer.find("</tool_call>"));
+}
 struct MtpServeRequest {
     std::function<void()> on_admitted;
     serve::BackendProbeSlot* backend_probe = nullptr;
     std::shared_ptr<MtpConstraintRow> constraint;
+    std::shared_ptr<TokenSampler> sampler;
     serve::CacheRetention cache_retention = serve::CacheRetention::server_policy;
     std::string session_id, session_operation, session_durability;
+    std::string cache_conversation;
     std::span<const std::uint32_t> prompt;
+    std::uint32_t stable_prefix = 0; // GenerationJob::stable_prefix: the prompt's root mark (prefix_root_capture)
+    std::optional<std::uint64_t> prefix_intermediate_limit = {};
+    std::vector<std::uint32_t> message_starts = {};
     std::uint64_t max_tokens = 0;
     std::span<const std::uint32_t> stop_tokens;
     // Context n-gram draft extension for this request: forced on/off, or unset = the engine's default.
     std::optional<bool> ngram_draft;
+    std::optional<MtpFrameDraftConfig> frame_draft;
     // Newly verified tokens after each cycle (the first call carries the prompt's own prediction);
     // false stops the request.
     std::function<bool(std::span<const std::uint32_t>)> on_tokens;
@@ -99,6 +143,8 @@ struct MtpServeRequest {
 };
 struct MtpServeResult {
     std::optional<serve::ConstraintVerdict> constraint;
+    std::optional<RequestPrefillPolicy> prefill_policy;
+    std::string terminal_logits_digest;
     std::string error;
     BatchServiceStats service;
     std::string prompt_state_digest,final_state_digest,final_target_state_digest,final_state_components;
@@ -107,7 +153,9 @@ struct MtpServeResult {
     std::uint64_t paid_drafts = 0;
     bool qsa_mtp_pool_active = false; // actual request owner, not the requested default
     std::array<std::uint64_t,9> chosen_window_rows{};
+    serve::VerifyWallByRows verify_wall;
     std::uint64_t ngram_rows = 0, ngram_accepted = 0;
+    std::optional<lookup::HistoryCopyStats> history_copy;
     // Context-source diagnostics (batched, opt-in sources): shadow proposals made / scored / leading rows right
     // (n-gram or context drafter), and the frame drafter's cycles inside a frame / its shadow proposals.
     std::uint64_t source_shadow = 0, source_scored = 0, source_right = 0, frame_cycles = 0, frame_shadow = 0;
@@ -120,7 +168,67 @@ struct MtpServeResult {
     // --rtx-state-import: the receipt of the imported state this request started from (JSON object), else empty.
     std::string rtx_import_json;
     std::string session_json, cache_refusal;
+    // Request-time declines of this request (its receipt's strix.declined; load-time ones stay in the process log).
+    std::vector<profile::Decline> declined;
+    // The first selected checkpoint this request did not capture, by name (PrefixStateCacheRequestStats): a view of
+    // the static decline names, so a refusal named late (an asynchronous publication reaped at finish) is copied
+    // into the completion without allocating.
+    std::string_view capture_refusal;
+    // Set (allocation-free) before a failed request's error is formatted: a completion with it set is a failure even
+    // when `finish` / `error` could not be written (serve::completion_error).
+    bool execution_failed = false;
 };
+// The request's own priced min-p decline: the policy asked for priced draft steps and this request's target samples
+// its tokens, so the window controller runs unpriced min-p for it.
+inline void note_request_declines(MtpServeResult& result, const HipMtpWindowVerifier* window) {
+    if (window && window->draft_pricing_requested() && !window->prices_draft_steps())
+        result.declined.push_back({"mtp_priced_minp", "priced-minp-v1", "min-p", profile::DeclineOrigin::backend, {},
+            "this request samples its tokens; the priced window controller prices greedy targets only"});
+}
+// One request of the CLI MTP --prefix-cache-then-prompt list, in the target-only receipt's field names
+// (apps/hip_decode_token_main.cpp follow-ups): cache statistics of the request, then its own outcome.
+inline serve::Json mtp_prefix_cache_request_json(const std::string& file, const PrefixStateCacheRequestStats* r,
+    const MtpServeResult& out, std::span<const std::uint32_t> generated, std::uint64_t prompt_tokens, double elapsed_ms) {
+    auto j=serve::Json::object();
+    if(!file.empty()) j.set("file",serve::Json(file));
+    j.set("prompt_tokens",serve::Json(prompt_tokens));
+    j.set("restored_position",serve::Json(static_cast<std::uint64_t>(out.restored_tokens)));
+    auto declines=serve::Json::object();
+    if(r) {
+        j.set("lookup_ms",serve::Json(r->lookup_ms)); j.set("restore_ms",serve::Json(r->restore_ms));
+        j.set("restored_bytes",serve::Json(r->restored_bytes)); j.set("captured_checkpoints",serve::Json(r->captured_checkpoints));
+        j.set("captured_segment_bytes",serve::Json(r->captured_segment_bytes));
+        j.set("captured_fixed_bytes",serve::Json(r->captured_fixed_bytes)); j.set("capture_ms",serve::Json(r->capture_ms));
+        for(const auto& [reason,count]:r->certificate_declines) declines.set(reason,serve::Json(count));
+    }
+    j.set("cache_refusal",serve::Json(out.cache_refusal)); j.set("certificate_declines",std::move(declines));
+    if(!out.capture_refusal.empty()) j.set("capture_refusal",serve::Json(out.capture_refusal));
+    j.set("request_elapsed_ms",serve::Json(elapsed_ms)); j.set("prompt_ms",serve::Json(out.prompt_ms));
+    j.set("decode_ms",serve::Json(out.decode_ms)); j.set("stop_reason",serve::Json(out.finish));
+    j.set("accepted",serve::Json(out.accepted)); j.set("proposed",serve::Json(out.proposed));
+    auto ids=serve::Json::array();
+    for(const auto t:generated) ids.push(serve::Json(static_cast<std::uint64_t>(t)));
+    j.set("generated_tokens",std::move(ids));
+    return j;
+}
+inline std::string mtp_history_copy_receipt(const lookup::HistoryCopyStats* stats) {
+    if (!stats) return "null";
+    std::ostringstream out;
+    out<<"{\"identity\":\""<<lookup::history_copy_identity<<"\",\"probes\":"<<stats->probes
+       <<",\"hits\":"<<stats->hits<<",\"misses\":"<<stats->probes-stats->hits
+       <<",\"short_history\":"<<stats->short_history<<",\"no_room\":"<<stats->no_room
+       <<",\"priority\":"<<stats->priority<<",\"proposed\":"<<stats->proposed
+       <<",\"verified\":"<<stats->verified<<",\"accepted\":"<<stats->accepted
+       <<",\"cancelled\":"<<stats->cancelled<<",\"probe_ms\":"<<stats->probe_ms<<'}';
+    return out.str();
+}
+
+inline void bind_mtp_history_copy(const Options& o, HipMtpGreedyRuntime& greedy,
+    std::span<const std::uint32_t> prompt, bool selection_admitted) {
+    if (selection_admitted && mtp_history_copy_admission(o)==lookup::HistoryCopyAdmission::gpu)
+        (void)greedy.enable_history_copy(prompt);
+}
+
 inline std::string batch_service_receipt(const BatchServiceStats& s) {
     std::ostringstream out;
     out<<"\"service_rounds\":"<<s.service_rounds<<",\"service_points\":"<<s.service_points
@@ -146,10 +254,10 @@ using MtpDecodeBatchServe = std::function<void(MtpBatchRunner&)>;
 struct MtpDecodeTargetParents final {
     std::shared_ptr<HipDecodeExperimentResources> experiment;
     std::shared_ptr<HipLauncherCatalog> catalog;
-    std::shared_ptr<PleLookupBackend> ple;
+    std::shared_ptr<PleEmbeddingLookupBackend> ple;
     std::shared_ptr<const HipMtpAssets> assets; // final sidecar registrations precede credited table drop
-    PleHashContract hash;
-    PleLookupPrefetchState prefetch;
+    PleHistoryHashContract hash;
+    PleEmbeddingLookupPrefetchState prefetch;
     ExecutionRuntimeResources resources;
     // Split prefill numerical profile: the sibling serial execution that runs the prompt rows,
     // its launch dispatcher and `resources` with the sibling view of the target scratch. All are
@@ -195,6 +303,9 @@ struct MtpDecodeTargetParents final {
         std::shared_ptr<HipKnownPrefixWindow> group_owner;
         // STRIX_PROMPT_WINDOW=1: the request's window verifier, which runs the serial suffix as known-row windows.
         HipMtpWindowVerifier* window = nullptr;
+        // Pair MTP handoff: the link the pair startup boundary admitted (owned by the caller; the handoff takes it for
+        // its final bilateral vote and the pipe). Null or empty: the boundary agreed a solo route.
+        std::unique_ptr<qwen_pp::PairTransport>* pair_link = nullptr;
     } tiled;
     // Set: serve requests after the calibration replay instead of the command-line request.
     MtpDecodeServe serve;
@@ -217,7 +328,7 @@ struct MtpDecodeTargetParents final {
     // Constructor and destructor are defined after MtpBatchSlotSetup: both destroy batch_slots, and the MSVC
     // standard library needs the element type complete where the vector's destructor is instantiated.
     MtpDecodeTargetParents(std::shared_ptr<HipDecodeExperimentResources> actual,
-        std::shared_ptr<HipLauncherCatalog> launchers,std::shared_ptr<PleLookupBackend> lookup,const PleHashContract& contract);
+        std::shared_ptr<HipLauncherCatalog> launchers,std::shared_ptr<PleEmbeddingLookupBackend> lookup,const PleHistoryHashContract& contract);
     ~MtpDecodeTargetParents();
     MtpDecodeTargetParents(const MtpDecodeTargetParents&)=delete;
     MtpDecodeTargetParents& operator=(const MtpDecodeTargetParents&)=delete;
@@ -228,7 +339,7 @@ inline void mtp_pool_finish_diagnostics(const MtpDecodeTargetParents& parents,co
     const SerialSessionContext& session,const HipMtpTargetHiddenTicket& pending) {
     if(pending.valid())pending.print_step_logits_summary(session.next_position);
     if(parents.resources.qsa_committed_pool) parents.resources.qsa_committed_pool->print_stats();
-    const char* digest=std::getenv("STRIX_MTP_LOGITS_DIGEST");
+    const char* digest=::strix::levers::raw("STRIX_MTP_LOGITS_DIGEST");
     if(!digest || digest[0]!='1' || !pending.valid())return;
     if(const auto sha=pending.serial_logits_digest())
         std::fprintf(stderr,"mtp-logits terminal position=%llu sha256=%s\n",static_cast<unsigned long long>(pending.source_position()),
@@ -327,6 +438,26 @@ inline std::string rtx_import_receipt(const PrefixStateCacheRequestStats& q) {
 struct BatchCertContext {
     bool enabled=false,allow_restore=false,nesting_possible=false;
     QwenBatchConfig config;
+    // grouped_restore: explicit L1, a grouped / cohort suffix may restore (qwen_l1_batch_suffix). cohort_admission: the
+    // runner admits this prompt in a lane_prompt_group cohort (begin_cohort resolves the deferred lookup).
+    bool grouped_restore=false,cohort_admission=false;
+};
+// The predictor rows of the prompt's last block, recorded instead of launched (the shared policy is
+// strix/spec/mtp_defer.hpp: the block that completes the prompt is deferred in place). The first prompt token is the
+// target's own output and does not read them; the owner of this record launches the same call (same rows, positions,
+// tokens, same bits) before the first draft. The device rows (the block's tap rows and a copy of the previous held row)
+// stay alive until then.
+struct DeferredMtpPriming {
+    std::shared_ptr<std::byte> hidden,previous_held;
+    std::vector<MtpDeviceView> views;
+    std::vector<std::uint32_t> next;
+    RotaryIdentity rotary;
+    // The whole-prompt schedule copies hidden rows into one bounded allocation.
+    // Record each original call's size, including serial and window suffixes.
+    std::shared_ptr<std::byte> stash;
+    std::vector<std::size_t> batches;
+    [[nodiscard]] bool pending() const noexcept {return !views.empty();}
+    [[nodiscard]] std::uint64_t rows() const noexcept {return views.size();}
 };
 class TiledMtpPrompt {
 public:
@@ -334,9 +465,12 @@ public:
         MtpDecodeTargetParents::TiledPrompt& tiled,SerialSessionContext& session,HipMtpTargetHidden& target,HipMtpRuntime& runtime,
         const QualifiedMtpDraftPlan& qualified,const ActivatedMtpDraftPlan& activated,const ExecutionRuntimeResources& resources,
         DirectLaunchDispatcher& dispatcher,std::byte* held,std::shared_ptr<TokenSampler> final_sampler={},
-        HipMtpHostRowSelector final_selector={},std::function<void(serve::GenerationProgress)> progress={}, bool session_resume=false, bool tiled_suffix=true, bool batch=false, BatchCertContext batch_cert={}, bool defer_cache_lookup=false)
-        :tokens_(tokens.begin(),tokens.end()),tiled_(tiled),session_(session),target_(target),runtime_(runtime),qualified_(qualified),
-         activated_(activated),resources_(resources),dispatcher_(dispatcher),held_(held),final_sampler_(std::move(final_sampler)),final_selector_(std::move(final_selector)),progress_(std::move(progress)) {
+        HipMtpHostRowSelector final_selector={},std::function<void(serve::GenerationProgress)> progress={}, bool session_resume=false, bool tiled_suffix=true, bool batch=false, BatchCertContext batch_cert={}, bool defer_cache_lookup=false,
+        std::uint32_t stable_prefix=0, std::optional<std::uint64_t> intermediate_limit={},
+        std::span<const std::uint32_t> message_starts={}, std::shared_ptr<const PrefixLookupTicket> lookup={},
+        std::span<const std::uint32_t> prefix_key={}, std::optional<RequestPrefillPolicy> policy={})
+        :tokens_(tokens.begin(),tokens.end()),key_(prefix_key.begin(),prefix_key.end()),tiled_(tiled),session_(session),target_(target),runtime_(runtime),qualified_(qualified),
+         activated_(activated),resources_(resources),dispatcher_(dispatcher),held_(held),final_sampler_(std::move(final_sampler)),final_selector_(std::move(final_selector)),progress_(std::move(progress)),policy_(policy) {
         producer_rotary_=model.rotary_identity();
         require_rotary_producer_identity(producer_rotary_,target_.model().rotary_identity());
         require_rotary_producer_identity(producer_rotary_,runtime_.resources().model().rotary_identity());
@@ -348,6 +482,9 @@ public:
         for(const auto& wide:tiled_.wide) admit_owner(wide.owner);
         n_=static_cast<std::uint64_t>(tokens_.size());
         if(!n_)throw std::invalid_argument("tiled MTP prompt is empty");
+        // Image prompts: the prefix state cache sees vision::image_cache_key (same length; rows before the native
+        // boundary leave the vocabulary), never the vocabulary ids the rows run with. Empty: the tokens are the key.
+        if(!key_.empty() && key_.size()!=tokens_.size()) throw std::invalid_argument("tiled MTP prompt cache key length differs");
         // Sampled decoding: only the final prompt row selects through the sampler (earlier rows' predictions
         // are never emitted), so the target holds it from that row on.
         if(final_sampler_ && target_.token_sampler()) throw std::invalid_argument("tiled MTP prompt sampler is set on the final row only");
@@ -364,8 +501,8 @@ public:
         plan_config_=tiled_.numerical_plan;
         plan_config_.rows=tiled_.rows;
         // Bit 2 is inert on this route (no block is deferred): plan, batch certification and identity use 12 for 14.
-        plan_config_.schedule=qwen_bridge_plan_schedule(std::getenv("STRIX_QPF2K_SCHED"));
-        const char* ts=std::getenv("STRIX_MTP_TILED_START");
+        plan_config_.schedule=qwen_bridge_plan_schedule(::strix::qpf2k::raw("STRIX_QPF2K_SCHED"),plan_config_.prompt_packet);
+        const char* ts=::strix::levers::raw("STRIX_MTP_TILED_START");
         plan_config_.tiled_start=!ts || ts[0]!='0';
         plan_config_.suppressed=qpf2k::suppressed(qpf2k::Item::sched,tiled_.blocks->gsq_model());
         plan_config_.initial_generations=session_.state.generations;
@@ -378,37 +515,47 @@ public:
         }
         plan_config_.priming=pipe_flags();
         plan_config_.force_sync_priming=bool(rtx_state_export_request());
-        const auto policy=[](KnownWindowOutputPolicy p) {return p==KnownWindowOutputPolicy::state_only?
+        const auto plan_output=[](KnownWindowOutputPolicy p) {return p==KnownWindowOutputPolicy::state_only?
             QwenPlanOutput::state_only:p==KnownWindowOutputPolicy::all_rows?QwenPlanOutput::all_rows:QwenPlanOutput::terminal;};
-        plan_config_.block.rows=tiled_.rows;plan_config_.block.policy=policy(tiled_.blocks->output_policy());
+        plan_config_.block.rows=tiled_.rows;plan_config_.block.policy=plan_output(tiled_.blocks->output_policy());
         plan_config_.tails.resize(tiled_.tails.size());
         for(std::size_t k=0;k<tiled_.tails.size();++k) {
             plan_config_.tails[k].rows=tiled_.tails[k].rows;
-            plan_config_.tails[k].policy=policy(tiled_.tails[k].backend->output_policy());
+            plan_config_.tails[k].policy=plan_output(tiled_.tails[k].backend->output_policy());
         }
         plan_config_.ladder=tiled_.ladder_tail_rows;
         batch_=batch;batch_cert_=batch_cert;
         certified_request_=!final_selector_ && (!batch || (batch_cert.enabled && batch_cert.config.allowed(plan_config_.schedule))) &&
             !session_resume && !tiled_.rtx_import && !rtx_state_export_request();
+        if (tiled_.cache) tiled_.cache->set_request_prefill(prefill_policy());
         if(tiled_.cache && !legacy_cache()) {
             if(batch && batch_cert.enabled && !certified_request_ && tiled_.cache->has_store())
                 tiled_.cache->store().record_batch_config_skip();
             tiled_.cache->set_plan(plan_config_,n_,certified_request_,batch && batch_cert.enabled?2:1,
-                batch_cert.config,!batch || (certified_request_ && batch_cert.allow_restore),batch_cert.nesting_possible);
+                batch_cert.config,!batch || (certified_request_ && batch_cert.allow_restore),batch_cert.nesting_possible,
+                batch_cert.grouped_restore);
             if(prefix_batch_certification_enabled()) tiled_.cache->bind_restore_runtime([&runtime,&qualified,&activated](std::uint64_t p) {
                 runtime.restore_cache_frontier(qualified,activated,p-1U);
             });
         }
         if(tiled_.cache) tiled_.cache->set_policy_selection(!!final_selector_);
-        deferred_lookup_=defer_cache_lookup && tiled_.cache && tiled_.cache->joining_allowed() && !session_resume;
+        deferred_lookup_=defer_cache_lookup && tiled_.cache && !session_resume && (tiled_.cache->joining_allowed() ||
+            (batch_cert.cohort_admission && tiled_.cache->cohort_restore_allowed()));
+        if (deferred_lookup_ && key_.empty()) prepared_lookup_ = std::move(lookup);
         start_=std::chrono::steady_clock::now();
+        stable_prefix_=stable_prefix;
+        intermediate_limit_=intermediate_limit;
+        if (intermediate_limit_) message_starts_.assign(message_starts.begin(), message_starts.end());
         if(session_resume) {
             restored_=session_.next_position;
             if(!restored_ || restored_>=n_ || runtime_.next_source_position()+1U!=restored_)
                 throw std::invalid_argument("MTP session suffix frontier differs");
-        } else if(tiled_.cache && !deferred_lookup_) restored_=tiled_.cache->begin_request(session_,tokens_);
+        } else if(tiled_.cache && !deferred_lookup_) {
+            restored_=tiled_.cache->begin_request(session_,cache_key(),key_.empty()?lookup.get():nullptr,tiled_.reset_state);
+            request_root_capture();
+        }
         pos_=restored_;
-        if(restored_ && !session_resume && !tiled_.rtx_import && !legacy_cache()) {
+        if(restored_ && !session_resume && !tiled_.cache->request().rtx_import && !legacy_cache()) {
             const auto& cursor=tiled_.cache->continuation();
             if(!cursor) throw std::logic_error("prefix restore lacks a preflighted cold continuation");
             phase_=cursor->phase; tail_=cursor->tail; balanced_=cursor->balanced;
@@ -442,12 +589,50 @@ public:
     [[nodiscard]] std::uint64_t remaining() const noexcept {return n_-pos_;}
     [[nodiscard]] std::uint64_t restored() const noexcept {return restored_;}
     [[nodiscard]] bool lookup_deferred() const noexcept {return deferred_lookup_;}
+    // Cohort admission (HipPrefixStateCacheSession::begin_cohort): an untouched deferred prompt leaves its lookup as
+    // one cohort member (phase 1 plans it, phase 2 issues every member's copies under one fence); the prepared lookup
+    // stays owned here until adopt_cohort_restore consumes the result.
+    [[nodiscard]] HipPrefixStateCacheSession::CohortMember cohort_member() {
+        if(!deferred_lookup_ || pos_ || restored_ || !certified_request_ || !tiled_.cache || !tiled_.cache->cohort_restore_allowed())
+            throw std::logic_error("prefix cohort member requires an untouched certified prompt");
+        HipPrefixStateCacheSession::CohortMember member;
+        member.cache=tiled_.cache;
+        member.session=&session_;
+        member.prompt=cache_key();
+        member.prepared=prepared_lookup_.get();
+        member.reset_target=tiled_.reset_state;
+        return member;
+    }
+    // Applies a cohort member's result exactly as retry_join_lookup applies its own begin_request (0 = cold).
+    void adopt_cohort_restore(std::uint64_t restored) {
+        if(!deferred_lookup_ || pos_ || restored_) throw std::logic_error("prefix cohort result without a deferred prompt");
+        deferred_lookup_=false;
+        prepared_lookup_.reset();
+        restored_=restored;
+        request_root_capture();
+        pos_=restored_;
+        if(restored_) {
+            const auto& cursor=tiled_.cache->continuation();
+            if(!cursor) throw std::logic_error("prefix cohort restore lacks cold continuation");
+            phase_=cursor->phase;tail_=cursor->tail;balanced_=cursor->balanced;
+            report_progress();
+        }
+    }
+    // A deferred member that never reached begin_cohort (a later member failed admission): drop its plan and ticket.
+    void cancel_cohort_member() noexcept {
+        if(!deferred_lookup_ || !tiled_.cache) return;
+        deferred_lookup_=false;
+        prepared_lookup_.reset();
+        tiled_.cache->cancel_deferred_restore();
+    }
     // Only an untouched cold slot can retry lookup after its producer publishes.
     void retry_join_lookup() {
         if(!deferred_lookup_ || pos_ || restored_ || !certified_request_ || !tiled_.cache || !tiled_.cache->joining_allowed())
             throw std::logic_error("prefix join retry requires an untouched certified prompt");
         deferred_lookup_=false;
-        restored_=tiled_.cache->begin_request(session_,tokens_);
+        const auto lookup = std::exchange(prepared_lookup_, {});
+        restored_=tiled_.cache->begin_request(session_,cache_key(),lookup.get(),tiled_.reset_state);
+        request_root_capture();
         pos_=restored_;
         if(restored_) {
             const auto& cursor=tiled_.cache->continuation();
@@ -528,12 +713,15 @@ public:
             // ceil(rest / T) blocks of a multiple of 128 rows <= T, each the first rows of the T arena; the last rest mod 128
             // rows then run as the ladder runs them). Bit 4: the ladder's leading multiple-of-128 tail units merged into one
             // partial block of the T owner. Not with a prefix store (its captures are at T boundaries) nor small units.
-            static const bool balanced_raw=[]{const char* v=std::getenv("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&16UL)!=0UL;}();
-            static const bool merged_raw=[]{const char* v=std::getenv("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&4UL)!=0UL;}();
+            static const bool balanced_raw=[]{const char* v=::strix::qpf2k::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&16UL)!=0UL;}();
+            static const bool merged_raw=[]{const char* v=::strix::qpf2k::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&4UL)!=0UL;}();
             const bool defaults_off=qpf2k::suppressed(qpf2k::Item::sched,backend.gsq_model());
             const bool balanced_env=balanced_raw&&!defaults_off,merged_env=merged_raw&&!defaults_off;
+            // Prompt packet (READY prefill option, admitted where the numerical pair is final): every remaining ladder
+            // unit in that one partial block (bit-changing).
+            const bool packet_env=tiled_.numerical_plan.prompt_packet&&!defaults_off;
             // Per prompt, decided at its first unit: only where the balanced plan is bitwise equal to the ladder.
-            if(blocks && (balanced_env || merged_env) && balanced_<0) {
+            if(blocks && (balanced_env || merged_env || packet_env) && balanced_<0) {
                 std::vector<std::uint32_t> ladder=tiled_.ladder_tail_rows;
                 if(ladder.empty()) for(const auto& t:tiled_.tails) ladder.push_back(t.rows);
                 // the tiled start: the ladder may end exactly at n (heads); without it the last row is a suffix row
@@ -551,11 +739,13 @@ public:
                 }
             }
             // Bit 4 (not balanced): the ladder's leading multiple-of-128 tail units merged into one partial block of the T owner.
-            if(blocks && merged_env && balanced_==0 && !adopted_ && !small_ && !(tiled_.cache && tiled_.cache->has_store()) &&
+            if(blocks && (merged_env || packet_env) && balanced_==0 && !adopted_ && !small_ && !(tiled_.cache && tiled_.cache->has_store()) &&
                backend.output_policy()!=KnownWindowOutputPolicy::all_rows && heads) {
                 std::vector<std::uint32_t> ladder=tiled_.ladder_tail_rows;
                 if(ladder.empty()) for(const auto& t:tiled_.tails) ladder.push_back(t.rows);
-                if(const auto merged=known_prefill_merged_tail_rows(n_-pos_,rows,ladder)) {
+                if(const auto merged=known_prefill_tail_block_rows(n_-pos_,rows,ladder,merged_env,packet_env)) {
+                    if(packet_env && merged!=known_prefill_merged_tail_rows(n_-pos_,rows,ladder))
+                        std::fprintf(stderr,"qpf2k sched packet %llu of %llu remaining rows on the T%u owner\n",static_cast<unsigned long long>(merged),static_cast<unsigned long long>(n_-pos_),static_cast<unsigned>(rows));
                     const auto r=static_cast<std::uint32_t>(merged);
                     return Block{&backend,&owner,r,false,pos_+r==n_};
                 }
@@ -583,6 +773,8 @@ public:
         return [this,rows](std::size_t step,const std::function<ExecutionDispatchContext(std::uint32_t)>& row) {
             if(step!=tap_) return;
             const auto stream=hip_execution_stream();
+            const struct TapTimer {double& total;std::chrono::steady_clock::time_point t0=std::chrono::steady_clock::now();
+                ~TapTimer(){total+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();}} tap_timer{prime_tap_ms_};
             if(pipe_tap_copy() && rows>1U) {
                 // STRIX_PREFILL_PIPE bit 2: the same bytes in one 2-D copy when the arena spaces the tap rows evenly.
                 std::vector<std::uintptr_t> address(rows);std::uint64_t bytes=UINT64_MAX;
@@ -627,8 +819,10 @@ public:
         // STRIX_RTX_EXPORT_STATE keeps every block synchronous: its export (after_unit) must see this block's predictor
         // rows and held row, which the async path below completes only at the next unit's drain.
         // A registry without a store (STRIX_PROMPT_STATE_DIGEST / --rtx-state-import) captures nothing: those blocks stay async.
-        if(pipe_mtp() && !block.final && !(legacy_cache() && (block.capture || tiled_.cache_tails)) &&
-            !rtx_state_export_request()) {
+        // The unit ending at the prompt's row-class point stays synchronous too: its capture follows the held row.
+        const bool row_class_end=tiled_.cache && !legacy_cache() && tiled_.cache->row_class_point()==pos_+rows;
+        if(pipe_mtp() && !deferred_.stash && !block.final && !(legacy_cache() && (block.capture || tiled_.cache_tails)) &&
+            !rtx_state_export_request() && !row_class_end) {
             // Same rows, kernels and order as below; the wait moves to the next unit of the prompt.
             std::vector<MtpDeviceView> views;std::vector<std::uint32_t> next;
             if(pos_){views.push_back(view(held_));next.push_back(tokens_[static_cast<std::size_t>(pos_)]);}
@@ -636,17 +830,21 @@ public:
                 next.push_back(tokens_[static_cast<std::size_t>(pos_+r+1U)]);}
             const auto stream=static_cast<hipStream_t>(runtime_.resources().stream());
             const auto* last=block_hidden_+static_cast<std::size_t>(rows-1U)*width_;
-            if((block.capture || tiled_.cache_tails) && tiled_.cache && !legacy_cache())
-                capture_=tiled_.cache->try_prepare_capture(session_,tokens_,block.owner->producer_stream(),
-                    !block.owner->completion_pending(),capture_order(block,grouped,stream),n_-1U,block.owner->producer_lifetime(),runtime_.resources().shared_from_this(),batch_?this:nullptr);
+            if((block.capture || tiled_.cache_tails) && tiled_.cache && !legacy_cache()) {
+                const auto order=capture_order(block,grouped,stream);
+                capture_=tiled_.cache->try_prepare_capture(session_,cache_key(),block.owner->producer_stream(),
+                    !block.owner->completion_pending(),order,n_-1U,block.owner->producer_lifetime(),runtime_.resources().shared_from_this(),capture_tag(order));
+            }
             int device=0;strix::hip_check(hipGetDevice(&device),"get priming device");
             const auto submit=[this,device,stream,last,capture=capture_,views=std::move(views),next=std::move(next)] {
                 try {
+                    const auto t0=std::chrono::steady_clock::now();
                     strix::hip_check(hipSetDevice(device),"bind priming device");
                     const bool pending=runtime_.prime_hidden_rows_submit(qualified_,activated_,views,next,producer_rotary_);
                     strix::hip_check(hipMemcpyAsync(held_,last,static_cast<std::size_t>(width_),hipMemcpyDeviceToDevice,stream),"tiled MTP held copy");
                     if(capture) capture->submit_predictor(stream);
                     if(!pending) strix::hip_check(hipStreamSynchronize(stream),"tiled MTP held copy");
+                    prime_submit_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
                     return pending;
                 } catch(...) {if(capture && capture->quarantine) capture->fatal();throw;}
             };
@@ -669,18 +867,42 @@ public:
         const bool split_capture=(block.capture || tiled_.cache_tails) && tiled_.cache && tiled_.cache->pooled_capture();
         if(split_capture) {
             const auto stream=static_cast<hipStream_t>(runtime_.resources().stream());
-            capture_=tiled_.cache->try_prepare_target_capture(session_,tokens_,block.owner->producer_stream(),
-                !block.owner->completion_pending(),capture_order(block,grouped,stream),n_-1U,
-                block.owner->producer_lifetime(),runtime_.resources().shared_from_this(),batch_?this:nullptr);
+            const auto order=capture_order(block,grouped,stream);
+            capture_=tiled_.cache->try_prepare_target_capture(session_,cache_key(),block.owner->producer_stream(),
+                !block.owner->completion_pending(),order,n_-1U,
+                block.owner->producer_lifetime(),runtime_.resources().shared_from_this(),capture_tag(order));
         }
-        runtime_.prime_hidden_rows(qualified_,activated_,views,next,producer_rotary_);
+        const auto prime_t0=std::chrono::steady_clock::now();
+        // Deferred final block (opt-in of the caller, no prefix cache, no export/batch/resume): the same call is recorded and
+        // launched by the caller before the first draft.
+        const bool defer_prime=!deferred_.stash && block.final && !views.empty() &&
+            strix::spec::mtp_defer::defer_final_priming(defer_final_,pos_,rows,n_,!!tiled_.cache,batch_,!!rtx_state_export_request(),priming_);
+        if(defer_prime) {
+            const auto release=[](std::byte* p){(void)hipFree(p);};
+            std::byte* previous=nullptr;
+            if(pos_) {
+                strix::hip_check(hipMalloc(reinterpret_cast<void**>(&previous),static_cast<std::size_t>(width_)),"deferred MTP previous held row");
+                deferred_.previous_held=std::shared_ptr<std::byte>(previous,release);
+                strix::hip_check(hipMemcpy(previous,held_,static_cast<std::size_t>(width_),hipMemcpyDeviceToDevice),"deferred MTP previous held copy");
+                views[0]=view(previous);
+            }
+            deferred_.views=views;deferred_.next=next;deferred_.rotary=producer_rotary_;
+            deferred_.hidden=std::shared_ptr<std::byte>(hidden_allocation_,release);
+            hidden_allocation_=nullptr;
+            strix::hip_check(hipMemcpy(held_,block_hidden_+static_cast<std::size_t>(rows-1U)*width_,static_cast<std::size_t>(width_),hipMemcpyDeviceToDevice),
+                "tiled MTP held copy");
+        } else {
+        prime_or_stash(views,next);
         strix::hip_check(hipMemcpy(held_,block_hidden_+static_cast<std::size_t>(rows-1U)*width_,static_cast<std::size_t>(width_),hipMemcpyDeviceToDevice),
             "tiled MTP held copy");
+        }
+        prime_sync_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-prime_t0).count();
+        if(!defer_prime && !deferred_.stash) prime_sync_rows_+=rows;  // deferred rows are counted once, in prime_deferred_rows
         pos_+=rows;
         const bool complete=!block.owner->completion_pending() && !runtime_.prime_hidden_rows_pending() &&
             runtime_.next_source_position()+1U==pos_;
         if((block.capture || tiled_.cache_tails) && tiled_.cache) {
-            if(legacy_cache()) tiled_.cache->after_block(session_,tokens_,n_-1U);
+            if(legacy_cache()) tiled_.cache->after_block(session_,cache_key(),n_-1U);
             else if(split_capture) {
                 if(capture_) {
                     const auto stream=static_cast<hipStream_t>(runtime_.resources().stream());
@@ -691,17 +913,29 @@ public:
                 }
             } else if(complete) {
                 const auto stream=static_cast<hipStream_t>(runtime_.resources().stream());
-                capture_=tiled_.cache->try_prepare_capture(session_,tokens_,block.owner->producer_stream(),true,capture_order(block,grouped,stream),n_-1U,
-                    block.owner->producer_lifetime(),runtime_.resources().shared_from_this(),batch_?this:nullptr);
+                const auto order=capture_order(block,grouped,stream);
+                capture_=tiled_.cache->try_prepare_capture(session_,cache_key(),block.owner->producer_stream(),true,order,n_-1U,
+                    block.owner->producer_lifetime(),runtime_.resources().shared_from_this(),capture_tag(order));
                 if(capture_) {
                     capture_->submit_predictor(stream);
                     capture_->commit(true);
                     PrefixAsyncCapture::reap();
                     capture_.reset();
                 }
-            }
+            } else tiled_.cache->decline_incomplete_capture(session_,cache_key(),n_-1U);
         }
-        if(tiled_.cache) tiled_.cache->after_unit(session_,tokens_,pos_);
+        // Row-class checkpoint (the next turn resumes here, off the T grid): after this unit's predictor rows and
+        // held row, before the final row's adoption.
+        if(row_class_end) {
+            // Synchronous capture: finish this unit's deferred owner checks and predictor rows first (no arithmetic change).
+            if(!complete && block.owner->completion_pending()) block.owner->finish_pending_completion();
+            if(!complete && runtime_.prime_hidden_rows_pending()) runtime_.prime_hidden_rows_complete();
+            const bool ready=!block.owner->completion_pending() && !runtime_.prime_hidden_rows_pending() &&
+                runtime_.next_source_position()+1U==pos_;
+            row_class_note_=ready?tiled_.cache->capture_row_class(session_,cache_key(),grouped_blocks_==0U && !grouped):
+                block.owner->completion_pending()?"owner-pending":runtime_.prime_hidden_rows_pending()?"priming-pending":"predictor-frontier";
+        }
+        if(tiled_.cache) tiled_.cache->after_unit(session_,cache_key(),pos_);
         if(block.capture)++blocks_;else ++tail_blocks_;
         if(grouped)++grouped_blocks_;
         if(block.final) {
@@ -713,7 +947,9 @@ public:
                 terminal_logits_digest_=raw_fp32_logits_digest(logits);
             }
             if(final_sampler_) target_.replace_token_sampler(final_sampler_);
+            const auto adopt_t0=std::chrono::steady_clock::now();
             pending_=target_.adopt_prefill_row(session_,tokens_[static_cast<std::size_t>(n_-1U)],view(held_),logits,producer_rotary_,final_selector_);
+            adopt_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-adopt_t0).count();
             adopted_=true;
             phase_=Phase::done;
         }
@@ -747,11 +983,24 @@ public:
             return;
         }
     }
-    HipMtpTargetHiddenTicket finish(std::string& receipt) {
+    // The caller launches the last block's predictor rows itself (settle_deferred_mtp_priming) before the first draft.
+    void allow_deferred_priming(bool whole_prompt,bool final_block) {
+        defer_final_=final_block;
+        if(!whole_prompt || tiled_.cache || batch_ || rtx_state_export_request() || restored_ || n_<=1U ||
+            !spec::mtp_defer::prompt_staging_fits(n_-1U,width_)) return;
+        std::byte* stash=nullptr;
+        if(hipMalloc(reinterpret_cast<void**>(&stash),static_cast<std::size_t>((n_-1U)*width_))!=hipSuccess) return;
+        deferred_.stash=std::shared_ptr<std::byte>(stash,[](std::byte* p){(void)hipFree(p);});
+        deferred_.rotary=producer_rotary_;
+        deferred_.views.reserve(static_cast<std::size_t>(n_-1U));
+        deferred_.next.reserve(static_cast<std::size_t>(n_-1U));
+    }
+    [[nodiscard]] DeferredMtpPriming take_deferred_priming() {return std::move(deferred_);}
+    HipMtpTargetHiddenTicket finish(std::string& receipt, std::string* served_logits_digest = nullptr) {
         drain_priming();
         check_yarn_memory();
         if(!done())throw std::logic_error("tiled MTP prompt finished before its last row");
-        if(runtime_.next_source_position()+1U!=n_ || session_.next_position!=n_)
+        if(!strix::spec::mtp_defer::prompt_frontier_reached(runtime_.next_source_position(),deferred_.rows(),n_) || session_.next_position!=n_)
             throw std::logic_error("tiled MTP prompt did not reach the final prompt frontier");
         const auto prompt_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start_).count();
         std::ostringstream out;
@@ -762,11 +1011,16 @@ public:
         out<<"\"rows\":"<<tiled_.rows<<",\"tail_rows\":[";
         for(std::size_t t=0;t<tiled_.tails.size();++t)out<<(t?",":"")<<tiled_.tails[t].rows;
         out<<"],\"restored_position\":"<<restored_
+           <<",\"row_class_point\":"<<(tiled_.cache?tiled_.cache->row_class_point():0U)<<",\"row_class\":\""<<row_class_note_<<'"'
            <<",\"blocks\":"<<blocks_<<",\"tail_blocks\":"<<tail_blocks_<<",\"serial_rows\":"<<serial_rows_<<",\"tiled_start\":"<<(adopted_?"true":"false")
            <<",\"prompt_ms\":"<<prompt_ms<<",\"grouped_blocks\":"<<grouped_blocks_
            <<",\"block_ms\":"<<block_ms_<<",\"tail_ms\":"<<tail_ms_<<",\"serial_ms\":"<<serial_ms_;
         if(window_rows_) out<<",\"window_rows\":"<<window_rows_;
         // Execution witnesses for gates: pipe-async blocks, SMALL units, grouped tail blocks, window rows run in a cohort.
+        {const auto counts=runtime_.prime_row_counts();
+         out<<",\"prime_tap_ms\":"<<prime_tap_ms_<<",\"prime_sync_ms\":"<<prime_sync_ms_<<",\"prime_sync_rows\":"<<prime_sync_rows_<<",\"prime_submit_ms\":"<<prime_submit_ms_
+            <<",\"prime_drain_ms\":"<<prime_drain_ms_<<",\"prime_batched_rows\":"<<counts.first<<",\"prime_single_rows\":"<<counts.second
+            <<",\"prime_deferred_rows\":"<<deferred_.rows()<<",\"exec_ms\":"<<exec_ms_<<",\"finish_ms\":"<<finish_ms_<<",\"adopt_ms\":"<<adopt_ms_;}
         out<<",\"pipe_async_blocks\":"<<pipe_async_blocks_<<",\"small_units\":"<<small_units_<<",\"grouped_tail_blocks\":"<<grouped_tail_blocks_
            <<",\"cohort_window_rows\":"<<cohort_window_rows_;
         if(final_logits_digest_) out<<",\"final_logits_digest\":\""<<model_content_identity_hex(*final_logits_digest_)<<'"';
@@ -776,6 +1030,7 @@ public:
         if(tiled_.cache && tiled_.cache->has_store()) {
             const auto& q=tiled_.cache->request();
             if(!q.refusal.empty()) out<<",\"cache_refusal\":\""<<q.refusal<<'"';
+            if(!q.capture_refusal.empty()) out<<",\"capture_refusal\":\""<<q.capture_refusal<<'"';
             out<<",\"prefix_cache\":{\"lookup_ms\":"<<q.lookup_ms<<",\"restore_ms\":"<<q.restore_ms<<",\"restored_bytes\":"<<q.restored_bytes
                <<",\"captured_checkpoints\":"<<q.captured_checkpoints<<",\"captured_segment_bytes\":"<<q.captured_segment_bytes
                <<",\"captured_fixed_bytes\":"<<q.captured_fixed_bytes<<",\"capture_ms\":"<<q.capture_ms
@@ -787,6 +1042,7 @@ public:
         if(digest) materialize_window();
         if(digest) {
             const auto terminal=adopted_?terminal_logits_digest_:pending_.terminal_logits_digest();
+            if (served_logits_digest && terminal) *served_logits_digest = model_content_identity_hex(*terminal);
             out<<",\"terminal_logits_digest\":";
             if(terminal) out<<'"'<<model_content_identity_hex(*terminal)<<'"';else out<<"null";
             out<<",\"terminal_metadata\":{\"committed_tokens\":"<<session_.committed_tokens
@@ -829,19 +1085,37 @@ public:
         }
         receipt=out.str();
         // Final-only diagnostics log the execution witness without reading prompt state.
-        static const bool log=[]{const char* v=std::getenv("STRIX_PREFIX_CACHE_DIGEST");
-            const char* f=std::getenv("STRIX_FINAL_STATE_DIGEST");return (v && v[0]=='1') || (f && f[0]=='1');}();
+        static const bool log=[]{const char* v=::strix::levers::raw("STRIX_PREFIX_CACHE_DIGEST");
+            const char* f=::strix::levers::raw("STRIX_FINAL_STATE_DIGEST");return (v && v[0]=='1') || (f && f[0]=='1');}();
         if(log) std::cerr<<"tiled prompt: {"<<receipt<<"}"<<std::endl;
         return std::move(pending_);
     }
 private:
     using Phase=QwenPlanPhase;
+    // Captures tagged with this prompt get the writer tripwire (batch) or the writer fence (cross-owner).
+    const void* capture_tag(const PrefixCaptureOrder& order) const {return batch_ || order.next_other_owner?this:nullptr;}
     PrefixCaptureOrder capture_order(const Block& block,bool grouped,hipStream_t snapshot_predictor) const {
         if(grouped || small_ || (batch_ && forced_ladder_) || adopted_ || !certified_request_) return {};
         QwenPlanCursor cursor{phase_,tail_,balanced_};
         const auto next=qwen_prompt_next(plan_config_,cursor,session_.next_position,n_,false,small_,adopted_);
-        if(!next || !next->t_owner ||
-            block.owner!=tiled_.block_owner.get() || next->owner!=plan_config_.block) return {};
+        if(!next || block.owner!=tiled_.block_owner.get()) return {};
+        const auto mtp=static_cast<hipStream_t>(runtime_.resources().stream());
+        if(!next->t_owner || next->owner!=plan_config_.block) {
+            // Another owner writes next: only a requested boundary (root mark, publication endpoint) is captured,
+            // fenced by the cache (the tail owner's stream waits on the snapshot; window / serial rows: a host wait).
+            // Batch: only an explicit L1 producer whose units below p ran solo (qwen_l1_cross_owner_capture_eligible).
+            const auto p=session_.next_position;
+            const bool requested=tiled_.cache->capture_requested(p);
+            if(!requested) return {};
+            if(batch_ && !qwen_l1_cross_owner_capture_eligible(batch_cert_.config,plan_config_.schedule,
+                tiled_.cache->grouped_restore(),requested,grouped,qwen_producer_trace_ok(plan_config_,n_,p,trace_),
+                qwen_batch_nest_possible(batch_cert_.nesting_possible,batch_cert_.config.nest_rows,tiled_.rows,n_-p)))
+                return {};
+            PrefixCaptureOrder order{std::nullopt,snapshot_predictor,mtp,true};
+            if(next->kind==QwenPlanKind::tail_owner && !next->t_owner && next->tail<tiled_.tails.size() &&
+               tiled_.tails[next->tail].owner) order.next_target=tiled_.tails[next->tail].owner->producer_stream();
+            return order;
+        }
         if(batch_) {
             const auto p=session_.next_position;
             const bool nest=qwen_batch_nest_possible(batch_cert_.nesting_possible,batch_cert_.config.nest_rows,tiled_.rows,n_-p);
@@ -849,16 +1123,27 @@ private:
                 trace_.back(),tiled_.rows,qwen_producer_trace_ok(plan_config_,n_,p,trace_),
                 next->t_owner,static_cast<std::uint32_t>(next->end-next->begin),nest)) return {};
         }
-        const auto mtp=static_cast<hipStream_t>(runtime_.resources().stream());
         // The next target writes on this actual owner stream. Predictor rows and held_ are
         // next written on mtp. The next target uses the spare tap buffer; drain_priming
         // joins the worker and completes mtp (including its snapshot) before tap reuse or
         // any synchronous/default-stream held copy. No dependency is added for capture.
         return {tiled_.block_owner->producer_stream(),snapshot_predictor,mtp};
     }
+    // The root mark (system + tools prefix) is kept as a checkpoint even off the capture cadence, so a sibling
+    // conversation restores there. begin_request clears the request's capture set, so this follows each lookup.
+    void request_root_capture() {
+        if(!tiled_.cache || !certified_request_) return;
+        if(const auto root=prefix_root_capture(stable_prefix_,n_,plan_config_.rows); root>restored_)
+            tiled_.cache->request_capture(root);
+        tiled_.cache->plan_publication(restored_, stable_prefix_, intermediate_limit_, message_starts_);
+    }
     QwenTiledPlanConfig plan_config_;
     bool certified_request_=false,batch_=false;
     bool deferred_lookup_=false;
+    std::shared_ptr<const PrefixLookupTicket> prepared_lookup_;
+    std::uint32_t stable_prefix_=0;
+    std::optional<std::uint64_t> intermediate_limit_;
+    std::vector<std::uint32_t> message_starts_;
     BatchCertContext batch_cert_;
     std::vector<QwenUnitExec> trace_;
     std::uint64_t request_order_=0;
@@ -867,7 +1152,7 @@ private:
     // STRIX_PREFILL_PIPE (bit mask, default 0): 1 = a T block's predictor rows build on the MTP stream while the next
     // block runs (completed before any other use of the predictor, the held row or the prefix cache);
     // 2 = the tap rows of a block in one strided copy.
-    unsigned pipe_flags() const {static const unsigned v=[]{const char* e=std::getenv("STRIX_PREFILL_PIPE");return e?static_cast<unsigned>(std::strtoul(e,nullptr,0)):0U;}();return strix::qpf2k::suppressed(strix::qpf2k::Item::pipe, resources_.model_manifest && strix::qpf2k::has_gsq_gate(*resources_.model_manifest))?0U:v;}
+    unsigned pipe_flags() const {static const unsigned v=[]{const char* e=::strix::qpf2k::raw("STRIX_PREFILL_PIPE");return e?static_cast<unsigned>(std::strtoul(e,nullptr,0)):0U;}();return strix::qpf2k::suppressed(strix::qpf2k::Item::pipe, resources_.model_manifest && strix::qpf2k::has_gsq_gate(*resources_.model_manifest))?0U:v;}
     bool pipe_mtp() const {return (pipe_flags()&1U)!=0U;}
     bool pipe_tap_copy() const {return (pipe_flags()&2U)!=0U;}
     bool pipe_worker() const {return (pipe_flags()&32U)!=0U;}
@@ -875,8 +1160,10 @@ private:
         if(!priming_) {PrefixAsyncCapture::reap();return;}
         priming_=false;
         try {
+            const auto drain_t0=std::chrono::steady_clock::now();
             const bool pending=!submitter_.valid() || submitter_.get();
             if(pending) runtime_.prime_hidden_rows_complete(); // incumbent completion location
+            prime_drain_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-drain_t0).count();
             if(capture_) {
                 capture_->commit(!runtime_.prime_hidden_rows_pending() &&
                     runtime_.next_source_position()+1U==capture_->checkpoint->position &&
@@ -892,9 +1179,17 @@ private:
     }
 public:
     std::function<void(HipKnownPrefixWindow&,const std::function<void()>&)> execute_native;
+    const RequestPrefillPolicy* prefill_policy() const noexcept { return policy_ ? &*policy_ : nullptr; }
     void drain_for_handoff(){drain_priming();}
+    void wait_for_failed_request() {
+        // The async submitter can enqueue after a device drain unless we wait for it first.
+        // Its own error path already retains any quarantined prefix capture.
+        if (submitter_.valid()) submitter_.wait();
+        submitter_ = {};
+    }
     void set_request_order(std::uint64_t value) {request_order_=value;}
-    void before_writer(hipStream_t stream) const {if(batch_cert_.enabled) PrefixAsyncCapture::before_writer(this,stream);}
+    // A no-op unless the pending capture carries this tag (batch certification, or a fenced cross-owner capture).
+    void before_writer(hipStream_t stream) const {PrefixAsyncCapture::before_writer(this,stream);}
 private:
     std::vector<float> pair_logits_;
     void run_block(const Block& block) {
@@ -907,6 +1202,7 @@ private:
         try {
             std::vector<float> logits;
             const auto launch=[&] {
+            const RequestPrefillScope prefill_scope(prefill_policy());
             // STRIX_QPF2K_SCHED bit 4: a balanced block shorter than its backend's T runs as a partial block.
             if(block.rows!=block.backend->logical_rows()) {
                 if(block.final) logits=block.backend->execute_rows_partial(block_tokens(block),pos_);
@@ -914,13 +1210,17 @@ private:
             } else if(block.final) logits=block.backend->execute_rows(block_tokens(block),pos_);
             else block.backend->execute_state_rows(block_tokens(block),pos_);
             };
+            const auto exec_t0=std::chrono::steady_clock::now();
             if(execute_native) execute_native(owner,launch);else launch();
+            exec_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-exec_t0).count();
             owner.set_prefill_step_observer({});
             check_yarn_memory();
             // STRIX_PREFILL_TIMING=1: host milliseconds of the block's predictor rows, held row and capture (stderr).
             static const bool timing=strix::envcfg::flag("STRIX_PREFILL_TIMING", false);
-            const auto finish_start=timing?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+            const auto finish_start0=std::chrono::steady_clock::now();
+            const auto finish_start=timing?finish_start0:std::chrono::steady_clock::time_point{};
             finish_block(block,logits);
+            finish_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-finish_start0).count();
             if(timing) std::fprintf(stderr,"prefill bridge %-10s %8.2f ms (%u rows)\n","predictor",
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-finish_start).count(),block.rows);
         } catch(...) {owner.set_prefill_step_observer({});throw;}
@@ -983,7 +1283,7 @@ public:
         std::vector<MtpDeviceView> views;std::vector<std::uint32_t> next;
         if(pos_){views.push_back(view(held_));next.push_back(tokens_[static_cast<std::size_t>(pos_)]);}
         for(std::uint32_t r=0;r+1U<rows;++r){views.push_back(tickets[r].view());next.push_back(tokens_[static_cast<std::size_t>(pos_+r+1U)]);}
-        runtime_.prime_hidden_rows(qualified_,activated_,views,next,producer_rotary_);
+        prime_or_stash(views,next);
         strix::hip_check(hipMemcpy(held_,reinterpret_cast<const void*>(tickets.back().view().address),static_cast<std::size_t>(width_),
             hipMemcpyDeviceToDevice),"tiled MTP held window copy");
         pending_=std::move(tickets.back());pos_+=rows;window_rows_+=rows;
@@ -992,7 +1292,7 @@ public:
         const auto& export_request=rtx_state_export_request();
         if(tiled_.cache && export_request && pos_==(export_request->position?export_request->position:n_))
             materialize_window();
-        if(tiled_.cache) tiled_.cache->after_unit(session_,tokens_,pos_);
+        if(tiled_.cache) tiled_.cache->after_unit(session_,cache_key(),pos_);
         if(pos_>=n_)phase_=Phase::done;
         report_progress();
     }
@@ -1009,6 +1309,28 @@ private:
     void report_progress() const {
         if(progress_) progress_({serve::GenerationPhase::prefill,pos_-restored_,restored_,n_});
     }
+    void prime_or_stash(std::span<const MtpDeviceView> views,std::span<const std::uint32_t> next) {
+        if(!deferred_.stash) {
+            runtime_.prime_hidden_rows(qualified_,activated_,views,next,producer_rotary_);
+            return;
+        }
+        if(views.empty()) return;
+        if(views.size()!=next.size() || views.size()+deferred_.views.size()>=n_)
+            throw std::logic_error("deferred MTP prompt exceeds its staging plan");
+        auto* dst=deferred_.stash.get()+deferred_.views.size()*width_;
+        // The first view can be the separately allocated held row. Copy it
+        // separately, then coalesce consecutive target tap rows.
+        for(std::size_t first=0;first<views.size();) {
+            auto end=first+1U;
+            while(first!=0U && end<views.size() && views[end].address==views[end-1U].address+width_) ++end;
+            strix::hip_check(hipMemcpy(dst+first*width_,reinterpret_cast<const void*>(views[first].address),
+                (end-first)*width_,hipMemcpyDeviceToDevice),"stash MTP prompt hidden");
+            first=end;
+        }
+        for(std::size_t i=0;i<views.size();++i) deferred_.views.push_back(view(dst+i*width_));
+        deferred_.next.insert(deferred_.next.end(),next.begin(),next.end());
+        deferred_.batches.push_back(views.size());
+    }
     void run_serial_row() {
         before_writer(nullptr);
         if(batch_ && batch_cert_.enabled)
@@ -1024,17 +1346,19 @@ private:
             pos_+1U==n_?final_selector_:HipMtpHostRowSelector{});
         if(pos_) {
             const std::array<MtpDeviceView,1> one{view(held_)};const std::array<std::uint32_t,1> token{tokens_[static_cast<std::size_t>(pos_)]};
-            runtime_.prime_hidden_rows(qualified_,activated_,one,token,producer_rotary_);
+            prime_or_stash(one,token);
         }
         strix::hip_check(hipMemcpy(held_,reinterpret_cast<const void*>(ticket.view().address),static_cast<std::size_t>(width_),hipMemcpyDeviceToDevice),
             "tiled MTP held ticket copy");
         check_yarn_memory();
         pending_=std::move(ticket);++pos_;++serial_rows_;
-        if(tiled_.cache) tiled_.cache->after_unit(session_,tokens_,pos_);
+        if(tiled_.cache) tiled_.cache->after_unit(session_,cache_key(),pos_);
         serial_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
     }
     std::uint64_t align_end_=0;
     std::vector<std::uint32_t> tokens_;
+    std::vector<std::uint32_t> key_; // prefix cache key of an image prompt (empty: tokens_)
+    [[nodiscard]] const std::vector<std::uint32_t>& cache_key() const noexcept {return key_.empty()?tokens_:key_;}
     MtpDecodeTargetParents::TiledPrompt& tiled_;
     SerialSessionContext& session_;
     RotaryIdentity producer_rotary_;
@@ -1051,17 +1375,26 @@ private:
     bool window_pending_=false;
     std::uint64_t n_=0,width_=0,restored_=0,pos_=0,blocks_=0,tail_blocks_=0,serial_rows_=0,grouped_blocks_=0,window_rows_=0,
         pipe_async_blocks_=0,small_units_=0,grouped_tail_blocks_=0,cohort_window_rows_=0;
+    // Predictor priming cost (receipt prime_*): host wall of the synchronous priming (includes its GPU wait), of the async submit
+    // (enqueue only, may run on the worker thread) and of the drains that wait for async priming (exposed wait).
+    double prime_tap_ms_=0.0,prime_sync_ms_=0.0,prime_submit_ms_=0.0,prime_drain_ms_=0.0;std::uint64_t prime_sync_rows_=0;
+    // Host wall of the blocks' target launches (exec), of finish_block (finish: predictor rows, held row, adoption) and of the
+    // terminal adoption alone; deferred_: the last block's predictor rows left for the caller (take_deferred_priming).
+    double exec_ms_=0.0,finish_ms_=0.0,adopt_ms_=0.0;
+    bool defer_final_=false;DeferredMtpPriming deferred_;
     double block_ms_=0.0,tail_ms_=0.0,serial_ms_=0.0;  // wall time of the T blocks, the tail blocks, the serial rows (not the windows)
     bool forced_ladder_=false;
     bool small_=false;
     std::optional<ModelContentIdentity> final_logits_digest_;
     std::optional<ModelContentIdentity> terminal_logits_digest_;
+    std::optional<RequestPrefillPolicy> policy_;
     std::size_t tap_=SIZE_MAX,tail_=0;
     std::byte* block_hidden_=nullptr;
     std::byte* spare_hidden_=nullptr;
     std::byte* hidden_allocation_=nullptr;
     Phase phase_=Phase::blocks;
     bool adopted_=false,window_refused_=false,priming_=false;
+    const char* row_class_note_="";   // the row-class capture at this prompt's class point: "captured" or why not
     int balanced_=-1;
     HipPrefixStateCacheSession::Capture capture_;
     std::future<bool> submitter_;
@@ -1118,11 +1451,39 @@ inline HipMtpTargetHiddenTicket run_tiled_mtp_prompt(std::span<const std::uint32
     HipMtpTargetHidden& target,HipMtpRuntime& runtime,const QualifiedMtpDraftPlan& qualified,const ActivatedMtpDraftPlan& activated,
     const ExecutionRuntimeResources& resources,DirectLaunchDispatcher& dispatcher,std::byte* held,std::string& receipt,
     std::shared_ptr<TokenSampler> final_sampler={},HipMtpHostRowSelector final_selector={},
-    std::function<void(serve::GenerationProgress)> progress={}) {
+    std::function<void(serve::GenerationProgress)> progress={},std::uint32_t stable_prefix=0,DeferredMtpPriming* deferred=nullptr,
+    bool whole_prompt=false,bool final_block=true,std::optional<std::uint64_t> intermediate_limit={},
+    std::span<const std::uint32_t> message_starts={},std::span<const std::uint32_t> cache_key={},
+    std::optional<RequestPrefillPolicy> policy={}, std::string* served_logits_digest=nullptr) {
     TiledMtpPrompt prompt(tokens,model,compiled,tiled,session,target,runtime,qualified,activated,resources,dispatcher,held,
-        std::move(final_sampler),std::move(final_selector),std::move(progress));
+        std::move(final_sampler),std::move(final_selector),std::move(progress),false,true,false,{},false,stable_prefix,
+        intermediate_limit,message_starts,{},cache_key,policy);
+    if(deferred) prompt.allow_deferred_priming(whole_prompt,final_block);
     while(!prompt.done()) prompt.step();
-    return prompt.finish(receipt);
+    auto ticket=prompt.finish(receipt,served_logits_digest);
+    if(deferred) *deferred=prompt.take_deferred_priming();
+    return ticket;
+}
+// Replays each predictor call with its original inputs and waits for completion. A no-op without a record.
+inline double settle_deferred_mtp_priming(HipMtpRuntime& runtime,const QualifiedMtpDraftPlan& qualified,
+    const ActivatedMtpDraftPlan& activated,DeferredMtpPriming& deferred) {
+    if(!deferred.pending()) return 0.0;
+    const auto t0=std::chrono::steady_clock::now();
+    if(deferred.batches.empty()) {
+        runtime.prime_hidden_rows(qualified,activated,deferred.views,deferred.next,deferred.rotary);
+    } else {
+        std::size_t first=0;
+        for(const auto count:deferred.batches) {
+            runtime.prime_hidden_rows(qualified,activated,std::span(deferred.views).subspan(first,count),
+                std::span(deferred.next).subspan(first,count),deferred.rotary);
+            first+=count;
+        }
+    }
+    const auto rows=deferred.rows();
+    deferred={};
+    const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+    std::fprintf(stderr,"mtp deferred prompt priming: rows=%llu settle_ms=%.2f\n",static_cast<unsigned long long>(rows),ms);
+    return ms;
 }
 
 #include "hip_qwen_prefill_mtp_handoff.inc"
@@ -1135,15 +1496,30 @@ inline HipMtpTargetHiddenTicket run_tiled_mtp_prompt(std::span<const std::uint32
 // tiled blocks, the first token), then it joins the cycles of the others; it leaves when it finishes,
 // without stopping them. With two or more active requests a cycle is a cohort cycle
 // (hip_mtp_greedy_cohort_cycle); with one, the ordinary cycle.
+// The prefix cache / session key of the image request open on this thread (single-request execution: the single route
+// and named session turns open the request's HipImagePrompt for its whole run); empty for text.
+inline std::span<const std::uint32_t> active_image_cache_key() noexcept {
+    const HipImagePrompt* image = active_hip_image_prompt();
+    return image ? std::span<const std::uint32_t>(image->cache_key()) : std::span<const std::uint32_t>{};
+}
 struct MtpBatchRequest {
     std::shared_ptr<MtpConstraintRow> constraint;
     serve::CacheRetention cache_retention = serve::CacheRetention::server_policy;
+    std::string cache_conversation;
     std::vector<std::uint32_t> prompt;
+    // Image prompt (--vision): the request's own device rows and per-row rotary table (deferred: materialized at
+    // admission on the bridge thread, entered by this slot's steps only) and its prefix cache key
+    // (vision::image_cache_key, prompt length). Null / empty: a text request, unchanged.
+    std::shared_ptr<HipImagePrompt> image;
+    std::vector<std::uint32_t> cache_key;
+    std::uint32_t stable_prefix = 0; // GenerationJob::stable_prefix: the prompt's root mark (prefix_root_capture)
+    std::optional<std::uint64_t> prefix_intermediate_limit = {};
+    std::vector<std::uint32_t> message_starts = {};
     std::uint64_t max_tokens = 0;
     std::vector<std::uint32_t> stop_tokens;
     std::shared_ptr<TokenSampler> sampler; // null: first-max selection
-    // Request field "ngram_draft": true/false forces this request's context draft source on/off (greedy only);
-    // absent: the engine's batch setting (STRIX_BATCH_NGRAM, off by default).
+    // Request field "ngram_draft": true/false forces this request's context draft source on/off (sampled requests require rejection acceptance);
+    // absent: the engine's --mtp-ngram-draft mode as on the single route (mtp_batch_lookup; STRIX_BATCH_NGRAM overrides).
     std::optional<bool> ngram_draft;
     std::uint32_t draft_depth_max = 0; // request field "draft_depth_max": predictor drafts per cycle at most (0: engine)
     std::optional<bool> tool_draft;    // request field "tool_draft": strict tool-call frames (unset: STRIX_BATCH_TOOL_DRAFT)
@@ -1153,6 +1529,11 @@ struct MtpBatchRequest {
     std::function<void(serve::GenerationProgress)> on_progress;
     std::function<void(const MtpServeResult&)> on_finish;
     std::function<bool()> cancelled;
+    std::shared_ptr<const PrefixLookupTicket> prepared_prefix{};
+};
+struct MtpCacheConversation {
+    std::string id;
+    serve::CacheRetention retention=serve::CacheRetention::server_policy;
 };
 struct MtpBatchSlotSetup {
     std::shared_ptr<MtpDecodeTargetParents> parents; // parents->tiled bound to this slot's state and session
@@ -1161,13 +1542,29 @@ struct MtpBatchSlotSetup {
     MtpDecodeWindowFactory make_window;
 };
 inline MtpDecodeTargetParents::MtpDecodeTargetParents(std::shared_ptr<HipDecodeExperimentResources> actual,
-    std::shared_ptr<HipLauncherCatalog> launchers,std::shared_ptr<PleLookupBackend> lookup,const PleHashContract& contract)
+    std::shared_ptr<HipLauncherCatalog> launchers,std::shared_ptr<PleEmbeddingLookupBackend> lookup,const PleHistoryHashContract& contract)
     :experiment(std::move(actual)),catalog(std::move(launchers)),ple(std::move(lookup)),hash(contract) {
     if(!experiment || !catalog || !ple)throw std::invalid_argument("MTP CLI requires actual retained target/launcher/PLE parents");
     resources=experiment->resources;
-    resources.ple_lookup=ple.get();resources.ple_hash_contract=&hash;resources.ple_prefetch=&prefetch;
+    resources.ple_embedding_lookup=ple.get();resources.ple_history_hash_contract=&hash;resources.ple_prefetch=&prefetch;
 }
 inline MtpDecodeTargetParents::~MtpDecodeTargetParents()=default;
+// One single-request MTP cycle: the wide copy cycle when the caller admits it (`wide` non-null; the cycle may still
+// decline), else the greedy runtime's cycle. The single-request command, the batch runner's lone slot and the served
+// lone lane (HipMtpCohortBackend::native_cycle) all decode through this one body, so a lever bound to the greedy
+// runtime or the wide copy cycle reaches every route at once.
+struct MtpNativeCycleResult {
+    HipMtpGreedyCycleResult result;
+    bool wide = false;  // the wide copy cycle ran (not an 8-row verifier window)
+};
+[[nodiscard]] inline MtpNativeCycleResult mtp_native_cycle(HipMtpGreedyRuntime& greedy, MtpWideCopyCycle* wide,
+    const HipMtpTargetHiddenTicket& pending, std::uint32_t depth, std::uint32_t budget,
+    std::span<const std::uint32_t> stops, MtpSelectionTransaction* transaction) {
+    if (wide)
+        if (auto result = wide->cycle(greedy, pending, budget, stops)) return {std::move(*result), true};
+    return {greedy.cycle(pending, depth, budget, stops, transaction), false};
+}
+
 class MtpBatchRunner {
     struct EngineCall {
         bool& active;
@@ -1197,9 +1594,17 @@ public:
         OutputLogitsChain output_chain;
         bool active = false;     // the slot holds a request (prefilling or decoding)
         bool prefilling = false; // its prompt is still running (interleaved admission)
+        bool retired = false;    // a failed native owner must never be leased again
+        bool retire_due = false; // fenced by retire_fence, its request not yet ended by retire_report
         std::unique_ptr<TiledMtpPrompt> prefill;
+        // The cache receipt of this slot's request (set at prompt completion): an asynchronous capture reaped later
+        // names its refusal there, and finish() forwards it to the completion.
+        std::shared_ptr<const PrefixStateCacheRequestStats> cache_request;
         Slot* waits_for=nullptr;
-        QwenPrefixJoinWait join_wait;
+        serve::PrefixJoinWait join_wait;
+        // Shared in-flight prefix directory: this slot's entry while its prompt may serve joins, and the producer
+        // entry it holds a lease on while it waits.
+        std::uint64_t prefix_entry=0, join_entry=0;
         std::uint64_t order = 0; // admission order: prompts advance oldest first
         std::chrono::steady_clock::time_point prompt_start;
         MtpBatchRequest request;
@@ -1218,6 +1623,8 @@ public:
         std::uint64_t inflight_waits=0,inflight_wait_tokens=0,inflight_restored_tokens=0;
         double lazy_slot_ms = 0.0, lazy_slot_max_ms = 0.0;
         bool lazy_slot_memory_declined = false;
+        std::uint64_t cohort_restore_rounds = 0;   // cohort admissions with >=1 deferred lookup (at most one fence each; 0 when every member is cold)
+        std::uint64_t cohort_restore_members = 0;
         // Prompt window cohorts (STRIX_PROMPT_WINDOW_COHORT=1): steps that ran known-row windows, and their windows.
         std::uint64_t prompt_window_cohorts = 0, prompt_window_members = 0;
         HipMtpGreedyCohortStats cohort;
@@ -1256,9 +1663,10 @@ public:
         : options_(options), model_(model), compiled_(compiled), qualified_(qualified), activated_(activated),
           enable_draft_(std::move(enable_draft)), slots_(std::move(slots)), interleave_(interleave),
           serial_rows_per_step_(serial_rows_per_step ? serial_rows_per_step : 1U),joint_(slots_.size(),MtpBatchWindowController::rule_from_env(options.baseline)),policy_joint_(slots_.size(),MtpBatchWindowController::rule_from_env(options.baseline)) {
-        if(options_.batch_cache_solo) nest_rows_=0; // resolved solo suffix class (resolve_batch_cache_scheduler)
+        if(options_.batch_cache_solo || options_.batch_cache_l1_nest_off) nest_rows_=0; // resolve_batch_cache_scheduler
         stats_.nest_rows_limit=nest_rows_;
         if (slots_.empty()) throw std::invalid_argument("batched MTP decoding needs a slot");
+        usable_slots_.store(slots_.size(), std::memory_order_relaxed);
         if(service_ms_>0.0 || cancel_points_ || nest_rows_) {
             check_service(hipGetDevice(&device_),"capture prefill worker device");
             worker_=std::make_unique<BatchServiceHandoff>();
@@ -1275,18 +1683,37 @@ public:
         std::vector<std::string>{"mtp-host","serial-host"}:std::vector<std::string>{"serial-host"};}
     std::function<std::unique_ptr<Slot>()> grow_factory;
     std::function<bool()> growth_memory_ok;
+    serve::GrowthDeclineLatch growth_decline_; // a decline is retried once per release of cache leases
     // STRIX_HTTP_SPARE_SLOTS (default 1; 0 = grow only for queued work): keep one built slot free while capacity remains.
     bool spare_slot_=strix::envcfg::flag("STRIX_HTTP_SPARE_SLOTS", true);
+    bool external_scheduler_ = false;  // use_external_scheduler
+    bool lane_prompting_ = false;      // lane_prompt_group runs (complete_prompt keeps the state, emits nothing)
     std::size_t slots_capacity = 0;
     // Called only by the engine loop, between steps and outside service callbacks.
     bool add_slot(bool queued) {
         EngineCall call(engine_call_);
-        if (stats_.lazy_slot_memory_declined || !grow_factory ||
-            !http_slot_should_grow(queued, active(), slots(), slots_capacity, true, spare_slot_)) return false;
+        const auto unavailable = static_cast<std::size_t>(std::count_if(slots_.begin(), slots_.end(),
+            [](const auto& s) { return s->active || s->retired; }));
+        if (growth_decline_.blocked() || !grow_factory ||
+            !http_slot_should_grow(queued, unavailable, slots(), slots_capacity, true, spare_slot_)) return false;
+        return build_slot();
+    }
+    bool prepare_admission_slots(std::uint64_t pending) {
+        EngineCall call(engine_call_);
+        if (!pending || growth_decline_.blocked() || !grow_factory || slots() >= slots_capacity) return true;
+        const auto healthy = static_cast<std::size_t>(std::count_if(slots_.begin(), slots_.end(),
+            [](const auto& slot) { return !slot->retired; }));
+        return serve::prepare_admission_slots(pending, active(), healthy, slots(), slots_capacity, spare_slot_,
+            [this] { return build_slot(); });
+    }
+
+private:
+    bool build_slot() {
         if (paused_ || paused_owner_) throw std::logic_error("batch growth during service park");
-        for (auto& slot : slots_) if (slot->prefilling) slot->prefill->drain_for_handoff();
+        (void)drain_prompt_submitters();
         if (!growth_memory_ok || !growth_memory_ok()) {
             stats_.lazy_slot_memory_declined = true;
+            growth_decline_.decline();
             std::fprintf(stderr,"http slot growth stopped: insufficient MemAvailable/GTT with headroom\n");
             return false;
         }
@@ -1295,13 +1722,23 @@ public:
         if (!slot) throw std::logic_error("batch growth factory returned no slot");
         joint_.resize_slots(slots_.size() + 1U);policy_joint_.resize_slots(slots_.size()+1U);
         slots_.push_back(std::move(slot));
+        usable_slots_.fetch_add(1, std::memory_order_relaxed);
         const auto ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         ++stats_.lazy_slot_builds;
         stats_.lazy_slot_ms += ms;
         stats_.lazy_slot_max_ms = std::max(stats_.lazy_slot_max_ms, ms);
         return true;
     }
+public:
     [[nodiscard]] std::size_t slots() const noexcept { return slots_.size(); }
+    // HTTP status runs concurrently with lazy growth and slot failure on the engine thread.
+    [[nodiscard]] std::uint64_t usable_slots() const noexcept { return usable_slots_.load(std::memory_order_relaxed); }
+    // The prompt tile T of the slots' tiled prompts (0: no slot) and the model vocabulary: the serve warm-up's plan.
+    [[nodiscard]] std::uint32_t tile_rows() const noexcept {
+        return slots_.empty() || !slots_.front()->parents ? 0U : slots_.front()->parents->tiled.rows;
+    }
+    [[nodiscard]] std::uint64_t vocabulary() const noexcept { return model_.vocab_size; }
+    [[nodiscard]] std::string_view model_name() const noexcept { return model_.name; }
     // Queue protection over the prefix store every slot shares (slot 0's session supplies the lookup identity
     // and block rows). Resolved at each call: the automatic cache attaches only after the late fit, and a
     // declined or absent cache makes both calls no-ops. The HTTP owner binds it; default OFF (envcfg lever).
@@ -1327,13 +1764,16 @@ public:
     [[nodiscard]] std::size_t active() const noexcept {
         return static_cast<std::size_t>(std::count_if(slots_.begin(), slots_.end(), [](const auto& s) { return s->active; }));
     }
-    [[nodiscard]] bool has_free_slot() const noexcept { return active() < slots_.size(); }
+    [[nodiscard]] bool has_free_slot() const noexcept { return free_slot() != slots_.end(); }
+    // At idle, take requests even when all slots are retired so admission can complete them with an error.
+    [[nodiscard]] bool http_can_admit() const noexcept { return has_free_slot() || active() == 0U; }
+    [[nodiscard]] bool http_named_available() const noexcept { return session_run && !slots_.front()->retired; }
     [[nodiscard]] bool interleaved() const noexcept { return interleave_; }
     [[nodiscard]] static bool prompt_batching() noexcept { return prompt_batch_enabled(); }
     [[nodiscard]] static std::uint32_t prompt_group_rows() { return prompt_batch_rows(); }
     [[nodiscard]] static bool prompt_window_cohort() { return prompt_window_cohort_enabled(); }
     // The executed scheduler: the environment toggles, minus groups/cohorts under the resolved solo suffix class.
-    [[nodiscard]] bool prompt_groups_on() const { return prompt_batch_enabled() && !options_.batch_cache_solo; }
+    [[nodiscard]] bool prompt_groups_on() const { return !prompt_group_failed_ && prompt_batch_enabled() && !options_.batch_cache_solo; }
     [[nodiscard]] bool prompt_cohort_on() const { return prompt_window_cohort_enabled() && !options_.batch_cache_solo; }
     [[nodiscard]] std::size_t prefilling() const noexcept {
         return static_cast<std::size_t>(std::count_if(slots_.begin(), slots_.end(), [](const auto& s) { return s->prefilling; }));
@@ -1351,6 +1791,7 @@ public:
     std::size_t admit(MtpBatchRequest request) {
         EngineCall call(engine_call_);
         const auto index=prepare_admission(std::move(request));
+        if (index == slots_.size()) return index;
         auto& s=*slots_[index];
         if (!interleave_) {
             try {
@@ -1358,25 +1799,271 @@ public:
                 if(cancel_requested(s)) cancel_prefill(s,false);else complete_prompt(s);
             } catch(const KnownPrefillCancelled&) {cancel_prefill(s,true);}
             catch(const serve::ConstraintError& e) {constraint_failed(s,e);}
+            catch (...) { fail_http_slot(s, std::current_exception()); }
         }
         return index;
     }
+    // Cohort lane API (--serve-route cohort, apps/hip_mtp_cohort_backend.hpp): the shared multi-request decoder
+    // schedules and decides the accepted rows; each call runs one slot's engine work as this runner's own admission,
+    // prompt and finish do. lane_prompt: a fresh request state (prepare_slot), the whole tiled prompt and the prompt's
+    // end without emission (complete_prompt_state): the slot then holds the pending row (its predicted token is the
+    // request's first id) and the request's greedy runtime. lane_release: the slot's request ends (finish).
+    // sampler (a sampled request; null = first-max): the request's sampler as the batched route's own admission sets
+    // it (prepare_slot: the final prompt row draws through it, the predictor drafts with distributions, every later
+    // verify window samples on the device through it with the coupled rule). constraint (a constrained request; null =
+    // none): the request's row selection as that admission sets it (the prompt's final row selects through it and is
+    // committed with the prompt; the caller runs its window transactions).
+    [[nodiscard]] Slot& lane(std::size_t index) { return *slots_.at(index); }
+    // The lanes are scheduled by the caller (the shared decoder): a prompt's service points never run this runner's
+    // own decode rounds or nested prompts on the other slots.
+    void use_external_scheduler() noexcept { external_scheduler_ = true; }
+    // image: the request's image prompt (--vision, deferred; null = text). Its scope opens only around this lane's own
+    // prompt work; the prefix cache sees its content key.
+    void lane_prompt(std::size_t index, std::span<const std::uint32_t> prompt, std::shared_ptr<TokenSampler> sampler = {},
+                     std::shared_ptr<MtpConstraintRow> constraint = {}, std::shared_ptr<HipImagePrompt> image = {},
+                     const MtpCacheConversation& conversation = {}) {
+        lane_prompt_begin(index, prompt, std::move(sampler), std::move(constraint), std::move(image), conversation);
+        (void)lane_prompt_advance(index, UINT64_MAX);
+    }
+    // Stepped lane prompt (bounded pieces beside decoding lanes, serve::CohortConfig::prompt_slice_decoding):
+    // lane_prompt_begin prepares the request as lane_prompt does; lane_prompt_advance runs the prompt's units (each a
+    // T-row tiled block, a tail block or serial rows, s.prefill->step()) while the prompt position is below `until`,
+    // and ends the prompt (complete_prompt_state) after its last unit: true then. The units and their order are those of
+    // lane_prompt whatever the caller runs between two calls (the runner's own interleaved route runs decode cycles of
+    // the other slots between the same units), so the lane's bits are its lane_prompt bits.
+    void lane_prompt_begin(std::size_t index, std::span<const std::uint32_t> prompt, std::shared_ptr<TokenSampler> sampler = {},
+                           std::shared_ptr<MtpConstraintRow> constraint = {}, std::shared_ptr<HipImagePrompt> image = {},
+                           const MtpCacheConversation& conversation = {}) {
+        EngineCall call(engine_call_);
+        auto& s = *slots_.at(index);
+        if (s.retired) throw std::runtime_error("cohort lane " + std::to_string(index) + " is retired");
+        if (prompt.empty() || prompt.size() >= options_.context_tokens)
+            throw std::invalid_argument("cohort lane prompt must be shorter than the context");
+        for (const auto t : prompt) if (t >= model_.vocab_size) throw std::invalid_argument("cohort lane prompt token outside the vocabulary");
+        if (s.active) finish(s);
+        s.request = {};
+        s.request.prompt.assign(prompt.begin(), prompt.end());
+        s.request.sampler = std::move(sampler);
+        s.request.constraint = std::move(constraint);
+        s.request.cache_conversation = conversation.id;
+        s.request.cache_retention = conversation.retention;
+        bind_lane_image(s, std::move(image));
+        MtpServeResult fresh_result;
+        fresh_result.service.nest_rows_limit = nest_rows_;
+        s.result = std::move(fresh_result);
+        try {
+            prepare_slot(s, static_cast<std::ptrdiff_t>(index));
+            if (s.waits_for) throw std::logic_error("cohort lane prompt waits for another slot's prompt");
+        } catch (...) {
+            abort_lane_prompt(s);
+            throw;
+        }
+    }
+    bool lane_prompt_advance(std::size_t index, std::uint64_t until) {
+        EngineCall call(engine_call_);
+        auto& s = *slots_.at(index);
+        if (!s.prefilling || !s.prefill) throw std::logic_error("cohort lane " + std::to_string(index) + " has no open prompt");
+        try {
+            const HipImagePrompt::Use image_use(s.request.image);  // this lane's prompt alone: its scope only
+            while (!s.prefill->done() && s.prefill->position() < until) s.prefill->step();
+            if (!s.prefill->done()) return false;
+            complete_prompt_state(s);
+        } catch (...) {
+            abort_lane_prompt(s);
+            throw;
+        }
+        return true;
+    }
+    // A cohort lane whose open prompt failed: the slot holds no request (retired when its session cannot be reused).
+    void abort_lane_prompt(Slot& s) {
+        s.prefill.reset();s.prefilling = false;s.active = false;
+        s.greedy.reset();s.pending = {};
+        end_prefix_entries(s);
+        if (s.session->health == SerialSessionHealth::poisoned || (s.window && s.window->failed())) mark_retired(s);
+    }
+    // lane_prompt_group: several lanes' whole prompts at once. Each lane is prepared as lane_prompt does; then the
+    // prompts run as this runner's own prompt units (run_prompt_group: one segmented prefill over the members' next
+    // tiled blocks; run_prompt_windows: their serial-suffix windows in one stream of steps; else one unit alone),
+    // oldest lane first. Each prompt's units, rows and bits are its own whatever shares a pass (the grouped prefill
+    // invariant), so every lane's state equals its lane_prompt. A lane that failed is retired; the call throws then.
+    // cancels: each request's cancel signal (serve::CohortPrompt::cancelled). A member cancelled before its restore is
+    // issued writes nothing, after the issue it alone rolls back; it then leaves the group cancelled (lane_cancelled)
+    // without failing the other members.
+    void lane_prompt_group(std::span<const std::size_t> indices, std::span<const std::span<const std::uint32_t>> prompts,
+                           std::span<const std::shared_ptr<TokenSampler>> samplers = {},
+                           std::span<const std::shared_ptr<MtpConstraintRow>> constraints = {},
+                           std::span<const std::shared_ptr<HipImagePrompt>> images = {},
+                           std::span<const MtpCacheConversation> conversations = {},
+                           std::span<const std::function<bool()>> cancels = {}) {
+        if (indices.size() != prompts.size() || indices.empty() || (!samplers.empty() && samplers.size() != indices.size()) ||
+            (!constraints.empty() && constraints.size() != indices.size()) || (!images.empty() && images.size() != indices.size()) ||
+            (!conversations.empty() && conversations.size() != indices.size()) || (!cancels.empty() && cancels.size() != indices.size()))
+            throw std::invalid_argument("cohort lane group");
+        EngineCall call(engine_call_);
+        struct Mode { bool& flag; ~Mode() { flag = false; } } mode{lane_prompting_};
+        lane_prompting_ = true;
+        std::vector<Slot*> members;
+        // Cohort admission: every member defers its prefix lookup; restore_cohort then plans all of them (phase 1) and
+        // issues every restore under ONE fence (phase 2). A member failing admission cancels the deferred plans.
+        struct CohortDefer { bool& flag; ~CohortDefer() { flag = false; } } cohort_defer{cohort_defer_};
+        cohort_defer_ = true;
+        try {
+        for (std::size_t k = 0; k < indices.size(); ++k) {
+            auto& s = *slots_.at(indices[k]);
+            const auto prompt = prompts[k];
+            if (s.retired) throw std::runtime_error("cohort lane " + std::to_string(indices[k]) + " is retired");
+            if (prompt.empty() || prompt.size() >= options_.context_tokens)
+                throw std::invalid_argument("cohort lane prompt must be shorter than the context");
+            for (const auto t : prompt) if (t >= model_.vocab_size) throw std::invalid_argument("cohort lane prompt token outside the vocabulary");
+            if (s.active) finish(s);
+            s.request = {};
+            s.request.prompt.assign(prompt.begin(), prompt.end());
+            if (!samplers.empty()) s.request.sampler = samplers[k];
+            if (!constraints.empty()) s.request.constraint = constraints[k];
+            if (!cancels.empty()) s.request.cancelled = cancels[k];
+            if (!conversations.empty()) {
+                s.request.cache_conversation = conversations[k].id;
+                s.request.cache_retention = conversations[k].retention;
+            }
+            // Image members: their units below the override boundary never join the group's shared runs
+            // (run_prompt_group / run_prompt_windows exclude them; step_single_prompt opens their own scope).
+            if (!images.empty()) bind_lane_image(s, images[k]);
+            MtpServeResult fresh_result;
+            fresh_result.service.nest_rows_limit = nest_rows_;
+            s.result = std::move(fresh_result);
+            prepare_slot(s, static_cast<std::ptrdiff_t>(indices[k]));
+            if (s.waits_for) throw std::logic_error("cohort lane prompt waits for another slot's prompt");
+            members.push_back(&s);
+        }
+        } catch (...) {
+            for (const auto index : indices)
+                if (auto& lane = *slots_.at(index); lane.prefill) lane.prefill->cancel_cohort_member();
+            throw;
+        }
+        cohort_defer_ = false;
+        restore_cohort(members);
+        // Shared grouped loop: a member's own cancel (before its unit, or at a native cancel point of a unit it runs
+        // alone) ends that member exactly as the standalone runner does (cancel_prefill) and its peers continue.
+        serve::run_group_prompts(
+            [&]() -> Slot* {
+                Slot* prompt = nullptr;
+                for (auto* s : members)
+                    if (s->prefilling && !s->retired && (!prompt || s->order < prompt->order)) prompt = s;
+                return prompt;
+            },
+            [this](Slot& s) { if (!run_prompt_group(s) && !run_prompt_windows(s)) step_single_prompt(s); },
+            [](const Slot& s) { return cancel_requested(s); },
+            [this](Slot& s, bool boundary) { cancel_prefill(s, boundary); });
+        // A failed member's own exception is only in its retired result (retire_failed_slot): name it in the error.
+        std::vector<serve::GroupMemberFailure> failed;
+        for (std::size_t k = 0; k < members.size(); ++k) {
+            const auto& s = *members[k];
+            if (cancelled_lane(s)) continue;  // left the group by its own cancel (cancel_prefill), not a failure
+            if (!s.retired && s.greedy && s.pending.valid()) continue;
+            failed.push_back({indices[k], s.retired, static_cast<bool>(s.greedy), s.pending.valid(),
+                s.retired ? std::string_view(s.result.finish) : std::string_view(), s.result.error});
+        }
+        if (!failed.empty()) throw std::runtime_error(serve::group_member_failure_message(failed, members.size()));
+    }
+    // The lane's request was cancelled inside its prompt (cancel_prefill): no pending row, not retired.
+    [[nodiscard]] bool lane_cancelled(std::size_t index) const { return cancelled_lane(*slots_.at(index)); }
+    // A lane whose native owner failed (indeterminate fence, poisoned session): never leased again.
+    [[nodiscard]] bool lane_retired(std::size_t index) const { return slots_.at(index)->retired; }
+    // Phase 1 + phase 2 of the cohort restore (HipPrefixStateCacheSession::begin_cohort): members whose lookup was
+    // deferred become one cohort; each adopts its own result (restored frontier or 0 = cold recompute with receipt).
+    void restore_cohort(std::span<Slot* const> members) {
+        std::vector<Slot*> deferred;
+        std::vector<HipPrefixStateCacheSession::CohortMember> cohort;
+        try {
+            for (auto* member : members)
+                if (member->prefill && member->prefill->lookup_deferred()) {
+                    cohort.push_back(member->prefill->cohort_member());
+                    // The two-phase driver polls it before issue and after the fence (a cancelled slot rolls back alone).
+                    cohort.back().cancelled=[member] {return cancel_requested(*member);};
+                    deferred.push_back(member);
+                }
+            if (!cohort.empty()) {
+                HipPrefixStateCacheSession::begin_cohort(cohort);
+                ++stats_.cohort_restore_rounds;
+                stats_.cohort_restore_members += cohort.size();
+            }
+        } catch (...) {
+            for (auto* member : members) if (member->prefill) member->prefill->cancel_cohort_member();
+            // A failed cohort fence poisoned its members' sessions: their destinations are indeterminate. Each such
+            // slot is retired (never leased again, lane_retired) with the device drain proof of retire_fence
+            // (recover_or_fail_stop: proven quiescent, else the process stops retaining every owner) before the
+            // error reaches the scheduler, so no admission can reset or reuse it while a copy may still run.
+            // Every poisoned member is fenced (retired + drained, no allocation) before any of them is reported, so
+            // an allocation failure while reporting leaves no poisoned member admissible.
+            retire_failed_slots(members, [](Slot* member) noexcept {
+                return !member->retired && member->session->health == SerialSessionHealth::poisoned;
+            }, std::current_exception());
+            throw;
+        }
+        for (std::size_t i = 0; i < deferred.size(); ++i) deferred[i]->prefill->adopt_cohort_restore(cohort[i].restored);
+    }
+    static bool cancelled_lane(const Slot& s) noexcept {
+        return !s.active && !s.retired && !s.prefilling && s.result.finish == "cancelled";
+    }
+    void lane_release(std::size_t index) {
+        EngineCall call(engine_call_);
+        auto& s = *slots_.at(index);
+        if (!s.active) return;
+        // A stepped prompt released between its units (a cancelled request): the runner's between-unit cancellation.
+        if (s.prefilling && s.prefill) {
+            cancel_prefill(s, false);
+            return;
+        }
+        try {
+            if (!s.retired && s.pending.valid()) collect_final_state(s);
+            if (!s.retired) record_request_receipts(s);
+        } catch (...) {
+            finish(s);
+            throw;
+        }
+        finish(s);
+    }
+    // Cohort route, image lanes: the lane's next KV row is below its override boundary (it verifies one row alone,
+    // eager, under its own scope: HipMtpCohortBackend::max_window 1); false for text and once past the boundary.
+    [[nodiscard]] bool lane_image_bound(std::size_t index) const { return image_decode_bound(*slots_.at(index)); }
+    // The lane's image prompt (null for text); its device rows go once the lane is past its boundary.
+    [[nodiscard]] const std::shared_ptr<HipImagePrompt>& lane_image(std::size_t index) const { return slots_.at(index)->request.image; }
+    void lane_image_release(std::size_t index) {
+        auto& s = *slots_.at(index);
+        const auto& image = s.request.image;
+        if (image && image->resident() && s.session &&
+            vision::image_release_due(image->override_until(), s.session->next_position, image->open_scopes()))
+            static_cast<void>(image->try_release());
+    }
 private:
+    [[nodiscard]] auto free_slot() const noexcept -> std::vector<std::unique_ptr<Slot>>::const_iterator {
+        return std::find_if(slots_.begin(), slots_.end(), [](const auto& s) { return !s->active && !s->retired; });
+    }
     BatchCertContext batch_cert_context(const Slot& s) const {
         BatchCertContext result;
         result.enabled=prefix_batch_cert_execution_mode(options_) && !options_.baseline;
         if(!result.enabled) return result;
-        result.allow_restore=prefix_batch_cert_execution_mode(options_)==1 && !service_mode_;
+        // L0 (1) and the explicit L1 opt-in (3) may restore: the shared per-slot plan (prefix_restore_plan.hpp) proves the
+        // producer and re-derives this slot's suffix class under the live grouping/cohort/nesting config; an unproven
+        // suffix (L0: grouped or cohort; both: nested) is a named per-slot refusal (cold recompute) and never blocks the
+        // other slots. Capture-only
+        // (2) and service-mode admission (a parked owner holds aliased prefill storage) keep restore off.
+        const auto cert_mode=prefix_batch_cert_execution_mode(options_);
+        result.allow_restore=(cert_mode==1 || cert_mode==3) && !service_mode_;
+        // L1 also proves a grouped / cohort suffix by unit equality with its cold plan (qwen_l1_batch_suffix), so the
+        // prompt-group scheduler keeps running; lane_prompt_group members defer to the one-fence cohort restore.
+        result.grouped_restore=cert_mode==3 && result.allow_restore;
+        result.cohort_admission=cohort_defer_;
         auto& c=result.config;
         c.groups=prompt_groups_on();c.group_rows=prompt_batch_rows();
         c.group_owner=bool(slots_.front()->parents->tiled.group);
         c.small=batch_prompt_small(options_);
-        const char* windows=std::getenv("STRIX_PROMPT_WINDOW");c.windows=(!windows || windows[0]!='0') && bool(s.window);
+        const char* windows=::strix::levers::raw("STRIX_PROMPT_WINDOW");c.windows=(!windows || windows[0]!='0') && bool(s.window);
         c.cohort=prompt_cohort_on();c.service=service_ms_>0;c.cancel=cancel_points_;c.nest_rows=nest_rows_;
         c.service_ms=service_ms_;c.lookahead=lookahead_;c.prompt_share=prompt_share_;c.interleave=interleave_;
-        const char* short_rows=std::getenv("STRIX_BATCH_SHORT_FIRST_ROWS");
+        const char* short_rows=::strix::levers::raw("STRIX_BATCH_SHORT_FIRST_ROWS");
         c.short_rows=short_rows?std::strtoull(short_rows,nullptr,10):2048ULL;
-        const char* shared=std::getenv("STRIX_PROMPT_BATCH_SHARED");
+        const char* shared=::strix::levers::raw("STRIX_PROMPT_BATCH_SHARED");
         c.shared=shared?shared:"hc,router,moe,elementwise";
         // Conservative row-class bound: only the 8192-row family can be nested.
         result.nesting_possible=qwen_batch_nest_possible(bool(worker_),nest_rows_,s.parents->tiled.rows,1);
@@ -1384,30 +2071,56 @@ private:
     }
     std::size_t prepare_admission(MtpBatchRequest request) {
         if(!engine_call_ || (paused_owner_ && !service_mode_)) throw std::logic_error("invalid admission mode");
-        const auto free = std::find_if(slots_.begin(), slots_.end(), [](const auto& s) { return !s->active; });
-        if (free == slots_.end()) throw std::logic_error("batched MTP admission without a free slot");
-        const auto vocabulary = model_.vocab_size;
-        if (request.prompt.empty() || request.prompt.size() >= options_.context_tokens || !request.max_tokens || !request.on_tokens)
-            throw std::invalid_argument("batched request needs a prompt shorter than the context, a token budget and a sink");
-        for (const auto t : request.prompt) if (t >= vocabulary) throw std::invalid_argument("batched prompt token outside the vocabulary");
-        for (const auto t : request.stop_tokens) if (t >= vocabulary) throw std::invalid_argument("batched stop token outside the vocabulary");
+        const auto free = free_slot();
+        try {
+            if (free == slots_.end()) throw std::runtime_error("no healthy MTP batch slot is available");
+            if (request.prompt.empty() || request.prompt.size() >= options_.context_tokens || !request.max_tokens || !request.on_tokens)
+                throw std::invalid_argument("batched request needs a prompt shorter than the context, a token budget and a sink");
+            for (const auto t : request.prompt) if (t >= model_.vocab_size) throw std::invalid_argument("batched prompt token outside the vocabulary");
+            for (const auto t : request.stop_tokens) if (t >= model_.vocab_size) throw std::invalid_argument("batched stop token outside the vocabulary");
+            if (!request.cache_key.empty() && request.cache_key.size() != request.prompt.size())
+                throw std::invalid_argument("batched image request key differs from its prompt length");
+        } catch (...) {
+            if (!options_.http_serve || !request.on_finish) throw;
+            // Marked failed first (allocation-free): the refusal ends its request once even when its text cannot be
+            // formatted (serve::completion_error).
+            MtpServeResult result;
+            result.execution_failed = true;
+            try {
+                result.finish = "execution_failure";
+                result.error = exception_message(std::current_exception());
+            } catch (const std::bad_alloc&) {}
+            const auto finish_request = std::move(request.on_finish);
+            finish_request(result);
+            return slots_.size();
+        }
         auto& s = **free;
+        s.request = std::move(request);
+        MtpServeResult fresh_result;
+        fresh_result.service.nest_rows_limit = nest_rows_;
+        s.result = std::move(fresh_result);
+        try {
+            prepare_slot(s, free - slots_.cbegin());
+        } catch (...) {
+            fail_http_slot(s, std::current_exception());
+            return slots_.size();
+        }
+        return static_cast<std::size_t>(free - slots_.cbegin());
+    }
+    void prepare_slot(Slot& s, std::ptrdiff_t index) {
         const auto& m = options_.mtp;
         const auto start = std::chrono::steady_clock::now();
-        s.request = std::move(request);
         if(s.request.constraint) {const auto route=resolve_mtp_selection_route(options_.http_selection_mtp,!!s.window,s.window && s.window->policy_selection_admitted());
             s.request.constraint->set_execution(route.mtp?"mtp-host":"serial-host",route.fallback?route.fallback:"");}
         if (s.request.ngram_peers) any_peers_ = true;
-        MtpServeResult fresh_result;
-        s.result=std::move(fresh_result);s.result.service.nest_rows_limit=nest_rows_;
         s.chosen_rows = {};
-        joint_.reset(static_cast<std::uint32_t>(free-slots_.begin()));policy_joint_.reset(static_cast<std::uint32_t>(free-slots_.begin()));
+        joint_.reset(static_cast<std::uint32_t>(index));policy_joint_.reset(static_cast<std::uint32_t>(index));
         // STRIX_MTP_JOINT_RULE_FILE (measurement, in-process A/B): the joint plan rule is re-read from this file at
         // every admission (its text as STRIX_MTP_JOINT_PLAN; missing/empty file = the startup rule). The file's
         // "wave=N" token names the wave; on the first admission of a new wave, "snapshot" saves the controller's
         // shared state and "restore" restores the saved state (applied once per wave, never mid-wave).
         std::string_view restored = "-";
-        if (const char* path = std::getenv("STRIX_MTP_JOINT_RULE_FILE")) {
+        if (const char* path = ::strix::levers::raw("STRIX_MTP_JOINT_RULE_FILE")) {
             std::string text;
             if (std::FILE* f = std::fopen(path, "r")) {
                 char buffer[128]{};
@@ -1427,11 +2140,11 @@ private:
         }
         // STRIX_MTP_BATCH_LOG=2 (or =a: admissions only, no per-cycle lines): the admission that resets this
         // slot's planner history (request identity, applied rule, controller state event).
-        static const bool admit_log = [] { const char* v = std::getenv("STRIX_MTP_BATCH_LOG"); return v && (v[0] == '2' || v[0] == 'a'); }();
+        static const bool admit_log = [] { const char* v = ::strix::levers::raw("STRIX_MTP_BATCH_LOG"); return v && (v[0] == '2' || v[0] == 'a'); }();
         if (admit_log)
             std::fprintf(stderr, "joint admit rule=%d%d%u state=%.*s slot=%td request=%llu prompt_tokens=%zu wall_ms=%lld cal_min_members=%zu\n", joint_.rule().pooled ? 1 : 0,
                 joint_.rule().calibrated ? 1 : 0, joint_.rule().cap, static_cast<int>(restored.size()), restored.data(),
-                free - slots_.begin(),
+                index,
                 static_cast<unsigned long long>(++admitted_), s.request.prompt.size(),
                 static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::system_clock::now().time_since_epoch()).count()), joint_.rule().calibrated_min_members);
@@ -1448,23 +2161,37 @@ private:
         s.target->replace_token_sampler({});
         // Predictor priming and cache checkpoints use the configured draft identity for every prompt.
         enable_draft_(*s.runtime, s.request.prompt, s.request.sampler);
+        // STRIX_SERVE_RECEIPT=1: the slot's per-request predictor setup before its prompt pass (diagnostic only).
+        if (serve::cycle_receipt_enabled())
+            std::fprintf(stderr, "strix-serve-request-setup/v1 route=cohort slot=%td setup_ms=%.3f\n", index,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
         s.prompt_start = start;
+        end_prefix_entries(s);
         s.waits_for=nullptr;s.join_wait={};
-        if (s.parents->tiled.cache) s.parents->tiled.cache->set_retention(s.request.cache_retention != serve::CacheRetention::no_store);
+        if (s.parents->tiled.cache) s.parents->tiled.cache->set_retention(
+            s.request.cache_retention != serve::CacheRetention::no_store, s.request.cache_conversation);
+        // Image request: its device rows and rotary table are uploaded here, on the bridge thread; its scope is open only
+        // while this slot's own work runs (a no-op for text).
+        if (s.request.image) s.request.image->materialize();
+        const HipImagePrompt::Use image_use(s.request.image);
+        s.result.prefill_policy = resolve_http_prefill_policy(options_, s.request.prompt.size());
+        const auto policy = *s.result.prefill_policy != admitted_prefill_policy(options_) ? s.result.prefill_policy : std::nullopt;
         s.prefill = std::make_unique<TiledMtpPrompt>(s.request.prompt, model_, compiled_, s.parents->tiled, *s.session, *s.target,
             *s.runtime, qualified_, activated_, s.parents->resources, *s.dispatcher, s.held, s.request.sampler,
             s.request.constraint?HipMtpHostRowSelector{[state=s.request.constraint](auto row){return state->select(row);}}:HipMtpHostRowSelector{},
             s.request.on_progress,false,true,true,batch_cert_context(s),
-            options_.prefix_cache_inflight && interleave_ && !service_mode_);
+            (options_.prefix_cache_inflight && interleave_ && !service_mode_) || cohort_defer_,s.request.stable_prefix,
+            s.request.prefix_intermediate_limit,s.request.message_starts,std::move(s.request.prepared_prefix),cache_key(s),policy);
         static_cast<void>(m);
         ++stats_.admitted;
         s.order = stats_.admitted;
         s.prefill->set_request_order(s.order);
         s.active = true;
         s.prefilling = true;
-        if(options_.prefix_cache_inflight && interleave_ && !service_mode_ && !s.request.constraint &&
-            s.prefill->lookup_deferred()) wait_for_shared_prefix(s);
-        if(!s.waits_for && s.prefill->lookup_deferred()) s.prefill->retry_join_lookup();
+        if(prefix_join_on() && !s.request.constraint && s.prefill->lookup_deferred()) wait_for_shared_prefix(s);
+        // Cohort admission keeps the deferred lookup: lane_prompt_group restores every member under one fence.
+        if(!s.waits_for && s.prefill->lookup_deferred() && !cohort_defer_) s.prefill->retry_join_lookup();
+        if(!s.waits_for) announce_prefix(s);
         stats_.max_active = std::max<std::uint64_t>(stats_.max_active, active());
         if(worker_) s.prefill->execute_native=[this,&s](HipKnownPrefixWindow& owner,const std::function<void()>& job){
             if(service_mode_) {
@@ -1473,9 +2200,12 @@ private:
                 owner.finish_pending_completion();
                 job();
                 if(current_hip_launch_context()) throw std::logic_error("nested prefill retained launch scope");
-            } else execute_prefill(owner,job,&s);
+            } else {
+                // The worker thread issues this slot's launches: its image scope opens there (a no-op for text).
+                const auto image=s.request.image;
+                execute_prefill(owner,[&job,image]{const HipImagePrompt::Use worker_use(image);job();},&s);
+            }
         };
-        return static_cast<std::size_t>(free-slots_.begin());
     }
 public:
 
@@ -1497,26 +2227,31 @@ public:
         for(auto& owner:slots_) {
             auto& s=*owner;
             if(!s.prefilling || !s.waits_for) continue;
-            if(cancel_requested(s)) {cancel_prefill(s,false);continue;}
-            const auto& producer=*s.waits_for;
-            if(s.join_wait.pending(producer.order,producer.active,producer.prefilling,
-                producer.prefill?producer.prefill->position():0)) continue;
-            s.waits_for=nullptr;s.join_wait={};
-            PrefixAsyncCapture::reap();
-            s.prefill->retry_join_lookup();
-            stats_.inflight_restored_tokens+=s.prefill->restored();
+            try {
+                if(cancel_requested(s)) {cancel_prefill(s,false);continue;}
+                const auto& producer=*s.waits_for;
+                // Asynchronous capture: the boundary state exists once the producer's position has passed it.
+                if(s.join_wait.pending(producer.order,producer.active,producer.prefilling,
+                    (producer.prefill?producer.prefill->position():0)>s.join_wait.boundary)) continue;
+                s.waits_for=nullptr;s.join_wait={};
+                PrefixAsyncCapture::reap();
+                s.prefill->retry_join_lookup();
+                if(s.join_entry) {prefix_inflight_.release(s.join_entry);s.join_entry=0;}
+                announce_prefix(s);
+                stats_.inflight_restored_tokens+=s.prefill->restored();
+            } catch (...) { fail_http_slot(s, std::current_exception()); }
         }
         // STRIX_BATCH_SHORT_FIRST_ROWS (default 2048; 0 = oldest prompt first): a prompt with at most that many rows left runs
         // its units before longer prompts (oldest such prompt first), so a short request waits for the current unit of a
         // long prompt, not for the rest of it. Exact: every prompt's units, rows and bits are its own whatever the order.
-        static const std::uint64_t short_rows=[]{const char* v=std::getenv("STRIX_BATCH_SHORT_FIRST_ROWS");return v?std::strtoull(v,nullptr,10):2048ULL;}();
+        static const std::uint64_t short_rows=[]{const char* v=::strix::levers::raw("STRIX_BATCH_SHORT_FIRST_ROWS");return v?std::strtoull(v,nullptr,10):2048ULL;}();
         const auto ahead=[&](const Slot& a,const Slot& b) {
             const bool sa=short_rows && a.prefill->remaining()<=short_rows,sb=short_rows && b.prefill->remaining()<=short_rows;
             return sa!=sb?sa:a.order<b.order;
         };
         for (auto& s : slots_) {
             if (s->prefilling && !s->waits_for && (!prompt || ahead(*s, *prompt))) prompt = s.get();
-            if (s->active && !s->prefilling) decoding = true;
+            if (!startup_prefill_only_ && s->active && !s->prefilling) decoding = true;
         }
         if (!prompt) prompt_debt_ms_ = 0.0;
         if (prompt && (!decoding || prompt_debt_ms_ <= 0.0)) {
@@ -1530,12 +2265,11 @@ public:
             try {
                 if(cancel_requested(*prompt)) cancel_prefill(*prompt,false);
                 else if (!run_prompt_group(*prompt) && !run_prompt_windows(*prompt)) {
-                    prompt->prefill->step(serial_rows_per_step_);
-                    if(cancel_requested(*prompt)) cancel_prefill(*prompt,false);
-                    else if (prompt->prefill->done()) complete_prompt(*prompt);
+                    step_single_prompt(*prompt);
                 }
             } catch(const KnownPrefillCancelled&) {cancel_prefill(*prompt,true);}
             catch(const serve::ConstraintError& e) {constraint_failed(*prompt,e);}
+            catch (...) { fail_http_slot(*prompt, std::current_exception()); }
 
             prompt_debt_ms_ += prompt_share_ * std::max(0.0,std::chrono::duration<double, std::milli>(clock::now() - t0).count()-(stats_.service_ms_suspended-suspended_before));
         }
@@ -1547,6 +2281,7 @@ public:
             const auto serial_start=clock::now();
             ++stats_.steps;++stats_.solo_steps;
             try {
+                const HipImagePrompt::Use image_use(s.request.image); // a lone serial row: under its own scope
                 s.request.constraint->prepare();
                 auto next=s.target->execute_serial(*s.session,s.parents->resources,*s.dispatcher,s.pending.predicted_token(),nullptr,
                     [state=s.request.constraint](auto row){return state->select(row);});
@@ -1555,6 +2290,7 @@ public:
                 const std::array<std::uint32_t,1> token{s.pending.predicted_token()};
                 emitted(s,token);
             } catch(const serve::ConstraintError& e) {constraint_failed(s,e);}
+            catch (...) { fail_http_slot(s, std::current_exception()); }
             // Serial work pays prompt debt too, including when no ordinary slot
             // remains to run the cohort timing scope below.
             prompt_debt_ms_-=std::chrono::duration<double,std::milli>(clock::now()-serial_start).count();
@@ -1563,16 +2299,49 @@ public:
         if constexpr (track_completion) return run_decode_round() || serial_completed;
         else (void)run_decode_round();
     }
+    void step_startup_prefill() {
+        struct Reset { bool& flag; ~Reset() { flag = false; } } reset{startup_prefill_only_};
+        startup_prefill_only_ = true;
+        step();
+    }
 private:
+    void step_single_prompt(Slot& s) {
+        try {
+            // This slot's unit runs alone: its image scope (if any) is the only one open on this thread.
+            const HipImagePrompt::Use image_use(s.request.image);
+            s.prefill->step(serial_rows_per_step_);
+            if (cancel_requested(s)) cancel_prefill(s, false);
+            else if (s.prefill->done()) complete_prompt(s);
+        } catch (const KnownPrefillCancelled&) { throw; }
+        catch (const serve::ConstraintError&) { throw; }
+        catch (...) { fail_http_slot(s, std::current_exception()); }
+    }
     // The wide copy cycle runs only for the one live request of the whole runner: no other slot holds a request
     // (decoding, prefilling or paused), so the shared tail-owner scratch it uses cannot alias another slot's prompt.
     [[nodiscard]] bool wide_allowed(const Slot& s) const {
         if (wide_rows.empty() || !s.wide || !s.wide_ok || s.request.constraint || s.request.sampler || !s.greedy) return false;
+        if (image_decode_bound(s)) return false; // rows under image overrides: the ordinary eager cycle
         if (prefix_batch_cert_execution_mode(options_) && prompt_terminal_digest_enabled()) return false; // no per-row output digests
         for (const auto& o : slots_) if (o.get() != &s && o->active) return false;
         return !paused_;
     }
+public:
+    // A lone slot's cycle (mtp_native_cycle): the runner's own scheduler and the served lone lane
+    // (HipMtpCohortBackend::native_cycle) run it; the caller publishes the result.
+    [[nodiscard]] MtpNativeCycleResult solo_cycle(Slot& s, std::uint32_t budget, std::span<const std::uint32_t> stops) {
+        if (!s.greedy) throw std::logic_error("batched MTP: a lone cycle needs the slot's greedy runtime");
+        const auto& m = options_.mtp;
+        auto transaction = s.request.constraint ? s.request.constraint->window_transaction() : nullptr;
+        // Sampled requests with --mtp-sample-speculation off propose no drafts (as on the single route).
+        const auto depth = s.request.sampler && !m.sample_speculation ? 0U : m.candidate_depth;
+        auto cycle = mtp_native_cycle(*s.greedy, wide_allowed(s) ? s.wide.get() : nullptr, s.pending, depth, budget,
+                                      stops, transaction.get());
+        if (cycle.wide) ++wide_cycles;
+        return cycle;
+    }
+private:
     bool run_decode_round() {
+        if (startup_prefill_only_) return false;
         using clock=std::chrono::steady_clock;
         last_decode_round_=clock::now();
         std::vector<Slot*> live;
@@ -1590,6 +2359,43 @@ private:
             live.push_back(s.get());
         }
         if (live.empty()) return false;
+        try {
+            return decode_live(live);
+        } catch (...) {
+            if (!options_.http_serve) throw;
+            retire_failed_slots(live, [](Slot* s) noexcept { return s->active || static_cast<bool>(s->request.on_finish); },
+                                std::current_exception());
+            return false;
+        }
+    }
+    // Image requests (--vision): a slot whose next KV row is still below its override boundary (override_until past
+    // the prompt: pooled-group rounding) cycles alone and eager under its own scope, like the single route's rows below
+    // the boundary; once past it, its device rows go (after a drain) and it joins the cohort cycles of the others.
+    // Text-only rounds: one pointer test per slot, then the cohort cycle exactly as before.
+    bool decode_live(const std::vector<Slot*>& live) {
+        bool images = false;
+        for (const auto* s : live) images = images || static_cast<bool>(s->request.image);
+        if (!images) return decode_live_group(live);
+        std::vector<Slot*> rest;
+        bool ran = false;
+        for (auto* s : live) {
+            const auto& image = s->request.image;
+            if (image && image->resident()) {
+                if (image_decode_bound(*s)) {
+                    const HipImagePrompt::Use image_use(image);
+                    ran = decode_live_group(std::vector<Slot*>{s}) || ran;
+                    continue;
+                }
+                if (vision::image_release_due(image->override_until(), s->session->next_position, image->open_scopes()))
+                    static_cast<void>(image->try_release());
+            }
+            rest.push_back(s);
+        }
+        if (!rest.empty()) ran = decode_live_group(rest) || ran;
+        return ran;
+    }
+    bool decode_live_group(const std::vector<Slot*>& live) {
+        using clock = std::chrono::steady_clock;
         if (context_peers || any_peers_) {
             std::vector<const HipMtpGreedyRuntime*> peers;
             for (auto* s : live) if(!s->request.constraint) peers.push_back(s->greedy.get());
@@ -1622,13 +2428,22 @@ private:
             receipt.draft_ms = hip_mtp_take_serve_draft_ms();
             receipt.verify_ms = std::max(0.0, std::chrono::duration<double, std::milli>(now - cycle_start).count() - receipt.draft_ms);
             std::uint32_t physical = 0, useful = 0;
-            for (const auto& r : results) {
+            for (std::size_t k = 0; k < results.size(); ++k) {
+                const auto& r = results[k];
+                const auto& lane = *live[k];
                 // Rows the lane ran in the target forward: its rows of a shared window, else its own window owner
                 // (1 = serial), else the serial rows it consumed. Useful: the pending row plus its drafted candidates.
                 std::uint32_t rows = r.shared.verify_members ? r.shared.verify_rows : r.target_window_rows;
                 if (rows <= 1U) rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(std::max<std::uint64_t>(r.consumed_target_rows,
                     r.emitted_tokens.empty() ? 0U : 1U), UINT32_MAX));
-                if (rows) ++receipt.lanes;
+                if (rows) {
+                    ++receipt.lanes;
+                    const auto slot = std::find_if(slots_.begin(), slots_.end(), [&](const auto& p) {
+                        return p.get() == &lane;
+                    }) - slots_.begin();
+                    receipt.record_slot(static_cast<std::uint32_t>(slot), lane.session->next_position, r.emitted_tokens,
+                                        lane.request.sampler ? lane.request.sampler->rng_digest() : std::nullopt);
+                }
                 physical += rows;
                 useful += std::min(rows, 1U + r.proposed_candidates);
                 for (std::uint32_t d = 1; d <= r.proposed_candidates; ++d) receipt.add_draft_depth(d);
@@ -1671,17 +2486,9 @@ private:
             auto& s = *live.front();
             ++stats_.solo_steps;
             try {
-                auto transaction=s.request.constraint?s.request.constraint->window_transaction():nullptr;
-                std::optional<HipMtpGreedyCycleResult> wide_result;
-                if (wide_allowed(s)) {
-                    wide_result = s.wide->cycle(*s.greedy, s.pending, budget(s), s.request.stop_tokens);
-                    if (wide_result) ++wide_cycles;
-                }
-                const bool wide_used = wide_result.has_value();
-                auto result = wide_result ? std::move(*wide_result)
-                    : s.greedy->cycle(s.pending, depth(s), budget(s), s.request.stop_tokens,transaction.get());
-                runtime_done(std::span<const HipMtpGreedyCycleResult>(&result, 1U));
-                apply(s, std::move(result), wide_used);
+                auto cycle = solo_cycle(s, budget(s), s.request.stop_tokens);
+                runtime_done(std::span<const HipMtpGreedyCycleResult>(&cycle.result, 1U));
+                apply(s, std::move(cycle.result), cycle.wide);
                 receipt_done();
             } catch(const serve::ConstraintError& e) {
                 if(s.session->health==SerialSessionHealth::poisoned || (s.window && s.window->failed()))throw;
@@ -1705,23 +2512,44 @@ private:
         auto results = hip_mtp_greedy_cohort_cycle(members, &stats_.cohort,joint?&joint_:nullptr,joint?&policy_joint_:nullptr);
         runtime_done(results);
         for (std::size_t k = 0; k < live.size(); ++k) live[k]->result.shared_execution.add(results[k].shared);
-        for (std::size_t k = 0; k < live.size(); ++k) apply(*live[k], std::move(results[k]));
+        for (std::size_t k = 0; k < live.size(); ++k) {
+            try { apply(*live[k], std::move(results[k])); }
+            catch (...) { fail_http_slot(*live[k], std::current_exception()); }
+        }
         receipt_done();
         return true;
     }
 
 public:
+    // A failed scheduling turn may have touched both a parked prompt and a shared forward.
+    // Keep the listener running and leave the affected owners out of later admissions.
+    void recover_http_step(std::exception_ptr failure) {
+        retire_failed_slots(slots_, [](const std::unique_ptr<Slot>& s) noexcept {
+            return s->active || static_cast<bool>(s->request.on_finish);
+        }, failure);
+    }
+
     // Snapshot committed frontiers on the engine thread before dropping any slot state.
+    // Every request ends once, as a failure: the mark is allocation-free, its text and verdict are best effort, the
+    // callback is taken out before it runs, and one request's failing completion never skips the next ones (the first
+    // failure is rethrown after the last request).
     void fail_requests(const std::string& error) {
+        std::exception_ptr first;
         for (auto& s : slots_) {
             // Also covers an admission that failed before setting active.
             if (!s->request.on_finish) continue;
-            s->result.finish = "execution_failure";
-            s->result.error = error;
-            if (s->request.constraint) s->result.constraint = s->request.constraint->verdict(s->result.finish);
-            s->request.on_finish(s->result);
+            s->result.execution_failed = true;
+            try {
+                s->result.finish = "execution_failure";
+                s->result.error = error;
+                if (s->request.constraint) s->result.constraint = s->request.constraint->verdict(s->result.finish);
+            } catch (const std::bad_alloc&) {}
+            const auto finish_request = std::move(s->request.on_finish);
             s->request.on_finish = {};
+            try { finish_request(s->result); }
+            catch (...) { if (!first) first = std::current_exception(); }
         }
+        if (first) std::rethrow_exception(first);
     }
 
     // After an engine failure: every active request ends (the caller reports the failure).
@@ -1730,6 +2558,7 @@ public:
             const bool was_active=s->active;
             s->active = false;
             s->prefilling = false;
+            end_prefix_entries(*s);
             s->waits_for=nullptr;s->join_wait={};
             s->prefill.reset();
             s->greedy.reset();
@@ -1740,25 +2569,121 @@ public:
     }
 
 private:
+    static std::string exception_message(const std::exception_ptr& error) {
+        try { std::rethrow_exception(error); }
+        catch (const std::exception& e) { return *e.what() ? e.what() : "engine failure"; }
+        catch (...) { return "engine failure"; }
+    }
+    void fail_http_slot(Slot& s, const std::exception_ptr& error) {
+        if (!options_.http_serve) std::rethrow_exception(error);
+        const std::array<Slot*, 1> one{&s};
+        retire_failed_slots(one, [](Slot*) noexcept { return true; }, error);
+    }
+    // serve::retire_failed_slots bound to this runner: every affected slot is fenced (retire_fence) before any is
+    // reported (retire_report, which formats `error`); a failure while reporting one slot never leaves another
+    // affected slot admissible.
+    template <class Slots, class Affected>
+    void retire_failed_slots(const Slots& slots, Affected&& affected, const std::exception_ptr& error) {
+        serve::retire_failed_slots(slots, affected, [this](const auto& s) noexcept { retire_fence(*s); },
+                                   [this, &error](const auto& s) { retire_report(*s, error); });
+    }
+    // A submitter belongs to its request, even when the next launch needs its scratch quiescent.
+    bool drain_prompt_submitters(Slot* solo = nullptr, std::span<Slot* const> group = {}) {
+        for (auto& s : slots_) if (s->prefilling) {
+            try { s->prefill->drain_for_handoff(); }
+            catch (...) {
+                if (s.get() == solo) throw;
+                fail_http_slot(*s, std::current_exception());
+                if (!group.empty() && (!prompt_groups_on() || std::find(group.begin(), group.end(), s.get()) != group.end()))
+                    return false;
+            }
+        }
+        return true;
+    }
+    void mark_retired(Slot& slot) noexcept {
+        if (slot.retired) return;
+        slot.retired = true;
+        usable_slots_.fetch_sub(1, std::memory_order_relaxed);
+    }
+    // Retirement phase 1: allocation-free. From here the slot is never leased again (lane_retired); its async
+    // submitter has stopped and the device drain is proven, or the process stops retaining every owner
+    // (recover_or_fail_stop; a submitter wait that throws terminates, which is the same fail-stop).
+    void retire_fence(Slot& s) noexcept {
+        mark_retired(s);
+        s.retire_due = true;
+        if (&s == slots_.front().get()) prompt_group_failed_ = true;
+        if (s.prefill) s.prefill->wait_for_failed_request();
+        s.target->guard()->recover_or_fail_stop();
+    }
+    // Retirement phase 2 (only for a slot retire_fence marked): releases the slot's owners and ends its request with
+    // the error. Fallible (the message, the constraint verdict, the finish callback); the slot stays retired, and its
+    // request is still ended when the error cannot be formatted.
+    void retire_report(Slot& s, const std::exception_ptr& error) {
+        if (!s.retire_due) return;
+        s.retire_due = false;
+        auto& tiled = s.parents->tiled;
+        if (tiled.block_owner) tiled.block_owner->abandon_pending_completion();
+        for (const auto& tail : tiled.tails) tail.owner->abandon_pending_completion();
+        if (s.window) for (const auto rows : {2U, 4U, 8U, 16U, 32U})
+            if (const auto owner = s.window->owner_with_rows(rows)) owner->abandon_pending_completion();
+        end_prefix_entries(s);
+        release_cache_leases(s);
+        s.waits_for = nullptr;
+        s.join_wait = {};
+        s.prefill.reset();
+        s.prefilling = false;
+        s.active = false;
+        s.greedy.reset();
+        s.pending = {};
+        if (s.runtime) s.runtime->cancel();
+        auto finish_request = std::move(s.request.on_finish);
+        // The failure flag is written first and allocation-free: the completion is a failure (HTTP 500, nonempty
+        // error through serve::completion_error) even when the message below cannot be formatted.
+        serve::end_failed_request(
+            [&s]() noexcept { s.result.execution_failed = true; },
+            [&s, &error] {
+                s.result.finish = "execution_failure";
+                s.result.error = exception_message(error);
+                if (s.request.constraint) s.result.constraint = s.request.constraint->verdict(s.result.finish);
+            },
+            [&s, &finish_request] {
+                s.request = {};
+                if (finish_request) finish_request(s.result);
+            });
+    }
+    // Off under the shared scheduler: a joiner would wait for a producer the caller schedules (stepped lane prompts).
+    bool prefix_join_on() const noexcept {return options_.prefix_cache_inflight && interleave_ && !service_mode_ && !external_scheduler_;}
+    // A prefilling unconstrained prompt may serve joins from now on (shared directory; lane = slot index).
+    void announce_prefix(Slot& s) {
+        if(!prefix_join_on() || s.prefix_entry || s.request.constraint) return;
+        for(std::size_t i=0;i<slots_.size();++i)
+            if(slots_[i].get()==&s) {s.prefix_entry=prefix_inflight_.announce({},cache_key(s),static_cast<std::uint32_t>(i));return;}
+    }
+    // The prompt stops serving joins (prefill complete, cancel, finish, reuse) and drops any lease it holds.
+    void end_prefix_entries(Slot& s) noexcept {
+        if(s.prefix_entry) {prefix_inflight_.withdraw(s.prefix_entry);s.prefix_entry=0;}
+        if(s.join_entry) {prefix_inflight_.release(s.join_entry);s.join_entry=0;}
+    }
+    // Shared in-flight join (strix::serve::choose_prefix_join); the plan-certified boundary is this family's trait.
     void wait_for_shared_prefix(Slot& s) {
         auto* cache=s.parents->tiled.cache;
         if(!cache || !cache->joining_allowed()) return;
-        Slot* best=nullptr;std::uint64_t boundary=0;
-        for(auto& owner:slots_) {
-            auto& other=*owner;
-            auto* source=other.parents->tiled.cache;
-            if(&other==&s || !other.prefilling || other.waits_for || !other.prefill || !source ||
-                other.prefill->restored() || other.request.constraint) continue;
-            std::uint64_t common=0;
-            const auto count=std::min(s.request.prompt.size(),other.request.prompt.size());
-            while(common<count && s.request.prompt[common]==other.request.prompt[common]) ++common;
-            const auto p=cache->join_boundary(*source,common,other.prefill->position());
-            if(p>boundary) {best=&other;boundary=p;}
-        }
-        if(!best || boundary<=cache->cached_boundary(s.request.prompt)) return;
-        best->parents->tiled.cache->request_capture(boundary);
-        s.waits_for=best;s.join_wait={best->order,boundary};
-        ++stats_.inflight_waits;stats_.inflight_wait_tokens+=boundary;
+        // Keys, not ids: an image prompt joins only a producer with the same images at the same positions.
+        const auto choice=serve::choose_prefix_join(prefix_inflight_,{},cache_key(s),cache->cached_boundary(cache_key(s)),
+            [&](const serve::PrefixMatch& m,std::uint32_t lane)->std::uint64_t {
+                if(lane>=slots_.size()) return 0;
+                auto& other=*slots_[lane];
+                auto* source=other.parents->tiled.cache;
+                if(&other==&s || other.prefix_entry!=m.entry || !other.prefilling || other.waits_for || !other.prefill ||
+                    !source || other.prefill->restored() || other.request.constraint) return 0;
+                return cache->join_boundary(*source,m.tokens,other.prefill->position());
+            });
+        if(!choice) return;
+        auto& best=*slots_[choice.lane];
+        best.parents->tiled.cache->request_capture(choice.boundary);
+        if(prefix_inflight_.acquire(choice.entry)) s.join_entry=choice.entry;
+        s.waits_for=&best;s.join_wait={best.order,choice.boundary};
+        ++stats_.inflight_waits;stats_.inflight_wait_tokens+=choice.boundary;
     }
     static void check_service(hipError_t e,const char* what) {
         if(e!=hipSuccess) throw std::runtime_error(std::string(what)+": "+hipGetErrorString(e));
@@ -1786,6 +2711,8 @@ private:
         if(s.window) s.window->begin_session();
         s.runtime=std::make_shared<HipMtpRuntime>(s.native);
         s.prefilling=false;s.active=false;s.result.finish="cancelled";
+        end_prefix_entries(s);
+        release_cache_leases(s);
         s.result.prompt_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-s.prompt_start).count();
         ++stats_.finished;
         if(s.request.constraint) s.result.constraint=s.request.constraint->verdict(s.result.finish);
@@ -1800,10 +2727,15 @@ private:
         return true;
     }
     const char* nested_decline(const Slot& s) const {
+        // Nested prompts run while another prompt is parked: neither may hold image rows below its override boundary.
+        if(image_prefill_bound(s)) return "image";
+        if(paused_ && image_prefill_bound(*paused_)) return "image-paused";
         const auto pair=numerical_profile_pair(options_);
         // Fast HC output has no nested scheduling qualification yet.
         if ((pair.fast_components & kFastPrefillHc) && prefill_option_enabled(PrefillOption::hc_output_wmma))
             return "hc-output-wmma-unqualified";
+        if ((pair.fast_components & kFastPrefillQsa) && prefill_option_enabled(PrefillOption::qsa_attend_tr8))
+            return "qsa-attend-tr8-unqualified";
         if (index_wmma_unqualified_route(prefill_options_active(), pair.fast_components))
             return prefill_option_enabled(PrefillOption::index_score_wmma) ?
                 "index-score-wmma-unqualified" : "index-proj-wmma-unqualified";
@@ -1827,6 +2759,7 @@ private:
         // Retire earlier idle users before borrowing shared tail D1/union storage.
         // The parked owner (and every physical alias of its lease) remains untouched.
         for(auto& s:slots_) {
+            if (s->retired) continue;
             for(const auto& tail:s->parents->tiled.tails) if(!paused_owner_->aliases_prefill_storage(*tail.owner))
                 tail.backend->finish_deferred();
             if(s->window) for(const auto rows:{2U,4U,8U,16U,32U})
@@ -1835,14 +2768,14 @@ private:
         }
         // The pump supplies requests only; preparation never executes prompt work.
         const auto can_prepare=[&] {
-            const auto free=std::find_if(slots_.begin(),slots_.end(),[](const auto& s){return !s->active;});
+            const auto free=free_slot();
             if(free==slots_.end()) return false;
             if(!slot_disjoint(**free)) {skip(nullptr,"alias");return false;}
             return true;
         };
         if(admission_pump_) admission_pump_([&](MtpBatchRequest request) {
             if(!service_mode_ || !has_free_slot()) throw std::logic_error("invalid service admission");
-            const auto free=std::find_if(slots_.begin(),slots_.end(),[](const auto& s){return !s->active;});
+            const auto free=free_slot();
             if(!slot_disjoint(**free)) throw std::logic_error("service admission aliases parked slot");
             prepare_admission(std::move(request));
         },can_prepare);
@@ -1868,7 +2801,10 @@ private:
             auto last_round=start;
             while(!s.prefill->done() && !cancel_requested(s)) {
                 if(current_hip_launch_context()) throw std::logic_error("nested step has an active launch scope");
-                s.prefill->step(serial_rows_per_step_);
+                {   // this request's image scope only around its own unit, never across a decode round
+                    const HipImagePrompt::Use image_use(s.request.image);
+                    s.prefill->step(serial_rows_per_step_);
+                }
                 if(current_hip_launch_context()) throw std::logic_error("nested step retained launch scope");
                 if(service_ms_>0.0 && !s.prefill->done() &&
                    std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-last_round).count()>=service_ms_) {
@@ -1884,7 +2820,7 @@ private:
             metrics.nested_ms+=ms;s.result.service.nested_ms+=ms;
             if(cancel_requested(s)) cancel_prefill(s,false);else complete_prompt(s);
         } catch(const serve::ConstraintError& e) {constraint_failed(s,e);}
-        catch(...) {leaf_=nullptr;throw;}
+        catch (...) { leaf_=nullptr; fail_http_slot(s, std::current_exception()); }
         leaf_=nullptr;
     }
     void execute_prefill(HipKnownPrefixWindow& owner,const std::function<void()>& job,Slot* slot,std::span<Slot* const> group={}) {
@@ -1893,7 +2829,7 @@ private:
         BatchServiceLookahead lookahead(lookahead_);
         auto* telemetry=current_execution_telemetry();const auto correlation=current_execution_correlation();
         // STRIX_PREFILL_PIPE: retire every earlier submitter before another host owns native scratch.
-        for(auto& s:slots_) if(s->prefilling) s->prefill->drain_for_handoff();
+        if (slot) (void)drain_prompt_submitters(slot);
         struct Events {
             std::vector<hipEvent_t> ring;
             explicit Events(unsigned count):ring(count,nullptr) {
@@ -1916,7 +2852,7 @@ private:
         paused_=slot;paused_owner_=&owner;
         owner.set_prefill_service_point([&](hipStream_t stream,const std::function<void()>& prepare){
             ++metrics.service_points;
-            static const bool log=[]{const char* v=std::getenv("STRIX_MTP_BATCH_LOG");return v && (v[0]=='2' || v[0]=='a');}();
+            static const bool log=[]{const char* v=::strix::levers::raw("STRIX_MTP_BATCH_LOG");return v && (v[0]=='2' || v[0]=='a');}();
             if(log && !boundary && slot) std::fprintf(stderr,"batch prefill boundary rows=%u\n",owner.logical_rows());
             const auto wait=lookahead.advance();boundary=lookahead.submitted();check_service(hipEventRecord(event(boundary),stream),"record prefill boundary");
             retire(wait);
@@ -1931,7 +2867,7 @@ private:
             const bool nest_due=nest_rows_ && slot &&
                 (std::any_of(slots_.begin(),slots_.end(),[&](const auto& s){return s.get()!=slot && s->prefilling && !nested_decline(*s) && !joins_group(*s);}) ||
                  (has_free_slot() && has_queued_work_ && has_queued_work_() != 0U));
-            if(!decode_due && !nest_due) return;
+            if(external_scheduler_ || (!decode_due && !nest_due)) return;
             prepare();retire(boundary);
             metrics.service_overshoot_ms_max=std::max(metrics.service_overshoot_ms_max,completed_ms-service_ms_);
             const auto start=std::chrono::steady_clock::now();
@@ -1952,6 +2888,8 @@ private:
                 ++boundary;check_service(hipEventRecord(event(boundary),owner.prefill_stream()),"record completed prefill unit");
                 retire(boundary);
             },[&]{
+                // The parked prompt's image scope (if any) is open on this thread: other requests run in this turn.
+                const HipImagePrompt::Suspend image_suspend;
                 service_mode_=true;
                 try {
                     run_nested_prompt(metrics);
@@ -1982,7 +2920,7 @@ private:
     }
     static std::uint32_t prompt_batch_rows() {
         static const std::uint32_t rows = [] {
-            const char* v = std::getenv("STRIX_PROMPT_BATCH_ROWS");
+            const char* v = ::strix::levers::raw("STRIX_PROMPT_BATCH_ROWS");
             const long n = v ? std::atol(v) : 0L;
             return n > 0L ? static_cast<std::uint32_t>(n) : UINT32_MAX;
         }();
@@ -1995,15 +2933,15 @@ private:
     // same arithmetic in any group, so tokens are identical. An explicit STRIX_PROMPT_BATCH_ROWS keeps the fixed budget.
     static bool prompt_batch_auto() {
         static const bool on = [] {
-            const char* v = std::getenv("STRIX_PROMPT_BATCH_AUTO");
-            const char* rows = std::getenv("STRIX_PROMPT_BATCH_ROWS");
+            const char* v = ::strix::levers::raw("STRIX_PROMPT_BATCH_AUTO");
+            const char* rows = ::strix::levers::raw("STRIX_PROMPT_BATCH_ROWS");
             return (!v || v[0] != '0') && !(rows && std::atol(rows) > 0L);
         }();
         return on;
     }
     static std::size_t prompt_batch_auto_queue() {
         static const std::size_t depth = [] {
-            const char* v = std::getenv("STRIX_PROMPT_BATCH_AUTO_QUEUE");
+            const char* v = ::strix::levers::raw("STRIX_PROMPT_BATCH_AUTO_QUEUE");
             const long n = v ? std::atol(v) : 0L;
             return n > 0L ? static_cast<std::size_t>(n) : std::size_t{1};
         }();
@@ -2012,23 +2950,35 @@ private:
     static constexpr std::size_t prompt_batch_idle_members = 4U;
     bool run_prompt_group(Slot& oldest) {
         // STRIX_PROMPT_BATCH_LOG=2: also one stderr line for every prompt unit that found no group, with the reason.
-        static const bool why = [] { const char* v = std::getenv("STRIX_PROMPT_BATCH_LOG"); return v && v[0] == '2'; }();
+        static const bool why = [] { const char* v = ::strix::levers::raw("STRIX_PROMPT_BATCH_LOG"); return v && v[0] == '2'; }();
         const auto none = [&](const char* reason, std::uint64_t a = 0, std::uint64_t b = 0) {
             if (why) std::cerr << "prompt group none: " << reason << " prefilling " << prefilling() << " a " << a << " b " << b << std::endl;
             return false;
         };
         if (!prompt_groups_on() || prefilling() < 2U) return none("single");
+        if (image_prefill_bound(oldest)) return none("image");
         const auto& lead = slots_.front()->parents->tiled;
         auto& group = lead.group ? *lead.group : *lead.blocks;
-        const auto budget = std::min(lead.group ? lead.group_owner->logical_rows() : lead.rows, prompt_batch_rows());
+        auto& group_owner = lead.group ? *lead.group_owner : *lead.block_owner;
+        const auto budget = std::min(group_owner.logical_rows(), prompt_batch_rows());
         const bool backlog = !has_free_slot() && has_queued_work_ && has_queued_work_() >= prompt_batch_auto_queue();
         const std::size_t max_members = prompt_batch_auto() && !backlog ? prompt_batch_idle_members : SIZE_MAX;
         struct Member { Slot* slot; TiledMtpPrompt::Block block; };
         std::vector<Member> members;
         std::uint32_t rows = 0;
         const auto join = [&](Slot& s) {
-            if(s.waits_for || members.size() >= max_members) return;
-            const auto block = s.prefill->next_block();
+            // Image rows below a request's override boundary never share a segmented run (vision::image_prefill_may_share).
+            if(s.waits_for || members.size() >= max_members || image_prefill_bound(s) ||
+                s.result.prefill_policy != oldest.result.prefill_policy) return;
+            std::optional<TiledMtpPrompt::Block> block;
+            try {
+                block = s.prefill->next_block();
+                if (block && !group.supports_prompt_group(*block->backend, block->rows, block->final)) {
+                    if (why) std::cerr << "prompt group skip: incompatible block, slot order " << s.order << std::endl;
+                    return;
+                }
+            }
+            catch (...) { fail_http_slot(s, std::current_exception()); return; }
             // A balanced partial block (STRIX_QPF2K_SCHED bit 4: the first rows of the prompt's T owner) is a segment like
             // any other block: the segmented forward runs each segment's rows as its block alone. STRIX_PROMPT_BATCH_PARTIAL=0
             // runs partial blocks alone as before (then the first unit of every prompt below T rows is never grouped).
@@ -2041,31 +2991,54 @@ private:
             rows += block->rows;
         };
         join(oldest);
+        if (!oldest.prefilling) return true; // The oldest request failed during planning.
         if (members.empty()) return none("oldest", budget);
         std::vector<Slot*> others;
         for (auto& s : slots_) if (s.get() != &oldest && s->prefilling && !s->waits_for) others.push_back(s.get());
         std::sort(others.begin(), others.end(), [](const Slot* a, const Slot* b) { return a->order < b->order; });
         for (auto* s : others) join(*s);
+        if (!prompt_groups_on()) return none("owner-retired");
         if (members.size() < 2U) return none("alone", budget, others.size());
         const auto t0 = std::chrono::steady_clock::now();
+        std::vector<Slot*> group_slots;
+        for (const auto& member : members) group_slots.push_back(member.slot);
         std::vector<HipKnownPromptBackend::GroupMember> group_members;
         group_members.reserve(members.size());
-        for (const auto& m : members)
-            group_members.push_back({m.block.backend, m.slot->prefill->block_tokens(m.block), m.slot->prefill->position(), m.block.final,
-                m.slot->prefill->block_observer(m.block.rows), m.block.rows != m.block.backend->logical_rows()});
+        for (const auto& m : members) {
+            try {
+                group_members.push_back({m.block.backend, m.slot->prefill->block_tokens(m.block), m.slot->prefill->position(), m.block.final,
+                    m.slot->prefill->block_observer(m.block.rows), m.block.rows != m.block.backend->logical_rows()});
+                m.slot->prefill->before_writer(group_owner.producer_stream());
+            } catch (...) { fail_http_slot(*m.slot, std::current_exception()); return true; }
+        }
+        require_shared_run(group_slots, "prompt group");
+        if (worker_ && !drain_prompt_submitters(nullptr, group_slots)) return true;
         std::vector<std::vector<float>> logits;
-        for(const auto& member:members)
-            member.slot->prefill->before_writer((lead.group?lead.group_owner:lead.block_owner)->producer_stream());
-        const auto launch=[&]{logits=HipKnownPromptBackend::execute_group(group,group_members,options_.http_serve);};
-        std::vector<Slot*> group_slots;for(const auto& member:members) group_slots.push_back(member.slot);
-        if(worker_) execute_prefill(*(lead.group?lead.group_owner:lead.block_owner),launch,nullptr,group_slots);else launch();
+        const auto launch=[&]{
+            const RequestPrefillScope prefill_scope(oldest.prefill->prefill_policy());
+            logits=HipKnownPromptBackend::execute_group(group,group_members,options_.http_serve);
+        };
+        try {
+            if(worker_) execute_prefill(group_owner,launch,nullptr,group_slots);else launch();
+        } catch (const HipKnownPromptBackend::GroupMemberError& e) {
+            fail_http_slot(*members[e.index].slot, std::current_exception());
+            return true;
+        } catch (...) {
+            if (!options_.http_serve) throw;
+            prompt_group_failed_ = true;
+            group_owner.abandon_pending_completion();
+            if (!lead.group) mark_retired(*slots_.front());
+            retire_failed_slots(group_slots, [](Slot*) noexcept { return true; }, std::current_exception());
+            return true;
+        }
         for (std::size_t k = 0; k < members.size(); ++k) {
             auto& s = *members[k].slot;
             try {
-                s.prefill->finish_block(members[k].block, logits[k], true,(lead.group?lead.group_owner:lead.block_owner).get());
+                s.prefill->finish_block(members[k].block, logits[k], true,&group_owner);
                 if(cancel_requested(s)) cancel_prefill(s,false);
                 else if (s.prefill->done()) complete_prompt(s);
             } catch(const serve::ConstraintError& e) {constraint_failed(s,e);}
+            catch (...) { fail_http_slot(s, std::current_exception()); }
         }
         ++stats_.prompt_groups;
         stats_.grouped_blocks += members.size();
@@ -2090,7 +3063,7 @@ private:
         return on;
     }
     bool run_prompt_windows(Slot& oldest) {
-        if (!prompt_cohort_on()) return false;
+        if (!prompt_cohort_on() || image_prefill_bound(oldest)) return false; // an image unit runs alone (step_single_prompt)
         const auto first = oldest.prefill->window_unit();
         if (!first) return false;
         std::vector<Slot*> members{&oldest};
@@ -2100,18 +3073,33 @@ private:
         for (auto& s : slots_) if (s.get() != &oldest && s->prefilling && !s->waits_for) others.push_back(s.get());
         std::sort(others.begin(), others.end(), [](const Slot* a, const Slot* b) { return a->order < b->order; });
         for (auto* s : others) {
-            const auto rows = s->prefill->window_unit();
-            if (!rows) continue;
+            std::uint32_t rows = 0;
+            try { rows = s->prefill->window_unit(); }
+            catch (...) { fail_http_slot(*s, std::current_exception()); continue; }
+            if (!rows || image_prefill_bound(*s)) continue;
             members.push_back(s);
             requests.push_back({s->prefill->window_verifier(), &s->prefill->session(), s->prefill->window_tokens(rows)});
         }
-        for(auto* member:members) member->prefill->before_writer(nullptr);
-        auto tickets=HipMtpWindowVerifier::prompt_rows_cohort(requests);
+        for (auto* member : members) {
+            try { member->prefill->before_writer(nullptr); }
+            catch (...) { fail_http_slot(*member, std::current_exception()); return true; }
+        }
+        require_shared_run(members, "prompt window cohort");
+        std::vector<std::vector<HipMtpTargetHiddenTicket>> tickets;
+        try { tickets = HipMtpWindowVerifier::prompt_rows_cohort(requests); }
+        catch (...) {
+            if (!options_.http_serve) throw;
+            retire_failed_slots(members, [](Slot*) noexcept { return true; }, std::current_exception());
+            return true;
+        }
         for (std::size_t k = 0; k < members.size(); ++k) {
             auto& s = *members[k];
-            s.prefill->finish_window(std::move(tickets[k]),members.size()>1U);
-            if(cancel_requested(s)) cancel_prefill(s,false);
-            else if (s.prefill->done()) complete_prompt(s);
+            try {
+                s.prefill->finish_window(std::move(tickets[k]),members.size()>1U);
+                if(cancel_requested(s)) cancel_prefill(s,false);
+                else if (s.prefill->done()) complete_prompt(s);
+            } catch (const serve::ConstraintError& e) { constraint_failed(s, e); }
+            catch (...) { fail_http_slot(s, std::current_exception()); }
         }
         ++stats_.prompt_window_cohorts;
         stats_.prompt_window_members += members.size();
@@ -2119,15 +3107,39 @@ private:
     }
     // The end of a request's prompt: its pending row, its greedy runtime and its first token.
     void complete_prompt(Slot& s) {
+        complete_prompt_state(s);
+        if (lane_prompting_) return;  // lane_prompt_group: the shared decoder emits the first id
+        const std::array<std::uint32_t, 1> first{s.pending.predicted_token()};
+        s.draft_rows_begin=s.runtime->execution_stats().full_forward_rows;
+        s.pending.begin_step_logits_digest();
+        s.result.generated_tokens = 1;
+        if(prefix_batch_cert_execution_mode(options_) && !s.request.constraint && prompt_terminal_digest_enabled()) {
+            s.output_chain.append(s.pending.terminal_logits_digest());
+            if(diagnostic_failed(s)) return;
+        }
+        emitted(s, first);
+    }
+    // The prompt's end without its emission (complete_prompt and the cohort lane API): the pending row and the
+    // request's greedy runtime with its draft sources.
+    void complete_prompt_state(Slot& s) {
         const auto& m = options_.mtp;
-        s.pending = s.prefill->finish(s.prompt_receipt);
+        s.pending = s.prefill->finish(s.prompt_receipt, &s.result.terminal_logits_digest);
         static const bool state_digest=strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
         if(state_digest && s.parents->tiled.cache)
             s.result.prompt_state_digest=model_content_identity_hex(s.parents->tiled.cache->state_digest(s.session->next_position));
         s.result.restored_tokens = s.prefill->restored();
-        if(s.parents->tiled.cache) s.result.cache_refusal=s.parents->tiled.cache->request().refusal;
+        if (s.parents->tiled.cache) {
+            const auto& cache = s.parents->tiled.cache->request();
+            s.result.cache_refusal = cache.refusal;
+            s.result.capture_refusal = cache.capture_refusal;
+            s.cache_request = s.parents->tiled.cache->request_handle();
+            if (cache.rtx_import) s.result.rtx_import_json = rtx_import_receipt(cache);
+        }
+        if (options_.prefix_cache_contract && !s.result.restored_tokens && s.result.cache_refusal.empty())
+            s.result.cache_refusal = cache_contract_miss_reason(options_);
         s.prefill.reset();
         s.prefilling = false;
+        end_prefix_entries(s);
         s.decode_start = std::chrono::steady_clock::now();
         s.result.prompt_ms = std::chrono::duration<double, std::milli>(s.decode_start - s.prompt_start).count();
         const auto route=resolve_mtp_selection_route(options_.http_selection_mtp,!!s.window,s.window && s.window->policy_selection_admitted());
@@ -2138,35 +3150,25 @@ private:
             s.greedy = std::make_unique<HipMtpGreedyRuntime>(s.runtime, qualified_, activated_, s.target, *s.session,
                 s.parents->resources, *s.dispatcher, s.parents);
             if (s.window) s.greedy->use_window_verifier(s.window);
-            if (m.draft_chain) s.greedy->set_draft_min_probability(mtp_draft_min_probability(m));
+            if (m.draft_chain) {
+                s.greedy->set_draft_min_probability(mtp_draft_min_probability(m));
+                if (!s.request.constraint) s.greedy->set_draft_confidence_depth(m.confidence_depth);
+                s.greedy->set_depth_grouping(!s.request.sampler && m.shared_decode_policy.group_by_depth);
+            }
             s.wide_ok = !wide_rows.empty() && enable_wide && !s.request.constraint && !s.request.sampler && s.window &&
                 !s.window->survival_controller() && m.draft_chain && !(s.request.ngram_draft && !*s.request.ngram_draft);
             if (s.wide_ok) enable_wide(*s.greedy, s.request.prompt);
             else if (!s.request.constraint && enable_context) enable_context(*s.greedy, s.request.prompt, s.request.sampler, s.request.ngram_draft);
+            bind_mtp_history_copy(options_, *s.greedy, s.request.prompt,
+                !s.request.constraint && !s.request.sampler && s.request.ngram_draft.value_or(true));
             if (s.request.draft_depth_max) s.greedy->set_draft_depth_max(s.request.draft_depth_max);
-            if (!s.request.constraint && (s.request.tool_draft ? *s.request.tool_draft : tool_draft_default) && frame_tokens[0] != frame_tokens[1] &&
-                !s.request.sampler && s.window && !s.window->survival_controller() && m.draft_chain) {
-                MtpFrameDraftConfig frame;
-                frame.open = frame_tokens[0];
-                frame.close = frame_tokens[1];
-                if (const char* v = std::getenv("STRIX_TOOL_DRAFT_SINGLE_PRIOR")) {
-                    const double p = std::atof(v);
-                    if (p > 0.0 && p < 1.0) frame.single_prior = p;
-                }
-                // Committed-prefix gate (default 16 tokens; STRIX_TOOL_DRAFT_PREFIX_GATE=0 turns it off, invalid values keep 16).
-                frame.prefix_gate = parse_frame_draft_prefix_gate(std::getenv("STRIX_TOOL_DRAFT_PREFIX_GATE"));
-                s.greedy->enable_frame_draft(s.request.prompt, frame);
+            if (!s.request.constraint && (s.request.tool_draft.value_or(s.request.sampler
+                    ? mtp_sampled_tool_draft_default() : tool_draft_default)) &&
+                frame_tokens[0] != frame_tokens[1] && (!s.request.sampler || !s.request.sampler->coupled()) && s.window && m.draft_chain) {
+                if(const auto frame=mtp_tool_frame_config(frame_tokens[0],frame_tokens[1]))
+                    s.greedy->enable_frame_draft(s.request.prompt,*frame);
             }
         }
-        const std::array<std::uint32_t, 1> first{s.pending.predicted_token()};
-        s.draft_rows_begin=s.runtime->execution_stats().full_forward_rows;
-        s.pending.begin_step_logits_digest();
-        s.result.generated_tokens = 1;
-        if(prefix_batch_cert_execution_mode(options_) && !s.request.constraint && prompt_terminal_digest_enabled()) {
-            s.output_chain.append(s.pending.terminal_logits_digest());
-            if(diagnostic_failed(s)) return;
-        }
-        emitted(s, first);
     }
     void apply(Slot& s, HipMtpGreedyCycleResult result, bool wide = false) {
         if (result.emitted_tokens.empty() && !result.selection_failure) throw std::runtime_error("batched MTP generation made no completed target progress");
@@ -2200,6 +3202,7 @@ private:
         else return;
         s.result.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s.decode_start).count();
         if (s.greedy) {
+            if (const auto* stats = s.greedy->history_copy_stats()) s.result.history_copy = *stats;
             if (const auto* ng = s.greedy->ngram_stats()) {
                 s.result.ngram_rows = ng->extension_rows; s.result.ngram_accepted = ng->accepted_rows;
                 s.result.source_shadow = ng->cycles; s.result.source_scored = ng->scored_cycles; s.result.source_right = ng->shadow_right_rows;
@@ -2213,18 +3216,8 @@ private:
                 s.result.frame_cycles = fd->frame_cycles; s.result.frame_shadow = fd->cycles;
             }
         }
-        static const bool state_digest=strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
-        static const bool final_digest=strix::envcfg::flag("STRIX_FINAL_STATE_DIGEST", false);
-        if((state_digest || final_digest) && s.parents->tiled.cache) {
-            if(s.window && s.window->pending_window()) s.window->flush_pending_window();
-            check_service(hipDeviceSynchronize(),"complete final committed state digest");
-            s.result.final_state_position=s.session->next_position;
-            s.result.final_state_digest=model_content_identity_hex((prefix_batch_cert_execution_mode(options_)?s.parents->tiled.cache->state_digest(s.session->next_position,s.runtime->next_source_position()):
-                s.parents->tiled.cache->state_digest(s.session->next_position)));
-            s.result.final_target_state_digest=model_content_identity_hex(s.parents->tiled.cache->state_digest(s.session->next_position,{},true));
-            static const bool components=strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST_COMPONENTS", false);
-            if(components) s.result.final_state_components=s.parents->tiled.cache->component_digests(s.session->next_position);
-        }
+        collect_final_state(s);
+        static const bool state_digest = strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
         if(state_digest && prefix_batch_cert_execution_mode(options_) && !s.request.constraint) {
             s.output_chain.complete(s.result.generated_tokens);
             if(!s.parents->tiled.cache) s.output_chain.fail("request final missing diagnostic state");
@@ -2243,11 +3236,35 @@ private:
                <<"\",\"state_digest\":\""<<model_content_identity_hex(state)<<"\"}";
             std::cerr<<out.str()<<'\n';
         }
+        record_request_receipts(s);
+        finish(s);
+    }
+    // The request's MTP receipts (paid drafts, declines, the QSA committed pool owner and its use counters, chosen
+    // window rows). One body for the runner's own stop decision (emitted) and the shared cohort's lane release, where
+    // serve::CohortDecoder decides the stop and the runner only retires the lane: both served routes print the same
+    // evidence (stderr "qsa-mtp-pool stats", HTTP engine_extra via append_mtp_pool_receipt). Host reads only.
+    void record_request_receipts(Slot& s) {
+        if (!s.runtime || !s.session || !s.parents) return;
         s.result.paid_drafts=s.runtime->execution_stats().full_forward_rows-s.draft_rows_begin;
+        note_request_declines(s.result,s.greedy ? s.greedy->window_verifier() : nullptr);
         s.result.qsa_mtp_pool_active=static_cast<bool>(s.parents->resources.qsa_committed_pool);
         s.result.chosen_window_rows=s.chosen_rows;
         mtp_pool_finish_diagnostics(*s.parents,*s.runtime,*s.session,s.pending);
-        finish(s);
+    }
+    void collect_final_state(Slot& s) {
+        static const bool state_digest = strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
+        static const bool final_digest = strix::envcfg::flag("STRIX_FINAL_STATE_DIGEST", false);
+        if ((!state_digest && !final_digest) || !s.parents->tiled.cache) return;
+        if (s.window && s.window->pending_window()) s.window->flush_pending_window();
+        check_service(hipDeviceSynchronize(), "complete final committed state digest");
+        const auto position = s.session->next_position;
+        auto& cache = *s.parents->tiled.cache;
+        s.result.final_state_position = position;
+        s.result.final_state_digest = model_content_identity_hex(prefix_batch_cert_execution_mode(options_)
+            ? cache.state_digest(position, s.runtime->next_source_position()) : cache.state_digest(position));
+        s.result.final_target_state_digest = model_content_identity_hex(cache.state_digest(position, {}, true));
+        static const bool components = strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST_COMPONENTS", false);
+        if (components) s.result.final_state_components = cache.component_digests(position);
     }
     bool diagnostic_failed(Slot& s) {
         if(!s.output_chain.error) return false;
@@ -2266,9 +3283,24 @@ private:
         s.result.finish="constraint_failure";s.result.error=e.what();
         finish(s);
     }
+    // The slot's request is over: its cache session drops its leases (the next growth observation sees the memory).
+    void release_cache_leases(Slot& s) noexcept {
+        if(s.parents->tiled.cache) s.parents->tiled.cache->end_request();
+        growth_decline_.released();
+    }
+    // Ends a request that ran to its end. Allocation failures never lose its completion: a constraint verdict that
+    // cannot be built marks the result failed (allocation-free, serve::completion_error), the cache statistics
+    // publication is optional observability, and the callback is taken out before it runs, so a throw from the
+    // completion never ends the request twice. A capture of this request reaped here names a late refusal in its
+    // receipt. Only a device failure of the reaper propagates with the callback still bound (recover_http_step).
     void finish(Slot& s) {
+        end_prefix_entries(s);
+        release_cache_leases(s);
         s.waits_for=nullptr;s.join_wait={};
-        if(s.request.constraint) s.result.constraint=s.request.constraint->verdict(s.result.finish);
+        if(s.request.constraint) {
+            try { s.result.constraint=s.request.constraint->verdict(s.result.finish); }
+            catch (const std::bad_alloc&) { s.result.execution_failed = true; }
+        }
         s.prefill.reset();s.prefilling=false;
         s.active = false;
         s.greedy.reset();
@@ -2276,10 +3308,20 @@ private:
         s.pending = {};
         ++stats_.finished;
         if(prefix_batch_cert_execution_mode(options_) && !options_.baseline) PrefixAsyncCapture::reap();
-        if (publish_session_stats) publish_session_stats();
-        else if (s.parents->tiled.cache && s.parents->tiled.cache->has_store()) options_.state_cache_stats->publish(prefix_snapshot(s.parents->tiled.cache->store()));
-        if (s.request.on_finish) s.request.on_finish(s.result);
-        s.request={};
+        // The request's own capture is resolved before its receipt is read (a copy still in flight is waited for), so a
+        // publication refused at the reap is named on this response, never only in the store's counters.
+        if (s.cache_request) {
+            const auto late = PrefixAsyncCapture::terminal_refusal(s.cache_request.get());
+            if (s.result.capture_refusal.empty()) s.result.capture_refusal = late;
+        }
+        s.cache_request.reset();
+        try {
+            if (publish_session_stats) publish_session_stats();
+            else if (s.parents->tiled.cache && s.parents->tiled.cache->has_store()) options_.state_cache_stats->publish(prefix_snapshot(s.parents->tiled.cache->store()));
+        } catch (const std::bad_alloc&) {}
+        auto finish_request = std::move(s.request.on_finish);
+        s.request = {};
+        if (finish_request) finish_request(s.result);
     }
 
     const Options& options_;
@@ -2289,6 +3331,11 @@ private:
     const ActivatedMtpDraftPlan& activated_;
     EnableDraft enable_draft_;
     std::vector<std::unique_ptr<Slot>> slots_;
+    std::atomic<std::uint64_t> usable_slots_{0};
+    bool prompt_group_failed_ = false;
+    // In-flight prompts that may serve a join (lane = index in slots_). 64-token blocks, min 64: a plan-certified
+    // boundary is a multiple of T >= 64, so no join below 64 shared tokens exists.
+    serve::PrefixDirectory prefix_inflight_{64, 64};
     bool interleave_ = false;
     std::uint32_t serial_rows_per_step_ = 16;
     // Interleaved admission: decode time owed to the requests past their prompt for the prompt units run.
@@ -2315,28 +3362,57 @@ private:
         line("short_first_rows", "STRIX_BATCH_SHORT_FIRST_ROWS", short_first != "0", short_first == "unset" ? "2048" : short_first);
     }
     double prompt_share_ = [] {
-        const char* v = std::getenv("STRIX_BATCH_PROMPT_SHARE");
+        const char* v = ::strix::levers::raw("STRIX_BATCH_PROMPT_SHARE");
         const double x = v ? std::atof(v) : 0.0;
         return x >= 0.0 ? x : 0.0;
     }();
     // STRIX_BATCH_SERVICE_MS=0 and STRIX_BATCH_CANCEL_POINTS=0 retain the synchronous native path.
-    double service_ms_=[] {const char* v=std::getenv("STRIX_BATCH_SERVICE_MS");return v?std::max(0.0,std::atof(v)):250.0;}();
-    unsigned lookahead_=[] {const char* v=std::getenv("STRIX_BATCH_SERVICE_LOOKAHEAD");return v?static_cast<unsigned>(std::clamp(std::atol(v),0L,64L)):2U;}();
+    double service_ms_=[] {const char* v=::strix::levers::raw("STRIX_BATCH_SERVICE_MS");return v?std::max(0.0,std::atof(v)):250.0;}();
+    unsigned lookahead_=[] {const char* v=::strix::levers::raw("STRIX_BATCH_SERVICE_LOOKAHEAD");return v?static_cast<unsigned>(std::clamp(std::atol(v),0L,64L)):2U;}();
     bool cancel_points_=strix::envcfg::flag("STRIX_BATCH_CANCEL_POINTS", true);
     bool engine_call_=false;
     int device_=0;
-    std::uint64_t nest_rows_=[] {const char* v=std::getenv("STRIX_BATCH_NEST_ROWS");return v?std::strtoull(v,nullptr,10):2048ULL;}();
+    std::uint64_t nest_rows_=[] {const char* v=::strix::levers::raw("STRIX_BATCH_NEST_ROWS");return v?std::strtoull(v,nullptr,10):2048ULL;}();
     // STRIX_BATCH_NEST_RATIO (default 4; 0 = always nest, the previous behaviour): serve::prompt_join. A prompt with more
     // than 1/ratio of the parked unit's rows left is not nested whole and alone at a service point: it waits for the unit
     // boundary, where its blocks join the other prompts' next blocks in one forward (run_prompt_group). A burst of
     // prompts was a serial stack of nested prompts before. Scheduling only: the units, rows and bits of each prompt are
     // those of a solo run either way.
-    std::uint32_t nest_ratio_=[] {const char* v=std::getenv("STRIX_BATCH_NEST_RATIO");return v?static_cast<std::uint32_t>(std::clamp(std::atol(v),0L,1L<<20)):4U;}();
+    std::uint32_t nest_ratio_=[] {const char* v=::strix::levers::raw("STRIX_BATCH_NEST_RATIO");return v?static_cast<std::uint32_t>(std::clamp(std::atol(v),0L,1L<<20)):4U;}();
+    // Image prompts (--vision, vision/image_scope.hpp): a slot's rows below its override boundary run only in runs of
+    // its own, under its own scope; text slots (no image, or released) answer false everywhere.
+    [[nodiscard]] static std::uint64_t image_until(const Slot& s) noexcept {
+        return s.request.image && s.request.image->resident() ? s.request.image->override_until() : 0U;
+    }
+    [[nodiscard]] static bool image_prefill_bound(const Slot& s) noexcept {
+        return s.prefill && !vision::image_prefill_may_share(image_until(s), s.prefill->position());
+    }
+    [[nodiscard]] static bool image_decode_bound(const Slot& s) noexcept {
+        return s.session && vision::image_decode_solo(image_until(s), s.session->next_position);
+    }
+    [[nodiscard]] static std::span<const std::uint32_t> cache_key(const Slot& s) noexcept {
+        return s.request.cache_key.empty() ? std::span<const std::uint32_t>(s.request.prompt)
+                                           : std::span<const std::uint32_t>(s.request.cache_key);
+    }
+    // Launch-point guard of every multi-request prefill run (the groups exclude such slots where they form).
+    static void require_shared_run(std::span<Slot* const> members, const char* run) {
+        if (members.size() < 2U) return;
+        for (const auto* m : members)
+            if (image_prefill_bound(*m)) throw std::logic_error(std::string(run) + ": image rows below the override boundary in a shared run");
+    }
+    static void bind_lane_image(Slot& s, std::shared_ptr<HipImagePrompt> image) {
+        if (image) s.request.cache_key = image->cache_key();
+        s.request.image = std::move(image);
+        if (!s.request.cache_key.empty() && s.request.cache_key.size() != s.request.prompt.size())
+            throw std::invalid_argument("cohort lane image key differs from its prompt length");
+    }
     [[nodiscard]] bool joins_group(const Slot& s) const {
         return paused_owner_ && serve::prompt_join(paused_owner_->logical_rows(),s.prefill->remaining(),
             serve::PromptJoinLimits{prompt_groups_on(),nest_ratio_})==serve::PromptJoin::group;
     }
     bool service_mode_=false;
+    bool cohort_defer_=false;  // lane_prompt_group admission: prefix lookups wait for restore_cohort
+    bool startup_prefill_only_ = false;
     Slot* leaf_=nullptr;
     std::function<std::size_t()> has_queued_work_;
     AdmissionPump admission_pump_;
@@ -2377,6 +3453,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
        session.health!=SerialSessionHealth::ready || session.execution_identity!=compiled.execution_identity)
         throw std::invalid_argument("MTP CLI requires a fresh actual target session");
     const auto& m=options.mtp;const auto& r=parents->resources;const auto& actual=*parents->experiment;
+    const auto* draft_profile=find_mtp_draft_profile_by_sha256(m.sidecar_sha256);
+    const auto drafter_name=draft_profile ? draft_profile->name : std::string_view{"unprofiled"};
     const auto width=mtp_cli_mul(model.hidden_size,model.hc_count);
     HipMtpForwardGolden golden;
     std::vector<std::uint32_t> session_calibration;
@@ -2424,8 +3502,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
     const auto golden_prefill_identity=tiled_prompt ? decode_profile_identity : prefill_profile_identity;
     const auto golden_prefill_profile=tiled_prompt ? pair.decode : pair.prefill;
     if(!m.metadata_only && !dump){
-    const auto golden_limit=options.rotary.mode()==RotaryMode::yarn?
-        std::min(m.golden_max_bytes,mtp_payload::golden_file(calibration_rows,width,model.vocab_size,288U)):m.golden_max_bytes;
+    // The golden holds exactly calibration_rows rows (checked below): read at most that file, the size admission charged.
+    const auto golden_limit=
+        std::min(m.golden_max_bytes,mtp_payload::golden_file(calibration_rows,width,model.vocab_size,mtp_payload::golden_header_bound));
     golden=read_mtp_forward_golden_file(m.golden,mtp_cli_digest(m.golden_sha256),golden_limit);
     validate_mtp_forward_golden_rotary(golden,model.rotary_identity(),options.context_tokens,
         prefill_profile_identity,golden_prefill_identity,decode_profile_identity);
@@ -2517,7 +3596,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
     if(serial_split)target->set_prompt_execution(*parents->prompt.compiled);
     // Sampled decoding: the final prompt row and every generated row select by the sampler;
     // earlier prompt rows keep first-max selection (their predictions are never emitted).
-    const auto sampler=mtp_sampling(m) && !dump && !qualify ? std::make_shared<TokenSampler>(mtp_sampling_policy(m))
+    const auto sampler=mtp_sampling(m) && !dump && !qualify ? make_mtp_sampler(mtp_sampling_policy(m), m)
                                                            : std::shared_ptr<TokenSampler>{};
     const bool separated_prompt=mtp_prompt_phase_separation(options);
     if(separated_prompt && (qualify || component_diagnostic || !parents->retire_prompt || !parents->prepare_prompt_pool))
@@ -2548,6 +3627,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
     std::string stop="token-budget";
     double calibration_ms=0.0;
     std::string tiled_receipt;
+    DeferredMtpPriming deferred_priming;
     // h_{P-1} of the tiled prompt (one wide row), retained through the request.
     std::byte* tiled_held=nullptr;
     if(tiled_prompt && hipMalloc(reinterpret_cast<void**>(&tiled_held),static_cast<std::size_t>(width*2U))!=hipSuccess)
@@ -2558,6 +3638,11 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         // execution, and the session moves to the decode execution only after the replay.
         if(serial_split)hand_off_serial_session(session,{&compiled,&r},{parents->prompt.compiled,&parents->prompt.resources});
         const auto prompt_rows=tiled_prompt ? calibration_rows+1U : options.tokens.size();
+        // Rolling PLE: issue the prompt pipeline's first-block reads now, behind the calibration GPU work; the
+        // turn->phase(true) below adopts the pipeline (shared page ledger; bytes and order unchanged).
+        if(tiled_prompt && strix::envcfg::flag("STRIX_PLE_PRESTART_PROMPT", true))
+            if(auto* lookup=dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(parents->ple.get()))
+                if(auto turn=lookup->residency()) (void)turn->prestart_prompt();
         const auto calibration_start=std::chrono::steady_clock::now();
         for(std::size_t i=0;i<prompt_rows;++i) {
             check_yarn_memory();
@@ -2643,44 +3728,54 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         const auto ngram_wanted=[&](bool forced){
             return forced || (mtp_ngram_draft_admissible(m) && window && !window->survival_controller());
         };
+        if((m.ngram_lookup_first || m.confidence_depth.enabled()) && hip_mtp_full_chain_diagnostic())
+            throw std::invalid_argument("MTP lookup-first and confidence depth exclude the full-chain diagnostic");
         const auto ngram_config=[]{
             MtpNgramDraftConfig ngram;
-            if(const char* v=std::getenv("STRIX_MTP_NGRAM_FLOOR"))ngram.floor=std::strtod(v,nullptr);
-            if(const char* v=std::getenv("STRIX_MTP_NGRAM_PRIOR"))ngram.prior=std::strtod(v,nullptr);
+            if(const char* v=::strix::levers::raw("STRIX_MTP_NGRAM_FLOOR"))ngram.floor=std::strtod(v,nullptr);
+            if(const char* v=::strix::levers::raw("STRIX_MTP_NGRAM_PRIOR"))ngram.prior=std::strtod(v,nullptr);
             return ngram;
         };
         // --mtp-ngram-draft=ctx|copy: the context drafter instead of the extension (same admission).
-        const auto enable_ngram=[&](HipMtpGreedyRuntime& greedy,std::span<const std::uint32_t> prompt){
-            if(!m.ngram_context) {greedy.enable_ngram_draft(prompt,ngram_config());return;}
+        const auto enable_ngram=[&](HipMtpGreedyRuntime& greedy,std::span<const std::uint32_t> prompt,
+                                    bool active_wide_context = false,bool cohort_first = false){
+            if(!m.ngram_context && !cohort_first) {greedy.enable_ngram_draft(prompt,ngram_config());return;}
             MtpContextDraftConfig context;context.copy_edit=m.ngram_copy_edit;
             // =wide proposes only from a 16-token unanimous anchor (ABA t28: json +1.7 % -> +0.2 %, rewrite -36.8 % ->
             // -40.6 %, agent unchanged). Diagnostic override: minimum wide anchor (drafts only, never target output).
             if(m.ngram_wide_only) context.wide_anchor=16U;
             // Chain copy (=wide only, opt-in): STRIX_MTP_CHAIN_COPY=FRESH[,RESUME] (e.g. 12,5).
-            if(const char* v=std::getenv("STRIX_MTP_CHAIN_COPY"); v && m.ngram_wide_only) {
+            if(const char* v=::strix::levers::raw("STRIX_MTP_CHAIN_COPY"); v && m.ngram_wide_only) {
                 char* end=nullptr;context.chain_fresh=static_cast<std::uint32_t>(std::strtoul(v,&end,10));
                 if(end && *end==',') context.chain_resume=static_cast<std::uint32_t>(std::strtoul(end+1,nullptr,10));
             }
-            if(const char* v=std::getenv("STRIX_MTP_WIDE_ANCHOR")) context.wide_anchor=static_cast<std::uint32_t>(std::strtoul(v,nullptr,10));
-            // =wide: the extension drafts every ordinary cycle; the context drafter only observes and proposes wide.
-            if(m.ngram_wide_only) greedy.enable_ngram_draft(prompt,ngram_config());
-            greedy.enable_context_draft(prompt,context,m.ngram_wide_only);
+            if(const char* v=::strix::levers::raw("STRIX_MTP_WIDE_ANCHOR")) context.wide_anchor=static_cast<std::uint32_t>(std::strtoul(v,nullptr,10));
+            // In explicit wide mode, the context drafter only observes ordinary cycles. A native
+            // bundle's active context drafter also proposes inside the packed cohort's window.
+            const bool observe_only = m.ngram_wide_only && !active_wide_context;
+            if (observe_only) greedy.enable_ngram_draft(prompt, ngram_config());
+            greedy.enable_context_draft(prompt, observe_only ? mtp_context_observe_config(context) : context, observe_only,
+                m.ngram_lookup_first && !cohort_first, cohort_first);
         };
         const auto enable_draft_on=[&](HipMtpRuntime& draft_runtime,std::span<const std::uint32_t> prompt,
             const std::shared_ptr<TokenSampler>& draft_sampler) {
             if(!m.draft_chain) return;
             // Drafts only: the subset (or full) head changes acceptance, never target output.
-            HipMtpDraftHeadConfig draft;draft.full=m.draft_vocab.empty() && !m.draft_context_vocab;
+            std::vector<std::uint32_t> base_tokens;
             if(!m.draft_vocab.empty()) {
                 std::string chosen;
                 const auto spec=HipMtpDraftHead::resolve_vocabulary_spec(m.draft_vocab,prompt,
                     static_cast<std::uint32_t>(model.vocab_size),chosen);
                 if(spec!=m.draft_vocab) std::cerr<<"MTP draft vocabulary: "<<chosen<<'\n';
-                draft.base_tokens=HipMtpDraftHead::read_token_file(spec,static_cast<std::uint32_t>(model.vocab_size));
+                base_tokens=HipMtpDraftHead::read_token_file(spec,static_cast<std::uint32_t>(model.vocab_size));
             }
-            draft.context_capacity=m.draft_context_vocab;draft.q4=m.draft_q4;
+            // One form for every route: the request's own sampler decides (CLI `sampler`, HTTP/then-prompt `q.sampler`,
+            // batch `s.request.sampler`), never the route.
+            auto draft=mtp_request_draft_head(m,prompt,static_cast<std::uint32_t>(model.vocab_size),std::move(base_tokens),
+                draft_sampler!=nullptr);
+            draft.iu4=draft_sampler?HipMtpDraftHeadIu4::off:m.draft_head_iu4;draft.projections=mtp_draft_projections(m);
             // Runner-up probabilities feed the survival controller; STRIX_MTP_DRAFT_TOP2=1 logs them (diagnostic).
-            draft.runner_up=hip_mtp_survival_controller() || std::getenv("STRIX_MTP_DRAFT_TOP2")!=nullptr;
+            draft.runner_up=hip_mtp_survival_controller() || ::strix::levers::raw("STRIX_MTP_DRAFT_TOP2")!=nullptr;
             draft_runtime.enable_draft_chain(std::move(draft),m.draft_exact);draft_runtime.observe_draft_context(prompt);
             if(draft_sampler && m.sample_speculation)draft_runtime.set_draft_sampler(draft_sampler);
         };
@@ -2696,15 +3791,25 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             pending={};
             runtime.reset();
             runtime=std::make_shared<HipMtpRuntime>(native);
-            if (auto* lookup = dynamic_cast<FileMappedPleLookupBackend*>(parents->ple.get()))
+            if (auto* lookup = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(parents->ple.get()))
                 if (auto turn = lookup->residency()) {
-                    cancel_ple_lookup_prefetch(*parents->ple, parents->prefetch);
+                    cancel_ple_embedding_lookup_prefetch(*parents->ple, parents->prefetch);
                     turn->phase(true);
                 }
             if(parents->resources.qsa_committed_pool) parents->resources.qsa_committed_pool->begin_epoch();
             parents->tiled.reset_state();
             session=parents->tiled.fresh;
             enable_draft(options.tokens);
+            // Served startup receipt of the drafter levers (the CLI JSON receipt has the same fields: mtp_drafter,
+            // mtp_draft_cache_profile, mtp_draft_q4_head): head form, one-token projection storage and the Q4_0 copies
+            // that the batched launchers read (always made, HipMtpRuntime::enable_draft_chain).
+            if (options.http_serve)
+                std::cerr<<"strix-mtp-draft/v1 drafter="<<drafter_name<<" cache="<<runtime->draft_cache_profile()
+                         <<" sidecar="<<std::filesystem::path(m.sidecar).filename().string()
+                         <<" head="<<(!m.draft_chain?"none":(m.draft_vocab.empty() && !m.draft_context_vocab)?"full":
+                                      m.draft_q4?"q4_0-subset":"q8_0-subset")
+                         <<" projections=one-token:"<<strix::spec::mtp_draft_projections_name(mtp_draft_projections(m))
+                         <<",batched:q4_0-rtn-copy\n";
             // The predictor's durable rows and the held h_{P-1} travel with each checkpoint; the identity
             // gains everything that changes them (cache rows use the draft kernels when the draft chain
             // is not exact). Every slot of a batched run extends its own view identically.
@@ -2717,12 +3822,13 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                 bind_mtp_prefix_cache(cache,kv.address,mtp_cli_mul(mtp_cli_mul(model.kv_heads,model.head_dim),4U),
                     index.address,mtp_cli_mul(model.indexer_head_dim,2U),reinterpret_cast<std::uintptr_t>(held),width*2U,
                     assets->shared_target().sidecar_model_content_identity,assets->compiled().plan_identity,
-                    predictor_profile_identity,m.draft_chain,m.draft_exact,m.draft_q4,std::move(restore));
+                    predictor_profile_identity,m.draft_chain,m.draft_exact,m.draft_q4,
+                    mtp_draft_projections(m)==spec::MtpDraftProjections::q4_0,std::move(restore));
                 if(options.cache_activation->automatic_path && options.cache_activation->source=="auto" &&
                     options.cache_activation->prefix && options.cache_activation->decision_phase=="post-residency-ready") {
                     const auto setup_start=std::chrono::steady_clock::now();
                     try {
-                        options.cache_activation->pool_setup_ms=cache.attach_capture_pool(true);
+                        options.cache_activation->pool_setup_ms=cache.attach_capture_pool(true,options.known_prefix_prefill_rows);
                     } catch(...) {
                         options.cache_activation->pool_setup_ms=std::chrono::duration<double,std::milli>(
                             std::chrono::steady_clock::now()-setup_start).count();
@@ -2731,26 +3837,37 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     }
                 }
             };
-            const auto bind_cache=[&] {
-            if(parents->tiled.cache) {
-                extend_cache(*parents->tiled.cache,*native,tiled_held,
-                    [&](std::uint64_t position){runtime->restore_cache_frontier(qualified,activated,position-1U);});
-                // --rtx-state-import / STRIX_RTX_EXPORT_STATE: what a state at position p must carry besides its bytes.
-                // Every prompt row (tiled or serial) runs each step of the serial plan once, and each step's writes
-                // advance the generation of every flag it writes: generation f = base + p * (steps writing f).
-                if(parents->tiled.rtx_import || rtx_state_export_request()) {
-                    RtxStateImportFacts facts;
-                    for(const auto& step:compiled.execution.steps) {
-                        const auto written=static_cast<std::uint32_t>(step.writes_state);
-                        facts.valid_union=facts.valid_union|step.writes_state;
-                        for(std::size_t f=0;f<facts.generations_per_row.size();++f) if(written&(1U<<f)) ++facts.generations_per_row[f];
-                    }
-                    facts.model_content=assets->shared_target().target_model_content_identity;
-                    parents->tiled.cache->set_rtx_facts(facts);
-                    if(parents->tiled.rtx_import) parents->tiled.cache->enable_rtx_import(parents->tiled.rtx_import,parents->tiled.fresh);
+            // Every lane binds the same execution facts to its own state addresses.
+            std::optional<RtxStateImportFacts> rtx_facts;
+            if (parents->tiled.rtx_import || rtx_state_export_request()) {
+                auto& facts = rtx_facts.emplace();
+                for (const auto& step : compiled.execution.steps) {
+                    const auto written = static_cast<std::uint32_t>(step.writes_state);
+                    facts.valid_union = facts.valid_union | step.writes_state;
+                    for (std::size_t f = 0; f < facts.generations_per_row.size(); ++f)
+                        if (written & (1U << f)) ++facts.generations_per_row[f];
                 }
-            } else if(parents->tiled.rtx_import)
-                throw std::invalid_argument("--rtx-state-import needs the state component registry of the tiled MTP prompt");
+                facts.model_content = assets->shared_target().target_model_content_identity;
+            }
+            const auto bind_rtx = [&](auto& tiled, bool first) {
+                const auto& imports = parents->tiled.rtx_import;
+                if (!rtx_facts || (!imports && !first)) return;
+                if (!tiled.cache) {
+                    if (imports)
+                        throw std::invalid_argument("--rtx-state-import needs the state component registry of the tiled MTP prompt");
+                    return;
+                }
+                tiled.cache->set_rtx_facts(*rtx_facts);
+                if (imports) {
+                    tiled.cache->enable_rtx_import(imports, tiled.fresh, first);
+                    tiled.rtx_import = imports;
+                }
+            };
+            const auto bind_cache = [&] {
+                if (parents->tiled.cache)
+                    extend_cache(*parents->tiled.cache, *native, tiled_held,
+                        [&](std::uint64_t position) { runtime->restore_cache_frontier(qualified, activated, position - 1U); });
+                bind_rtx(parents->tiled, true);
             };
             // Required diagnostic/import observers must reach exactly the OFF binding
             // before the optional transaction. Required setup failures propagate.
@@ -2779,31 +3896,59 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     const auto vocabulary=model.vocab_size;
                     if(q.prompt.empty() || q.prompt.size()>=options.context_tokens || !q.max_tokens || !q.on_tokens)
                         throw std::invalid_argument("served request needs a prompt shorter than the context, a token budget and a sink");
+                    if(q.sampler && q.constraint)
+                        throw SessionApiError(400,"invalid_request","sampled single-runner requests cannot combine with logit selection");
                     for(const auto t:q.prompt)if(t>=vocabulary)throw std::invalid_argument("served prompt token outside the vocabulary");
                     for(const auto t:q.stop_tokens)if(t>=vocabulary)throw std::invalid_argument("served stop token outside the vocabulary");
+                    // Image request (its prompt open on this thread): the prefix cache sees its content key.
+                    const auto image_key=active_image_cache_key();
+                    if(!image_key.empty() && image_key.size()!=q.prompt.size())
+                        throw std::invalid_argument("served image request key differs from its prompt length");
                     MtpServeResult out;
+                    out.prefill_policy = resolve_http_prefill_policy(options, q.prompt.size());
+                    const auto request_policy = *out.prefill_policy != admitted_prefill_policy(options) ? out.prefill_policy : std::nullopt;
                     out.qsa_mtp_pool_active=static_cast<bool>(parents->resources.qsa_committed_pool);
                     if(q.constraint) {const auto route=resolve_mtp_selection_route(options.http_selection_mtp,!!window,window && window->policy_selection_admitted());
                         q.constraint->set_execution(route.mtp?"mtp-host":"serial-host",route.fallback?route.fallback:"");}
                     const auto request_start=std::chrono::steady_clock::now();
+                    const auto sampler_guard=std::shared_ptr<void>(nullptr,[&](void*) noexcept {
+                        try {target->replace_token_sampler({});} catch(...) {}
+                    });
                     try {
                         // Every request starts exactly like the command-line request after calibration:
                         // fresh target state and session, fresh predictor, no deferred window rows.
                         pending={};
                         ++served;
+                        // The target object outlives requests: a sampler a previous request left installed (the tiled
+                        // prompt's final-row sampler) must not reach this one's constructor, nor outlive this one.
+                        target->replace_token_sampler({});
                         runtime.reset();
                         runtime=std::make_shared<HipMtpRuntime>(native);
                         if(parents->resources.qsa_committed_pool) parents->resources.qsa_committed_pool->begin_epoch();
                         parents->tiled.reset_state();
                         session=parents->tiled.fresh;
                         if(window)window->begin_session();
+                        target->replace_token_sampler({});
                         // Keep predictor priming/checkpoints identical under the shared cache identity.
-                        if(parents->tiled.cache) parents->tiled.cache->set_retention(q.cache_retention != serve::CacheRetention::no_store, q.session_id);
-                        enable_draft(q.prompt);
+                        if(parents->tiled.cache) parents->tiled.cache->set_retention(
+                            q.cache_retention != serve::CacheRetention::no_store, q.cache_conversation);
+                        // The predictor takes the request's sampler (same form as the CLI route), never the process-wide one.
+                        enable_draft_on(*runtime,q.prompt,q.sampler);
+                        // STRIX_SERVE_RECEIPT=1: the per-request rebuild of the predictor (fresh runtime, draft chain,
+                        // head rows) before the prompt pass, a host interval inside prompt_ms (diagnostic only).
+                        if(serve::cycle_receipt_enabled())
+                            std::fprintf(stderr,"strix-serve-request-setup/v1 route=single request=%llu setup_ms=%.3f\n",
+                                static_cast<unsigned long long>(served),
+                                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-request_start).count());
                         std::string request_receipt;
+                        DeferredMtpPriming request_priming;
+                        const bool defer_request=spec::mtp_defer::decode_phase_priming() &&
+                            !q.constraint && !parents->tiled.cache && !prompt_state_digest_request();
                         pending=run_tiled_mtp_prompt(q.prompt,model,compiled,parents->tiled,session,*target,*runtime,qualified,activated,
-                            r,dispatcher,tiled_held,request_receipt,{},
-                            q.constraint?HipMtpHostRowSelector{[state=q.constraint](auto row){return state->select(row);}}:HipMtpHostRowSelector{},q.on_progress);
+                            r,dispatcher,tiled_held,request_receipt,q.sampler,
+                            q.constraint?HipMtpHostRowSelector{[state=q.constraint](auto row){return state->select(row);}}:HipMtpHostRowSelector{},q.on_progress,
+                            q.stable_prefix,defer_request?&request_priming:nullptr,defer_request,false,
+                            q.prefix_intermediate_limit,q.message_starts,image_key,request_policy,&out.terminal_logits_digest);
                         static const bool state_digest=strix::envcfg::flag("STRIX_PREFIX_CACHE_DIGEST", false);
                         if(state_digest && parents->tiled.cache)
                             out.prompt_state_digest=model_content_identity_hex(parents->tiled.cache->state_digest(session.next_position));
@@ -2811,7 +3956,11 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(parents->tiled.cache) {
                             out.restored_tokens=parents->tiled.cache->request().restored_position;
                             out.cache_refusal=parents->tiled.cache->request().refusal;
+                            out.capture_refusal=parents->tiled.cache->request().capture_refusal;
                         }
+                        if(options.prefix_cache_contract && !out.restored_tokens && out.cache_refusal.empty())
+                            out.cache_refusal=cache_contract_miss_reason(options);
+                        if (!options.prefix_cache && mtp_cli_cache_followups(options)) out.cache_refusal="disabled";
                         if(parents->tiled.cache && parents->tiled.cache->request().rtx_import)
                             out.rtx_import_json=rtx_import_receipt(parents->tiled.cache->request());
                         const auto decode_start=std::chrono::steady_clock::now();
@@ -2828,10 +3977,19 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(q.constraint)q.constraint->set_execution(route.mtp?"mtp-host":"serial-host",route.fallback?route.fallback:"");
                         if((!q.constraint || route.mtp) && window)greedy.use_window_verifier(window);
                         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
+                        if(!q.constraint)greedy.set_draft_confidence_depth(m.confidence_depth);
                         // n-gram extension per request (D-055): the request's "ngram_draft" (true = on where admissible,
                         // false = off), else the engine's mode.
-                        if(!q.constraint && (q.ngram_draft ? *q.ngram_draft && ngram_wanted(false) : !m.ngram_off && ngram_wanted(m.ngram_draft)))
-                            enable_ngram(greedy,q.prompt);
+                        if(!q.constraint && window && m.draft_chain) {
+                            if(!q.sampler ? (q.ngram_draft ? *q.ngram_draft && ngram_wanted(false) :
+                                    !m.ngram_off && ngram_wanted(m.ngram_draft)) :
+                                    !q.sampler->coupled() && q.ngram_draft.value_or(m.ngram_draft))
+                                enable_ngram(greedy,q.prompt);
+                            if(q.frame_draft && (!q.sampler || !q.sampler->coupled()))
+                                greedy.enable_frame_draft(q.prompt,*q.frame_draft);
+                        }
+                        bind_mtp_history_copy(options,greedy,q.prompt,
+                            !q.constraint && !q.sampler && q.ngram_draft.value_or(true));
                         const auto is_stop=[&](std::uint32_t t){return std::find(q.stop_tokens.begin(),q.stop_tokens.end(),t)!=q.stop_tokens.end();};
                         const std::array<std::uint32_t,1> first{pending.predicted_token()};
                         const auto draft_rows_begin=runtime->execution_stats().full_forward_rows;
@@ -2840,6 +3998,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(q.backend_probe) q.backend_probe->boundary(serve::BackendProof::work_completion);
                         if(!q.on_tokens(first))out.finish="cancelled";
                         else if(is_stop(first[0]))out.finish="stop";
+                        if(out.finish=="length" && out.generated_tokens<q.max_tokens)
+                            settle_deferred_mtp_priming(*runtime,qualified,activated,request_priming);
                         while(out.finish=="length" && out.generated_tokens<q.max_tokens) {
                             PrefixAsyncCapture::reap();
                             if(session.next_position>=options.context_tokens){out.finish="context";break;}
@@ -2856,8 +4016,11 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                             }
                             const auto budget=std::min<std::uint64_t>(q.max_tokens-out.generated_tokens,UINT32_MAX);
                             auto transaction=q.constraint?q.constraint->window_transaction():nullptr;
-                            auto wide=!q.constraint && wide_copy?wide_copy->cycle(greedy,pending,static_cast<std::uint32_t>(budget),q.stop_tokens):std::nullopt;
-                            auto result=wide?std::move(*wide):greedy.cycle(pending,m.candidate_depth,static_cast<std::uint32_t>(budget),q.stop_tokens,transaction.get());
+                            const auto depth=q.sampler && !m.sample_speculation?0U:m.candidate_depth;
+                            auto cycle=mtp_native_cycle(greedy,!q.constraint && !q.sampler?wide_copy.get():nullptr,pending,depth,
+                                static_cast<std::uint32_t>(budget),q.stop_tokens,transaction.get());
+                            const bool wide=cycle.wide;
+                            auto result=std::move(cycle.result);
                             if(result.emitted_tokens.empty() && !result.selection_failure)throw std::runtime_error("MTP generation made no completed target progress");
                             if(result.selection_receipt){result.selection_receipt->publish();result.selection_receipt.reset();}
                             if(result.selection_failure.has_value()) {
@@ -2868,11 +4031,13 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                             pending=result.final_target;++out.cycles;
                             out.proposed+=result.proposed_candidates;out.accepted+=result.accepted_candidates;
                             if(!wide)++out.chosen_window_rows[std::clamp<std::uint32_t>(result.target_window_rows,1U,8U)];
+                            if(result.verify_wall_ms) out.verify_wall.observe(result.target_window_rows, *result.verify_wall_ms);
                             out.generated_tokens+=result.emitted_tokens.size();
                             if(q.backend_probe) q.backend_probe->boundary(serve::BackendProof::work_completion);
                             if(!q.on_tokens(result.emitted_tokens)){out.finish="cancelled";break;}
                             if(is_stop(result.emitted_tokens.back()))out.finish="stop";
                         }
+                        if(const auto* stats=greedy.history_copy_stats()) out.history_copy=*stats;
                         if(const auto* ng=greedy.ngram_stats()){out.ngram_rows=ng->extension_rows;out.ngram_accepted=ng->accepted_rows;}
                         if(const auto* cd=greedy.context_stats()){out.ngram_rows=cd->extension_rows;out.ngram_accepted=cd->accepted_rows;}
                         static const bool final_digest=strix::envcfg::flag("STRIX_FINAL_STATE_DIGEST", false);
@@ -2886,6 +4051,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                             if(components) out.final_state_components=parents->tiled.cache->component_digests(session.next_position);
                         }
                         out.paid_drafts=runtime->execution_stats().full_forward_rows-draft_rows_begin;
+                        note_request_declines(out,greedy.window_verifier());
                         mtp_pool_finish_diagnostics(*parents,*runtime,session,pending);
                         pending={};
                         out.decode_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-decode_start).count();
@@ -2893,6 +4059,10 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(session.health==SerialSessionHealth::poisoned || (window && window->failed()))throw;
                         out.finish="constraint_failure";out.error=e.what();pending={};
                     }
+                    // The request's own capture is resolved at its end and the receipt is read there: a copy still
+                    // pending at prompt end (a one-token reply never reaps) or one a decode step reaped and refused is
+                    // named on this response, not only in the store's counters.
+                    if(parents->tiled.cache) out.capture_refusal=PrefixAsyncCapture::terminal_refusal(&parents->tiled.cache->request());
                     if(q.constraint) out.constraint=q.constraint->verdict(out.finish);
                     return out;
                 };
@@ -2908,6 +4078,10 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                 first->wide=wide_copy;
                 parents->tiled.window=window.get();
                 slots.push_back(std::move(first));
+                // One restore cohort per runner: each slot's cache session admits its full restore plan here
+                // (strix::GroupedRestoreLedger) before any device write; slot index = cohort slot id.
+                auto restore_cohort=std::make_shared<strix::GroupedRestoreLedger>();
+                if(parents->tiled.cache) parents->tiled.cache->bind_restore_cohort(restore_cohort,0U);
                 const auto install_restore = [&](MtpBatchRunner::Slot& slot) {
                     if(slot.parents->tiled.cache) {
                         auto* s=&slot;
@@ -2930,7 +4104,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     HipMtpTargetDeferredConfig own_d1;
                     if(deferred_status)own_d1={setup.parents->resources.session_state_layout,&generations};
                     slot->target=HipMtpTargetHidden::create(model,compiled,own.memory,own.model,own.allocator,
-                        retained_rows,m.target_capture_bytes,own_d1);
+                        retained_rows,m.target_capture_bytes,own_d1,own.memory->borrows_serial_scratch() ? target : nullptr);
                     slot->wide=make_mtp_wide_copy(*slot->parents,wide_rows,*slot->target);
                     if(m.window_rows) {
                         if(!setup.make_window)throw std::invalid_argument("batched MTP slot has no window factory");
@@ -2944,7 +4118,11 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     if(hipMalloc(reinterpret_cast<void**>(&held),static_cast<std::size_t>(width*2U))!=hipSuccess)
                         throw std::runtime_error("batched MTP held hidden allocation failed");
                     held_rows.push_back(held);slot->held=held;
-                    if(setup.parents->tiled.cache) extend_cache(*setup.parents->tiled.cache,*slot->native,held);
+                    if(setup.parents->tiled.cache) {
+                        extend_cache(*setup.parents->tiled.cache,*slot->native,held);
+                        setup.parents->tiled.cache->bind_restore_cohort(restore_cohort,static_cast<std::uint32_t>(index));
+                    }
+                    bind_rtx(setup.parents->tiled, false);
                     install_restore(*slot);
                     // STRIX_HTTP_SLOT_TIMING=1: MTP resources, target capture and window owners of every slot.
                     static const bool slot_timing=strix::envcfg::flag("STRIX_HTTP_SLOT_TIMING", false);
@@ -2957,21 +4135,20 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                 pending={};
                 if (!named_run) runtime.reset();
                 // STRIX_BATCH_INTERLEAVE: 1/0 forces block-interleaved admission on/off (default: on when serving).
-                const char* interleave_env=std::getenv("STRIX_BATCH_INTERLEAVE");
+                const char* interleave_env=::strix::levers::raw("STRIX_BATCH_INTERLEAVE");
                 const bool interleave=interleave_env?interleave_env[0]=='1':options.http_serve;
                 MtpBatchRunner runner(options,model,compiled,qualified,activated,enable_draft_on,std::move(slots),interleave);
                 runner.slots_capacity=parents->batch_capacity?parents->batch_capacity:runner.slots();
                 runner.growth_memory_ok=parents->batch_memory_ok;
                 if(parents->grow_batch_slot) runner.grow_factory=[&] {return prepare_slot(parents->grow_batch_slot(), runner.slots());};
-                // Prompt lookup in batched decoding (opt-in, off by default): STRIX_BATCH_NGRAM=1 the n-gram extension
-                // (the single request's default source), =ctx the context drafter (--mtp-ngram-draft=ctx); a request's
-                // "ngram_draft" field forces it on/off. Solo cycles use it as a single request does; cohort cycles keep
-                // only context rows at the chain gate (STRIX_BATCH_NGRAM_GATE, default 0.9). Greedy requests only.
+                // Prompt lookup in batched decoding: the engine's --mtp-ngram-draft mode, resolved and built as for the
+                // single request's builder (mtp_batch_lookup + enable_ngram). Native bundles admit lookup
+                // by default. STRIX_BATCH_NGRAM overrides it (0 = off). A request forces it
+                // on/off. Solo cycles use it as a single request does; cohort cycles keep only context rows at the chain
+                // gate (STRIX_BATCH_NGRAM_GATE, default 0.9). Greedy requests only.
                 {
-                    const char* mode_env=std::getenv("STRIX_BATCH_NGRAM");
-                    const std::string mode=mode_env?mode_env:"";
-                    const bool engine_on=mode=="1" || mode=="on" || mode=="ctx";
-                    const bool use_context=mode=="ctx" || m.ngram_context;
+                    const auto lookup = mtp_batch_lookup(m, ::strix::levers::raw("STRIX_BATCH_NGRAM"),
+                                                         options.mtp_native_bundle && !options.baseline);
                     runner.wide_rows=wide_rows;
                     if(!runner.wide_rows.empty()) {
                         // Startup check of the owners the wide cycle needs (same lookup the cycle builds from), so a
@@ -2985,15 +4162,21 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                                 throw std::invalid_argument(split_profile ? "--mtp-copy-wide-rows: no decode-profile wide owner of a listed size on the server"
                                                                   : "--mtp-copy-wide-rows requires an all-rows tiled tail block of each listed size on the server");
                         }
-                        runner.enable_wide=[&enable_ngram](HipMtpGreedyRuntime& greedy,std::span<const std::uint32_t> prompt){enable_ngram(greedy,prompt);};
+                        runner.enable_wide = [&enable_ngram, active = lookup.default_context && m.copy_wide_default,
+                                              cohort_first = lookup.cohort_first](
+                            HipMtpGreedyRuntime& greedy, std::span<const std::uint32_t> prompt) {
+                            enable_ngram(greedy, prompt, active, cohort_first);
+                        };
                     }
-                    runner.enable_context=[engine_on,use_context,ngram_config,&m](HipMtpGreedyRuntime& greedy,std::span<const std::uint32_t> prompt,
+                    runner.enable_context=[lookup,&enable_ngram,&m](HipMtpGreedyRuntime& greedy,std::span<const std::uint32_t> prompt,
                         const std::shared_ptr<TokenSampler>& request_sampler,std::optional<bool> request) {
-                        if(!(request?*request:engine_on) || request_sampler || !greedy.window_verifier() ||
-                           greedy.window_verifier()->survival_controller() || !m.draft_chain) return;
-                        if(!use_context) {greedy.enable_ngram_draft(prompt,ngram_config());return;}
-                        MtpContextDraftConfig context;context.copy_edit=m.ngram_copy_edit;
-                        greedy.enable_context_draft(prompt,context,false);
+                        const bool wanted=request.value_or(lookup.on);
+                        if(!wanted || (request_sampler && request_sampler->coupled()) || !greedy.window_verifier() ||
+                           (greedy.window_verifier()->survival_controller() && !request && !m.ngram_draft && !lookup.cohort_first) ||
+                           !m.draft_chain) return;
+                        if(!lookup.default_context) {enable_ngram(greedy,prompt);return;}
+                        greedy.enable_context_draft(prompt,MtpContextDraftConfig{},false,
+                            m.ngram_lookup_first && !lookup.cohort_first, lookup.cohort_first);
                     };
                 }
                 runner.calibration={calibration_rows,calibration_ms,replay.observation.maximum_hidden_abs_error,
@@ -3010,6 +4193,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     <<",\"slots_built\":"<<runner.slots()<<",\"slots_capacity\":"<<runner.slots_capacity
                     <<",\"lazy_slot_builds\":"<<st.lazy_slot_builds<<",\"lazy_slot_ms\":{\"sum\":"<<st.lazy_slot_ms
                     <<",\"max\":"<<st.lazy_slot_max_ms<<"},\"lazy_slot_memory_declined\":"<<(st.lazy_slot_memory_declined?"true":"false")
+                    <<",\"cohort_restore_rounds\":"<<st.cohort_restore_rounds<<",\"cohort_restore_members\":"<<st.cohort_restore_members
                     <<",\"admitted\":"<<st.admitted
                     <<",\"finished\":"<<st.finished<<",\"steps\":"<<st.steps<<",\"cohort_steps\":"<<st.cohort_steps
                     <<",\"solo_steps\":"<<st.solo_steps<<",\"max_active\":"<<st.max_active<<",\"prompt_steps\":"<<st.prompt_steps
@@ -3138,14 +4322,16 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                             auto envelope=store->get(q.session_id,true);
                             if(!envelope.data)throw SessionApiError(404,"session_not_found","unknown or evicted session");
                             auto restored=decode_session_checkpoint(envelope,compat);
-                            for(auto token:restored.frontier.tokens)if(token>=model.vocab_size)
+                            // An image session's frontier holds its key (vision::image_cache_key): rows before the
+                            // native boundary are out-of-vocabulary keys, never executed (the next turn's prompt runs).
+                            for(auto token:restored.frontier.tokens)if(token>=model.vocab_size && !vision::image_key_row(token))
                                 throw std::invalid_argument("session token outside vocabulary");
                             if(restored.frontier.pending && *restored.frontier.pending>=model.vocab_size)
                                 throw std::invalid_argument("session pending token outside vocabulary");
                             auto fresh=parents->tiled.fresh;registry.restore_session(fresh,restored,true);
                             pending={};runtime.reset();runtime=std::make_shared<HipMtpRuntime>(native);
                             parents->tiled.reset_state();session=parents->tiled.fresh;
-                            registry.restore_session(session,restored);enable_draft(restored.frontier.tokens);
+                            registry.restore_session(session,restored);enable_draft(vision::key_vocabulary_rows(restored.frontier.tokens));
                             runtime->restore_cache_frontier(qualified,activated,restored.frontier.predictor);
                         }
                         out.session_json=store->command(q.session_operation,q.session_id,q.session_durability);
@@ -3160,14 +4346,43 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     for(const auto token:q.prompt)if(token>=model.vocab_size)throw std::invalid_argument("session token outside vocabulary");
                     std::optional<SessionCheckpoint> checkpoint;
                     std::vector<std::uint32_t> full(q.prompt.begin(),q.prompt.end());
+                    // Image turn: the session frontier, its lookup and the prefix captures use the turn's key
+                    // (vision::image_cache_key: same images at the same positions match, text never does).
+                    const auto image_key=active_image_cache_key();
+                    const bool image_turn=!image_key.empty();
+                    if(image_turn && (image_key.size()!=q.prompt.size() || cli_restore))
+                        throw std::invalid_argument("image session turn: key length differs or a command-line session continues");
                     if(cli_restore) {
                         checkpoint=std::move(cli_restore);cli_restore.reset();
                         full=checkpoint->frontier.tokens;
                         if(checkpoint->frontier.pending)full.push_back(*checkpoint->frontier.pending);
                         full.insert(full.end(),q.prompt.begin(),q.prompt.end());
-                    } else if(store && !q.session_id.empty()) checkpoint=store->matching(q.session_id,full,q.cache_retention != serve::CacheRetention::no_store);
+                    }
+                    // `full` is final from here on (a command-line continuation set it above).
+                    const std::span<const std::uint32_t> full_key=image_turn?image_key:std::span<const std::uint32_t>(full);
+                    const bool named_turn=store && !q.session_id.empty();
+                    if(checkpoint) {} // the command-line continuation
+                    else if(named_turn) {
+                        try {
+                            // No anchor state is captured on this path yet, so the lookup is the reply-end frontier
+                            // alone; a stored frontier the prompt leaves (a re-rendered reply) is named apart from
+                            // a session that holds nothing.
+                            auto found=store->lookup(q.session_id,full_key,q.cache_retention != serve::CacheRetention::no_store,false);
+                            checkpoint=std::move(found.checkpoint);
+                            if (!checkpoint) {
+                                out.cache_refusal=found.diverged?"session-frontier-diverged":"session-no-compatible-checkpoint";
+                                if (found.diverged)
+                                    std::cerr<<"session frontier diverged: the prompt repeats "<<found.common<<" of "<<found.frontier
+                                        <<" stored tokens (full prefill)\n";
+                            }
+                        } catch (const PrefixCacheFatalError&) {
+                            throw;
+                        } catch (const std::exception&) {
+                            out.cache_refusal="session-lookup-failed";
+                        }
+                    }
                     else if(serving && options.session_live_control && http_live_ready &&
-                        session_prompt_extends(last_frontier,full)) {
+                        session_prompt_extends(last_frontier,full_key)) {
                         // Qualification control: continue the occupied lane directly. No capture,
                         // envelope encoding/decoding or device restore has occurred for this turn.
                         checkpoint=SessionCheckpoint{compat,last_frontier,{}};
@@ -3175,26 +4390,56 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     http_live_ready=false;
                     if(full.size()>=options.context_tokens || q.max_tokens>options.context_tokens-full.size())
                         throw std::invalid_argument("session prompt plus output exceeds context");
+                    if (serving) out.prefill_policy = resolve_http_prefill_policy(options, full.size());
+                    const auto request_policy = out.prefill_policy && *out.prefill_policy != admitted_prefill_policy(options)
+                        ? out.prefill_policy : std::nullopt;
                     for(const auto token:full)if(token>=model.vocab_size)throw std::invalid_argument("restored token outside vocabulary");
                     // Upper bound includes every possible consumed input of this turn. Check
                     // before reset, prefill or generation; repeat at capture against fresh UMA.
-                    if(store || !options.session_save.empty()) admit_capture(full.size()+q.max_tokens);
+                    const auto capture_fits=[&](std::uint64_t position) {
+                        try { admit_capture(position); return true; }
+                        catch (const std::exception&) {
+                            if (!named_turn) throw;
+                            out.cache_refusal="session-capture-budget";
+                            return false;
+                        }
+                    };
+                    const bool retain_workspace=!(store || !options.session_save.empty()) || capture_fits(full.size()+q.max_tokens);
                     if(q.on_admitted) q.on_admitted();
                     const auto started=std::chrono::steady_clock::now();
                     const bool live_boundary=checkpoint && checkpoint->sections.empty();
                     if(live_boundary && serving)
                         std::cerr<<"session boundary_source=never-captured-live consumed="<<session.next_position<<'\n';
                     if(checkpoint && !live_boundary) {
-                        auto fresh=parents->tiled.fresh;registry.restore_session(fresh,*checkpoint,true);
+                        try {
+                            auto fresh=parents->tiled.fresh;registry.restore_session(fresh,*checkpoint,true);
+                        } catch (const std::exception&) {
+                            if (!named_turn) throw;
+                            checkpoint.reset();
+                            out.cache_refusal="session-checkpoint-preflight";
+                        }
                     }
                     pending={};runtime.reset();runtime=std::make_shared<HipMtpRuntime>(native);
                     if(!live_boundary){parents->tiled.reset_state();session=parents->tiled.fresh;}
                     enable_draft(full);
                     std::uint64_t emitted=0;
                     if(checkpoint) {
-                        if(!live_boundary)registry.restore_session(session,*checkpoint);
-                        emitted=checkpoint->frontier.emitted;out.restored_tokens=session.next_position;
-                        runtime->restore_cache_frontier(qualified,activated,checkpoint->frontier.predictor);
+                        // Target state and predictor frontier commit together; a recoverable failure in either
+                        // (named turn: the history is complete) rolls both back and recomputes with a receipt.
+                        try {
+                            if(!live_boundary)registry.restore_session(session,*checkpoint);
+                            runtime->restore_cache_frontier(qualified,activated,checkpoint->frontier.predictor);
+                            emitted=checkpoint->frontier.emitted;out.restored_tokens=session.next_position;
+                        } catch (const PrefixCacheFatalError&) {
+                            throw;
+                        } catch (const std::exception&) {
+                            if (!named_turn) throw;
+                            pending={};runtime.reset();runtime=std::make_shared<HipMtpRuntime>(native);
+                            parents->tiled.reset_state();session=parents->tiled.fresh;
+                            enable_draft(full);
+                            emitted=0;out.restored_tokens=0;
+                            out.cache_refusal="session-restore-recompute";
+                        }
                         checkpoint.reset();
                         if(disk_restore_started) {
                             std::cerr<<"session restore_ms="<<std::chrono::duration<double,std::milli>(
@@ -3224,9 +4469,10 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     }
                     {
                     TiledMtpPrompt prompt(full,model,compiled,parents->tiled,session,*target,*runtime,qualified,activated,
-                        r,dispatcher,tiled_held,{},{},{},out.restored_tokens!=0,options.session_tiled_suffix);
+                        r,dispatcher,tiled_held,{},{},{},out.restored_tokens!=0,options.session_tiled_suffix,false,{},false,0,{},{},{},
+                        image_turn?full_key:std::span<const std::uint32_t>{},request_policy);
                     while(!prompt.done())prompt.step();
-                    pending=prompt.finish(receipt);
+                    pending=prompt.finish(receipt, &out.terminal_logits_digest);
                     }
                     const auto decode_start=std::chrono::steady_clock::now();
                     out.prompt_ms=std::chrono::duration<double,std::milli>(decode_start-started).count();
@@ -3267,10 +4513,12 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     runtime->restore_cache_frontier(qualified,activated,session.next_position-1U);
                     last_frontier={};last_frontier.consumed=session.next_position;last_frontier.accepted=session.next_position;
                     last_frontier.predictor=session.next_position-1U;last_frontier.tokens=last_history;
+                    if(image_turn) std::copy(full_key.begin(),full_key.end(),last_frontier.tokens.begin()); // keyed prompt rows
                     last_frontier.pending=tokens.back();last_frontier.emitted=emitted+tokens.size();last_generated=tokens;
-                    if(store)admit_capture(session.next_position); // existing diagnostic digest scratch admission, independent of retention
+                    const bool digest_fits=retain_workspace && (!store || capture_fits(session.next_position));
                     assets->validate_assets_unchanged();
-                    const auto digest=model_content_identity_hex(registry.complete_session_digest(session,last_frontier));
+                    const auto digest=digest_fits?
+                        model_content_identity_hex(registry.complete_session_digest(session,last_frontier)):std::string{};
                     serve::Json diagnostics=serve::Json::object(),ids=serve::Json::array(),hashes=serve::Json::array();
                     for(const auto token:tokens)ids.push(serve::Json(static_cast<std::uint64_t>(token)));
                     for(const auto& hash:row_hashes)hashes.push(serve::Json(model_content_identity_hex(hash)));
@@ -3278,9 +4526,15 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     diagnostics.set("tokens",std::move(ids));diagnostics.set("fp32_logits_sha256",std::move(hashes));
                     diagnostics.set("final_digest",serve::Json(digest));diagnostics.set("accepted",serve::Json(out.accepted));
                     diagnostics.set("proposed",serve::Json(out.proposed));out.session_json=diagnostics.dump();
-                    if(store && !q.session_id.empty() && q.cache_retention != serve::CacheRetention::no_store) {
+                    if(named_turn && q.cache_retention != serve::CacheRetention::no_store) {
                         if(out.finish=="cancelled")store->invalidate_turn(q.session_id);
-                        else {auto envelope=capture();store->park(q.session_id,std::move(envelope));}
+                        else if(digest_fits) try {
+                            auto envelope=capture();store->park(q.session_id,std::move(envelope));
+                        } catch (const PrefixCacheFatalError&) {
+                            throw;
+                        } catch (const std::exception&) {
+                            out.cache_refusal="session-capture-failed";
+                        }
                     }
                     if(store) {
                         if(!q.session_id.empty() && q.cache_retention == serve::CacheRetention::no_store) store->no_store_skip();
@@ -3345,13 +4599,62 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                 output<<"}\n";
                 return;
             }
+            if(!options.prefix_cache_then_prompts.empty()) {
+                // CLI == HTTP: the main prompt and every --prefix-cache-then-prompt request run through the HTTP single
+                // runner's per-request path (ordinary_request: fresh target state, session and predictor, the same
+                // cache session, restore and capture), in order, against the one store of this process.
+                std::vector<std::vector<std::uint32_t>> then_followups;
+                for(const auto& then_file:options.prefix_cache_then_prompts) {
+                    auto then_prompt=read_prefix_cache_prompt(then_file);
+                    if(then_prompt.empty() || then_prompt.size()>=options.context_tokens ||
+                        options.generate_tokens>options.context_tokens-then_prompt.size())
+                        throw std::invalid_argument("prefix cache follow-up prompt and generation exceed the context");
+                    for(const auto then_token:then_prompt)
+                        if(then_token>=model.vocab_size) throw std::invalid_argument("prefix cache follow-up token exceeds vocabulary");
+                    then_followups.push_back(std::move(then_prompt));
+                }
+                const auto then_run=[&](std::span<const std::uint32_t> then_prompt,const std::string& then_file) {
+                    std::vector<std::uint32_t> then_ids;
+                    MtpServeRequest then_q;then_q.prompt=then_prompt;then_q.max_tokens=options.generate_tokens;then_q.stop_tokens=eos;
+                    if(sampler) { // sampled run: this turn builds its own (the process one is the single-request route's)
+                        std::string sampler_error;
+                        then_q.sampler=make_cli_turn_sampler(options,sampler_error);
+                        if(!sampler_error.empty()) throw std::invalid_argument(sampler_error);
+                    }
+                    then_q.on_tokens=[&](std::span<const std::uint32_t> then_new){then_ids.insert(then_ids.end(),then_new.begin(),then_new.end());return true;};
+                    const auto then_start=std::chrono::steady_clock::now();
+                    const auto then_out=ordinary_request(then_q);
+                    const auto then_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-then_start).count();
+                    const auto* then_stats=parents->tiled.cache?&parents->tiled.cache->request():nullptr;
+                    return mtp_prefix_cache_request_json(then_file,then_stats,then_out,then_ids,then_prompt.size(),then_ms);
+                };
+                auto then_main=then_run(options.tokens,{});
+                auto then_list=serve::Json::array();
+                for(std::size_t then_i=0;then_i<then_followups.size();++then_i)
+                    then_list.push(then_run(then_followups[then_i],options.prefix_cache_then_prompts[then_i]));
+                assets->validate_assets_unchanged();
+                output<<'{'<<prefill_identity_fields(prefill_options_active())<<",\"mode\":\"native-mtp-cli-prefix-cache\",\"prefix_cache\":\""
+                      <<(parents->tiled.cache && parents->tiled.cache->has_store()?"on":"off")<<"\",\"turns\":"<<1U+then_followups.size()
+                      <<",\"served_requests\":"<<served<<",\"main\":"<<then_main.dump()<<",\"followups\":"<<then_list.dump()<<"}\n";
+                return;
+            }
             if(qwen_pp::pipe_enabled()) {
-                pending=run_pair_tiled_mtp_prompt(options.tokens,model,compiled,parents->tiled,session,*target,*runtime,
+                pending=run_pair_tiled_mtp_prompt(options.tokens,{options.qwen_pair_prefix,options.qwen_pair_reason},
+                    options.qwen_pair_cut,options.qwen_pair_fixed_tiles,options.qwen_pair_native_tail,
+                    model,compiled,parents->tiled,session,*target,*runtime,
                     qualified,activated,r,dispatcher,tiled_held,tiled_receipt);
-                if(std::getenv("STRIX_QWEN_PF_PIPE_RANK")[0]=='1') return;
-            } else
-            pending=run_tiled_mtp_prompt(options.tokens,model,compiled,parents->tiled,session,*target,*runtime,qualified,activated,
-                r,dispatcher,tiled_held,tiled_receipt);
+                if(::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK")[0]=='1') return;
+            } else {
+                // The last block's predictor rows leave the prompt (strix/spec/mtp_defer.hpp): they run right after the first
+                // token is emitted, before the first draft. STRIX_MTP_DEFER_PRIME=0 keeps them in the prompt.
+                static const bool defer_prime=strix::envcfg::flag("STRIX_MTP_DEFER_PRIME",true);
+                const bool whole_prompt=spec::mtp_defer::decode_phase_priming();
+                const bool defer_here=(defer_prime || whole_prompt) && !separated_prompt && !qualify &&
+                    !component_diagnostic && !prompt_state_digest_request();
+                pending=run_tiled_mtp_prompt(options.tokens,model,compiled,parents->tiled,session,*target,*runtime,qualified,activated,
+                    r,dispatcher,tiled_held,tiled_receipt,sampler,{},{},0U,
+                    defer_here?&deferred_priming:nullptr,whole_prompt,defer_prime);
+            }
         } else
         // Prefill handoff: every later target row, window and checkpoint runs the decode execution
         // from the state this prefill produced. The pending prompt row is re-minted with the
@@ -3360,9 +4663,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             if(serial_split)pending=target->hand_off_prompt(session,pending,parents->prompt.resources,r);
             enable_draft(options.tokens);
         }
-        if (auto* lookup = dynamic_cast<FileMappedPleLookupBackend*>(parents->ple.get()))
+        if (auto* lookup = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(parents->ple.get()))
             if (auto turn = lookup->residency()) {
-                cancel_ple_lookup_prefetch(*parents->ple, parents->prefetch);
+                cancel_ple_embedding_lookup_prefetch(*parents->ple, parents->prefetch);
                 turn->phase(false);
             }
         if(parents->tiled.cache && prompt_state_digest_request()) {
@@ -3381,8 +4684,18 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         HipMtpGreedyRuntime greedy(runtime,qualified,activated,target,session,r,dispatcher,parents);
         if(window && !qualify)greedy.use_window_verifier(window);
         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
-        if(!qualify && !m.ngram_off && ngram_wanted(m.ngram_draft))enable_ngram(greedy,options.tokens);
+        greedy.set_draft_confidence_depth(m.confidence_depth);
+        greedy.set_depth_grouping(!sampler && m.decode_policy.group_by_depth);
+        if(!qualify && !m.ngram_off && (!sampler ? ngram_wanted(m.ngram_draft) :
+            !sampler->coupled() && m.ngram_draft && m.sample_speculation)) enable_ngram(greedy,options.tokens);
+        if(!qualify && sampler && !sampler->coupled() && m.sample_speculation &&
+            window && mtp_sampled_tool_draft_default()) {
+            const auto tokenizer=serve::BpeTokenizer::load_gguf(options.model_path);
+            if(const auto frame=mtp_tool_frame_config(*tokenizer)) greedy.enable_frame_draft(options.tokens,*frame);
+        }
+        if(!qualify) bind_mtp_history_copy(options,greedy,options.tokens,true);
         if(qualify){
+            settle_deferred_mtp_priming(*runtime,qualified,activated,deferred_priming);
             MtpDecodeQualificationContext context{options,parents,native,target,std::move(window),session,dispatcher,generations,greedy,*runtime,std::move(pending)};
             qualify(context);
             assets->validate_assets_unchanged();
@@ -3393,31 +4706,41 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         const auto draft_rows_begin=runtime->execution_stats().full_forward_rows;
         pending.begin_step_logits_digest();
         publish_yarn_output([&] { strix::startup::first_token(); generated.push_back(pending.predicted_token()); });
+        serve::VerifyWallByRows verify_wall;
+        const bool measure_cycle_wall=serve::cycle_receipt_enabled();
+        if(measure_cycle_wall) static_cast<void>(hip_mtp_take_serve_draft_ms());
         const auto start=std::chrono::steady_clock::now();
+        settle_deferred_mtp_priming(*runtime,qualified,activated,deferred_priming);
+        const auto prime_wall_ms=measure_cycle_wall
+            ? std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count() : 0.0;
         while(generated.size()<options.generate_tokens && generated.back()!=eos.front()) {
             check_yarn_memory();
             PrefixAsyncCapture::reap();
             if(session.next_position>=options.context_tokens){stop="context-capacity";break;}
             const auto budget=static_cast<std::uint32_t>(options.generate_tokens-generated.size());
-            auto wide=wide_copy?wide_copy->cycle(greedy,pending,budget,eos):std::nullopt;
-            const auto result=wide?std::move(*wide):greedy.cycle(pending,sampler && !m.sample_speculation?0U:m.candidate_depth,budget,eos);
+            auto cycle=mtp_native_cycle(greedy,wide_copy.get(),pending,sampler && !m.sample_speculation?0U:m.candidate_depth,
+                budget,eos,nullptr);
+            const bool wide=cycle.wide;
+            const auto result=std::move(cycle.result);
             if(result.emitted_tokens.empty())throw std::runtime_error("MTP generation made no completed target progress");
             publish_yarn_output([&] { generated.insert(generated.end(),result.emitted_tokens.begin(),result.emitted_tokens.end()); });
             pending=result.final_target;++cycles;proposed+=result.proposed_candidates;accepted+=result.accepted_candidates;
             target_rows+=result.consumed_target_rows;window_attempts+=result.attempted_target_window;window_accepts+=result.accepted_target_window;
             window_restores+=result.target_checkpoint_restored;r2_dispatches+=result.target_r2_dispatches;
-            if(!wide)++chosen_rows[std::clamp<std::uint32_t>(result.target_window_rows,1U,8U)]; // wide cycles: mtp_ngram_draft
+            if(!wide)++chosen_rows[std::clamp<std::uint32_t>(result.target_window_rows,1U,8U)];
+            if(result.verify_wall_ms) verify_wall.observe(result.target_window_rows, *result.verify_wall_ms);
         }
         const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        const auto draft_wall_ms=measure_cycle_wall ? hip_mtp_take_serve_draft_ms() : 0.0;
         if(generated.back()==eos.front())stop="eos";
-        if (auto* lookup = dynamic_cast<FileMappedPleLookupBackend*>(parents->ple.get()))
+        if (auto* lookup = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(parents->ple.get()))
             if (auto turn = lookup->residency()) {
-                cancel_ple_lookup_prefetch(*parents->ple, parents->prefetch);
+                cancel_ple_embedding_lookup_prefetch(*parents->ple, parents->prefetch);
                 turn->finish();
             }
         mtp_pool_finish_diagnostics(*parents,*runtime,session,pending);
-        const char* final_digest=std::getenv("STRIX_FINAL_STATE_DIGEST");
-        const char* prefix_digest=std::getenv("STRIX_PREFIX_CACHE_DIGEST");
+        const char* final_digest=::strix::levers::raw("STRIX_FINAL_STATE_DIGEST");
+        const char* prefix_digest=::strix::levers::raw("STRIX_PREFIX_CACHE_DIGEST");
         if(((final_digest && final_digest[0]=='1') || (prefix_digest && prefix_digest[0]=='1')) && parents->tiled.cache) {
             if(window)window->flush_pending_window();
             if(hipDeviceSynchronize()!=hipSuccess)throw std::runtime_error("MTP CLI final state diagnostic completion");
@@ -3535,7 +4858,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             <<"  \"mtp_target_window_rows_set\":[";
         if(window){const auto stats=window->owner_stats();for(std::size_t s=1;s<stats.size();++s)output<<(s>1?",":"")<<stats[s].rows;}
         output<<"],\n  \"mtp_spec_min_p\":"<<mtp_draft_min_probability(m)<<",\n"
-            <<"  \"mtp_window_controller\":\""<<(window && window->depth_controller()?"depth-v1":window && window->survival_controller()?"survival-v1":"min-p")<<"\",\n"
+            <<"  \"mtp_window_controller\":\""<<(window && window->seeds_short_prompt_costs()?"seeded-minp-v2":
+                window && window->prices_draft_steps()?"priced-minp-v1":window && window->depth_controller()?"depth-v1":
+                window && window->survival_controller()?"survival-v1":"min-p")<<"\",\n"
             <<"  \"mtp_window_option_ms_ema\":[";
         if(window){const auto stats=window->option_stats();
             for(std::size_t s=0;s<stats.size();++s)output<<(s?",":"")<<"{\"rows\":"<<stats[s].rows<<",\"active\":"<<stats[s].active
@@ -3549,23 +4874,41 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         if(window){const auto stats=window->draft_depth_stats();
             for(std::size_t s=0;s<stats.size();++s)output<<(s?",":"")<<"{\"depth\":"<<stats[s].filled
                 <<",\"samples\":"<<stats[s].samples<<",\"ms\":"<<stats[s].ms<<"}";}
+        output<<"],\n  \"mtp_depth_acceptance\":[";
+        if (window && window->depth_controller()) {
+            for (std::size_t d = 0; d < 7; ++d) {
+                const auto stats = window->depth_acceptance(d);
+                output << (d ? "," : "") << "{\"depth\":" << d + 1
+                       << ",\"tested\":" << stats.tested << ",\"accepted\":" << stats.accepted << "}";
+            }
+        }
         output<<"],\n"
             <<"  \"mtp_chosen_window_rows_histogram\":{";
         for(std::size_t t=0,first=1;t<chosen_rows.size();++t)if(chosen_rows[t]){output<<(first?"":",")<<"\""<<t<<"\":"<<chosen_rows[t];first=0;}
         output<<"},\n  \"mtp_chosen_window_rows_scope\":\"verifier-choice-per-cycle-1-is-serial-target-steps\",\n"
-            <<"  \"mtp_window_owner_cycle_ms_ema\":{";
+            <<"  \"mtp_verify_wall_by_chosen_rows\":"<<verify_wall.json()<<",\n"
+            <<"  \"mtp_verify_wall_scope\":\"host-wall-in-target-verifier-or-serial-loop-excludes-draft-reconciliation-and-wide-copy\",\n";
+        if(measure_cycle_wall) output<<"  \"mtp_generation_wall\":{\"deferred_prime_ms\":"<<prime_wall_ms
+            <<",\"draft_scope_ms\":"<<draft_wall_ms<<"},\n";
+        output<<"  \"mtp_window_owner_cycle_ms_ema\":{";
         if(window){const auto stats=window->owner_stats();
             for(std::size_t s=0;s<stats.size();++s)output<<(s?",":"")<<"\""<<stats[s].rows<<"\":{\"cycles\":"<<stats[s].cycles<<",\"ema_ms\":"<<stats[s].cycle_ms_ema
                 <<",\"probes\":"<<stats[s].probes<<"}";}
         output<<"},\n"
-            <<"  \"mtp_window_cost_model\":\""<<(window && window->depth_controller()?"depth-robust-v1":window && !window->robust_cost_model()?"legacy-ema":"robust-median-reprobe-v1")<<"\",\n"
+            <<"  \"mtp_window_cost_model\":\""<<(window && window->seeds_short_prompt_costs()?"measured-slope-prior-v2":
+                window && window->depth_controller()?"depth-robust-v1":window && !window->robust_cost_model()?"legacy-ema":"robust-median-reprobe-v1")<<"\",\n"
             <<"  \"mtp_draft_chain\":"<<(m.draft_chain?"true":"false")<<",\n"
+            <<"  \"mtp_drafter\":\""<<drafter_name<<"\",\n"
             <<"  \"mtp_draft_cache_profile\":\""<<runtime->draft_cache_profile()<<"\",\n"
             <<"  \"mtp_draft_exact_kernels\":"<<(m.draft_exact?"true":"false")<<",\n"
             <<"  \"mtp_draft_q4_head\":"<<(m.draft_q4?"true":"false")<<",\n"
+            <<"  \"mtp_draft_head_iu4\":\""<<(m.draft_head_iu4==HipMtpDraftHeadIu4::fused?"fused":
+                m.draft_head_iu4==HipMtpDraftHeadIu4::split?"split":"off")<<"\",\n"
+            <<(m.history_copy==lookup::HistoryCopyMode::off ? std::string{} :
+                "  \"mtp_history_copy\":"+mtp_history_copy_receipt(greedy.history_copy_stats())+",\n")
             <<"  \"mtp_ngram_draft\":"<<[&]{
                 if(const auto* c=greedy.context_stats())
-                    return "{\"mode\":\""+std::string(m.ngram_wide_only?"wide":(m.ngram_copy_edit?"copy":"ctx"))+"\",\"proposal_cycles\":"+std::to_string(c->cycles)+
+                    return "{\"mode\":\""+std::string(m.ngram_lookup_first?"first":m.ngram_wide_only?"wide":m.ngram_copy_edit?"copy":"ctx")+"\",\"proposal_cycles\":"+std::to_string(c->cycles)+
                         ",\"selected_cycles\":"+std::to_string(c->selected_cycles)+",\"selected_rows\":"+std::to_string(c->selected_rows)+
                         ",\"copy_first_cycles\":"+std::to_string(c->copy_first_cycles)+",\"replaced_cycles\":"+std::to_string(c->replaced_cycles)+
                         ",\"copy_first_declined\":"+std::to_string(c->copy_first_declined)+
@@ -3622,9 +4965,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         });
     } catch(...) {
         if(runtime)runtime->cancel();
-        if (auto* lookup = dynamic_cast<FileMappedPleLookupBackend*>(parents->ple.get()))
+        if (auto* lookup = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(parents->ple.get()))
             if (auto turn = lookup->residency()) {
-                cancel_ple_lookup_prefetch(*parents->ple, parents->prefetch);
+                cancel_ple_embedding_lookup_prefetch(*parents->ple, parents->prefetch);
                 turn->cancel();
             }
         throw;

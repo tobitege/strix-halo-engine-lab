@@ -1,15 +1,20 @@
 // e4b-eagle through the real engine::Coordinator (needs the staged-rows draft API). A row-invariant mock backend decodes the
 // same prompts OFF and with e4b-eagle sessions (oracle drafter for acceptance, host reference drafter for the real
 // code path), single and concurrent streams, DraftMode::on with k = 1..7; ids must equal OFF exactly.
+#include "strix/serve/cohort_decode.hpp"
 #include "common.hpp"
+
+#include <array>
+#include <optional>
 #include "gemma4/eagle/session.hpp"
 #include "gemma4/eagle/mtp/session.hpp"
 #include "gemma4/engine/coordinator.hpp"
+#include "gemma4/engine/runtime.hpp"
 #include "mock.hpp"
 
 #if !defined(STRIX_G4_DRAFT_ROWS_API)
 int main() {
-    std::printf("SKIP: staged-rows draft API (DraftSession propose_window/wants_hidden/stage_rows) is not applied\n");
+    std::printf("SKIP: staged-rows draft API (DraftSession propose_window/hidden_demand/stage_rows) is not applied\n");
     return 0;
 }
 #else
@@ -25,14 +30,23 @@ struct State final : en::StreamState {
     std::string digest() const override { return std::to_string(s.hashes.back()); }
     // MTP sessions need a KV view to draft; the scripted MTP drafter below never reads it (eagle sessions ignore it).
     bool kv_view(std::uint32_t, const KvTxn*, KvView& out) const override { out = {}; return true; }
+    std::vector<std::pair<std::uint32_t, std::uint32_t>>* binds = nullptr; // (prompt tokens, lanes) of bind_request
+    std::string form; // the band rule of the server: the INT8 KV form for one live request, exact otherwise
+    void bind_request(std::uint32_t prompt_tokens, std::uint32_t lanes) override {
+        if (binds) binds->emplace_back(prompt_tokens, lanes);
+        if (binds) form = lanes == 1 ? "g4-dattn-f2" : "exact";
+    }
+    std::string decode_attention() const override { return form; }
 };
 struct Backend final : en::Backend {
     MockTarget target;
     ModelConfig c;
     Backend() { c.hidden = target.hidden; c.vocab = target.vocab; }
     State* last = nullptr; // the coordinator creates the stream right before calling the draft factory
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> binds;
     std::unique_ptr<en::StreamState> create_stream() override {
         auto state = std::make_unique<State>();
+        state->binds = &binds;
         last = state.get();
         return state;
     }
@@ -57,17 +71,33 @@ void set_env(const char* name, const char* value) {
 }
 // Multi-stream: forwards every hook to an eagle::Session and declares (or not) a per-depth-cost drafter, as the MTP session
 // does (candidate) and DFlash does not (default false).
+struct RoundOffers {
+    std::size_t active = 0, peak = 0;
+};
 struct MultiCandidate final : en::DraftSession {
     std::unique_ptr<en::DraftSession> inner;
     bool candidate;
-    MultiCandidate(std::unique_ptr<en::DraftSession> s, bool c) : inner(std::move(s)), candidate(c) {}
+    RoundOffers* round = nullptr;
+    RoundProposal pending;
+    MultiCandidate(std::unique_ptr<en::DraftSession> s, bool c, RoundOffers* offers = nullptr)
+        : inner(std::move(s)), candidate(c), round(offers) {}
+    bool enqueue_proposal(const strix::serve::CohortProposal& lane) override {
+        if (!round) return false;
+        pending = {propose_admitted(lane.pending, lane.position, lane.room, false), 0.1};
+        round->peak = std::max(round->peak, ++round->active);
+        return true;
+    }
+    RoundProposal finish_proposal() override {
+        --round->active;
+        return pending;
+    }
     std::array<std::uint32_t, 7> propose(std::uint32_t a, std::uint64_t p) override { return inner->propose(a, p); }
     std::array<std::uint32_t, 7> propose_window(std::uint32_t a, std::uint64_t p, std::uint32_t k) override {
         return inner->propose_window(a, p, k);
     }
     void append(std::span<const float> t, std::span<const std::uint64_t> p) override { inner->append(t, p); }
     void attach(en::StreamState& state) override { inner->attach(state); }
-    bool wants_hidden() const override { return inner->wants_hidden(); }
+    strix::gemma4::HiddenDemand hidden_demand() const override { return inner->hidden_demand(); }
     void stage_rows(std::span<const float> t, std::span<const float> h, std::span<const std::uint32_t> n,
                     std::span<const std::uint64_t> p) override { inner->stage_rows(t, h, n, p); }
     void stage(std::span<const float> t, std::span<const std::uint64_t> p) override { inner->stage(t, p); }
@@ -132,7 +162,7 @@ struct Recording final : en::DraftSession {
     }
     void append(std::span<const float> t, std::span<const std::uint64_t> p) override { inner->append(t, p); }
     void attach(en::StreamState& state) override { inner->attach(state); }
-    bool wants_hidden() const override { return inner->wants_hidden(); }
+    strix::gemma4::HiddenDemand hidden_demand() const override { return inner->hidden_demand(); }
     void stage_rows(std::span<const float> t, std::span<const float> h, std::span<const std::uint32_t> n,
                     std::span<const std::uint64_t> p) override { inner->stage_rows(t, h, n, p); }
     void stage(std::span<const float> t, std::span<const std::uint64_t> p) override { inner->stage(t, p); }
@@ -183,6 +213,80 @@ int main() {
         // The confidence window is DEFAULT ON for MTP sessions; every section except the confidence one below checks the
         // AutoPolicy path, so it runs with the OFF switch.
         set_env("STRIX_G4_MTP_CONF", "0");
+        {
+            // Per-request decode regime: every admitted stream is bound once with its prompt length and the number of
+            // live requests including itself (the server resolves the TURBO decode attention band rows from them).
+            Backend bound;
+            en::Coordinator two(bound, {});
+            for (const std::size_t n : {std::size_t(5), std::size_t(9)}) {
+                en::Request req;
+                req.prompt.assign(n, 7);
+                req.max_tokens = 4;
+                req.dflash = en::DraftMode::off;
+                (void)two.submit(req);
+            }
+            EAGLE_CHECK(bound.binds.size() == 2 && bound.binds[0] == std::make_pair(5U, 1U) &&
+                        bound.binds[1] == std::make_pair(9U, 2U), "bind_request: prompt length and live lanes per admitted stream");
+            two.run();
+            // Each receipt names the decode attention form its request ran (the KV precision is never silent).
+            const auto form_of = [&](std::size_t slot) {
+                const auto receipt = two.receipt(slot);
+                const auto* f = receipt.find("decode_attention");
+                return f ? f->as_string() : std::string("(absent)");
+            };
+            EAGLE_CHECK(form_of(0) == "g4-dattn-f2" && form_of(1) == "exact",
+                        "receipt: per-request decode attention form, got %s / %s", form_of(0).c_str(), form_of(1).c_str());
+            en::Request later;
+            later.prompt.assign(6, 7);
+            later.max_tokens = 2;
+            later.dflash = en::DraftMode::off;
+            (void)two.submit(later);
+            EAGLE_CHECK(bound.binds.size() == 3 && bound.binds[2] == std::make_pair(6U, 1U), "bind_request: finished requests do not count as lanes");
+        }
+        {
+            // The server's own per-request band resolver (runtime.cpp server_decode_bands), with an injected device regime:
+            // TURBO on the device backend installs it; each request resolves the CLI band row from its prompt length,
+            // its generation (admitted - prompt = the request's max_tokens, what the CLI passes) and the live lanes.
+            namespace pr = strix::gemma4::profile;
+            en::Options o;
+            o.backend = "device";
+            o.profile = pr::resolve(pr::Name::turbo, pr::App::engine, pr::Inputs{});
+            std::vector<std::array<std::uint64_t, 3>> asked;
+            const en::DecodeRegimeProvider regime = [&](std::uint64_t tokens, std::uint64_t max_tokens, std::uint32_t lanes) {
+                asked.push_back({tokens, max_tokens, lanes});
+                return std::optional<en::DecodeRegime>(en::DecodeRegime{tokens, "fixture-exec", {}});
+            };
+            const auto bands = en::server_decode_bands(o, regime);
+            EAGLE_CHECK(bool(bands), "TURBO on the device backend installs the per-request resolver");
+            if (bands) {
+                EAGLE_CHECK(bands(8192, 8192 + 64, 1) == 2 && bands(32768, 32768 + 128, 1) == 2 && bands(65536, 65536 + 8, 1) == 2,
+                            "one live request of 8K..64K resolves g4-dattn-f2");
+                EAGLE_CHECK(bands(4096, 4096 + 64, 1) == 0 && bands(32768, 32768 + 128, 2) == 0 && bands(65537, 65537 + 8, 1) == 0,
+                            "below 8K, past 64K and with two live requests: exact");
+                EAGLE_CHECK(!asked.empty() && asked.front() == (std::array<std::uint64_t, 3>{8192, 64, 1}),
+                            "the regime gets the prompt length, the generation and the lanes");
+            }
+            auto fast = o;
+            fast.profile = pr::resolve(pr::Name::fast, pr::App::engine, pr::Inputs{});
+            auto host = o;
+            host.backend = "host";
+            EAGLE_CHECK(!en::server_decode_bands(fast, regime) && !en::server_decode_bands(host, regime),
+                        "FAST and a non-device backend install no per-request form");
+        }
+        {
+            // The promotion key of a decode run (CI-04): a known scope spells pack / route / ranks in the promotion
+            // execution only; the ordinary execution word does not change; an unknown scope spells no promotion key.
+            const std::string product = "gfx1151|AMD Radeon Graphics|cu40|mem137438953472|clk2900000|hip70253211|drv70253211";
+            const strix::profile::PromotionScope none;
+            const strix::profile::PromotionScope known{product, std::string(64, 'a'), "serve", 1U};
+            const auto plain = en::decode_regime_of(product, 8192, 64, 1, none);
+            const auto keyed = en::decode_regime_of(product, 8192, 64, 1, known);
+            EAGLE_CHECK(!plain.execution.empty() && plain.promotion_execution.empty(), "no scope: no promotion execution");
+            EAGLE_CHECK(keyed.execution == plain.execution, "the scope does not change the ordinary execution");
+            EAGLE_CHECK(keyed.promotion_execution.find("pack=" + std::string(64, 'a') + "|route=serve|ranks=1|") != std::string::npos &&
+                        keyed.promotion_execution.find("gemma4-cli,one-prompt-decode") != std::string::npos,
+                        "known scope: the promotion execution spells pack, route and ranks");
+        }
         Fixture fx;
         Rng r{41};
         // Prompt lengths at the prefill-window edges (the coordinator prefills prompt[0..n-2] in <= 8-row windows; the
@@ -264,6 +368,37 @@ int main() {
                             int(candidate), env ? env : "unset", (unsigned long long)proposals, (unsigned long long)cycles);
             }
         set_env("STRIX_G4_DRAFT_MULTI", nullptr);
+        set_env("STRIX_G4_LANE_SPEC", "1");
+        for (const std::size_t width : {1U, 2U, 4U, 8U, 16U, 32U}) {
+            Backend target;
+            RoundOffers offers;
+            en::DraftFactory draft = [&]() -> std::unique_ptr<en::DraftSession> {
+                return std::make_unique<MultiCandidate>(
+                    std::make_unique<eg::Session>(std::make_unique<Oracle>(target.target, target.last->s, small_config())),
+                    true, &offers);
+            };
+            en::Coordinator cohort(target, draft);
+            for (std::size_t lane = 0; lane < width; ++lane) {
+                en::Request req;
+                req.prompt = prompts[lane % prompts.size()];
+                req.max_tokens = 150U;
+                req.dflash = en::DraftMode::automatic;
+                EAGLE_CHECK(cohort.submit(req) == lane, "wide MTP lane admitted (%zu/%zu)", lane, width);
+            }
+            cohort.run();
+            std::uint64_t proposed = 0;
+            for (std::size_t lane = 0; lane < width; ++lane) {
+                const auto& result = cohort.result(lane);
+                EAGLE_CHECK(result.ids == off[lane % prompts.size()], "wide MTP C%zu lane %zu != solo", width, lane);
+                EAGLE_CHECK(result.peak_streams == width, "wide MTP reports the logical width");
+                proposed += result.multistream_auto_proposals;
+            }
+            if (width > 1U) {
+                EAGLE_CHECK(proposed > 0U && offers.peak > 0U && offers.active == 0U,
+                            "wide MTP C%zu dispatched and settled batch offers", width);
+            }
+        }
+        set_env("STRIX_G4_LANE_SPEC", nullptr);
 #endif
 #if defined(STRIX_G4_DRAFT_CONFIDENCE_API) && defined(STRIX_G4_DRAFT_MULTI_API)
         // Drafter-confidence-gated C1 window through the real coordinator and mtp::Session (chunked draft/extend).
@@ -461,6 +596,53 @@ int main() {
             set_env("STRIX_G4_MTP_CONF", "0");
         }
 #endif
+        {
+            // Shared emission hook (quality capture, strix::GreedyEmissionHook): forcing the OFF greedy ids reproduces them
+            // with the hook's argmax == the forced token at every step; forcing other tokens emits exactly those tokens.
+            // Steps run 0..n-1 and the logits row positions are consecutive from the anchor (prompt size - 1); every
+            // call carries a full vocabulary row. A drafting request with a hook is refused at submit.
+            const auto& prompt = prompts[4];
+            for (const bool same : {true, false}) {
+                Backend hb;
+                const auto vocab = hb.config().vocab;
+                std::vector<std::uint32_t> forced;
+                for (std::size_t i = 0; i < off[4].size() && i < 24; ++i)
+                    forced.push_back(same ? off[4][i] : std::uint32_t((off[4][i] + 7U * i + 3U) % vocab));
+                std::vector<std::uint64_t> steps, positions;
+                std::vector<std::uint32_t> winners;
+                bool full_rows = true;
+                en::Request req;
+                req.prompt = prompt;
+                req.max_tokens = forced.size();
+                req.dflash = en::DraftMode::off;
+                if (!same) req.stop_ids.clear();
+                req.emission_hook = [&](std::uint64_t step, std::uint64_t position, std::uint32_t argmax, std::span<const float> logits) {
+                    steps.push_back(step); positions.push_back(position); winners.push_back(argmax);
+                    full_rows = full_rows && logits.size() == vocab;
+                    return step < forced.size() ? forced[step] : argmax;
+                };
+                en::Coordinator coordinator(hb, {});
+                const auto slot = coordinator.submit(req);
+                coordinator.run();
+                const auto& result = coordinator.result(slot);
+                EAGLE_CHECK(result.ids == forced, "emission hook (%s): emitted ids == forced", same ? "greedy" : "other");
+                EAGLE_CHECK(full_rows, "emission hook: full vocabulary rows");
+                bool order = steps.size() == forced.size();
+                for (std::size_t i = 0; order && i < steps.size(); ++i)
+                    order = steps[i] == i && positions[i] == prompt.size() - 1 + i;
+                EAGLE_CHECK(order, "emission hook: steps 0..n-1, positions consecutive from the anchor");
+                if (same) EAGLE_CHECK(winners == forced, "emission hook: forcing the greedy ids leaves every argmax unchanged");
+            }
+            Backend rb;
+            en::Coordinator refused(rb, {});
+            en::Request req;
+            req.prompt = prompt;
+            req.emission_hook = [](std::uint64_t, std::uint64_t, std::uint32_t argmax, std::span<const float>) { return argmax; };
+            bool rejected = false;
+            try { (void)refused.submit(req); } catch (const std::exception&) { rejected = true; }
+            EAGLE_CHECK(rejected, "emission hook with drafting (dflash auto) refused");
+            std::printf("coordinator: emission hook forcing (greedy and other ids), step/position order, drafting refusal\n");
+        }
         std::printf("coordinator: eagle sessions == OFF for k in {1,4,7}, prompt lengths 1/2/8/9/16/17/random, 1 and 3 streams; oracle accepted %llu/%llu, host drafter (1 and 3 streams) %llu/%llu\n",
                     (unsigned long long)oracle_stats.accepted, (unsigned long long)oracle_stats.attempted,
                     (unsigned long long)real_stats.accepted, (unsigned long long)real_stats.attempted);

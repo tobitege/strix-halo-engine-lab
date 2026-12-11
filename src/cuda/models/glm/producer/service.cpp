@@ -10,12 +10,16 @@
 #include "expert_tier.hpp"
 #include "decode_timeline.hpp"
 #include "profile.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include "schedule.hpp"
 #include "decode_command.hpp"
 #include "crash_report.hpp"
+#include "strix/serve/http_wire.hpp"
 #include "strix/serve/json.hpp"
 #include <atomic>
 #include <cuda.h>
+#include "strix/levers.hpp"
 #include <condition_variable>
 #include <iostream>
 #include <mutex>
@@ -23,6 +27,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include "strix/levers.hpp"
 
 namespace p=strix::glm::rtxpf::producer;
 namespace w=strix::glm::import;
@@ -47,16 +52,18 @@ struct Http {
 // One bounded HTTP request per connection. No chunked bodies, pipelining,
 // duplicate Content-Length, implicit tokenization or unsupported generation fields.
 Http request(w::Socket fd){
-    std::string data;char c;while(data.find("\r\n\r\n")==std::string::npos){w::require(data.size()<16384,"HTTP header too large");w::require(recv(fd,&c,1,0)==1,"HTTP header EOF");data+=c;}
-    auto end=data.find("\r\n");auto line=data.substr(0,end);auto a=line.find(' '),b=line.rfind(' ');
+    // The shared reader: poll-bounded reads under one total deadline (header, then body at >= 1 MiB/s), token field
+    // names, plain-digit Content-Length with any repetition refused, and a body buffer that follows the bytes received.
+    strix::serve::HttpWireLimits limits;limits.max_header_bytes=16384;limits.max_body_bytes=4*1024*1024;limits.request_timeout_ms=30000;limits.reject_repeated_length=true;
+    strix::serve::HttpWireMessage message;std::string carry;
+    const std::string error=strix::serve::read_http_message([fd](char* p,std::size_t n,int ms){return strix::serve::wire_recv(fd,p,n,ms);},message,limits,carry);
+    w::require(error.empty(),error.c_str());
+    w::require(message.header("transfer-encoding").empty(),"transfer encoding unsupported");
+    auto& line=message.start;auto a=line.find(' '),b=line.rfind(' ');
     w::require(a!=std::string::npos&&a<b&&line.substr(b+1)=="HTTP/1.1","HTTP request line");
-    Http r{line.substr(0,a),line.substr(a+1,b-a-1),{}};bool seen=false;std::size_t size=0;
-    for(auto off=end+2;off+2<data.size();){auto next=data.find("\r\n",off);if(next==off)break;auto header=data.substr(off,next-off);auto colon=header.find(':');w::require(colon!=std::string::npos,"HTTP header");auto key=header.substr(0,colon);for(char& x:key)if(x>='A'&&x<='Z')x+=32;
-        if(key=="content-length"){w::require(!seen,"duplicate length");seen=true;auto value=header.substr(colon+1);auto first=value.find_first_not_of(" \t");w::require(first!=std::string::npos,"empty length");value=value.substr(first);w::require(value.find_first_not_of("0123456789")==std::string::npos&&value.size()<10,"invalid length");size=std::stoull(value);w::require(size<=4*1024*1024,"HTTP body too large");}
-        w::require(key!="transfer-encoding","transfer encoding unsupported");off=next+2;
-    }
-    if(r.method=="POST")w::require(seen,"Content-Length required");
-    r.body.resize(size);if(size)w::io(fd,std::as_writable_bytes(std::span(r.body)),false);return r;
+    Http r{line.substr(0,a),line.substr(a+1,b-a-1),{}};
+    if(r.method=="POST")w::require(message.content_length.has_value(),"Content-Length required");
+    r.body=std::move(message.body);return r;
 }
 std::vector<std::uint32_t> read_prompt(const std::string& file,unsigned capacity){
     std::ifstream in(file,std::ios::binary);w::require(bool(in),"open prompt file");std::vector<char> bytes((std::istreambuf_iterator<char>(in)),{});
@@ -211,12 +218,14 @@ int main(int argc,char** argv){p::install_crash_report();try{
     std::string command_file,command_out; // --decode-commands from a file (e.g. under a profiler that keeps stdin), results also to a file
     std::string cache,model,manifest_hash,key_file,export_dir,prompt_file,identity="glm-pf-rtx-native-v1",bind="127.0.0.1";unsigned port=8097,capacity=8192,tile=0,host_floor_gib=8,max_device_layers=43,max_pinned_layers=43;bool require_file_tier=false,allow=false,graphs=true,self_check=false,legacy_index=false,serial_stage=false,enable_generate=false,decode_commands=false,decode_profile=false;std::vector<std::string> check_prompts;unsigned decode_tokens=0;p::DecodeOptions dopts;bool plan_budget=false,print_effective=false,check_commands=false;double device_total_gib=-1,device_free_gib=-1;
     std::string device_profile; // --device-profile NAME (strix/device/profiles.hpp)
-    for(int i=1;i<argc;++i){std::string a=argv[i];if(a=="--require-file-tier")require_file_tier=true;else if(a=="--legacy-fp32-index")legacy_index=true;else if(a=="--serial-stage")serial_stage=true;else if(a=="--self-check-schedule")self_check=true;else if(a=="--allow-gpu")allow=true;else if(a=="--no-graphs")graphs=false;else if(a=="--enable-generate")enable_generate=true;else if(a=="--decode-commands")decode_commands=true;else if(a=="--reference-compare")dopts.reference_compare=true;else if(a=="--plan-budget")plan_budget=true;else if(a=="--allow-pending"){}else if(a=="--print-effective-config")print_effective=true;else if(a=="--check-decode-commands")check_commands=true;else if(a=="--decode-profile")decode_profile=true;else {w::require(i+1<argc,"missing option argument");std::string value=argv[++i];if(a=="--profile"){}else if(a=="--dgpu"){dgpu_value=value;dgpu_given=true;}else if(a=="--cache")cache=value;else if(a=="--model")model=value;else if(a=="--cache-manifest-sha256")manifest_hash=value;else if(a=="--key-file")key_file=value;else if(a=="--export-state")export_dir=value;else if(a=="--prompt"){prompt_file=value;check_prompts.push_back(value);}else if(a=="--identity")identity=value;else if(a=="--decode"){auto n=std::stoul(value);w::require(n>=1&&n<=131072,"decode token count");decode_tokens=unsigned(n);}else if(a=="--expert-tier")dopts.expert_tier=value;else if(a=="--unit-file")dopts.unit_file=value;else if(a=="--vram-total-gib")dopts.vram_total_gib=std::stod(value);else if(a=="--ram-total-gib")dopts.ram_total_gib=std::stod(value);else if(a=="--device-total-gib")device_total_gib=std::stod(value);else if(a=="--device-free-gib")device_free_gib=std::stod(value);else if(a=="--tier-vram-gib")dopts.tier_vram_gib=std::stod(value);else if(a=="--tier-ram-gib")dopts.tier_ram_gib=std::stod(value);
+    bool no_mtp = false;
+    for(int i=1;i<argc;++i){std::string a=argv[i];if(strix::session::speculation_opt_out_argument(a))no_mtp=true;else if(a=="--require-file-tier")require_file_tier=true;else if(a=="--legacy-fp32-index")legacy_index=true;else if(a=="--serial-stage")serial_stage=true;else if(a=="--self-check-schedule")self_check=true;else if(a=="--allow-gpu")allow=true;else if(a=="--no-graphs")graphs=false;else if(a=="--enable-generate")enable_generate=true;else if(a=="--decode-commands")decode_commands=true;else if(a=="--reference-compare")dopts.reference_compare=true;else if(a=="--plan-budget")plan_budget=true;else if(a=="--allow-pending"){}else if(a=="--print-effective-config")print_effective=true;else if(a=="--check-decode-commands")check_commands=true;else if(a=="--decode-profile")decode_profile=true;else {w::require(i+1<argc,"missing option argument");std::string value=argv[++i];if(a=="--profile"){}else if(a=="--dgpu"){dgpu_value=value;dgpu_given=true;}else if(a=="--cache")cache=value;else if(a=="--model")model=value;else if(a=="--cache-manifest-sha256")manifest_hash=value;else if(a=="--key-file")key_file=value;else if(a=="--export-state")export_dir=value;else if(a=="--prompt"){prompt_file=value;check_prompts.push_back(value);}else if(a=="--identity")identity=value;else if(a=="--decode"){auto n=std::stoul(value);w::require(n>=1&&n<=131072,"decode token count");decode_tokens=unsigned(n);}else if(a=="--expert-tier")dopts.expert_tier=value;else if(a=="--unit-file")dopts.unit_file=value;else if(a=="--vram-total-gib")dopts.vram_total_gib=std::stod(value);else if(a=="--ram-total-gib")dopts.ram_total_gib=std::stod(value);else if(a=="--device-total-gib")device_total_gib=std::stod(value);else if(a=="--device-free-gib")device_free_gib=std::stod(value);else if(a=="--tier-vram-gib")dopts.tier_vram_gib=std::stod(value);else if(a=="--tier-ram-gib")dopts.tier_ram_gib=std::stod(value);
         else if(a=="--tier-spare-slots"){dopts.tier_spare_slots=unsigned(std::stoul(value));dopts.tier_spare_permille=0;}else if(a=="--tier-spare-percent"){const double v=std::stod(value);if(!(v>=0&&v<=50))throw std::runtime_error("--tier-spare-percent must be in [0, 50]");dopts.tier_spare_permille=unsigned(v*10+0.5);}else if(a=="--expert-residency")dopts.expert_residency=value;else if(a=="--expert-routes")dopts.expert_routes=value;else if(a=="--routes-out")dopts.routes_out=value;else if(a=="--routes-prefill"){w::require(value=="0"||value=="1","--routes-prefill 0|1");dopts.routes_prefill=value=="1";}
         else if(a=="--tier-policy"){w::require(value=="lru"||value=="scored"||value=="auto","--tier-policy must be lru, scored or auto");dopts.tier_policy=value;}else if(a=="--tier-predict"){w::require(value=="0"||value=="1","--tier-predict 0|1");dopts.tier_predict=value=="1";}
         else if(a=="--skip-empty-expert-groups"){w::require(value=="0"||value=="1","--skip-empty-expert-groups 0|1");dopts.skip_empty_expert_groups=value=="1";}
         else if(a=="--persistent-dense-fp16"){w::require(value=="0"||value=="1","--persistent-dense-fp16 0|1");dopts.persistent_dense_fp16=value=="1";}
         else if(a=="--dsa-short-skip")p::set_dsa_short_skip_value(dopts,value);
+        else if(a=="--hc-projection")p::set_hc_projection_value(dopts,value);
         else if(a=="--device-profile")device_profile=value;
         else if(a=="--decode-row-kernels")p::set_row_kernels_value(dopts,value);
         else if(a=="--command-file")command_file=value;else if(a=="--command-out")command_out=value;
@@ -273,11 +282,19 @@ int main(int argc,char** argv){p::install_crash_report();try{
     for(auto [lever,flag]:{std::pair<const char*,bool*>{"skip_empty_expert_groups",&dopts.skip_empty_expert_groups},{"persistent_dense_fp16",&dopts.persistent_dense_fp16},{"prefill_overlap",&dopts.prefill_overlap}})
         if(auto* e=prof.find(lever);e&&e->status!=rp::Status::explicit_cli&&e->status!=rp::Status::pending)*flag=e->value!="off"&&e->value!="0";
     if(auto* e=use("dsa_short_skip"))p::set_dsa_short_skip_value(dopts,e->value);
+    if(auto* e=use("hc_projection"))p::set_hc_projection_value(dopts,e->value);
     if(auto* e=prof.find("decode_row_kernels");e&&e->status!=rp::Status::explicit_cli&&e->status!=rp::Status::pending)p::set_row_kernels_value(dopts,e->value);
     // mtp_self_spec from the profile applies where it can run (the tierstream cache, no --routes-out); --mtp-self-spec 1 elsewhere is an error.
     if(auto* e=prof.find("mtp_self_spec");e&&e->status!=rp::Status::explicit_cli&&e->status!=rp::Status::pending)
         {dopts.mtp_spec=e->value!="off"&&e->value!="0"&&dopts.expert_tier=="tierstream"&&dopts.routes_out.empty();dopts.spec_always=e->value=="always";}
-    if(auto* e=prof.find("lookup_drafts");e&&e->status!=rp::Status::explicit_cli&&e->status!=rp::Status::pending)dopts.spec_lookup=e->value!="off"&&e->value!="0";
+    if (no_mtp || strix::session::speculation_environment_off(
+            strix::envcfg::lookup_unrecorded(strix::session::speculation_environment))) {
+        dopts.mtp_spec = false;
+        dopts.spec_lookup = false;
+    } else if (auto* e = prof.find("lookup_drafts"); e && e->status != rp::Status::explicit_cli &&
+               e->status != rp::Status::pending) {
+        dopts.spec_lookup = dopts.mtp_spec && e->value != "off" && e->value != "0";
+    }
     if(auto* e=prof.find("restore_decode_residency");e&&e->status!=rp::Status::explicit_cli)dopts.restore_decode_residency=e->value!="off"&&e->value!="0";
     if(auto* e=prof.find("flush_ready");e&&e->status!=rp::Status::explicit_cli)dopts.tier_flush_ready=e->value!="off"&&e->value!="0";
     if(auto* e=prof.find("predicted_prefetch");e&&(e->status==rp::Status::pending||e->status==rp::Status::profile||e->status==rp::Status::unqualified))dopts.tier_predict=e->value=="1";
@@ -302,6 +319,7 @@ int main(int argc,char** argv){p::install_crash_report();try{
         if(lever=="persistent_dense_fp16")return dopts.persistent_dense_fp16?"1 (dropped at startup if the plan cannot afford it)":"0";
         if(lever=="prefill_overlap")return dopts.prefill_overlap?"1 (off when the arena cannot keep two layers)":"0";
         if(lever=="dsa_short_skip")return dopts.dsa_short_skip?"1":"0";
+        if(lever=="hc_projection")return p::hc_projection_name(dopts);
         if(lever=="decode_row_kernels")return p::row_kernels_name(dopts);
         if(lever=="mtp_self_spec")return dopts.mtp_spec?"1":"0";
         if(lever=="lookup_drafts")return dopts.spec_lookup?"1":"0";
@@ -316,7 +334,7 @@ int main(int argc,char** argv){p::install_crash_report();try{
     // feeds it every request shape the harness plans).
     if(check_commands){for(std::string line;std::getline(std::cin,line);){auto r=Json::object();
             try{auto c=p::parse_decode_command(strix::serve::parse_json(line));if(!c.row_kernels.empty()){p::DecodeOptions d;p::set_row_kernels_value(d,c.row_kernels);r.set("row_kernels",p::row_kernels_name(d));}
-                if(c.dsa_short_skip>=0)r.set("dsa_short_skip",c.dsa_short_skip);
+                if(c.dsa_short_skip>=0)r.set("dsa_short_skip",c.dsa_short_skip);if(c.hc_packed>=0)r.set("hc_projection",c.hc_packed?"packed":"serial");
                 if(c.decode_profile>=0)r.set("decode_profile",c.decode_profile==1);r.set("ok",true);r.set("op",c.op);r.set("steps",int(c.steps));r.set("row_tile",int(c.row_tile));r.set("export_dir",!c.export_dir.empty());r.set("order",c.order);}
             catch(const std::exception& e){r.set("ok",false);r.set("error",std::string(e.what()));}
             std::cout<<r.dump()<<"\n"<<std::flush;}
@@ -347,7 +365,7 @@ int main(int argc,char** argv){p::install_crash_report();try{
     const char* visible=std::getenv("CUDA_VISIBLE_DEVICES");p::require_pro_uuid(visible?visible:"");
     if(!dgpu_given)p::dgpu::check_visible(visible,p::dgpu::enumerate()); // a non-PRO card is refused before any CUDA resource
     w::require((cache.empty()!=model.empty())&&(!cache.empty()? !manifest_hash.empty():manifest_hash.empty())&&(!key_file.empty()||!export_dir.empty()||self_check||decode_tokens||decode_commands)&&port>0&&port<=65535,"exactly one of --model or --cache (with pinned manifest SHA), key-file (HTTP) and valid port required");
-    if(const char* off=std::getenv("STRIX_GLM_RTX_PREFILL"))w::require(std::string(off)!="0","native prefill disabled");
+    if(const char* off=::strix::levers::raw("STRIX_GLM_RTX_PREFILL"))w::require(std::string(off)!="0","native prefill disabled");
     const bool decode=decode_tokens||decode_commands||enable_generate;
     // Every generation and timing entry point runs on the cached tierstream
     // backend; the reference backend only inside the untimed compare (--reference-compare).
@@ -388,6 +406,7 @@ int main(int argc,char** argv){p::install_crash_report();try{
             // Optional per-command decode_row_kernels / dsa_short_skip / decode timeline (in-process A/B over one load); they stay set.
             if(!cmd.row_kernels.empty())runtime.set_row_kernels(cmd.row_kernels);
             if(cmd.dsa_short_skip>=0)runtime.set_dsa_short_skip(cmd.dsa_short_skip==1);
+            if(cmd.hc_packed>=0)runtime.set_hc_projection(cmd.hc_packed==1);
             if(cmd.decode_profile>=0)runtime.set_decode_profile(cmd.decode_profile==1);
             if(cmd.lookup>=0)runtime.set_spec_lookup(cmd.lookup==1);
             auto tokens=read_prompt(cmd.prompt,capacity);const auto steps=cmd.steps;w::require(steps>=1&&steps<=64&&tokens.size()+steps+1<=capacity,"command steps/capacity");
@@ -404,7 +423,7 @@ int main(int argc,char** argv){p::install_crash_report();try{
                 std::cerr<<"FAILED-RECEIPT "<<f.dump()<<"\n"<<std::flush;throw;}
             persist_residency(runtime,out);
             out.set("memory",strix::serve::parse_json(runtime.memory_report("request:"+op))); // measured peaks vs the whole-device caps
-            out.set("op",op);out.set("row_kernels",runtime.row_kernels());out.set("dsa_short_skip",runtime.dsa_short_skip()?1:0);out.set("prompt",cmd.prompt);out.set("wall_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());emit(out);
+            out.set("op",op);out.set("row_kernels",runtime.row_kernels());out.set("dsa_short_skip",runtime.dsa_short_skip()?1:0);out.set("hc_projection",runtime.hc_packed()?"packed":"serial");out.set("prompt",cmd.prompt);out.set("wall_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());emit(out);
         }
         return 0;
     }
@@ -433,9 +452,12 @@ int main(int argc,char** argv){p::install_crash_report();try{
     auto expected_key=w::read_key(key_file);p::SocketRuntime sockets;
     w::SocketOwner listener;listener.fd=socket(AF_INET,SOCK_STREAM,0);w::require(listener.fd!=w::bad_socket,"HTTP socket");sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(static_cast<u_short>(port));w::require(inet_pton(AF_INET,bind.c_str(),&address.sin_addr)==1,"numeric HTTP bind");
     w::require(::bind(listener.fd,reinterpret_cast<sockaddr*>(&address),sizeof address)==0&&listen(listener.fd,8)==0,"HTTP bind/listen");
-    std::mutex busy;std::atomic<unsigned> connections=0;
-    for(;;){auto fd=accept(listener.fd,nullptr,nullptr);if(fd==w::bad_socket)continue;if(connections.fetch_add(1)>=8){--connections;w::close_socket(fd);continue;}
-        std::thread([&,fd]{w::SocketOwner client;client.fd=fd;DWORD timeout=120000;setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<char*>(&timeout),sizeof timeout);setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<char*>(&timeout),sizeof timeout);
+    const auto request_levers = strix::levers::capture_process();
+    std::mutex busy;std::atomic<int> connections=0;
+    for(;;){auto fd=accept(listener.fd,nullptr,nullptr);if(fd==w::bad_socket){std::this_thread::sleep_for(std::chrono::milliseconds(10));continue;}
+        if(!strix::serve::spawn_counted_connection(connections,8,[&,fd]{w::SocketOwner client;client.fd=fd;DWORD timeout=120000;setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<char*>(&timeout),sizeof timeout);setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<char*>(&timeout),sizeof timeout);
+            using strix::levers::RequestScope;
+            const RequestScope lever_scope(request_levers, RequestScope::Layer::startup);
             try{auto req=request(fd);if(req.method=="GET"&&req.path=="/health"){response(fd,200,health);}
                 else if(req.method=="POST"&&req.path=="/v1/prefill"){
                     auto body=strix::serve::parse_json(req.body);fields(body,{"tokens","handoff","identity"});auto& handoff=field(body,"handoff");fields(handoff,{"rank0","rank1","key","node_identity","dsa_once","index_tail"});
@@ -451,7 +473,7 @@ int main(int argc,char** argv){p::install_crash_report();try{
                     // index_tail (wire Begin.version 3/4): the DSA index key/gate carry only the open pool block's rows.
                     const bool index_tail=handoff.find("index_tail")&&handoff.find("index_tail")->as_bool();
                     std::vector<std::uint32_t> tokens;for(auto& t:field(body,"tokens").as_array()){auto n=t.as_int();w::require(n>=0&&n<154880,"token out of vocabulary");tokens.push_back(std::uint32_t(n));}w::require(tokens.size()>=2&&tokens.size()<=capacity,"prompt capacity");
-                    std::unique_lock lock(busy,std::try_to_lock);if(!lock.owns_lock()){response(fd,503,"{\"error\":\"producer busy\"}");--connections;return;}
+                    std::unique_lock lock(busy,std::try_to_lock);if(!lock.owns_lock()){response(fd,503,"{\"error\":\"producer busy\"}");return;}
                     auto started=std::chrono::steady_clock::now();w::Begin b;b.layers=46;b.frontier=tokens.size()-1;b.total=tokens.size();b.node=node;b.producer=id;b.version=w::wire_version(dsa_once,index_tail);b.model=w::unhex(runtime.model_sha256());b.prompt=w::hash(std::as_bytes(std::span(tokens)));std::random_device random;for(auto& x:b.transaction.bytes)x=std::uint8_t(random());
                     auto connect_rank=[&](unsigned rank){auto begin=b;begin.rank=rank;auto endpoint=field(handoff,rank?"rank1":"rank0").as_string();return std::make_unique<p::Sender>(endpoint,expected_key,begin);};
                     auto c0=std::async(std::launch::async,connect_rank,0),c1=std::async(std::launch::async,connect_rank,1);
@@ -460,20 +482,19 @@ int main(int argc,char** argv){p::install_crash_report();try{
                     const auto produced=std::chrono::steady_clock::now();rank0.drain();rank1.drain();auto s0=std::async(std::launch::async,[&]{rank0.sender->commit();}),s1=std::async(std::launch::async,[&]{rank1.sender->commit();});s0.get();s1.get();
                     auto receipt=Json::object();receipt.set("status","LOCALLY_SEALED_BOTH");receipt.set("global_commit","requires both node receipts");receipt.set("qualification","DRAFT");receipt.set("requested_route","rtx-native");receipt.set("effective_route","rtx-native");receipt.set("producer_identity",id);receipt.set("node_prefill_identity",node=="r1b"?"r1":node);receipt.set("node_decode_identity",node);receipt.set("composed_identity",id+"+"+(node=="r1b"?"r1":node)+"+"+node);receipt.set("model_sha256",runtime.model_sha256());receipt.set("producer_executable_sha256",executable_hash);receipt.set("cache_manifest_sha256",model.empty()?Json(manifest_hash):Json());receipt.set("weight_source",model.empty()?"cache":"shards");receipt.set("qualification_receipt",Json());receipt.set("node_executable_hashes",Json());receipt.set("phase_timings",strix::serve::parse_json(runtime.timings()));receipt.set("fallback_reason",Json());receipt.set("frontier",std::uint64_t(b.frontier));receipt.set("mtp","prefix pairs complete; node seed pending");receipt.set("raw_bytes",rank0.sender->raw_bytes()+rank1.sender->raw_bytes());receipt.set("wire_bytes",rank0.sender->wire_bytes()+rank1.sender->wire_bytes());receipt.set("wire_bytes_rank0",rank0.sender->wire_bytes());receipt.set("wire_bytes_rank1",rank1.sender->wire_bytes());receipt.set("dsa_once",dsa_once);receipt.set("wire_version",int(b.version));receipt.set("producer_ms",std::chrono::duration<double,std::milli>(produced-started).count());receipt.set("total_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());receipt.set("capacity_cache_profile",strix::serve::parse_json(health));persist_residency(runtime,receipt);response(fd,200,receipt.dump());
                 }else if(req.method=="POST"&&req.path=="/v1/generate"){
-                    if(!enable_generate){response(fd,404,"{\"error\":\"generation not enabled (--enable-generate)\"}");--connections;return;}
+                    if(!enable_generate){response(fd,404,"{\"error\":\"generation not enabled (--enable-generate)\"}");return;}
                     p::GenerateRequest g;
                     try{g=p::parse_generate(strix::serve::parse_json(req.body),capacity);
                         auto supplied=w::unhex(g.key_hex);if(!w::secure_equal(w::hash(std::as_bytes(std::span(supplied.bytes))),w::hash(expected_key)))throw p::RequestError(401,"generate key authentication failed");}
-                    catch(const p::RequestError& e){auto j=Json::object();j.set("error",e.what());response(fd,e.code,j.dump());--connections;return;}
-                    catch(const std::exception&){response(fd,400,"{\"error\":\"malformed generate request\"}");--connections;return;}
-                    std::unique_lock lock(busy,std::try_to_lock);if(!lock.owns_lock()){response(fd,503,"{\"error\":\"producer busy\"}");--connections;return;}
+                    catch(const p::RequestError& e){auto j=Json::object();j.set("error",e.what());response(fd,e.code,j.dump());return;}
+                    catch(const std::exception&){response(fd,400,"{\"error\":\"malformed generate request\"}");return;}
+                    std::unique_lock lock(busy,std::try_to_lock);if(!lock.owns_lock()){response(fd,503,"{\"error\":\"producer busy\"}");return;}
                     try{auto receipt=strix::serve::parse_json(runtime.generate(g.tokens,g.max_new,g.stop,false));identity_fields(receipt);runtime.reset_session();
                         const bool within=finalize_memory(runtime,receipt,"request:generate");response(fd,within?200:507,receipt.dump());} // finalization inside the boundary
                     catch(const std::exception& e){auto j=failed_receipt(runtime,std::string("generation failed; session invalidated: ")+e.what(),"request:generate (failed)");
                         try{runtime.reset_session();}catch(...){}identity_fields(j);response(fd,500,j.dump());}
                 }else response(fd,404,"{\"error\":\"unknown endpoint\"}");
             }catch(const std::exception&){try{response(fd,400,"{\"error\":\"prefill rejected or aborted; no global commit receipt\"}");}catch(...){} }
-            --connections;
-        }).detach();
+        })){w::close_socket(fd);}  // at the cap or no thread: refused, never counted
     }
 }catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<"\n";return 1;}}

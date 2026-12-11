@@ -1,9 +1,11 @@
 #include "strix/prefix_state_cache.hpp"
+#include "strix/prefix_restore_plan.hpp"
 #include "strix/model_content_hash.hpp"
 #include "../apps/prefix_state_cache_identity.hpp"
 #include "strix/arithmetic_lineage.hpp"
 #include "strix/unbuffered_file.hpp"
 #include "state_file_fixtures.inc"
+#include "strix/levers.hpp"
 
 #include <chrono>
 #include <cstring>
@@ -15,6 +17,8 @@
 #include <thread>
 #include <atomic>
 #include <array>
+#include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <new>
 #include <iterator>
@@ -45,6 +49,11 @@ void operator delete[](void* p,std::size_t) noexcept {::operator delete(p);}
 
 namespace strix {
 struct PrefixStateCacheTestAccess {
+    // A later metadata charge exceeds the remaining allowance, so insert() refuses for budget.
+    static void refuse_metadata(PrefixStateCache& cache) {
+        std::lock_guard lock(cache.mutex_);
+        cache.metadata_allowance_=0;
+    }
     static void decline_while_locked(PrefixStateCache& cache) {
         std::lock_guard lock(cache.mutex_);
         // A recursive store lock hangs this regression; heap allocation throws.
@@ -96,6 +105,8 @@ struct PrefixStateCacheTestAccess {
     }
 };
 }
+// tests/prefix_dma_tests.cpp: the late publication budget refusal.
+void prefix_test_refuse_metadata(strix::PrefixStateCache& cache) {strix::PrefixStateCacheTestAccess::refuse_metadata(cache);}
 
 namespace {
 void require(bool ok, const char* message) {
@@ -204,7 +215,7 @@ std::vector<char> prefix_file_bytes(const std::filesystem::path& p) {
 // Unbuffered segment/checkpoint files: byte-identical to the buffered writer, restorable by
 // either reader (old files keep working), multi-chunk payloads with unaligned tails.
 void prefix_unbuffered_io_tests(const std::filesystem::path& root) {
-    const char* previous = std::getenv("STRIX_SESSION_DIRECT_IO");
+    const char* previous = ::strix::levers::raw("STRIX_SESSION_DIRECT_IO");
     const std::optional<std::string> saved = previous ? std::optional<std::string>{previous} : std::nullopt;
     const auto id = identity_of("unbuffered identity");
     std::vector<std::uint32_t> tokens;
@@ -262,7 +273,7 @@ void prefix_unbuffered_io_tests(const std::filesystem::path& root) {
 // Prefix files written before unbuffered I/O restore in both read modes, and today's writer
 // (either mode) produces exactly those files.
 void old_format_prefix_tests(const std::filesystem::path& root) {
-    const char* previous = std::getenv("STRIX_SESSION_DIRECT_IO");
+    const char* previous = ::strix::levers::raw("STRIX_SESSION_DIRECT_IO");
     const std::optional<std::string> saved = previous ? std::optional<std::string>{previous} : std::nullopt;
     const auto id = identity_of("fixture prefix identity");
     const std::uint32_t rows = 4;
@@ -319,6 +330,95 @@ void old_format_prefix_tests(const std::filesystem::path& root) {
 
 void prefix_dma_tests();
 
+void capture_staging_invariant_tests() {
+    const std::uint64_t row=3072, fixed=5ULL<<20, block=128;
+    for(const std::uint64_t tile:{2048ULL,8192ULL,16384ULL}) {
+        const auto pool=strix::prefix_capture_staging_bytes(0,row,fixed,block,tile);
+        const auto cap=strix::prefix_capture_staging_bytes(0,row,fixed,block,tile);
+        const auto largest=row*tile+fixed; // first full-T capture, no retained segments, fixed state selected
+        require(pool>=largest && pool==cap,"pool staging holds the largest full-T capture");
+        require(row*(tile/2)+fixed<=pool,"intermediate checkpoint is publishable");
+        require(row*block+fixed<largest,"block-sized pool was too small");
+    }
+    require(strix::prefix_capture_staging_bytes(777,row,fixed,block,8192)==777,"explicit cap is honored");
+    require(strix::prefix_capture_staging_bytes(0,row,fixed,16384,2048)==row*16384+fixed,"block larger than tile");
+}
+
+
+static void grouped_restore_plan_tests() {
+    using namespace strix;
+    const auto request=[](std::uint32_t slot,std::uint64_t pos) {
+        RestoreSlotRequest r;r.slot=slot;r.entry={"key"+std::to_string(slot),pos,true,true,true,RestoreLineageKind::full_t};
+        r.copies={{RestoreOp::target_copy,4096+slot},{RestoreOp::target_copy,512},{RestoreOp::predictor_copy,64}};
+        r.facts={pos,1024,true,false,false,false,true,128};
+        return r;
+    };
+    std::vector<RestoreSlotRequest> reqs;
+    for(std::uint32_t s=0;s<4;++s) reqs.push_back(request(s,1024U*(s+1U)));
+    auto plan=plan_grouped_restore(reqs);
+    require(plan.admitted_count()==4,"grouped restore: four clean slots admitted");
+    for(std::uint32_t s=0;s<4;++s) {
+        const auto& p=plan.slots[s];
+        require(p.slot==s && p.key=="key"+std::to_string(s) && p.position==1024U*(s+1U),"per-slot lineage keeps its own entry");
+        require(p.copies.size()==3 && p.copies[0].bytes==4096+s && p.copies[2].op==RestoreOp::predictor_copy,
+                "per-slot copies in order, predictor last");
+    }
+    reqs[1].facts.suffix_class_equal=false;
+    reqs[2].facts.cohort=true;
+    reqs[3].facts.nested=true;
+    plan=plan_grouped_restore(reqs);
+    require(plan.admitted_count()==1 && plan.slots[0].admitted(),"only the proven slot proceeds");
+    require(plan.slots[1].refusal==RestoreRefusal::suffix_class_differs && plan.slots[1].rollback() && plan.slots[1].copies.empty(),
+            "suffix class differing rolls back that slot alone");
+    require(plan.slots[2].refusal==RestoreRefusal::grouped_or_cohort_or_nested &&
+            plan.slots[3].refusal==RestoreRefusal::grouped_or_cohort_or_nested,"cohort and nesting refused with a reason");
+    reqs[1]=request(1,2048);reqs[1].facts.claimed_position=1024;
+    require(plan_grouped_restore(reqs).slots[1].refusal==RestoreRefusal::lineage_position_mismatch,"position must match lineage");
+    reqs[1]=request(1,2048);reqs[1].facts.grid_rows=1536;
+    require(plan_grouped_restore(reqs).slots[1].refusal==RestoreRefusal::boundary_off_grid,"boundary must sit on the slot grid");
+    reqs[1]=request(1,2048);reqs[1].entry.producer_alone=false;
+    require(plan_grouped_restore(reqs).slots[1].refusal==RestoreRefusal::producer_not_full_t_alone,"producer must be full-T alone in its owner");
+    reqs[1]=request(1,2048);std::swap(reqs[1].copies[1],reqs[1].copies[2]);
+    require(plan_grouped_restore(reqs).slots[1].refusal==RestoreRefusal::copy_order_invalid,"predictor before a target copy refused");
+    reqs[1]=request(1,2048);reqs[1].copies.pop_back();
+    require(plan_grouped_restore(reqs).slots[1].refusal==RestoreRefusal::predictor_missing,"missing predictor refused");
+    reqs[1]=request(1,2048);reqs[2].slot=1;
+    plan=plan_grouped_restore(reqs);
+    require(plan.slots[2].refusal==RestoreRefusal::duplicate_slot && plan.slots[1].admitted(),"duplicate slot id refused after the first");
+    // Row-class entries (batch sub-T): the boundary is checked on the 128-row class grid, not the slot's T grid.
+    auto row=request(5,1152);row.entry.kind=RestoreLineageKind::row_class;row.facts.grid_rows=2048;
+    require(preflight_slot_restore(row)==RestoreRefusal::none,"row-class boundary on the class grid is admitted");
+    auto full=request(5,1152);full.facts.grid_rows=2048;
+    require(preflight_slot_restore(full)==RestoreRefusal::boundary_off_grid,"full-T entry keeps the T grid");
+    row.facts.class_grid_rows=0;
+    require(preflight_slot_restore(row)==RestoreRefusal::boundary_off_grid,"row-class entry without a class grid refused");
+    row=request(5,1100);row.entry.kind=RestoreLineageKind::row_class;
+    require(preflight_slot_restore(row)==RestoreRefusal::boundary_off_grid,"row-class boundary off the class grid refused");
+    row=request(5,1152);row.entry.kind=RestoreLineageKind::row_class;row.facts.grouped=true;
+    require(preflight_slot_restore(row)==RestoreRefusal::grouped_or_cohort_or_nested,"groupable row-class suffix refused");
+    row.facts.grouped=false;row.facts.suffix_class_equal=false;
+    require(preflight_slot_restore(row)==RestoreRefusal::suffix_class_differs,"unproven row-class continuation refused");
+    // Production cohort: one held restore per slot; a release frees only its own slot.
+    GroupedRestoreLedger ledger;
+    auto a=ledger.admit(request(1,1024));
+    auto b=ledger.admit(request(2,2048));
+    require(a.first.admitted() && b.first.admitted() && a.second && b.second && ledger.held()==2,"two slots hold admitted restores");
+    require(a.first.copies.size()==3 && a.first.copies[0].bytes==4097 && b.first.copies[0].bytes==4098 &&
+        a.first.position==1024 && b.first.position==2048,"each held slot keeps its own copy list and position");
+    auto dup=ledger.admit(request(1,3072));
+    require(dup.first.refusal==RestoreRefusal::duplicate_slot && !dup.second && ledger.held()==2,
+        "a second restore for a held slot is refused without a ticket");
+    auto bad=request(3,1024);bad.facts.cohort=true;
+    auto refused=ledger.admit(bad);
+    require(refused.first.refusal==RestoreRefusal::grouped_or_cohort_or_nested && !refused.second && ledger.held()==2,
+        "a refused slot holds nothing");
+    a.second.reset();
+    require(ledger.held()==1 && b.second,"cancelling slot 1 releases only slot 1");
+    auto again=ledger.admit(request(1,3072));
+    require(again.first.admitted() && again.second && ledger.held()==2,"slot 1 admits again after its release");
+    {GroupedRestoreLedger::Ticket moved=std::move(b.second);require(!b.second && moved && moved.slot()==2,"ticket moves");}
+    require(ledger.held()==1,"a destroyed ticket releases its slot");
+}
 int main(int argc, char** argv) {
     if (argc == 3) {
         try {
@@ -379,7 +479,48 @@ int main(int argc, char** argv) {
     }
     const auto dir = std::filesystem::temp_directory_path() /
         ("strix-prefix-cache-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    capture_staging_invariant_tests();
     try {
+        {
+            using namespace strix;
+            const auto compiled = identity_of("compiled state and arithmetic");
+            const std::array assets{identity_of("model"), identity_of("pack"), identity_of("draft")};
+            const auto key = prefix_cache_contract_identity(compiled, 1, 0, assets);
+            require(key == prefix_cache_contract_identity(compiled, 1, 0, assets), "stable contract identity");
+            require(key != prefix_cache_contract_identity(compiled, 2, 0, assets), "runner is part of the key");
+            require(key != prefix_cache_contract_identity(compiled, 1, 1, assets) &&
+                key != prefix_cache_contract_identity(compiled, 1, 3, assets), "tier is part of the key");
+            require(key != prefix_cache_contract_identity(identity_of("different arithmetic"), 1, 0, assets),
+                "compiled arithmetic is part of the key");
+            for (std::size_t role = 0; role < assets.size(); ++role) {
+                auto changed = assets;
+                changed[role] = identity_of("replacement bytes");
+                require(key != prefix_cache_contract_identity(compiled, 1, 0, changed), "each asset role changes the key");
+            }
+            auto unknown = assets;
+            unknown.back() = {};
+            bool refused = false;
+            try { (void)prefix_cache_contract_identity(compiled, 1, 0, unknown); }
+            catch (const std::exception&) { refused = true; }
+            require(refused, "unknown asset refuses construction");
+
+            for (const auto block : {128U, 1024U, 2048U, 8192U, 16384U}) {
+                std::vector<std::uint32_t> tokens(262144U + 1U);
+                for (std::uint32_t i = 0; i < tokens.size(); ++i) tokens[i] = i % 949U;
+                std::vector<ModelContentIdentity> incremental;
+                for (const auto size : {1024U, 2048U, 4096U, 8192U, 16384U, 32768U, 65536U, 131072U, 262144U}) {
+                    extend_prefix_cache_block_digests(incremental, key, tokens, block, size / block);
+                    require(incremental == prefix_cache_block_digests(key, tokens, block, size / block),
+                        "incremental token chain equals the lookup chain at every boundary");
+                    if (size >= block) {
+                        const auto last = size / block - 1U;
+                        const auto& parent = last ? incremental[last - 1U] : key;
+                        require(incremental.back() == prefix_cache_block_digest(parent,
+                            std::span(tokens).subspan(last * block, block)), "partial final block remains outside the chain");
+                    }
+                }
+            }
+        }
         {
             constexpr const char* key = "STRIX_QPF2K_MOE_ROUTE_BF16";
             const char* value = std::getenv(key);
@@ -402,6 +543,33 @@ int main(int argc, char** argv) {
                 }
             }
             put(saved ? saved->c_str() : nullptr);
+        }
+        {
+            // Two converted overlays of one model and geometry (same path, same base name, same levers) whose
+            // loader digests differ must not share a namespace; a store written under one is a miss under the other.
+            const auto key = [](const strix::ModelContentIdentity& overlay, const strix::ModelContentIdentity& q4) {
+                strix::decode_cli::PrefixStateCacheIdentityInputs in;
+                in.model_content = identity_of("same model");
+                in.effective_execution = strix::decode_cli::prefix_effective_execution_signature("test", false, false, {}, 0U);
+                in.state_layout_identity = in.runtime_compatibility_identity = 1U;
+                in.decode_execution_identity = in.prefill_execution_identity = in.tiled_execution_identity = 2U;
+                in.block_rows = T;
+                if (overlay.valid() || q4.valid()) in.owner_content = {overlay, q4};
+                return strix::decode_cli::prefix_state_cache_identity(in);
+            };
+            const strix::ModelContentIdentity none{}, bytes_a = identity_of("overlay pack bytes A"),
+                bytes_b = identity_of("overlay pack bytes B"), q4_a = identity_of("q4 pack A");
+            require(key(none, none) != key(bytes_a, none), "an overlay owner changes the namespace");
+            require(key(bytes_a, none) != key(bytes_b, none), "same-path overlays with different bytes separate");
+            require(key(bytes_a, none) == key(bytes_a, none), "same overlay digest is stable");
+            require(key(bytes_a, none) != key(none, bytes_a), "overlay and q4 roles are distinct slots");
+            require(key(bytes_a, q4_a) != key(bytes_a, none), "decode Q4 pack digest changes the namespace");
+            const auto under_a = key(bytes_a, none), under_b = key(bytes_b, none);
+            std::vector<std::uint32_t> overlay_tokens{1, 2, 3, 4, 5, 6, 7, 8, 9};
+            strix::PrefixStateCache store({1ULL << 20, dir / "overlay", 0}, heap);
+            for (const auto& checkpoint : build(store, under_a, overlay_tokens)) require(store.insert(checkpoint), "insert overlay A");
+            require(store.find_longest(under_a, overlay_tokens, T, 9) != nullptr, "overlay A hits its own store");
+            require(store.find_longest(under_b, overlay_tokens, T, 9) == nullptr, "overlay B misses overlay A store");
         }
         const auto id = identity_of("identity A"), other = identity_of("identity B");
         std::vector<std::uint32_t> tokens;
@@ -471,8 +639,129 @@ int main(int argc, char** argv) {
                 file.put('x');
             }
             strix::PrefixStateCache cache({1ULL << 20, dir, 0}, heap);
-            const auto hit = cache.find_longest(id, tokens, T, 17);
+            auto miss = strix::PrefixLookupMiss::none;
+            const auto hit = cache.find_longest(id, tokens, T, 17, true, {}, {}, &miss);
             require(hit && hit->position == 12 && cache.stats().disk_read_failures == 1, "corrupt checkpoint is skipped");
+            require(miss == strix::PrefixLookupMiss::disk_read_failed,
+                "a longer unreadable checkpoint is named when a shorter checkpoint wins");
+        }
+        {
+            // cx-revcache9 item 4: an existing checkpoint that cannot be opened is a named refusal on the direct and the
+            // prepared lookup, also when a shorter checkpoint wins; a checkpoint removed after the probe stays an
+            // ordinary miss.
+            const auto scratch = dir.parent_path() / (dir.filename().string() + "-unopenable");
+            std::filesystem::remove_all(scratch);
+            std::filesystem::copy(dir, scratch, std::filesystem::copy_options::recursive);
+            const auto digests16 = strix::prefix_cache_block_digests(id, tokens, T, 4);
+            const auto path = scratch / ("ckpt-" + strix::model_content_identity_hex(digests16[3]) + ".tmpc");
+            std::filesystem::permissions(path, std::filesystem::perms::none);
+            bool denied = true;
+            if (std::FILE* probe = std::fopen(path.string().c_str(), "rb")) { denied = false; std::fclose(probe); }
+            if (denied) {
+                {
+                    strix::PrefixStateCache cache({1ULL << 20, scratch, 0}, heap);
+                    auto miss = strix::PrefixLookupMiss::none;
+                    const auto hit = cache.find_longest(id, tokens, T, 17, true, {}, {}, &miss);
+                    require(hit && hit->position == 12 && miss == strix::PrefixLookupMiss::disk_read_failed &&
+                        cache.stats().disk_read_failures == 1,
+                        "a longer checkpoint that cannot be opened is named when a shorter checkpoint wins (direct lookup)");
+                }
+                {
+                    strix::PrefixStateCache cache({1ULL << 20, scratch, 0}, heap);
+                    auto miss = strix::PrefixLookupMiss::none;
+                    const auto hit = cache.find_longest(cache.prepare_lookup(id, tokens, T, 17), true, {}, {}, &miss);
+                    require(hit && hit->position == 12 && miss == strix::PrefixLookupMiss::disk_read_failed &&
+                        cache.stats().disk_read_failures == 1,
+                        "a longer checkpoint that cannot be opened is named when a shorter checkpoint wins (prepared lookup)");
+                }
+            } else {
+                std::cout << "prefix cache: unopenable-checkpoint case skipped (this user can still open the file)\n";
+            }
+            std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+            {
+                strix::PrefixStateCache cache({1ULL << 20, scratch, 0}, heap);
+                const auto ticket = cache.prepare_lookup(id, tokens, T, 17);
+                std::filesystem::remove(path);
+                auto miss = strix::PrefixLookupMiss::none;
+                const auto hit = cache.find_longest(ticket, true, {}, {}, &miss);
+                require(hit && hit->position == 12 && miss == strix::PrefixLookupMiss::none && cache.stats().disk_read_failures == 0,
+                    "a checkpoint removed after the probe is an ordinary miss");
+            }
+            // Every host allocation of a disk lookup fails in turn (N = 0, 1, ...; one-shot). The lookup returns the full
+            // hit, or a shorter hit / miss named prefix-disk-allocation-failed, or throws std::bad_alloc before any disk
+            // probe (the HIP adapter names it prefix-lookup-failed); a later lookup restores the full checkpoint.
+            bool injected = true;
+            for (int n = 0; injected; ++n) {
+                require(n < 100000, "disk lookup allocation loop terminates");
+                strix::PrefixStateCache cache({1ULL << 20, scratch, 0}, heap);
+                auto miss = strix::PrefixLookupMiss::none;
+                std::shared_ptr<const strix::PrefixCacheCheckpoint> hit;
+                bool threw = false;
+                prefix_test_fail_after = n;
+                try { hit = cache.find_longest(id, tokens, T, 17, true, {}, {}, &miss); } catch (const std::bad_alloc&) { threw = true; }
+                injected = prefix_test_fail_after < 0;
+                prefix_test_fail_after = -1;
+                require(threw || (hit && hit->position == 12 && miss == strix::PrefixLookupMiss::none) ||
+                    (miss == strix::PrefixLookupMiss::disk_allocation_failed && (!hit || hit->position < 12)),
+                    "a disk lookup allocation failure is the full hit, a named refusal or a lookup failure");
+                const auto again = cache.find_longest(id, tokens, T, 17);
+                require(again && again->position == 12, "a lookup after an allocation failure restores the full checkpoint");
+            }
+            std::filesystem::remove_all(scratch);
+        }
+        {
+            // cx-revcache11 item 3: a stored candidate whose path status cannot be read (here a self-referencing link:
+            // ELOOP, the same class as a directory without search permission or an I/O error) and a checkpoint with a
+            // malformed marker (reserved > 1) are named refusals on the direct and the prepared lookup, also when a
+            // shorter checkpoint wins; neither is an ordinary miss.
+            const auto digests16 = strix::prefix_cache_block_digests(id, tokens, T, 4);
+            const auto name = "ckpt-" + strix::model_content_identity_hex(digests16[3]) + ".tmpc";
+            const auto lookups = [&](const std::filesystem::path& where, const char* what) {
+                {
+                    strix::PrefixStateCache cache({1ULL << 20, where, 0}, heap);
+                    auto miss = strix::PrefixLookupMiss::none;
+                    const auto hit = cache.find_longest(id, tokens, T, 17, true, {}, {}, &miss);
+                    require(hit && hit->position == 12 && miss == strix::PrefixLookupMiss::disk_read_failed &&
+                        cache.stats().disk_read_failures == 1, what);
+                }
+                {
+                    strix::PrefixStateCache cache({1ULL << 20, where, 0}, heap);
+                    auto miss = strix::PrefixLookupMiss::none;
+                    const auto hit = cache.find_longest(cache.prepare_lookup(id, tokens, T, 17), true, {}, {}, &miss);
+                    require(hit && hit->position == 12 && miss == strix::PrefixLookupMiss::disk_read_failed &&
+                        cache.stats().disk_read_failures == 1, what);
+                }
+            };
+            {
+                const auto scratch = dir.parent_path() / (dir.filename().string() + "-pathstatus");
+                std::filesystem::remove_all(scratch);
+                std::filesystem::copy(dir, scratch, std::filesystem::copy_options::recursive);
+                const auto path = scratch / name;
+                std::filesystem::remove(path);
+                std::error_code linked;
+                std::filesystem::create_symlink(name, path, linked);
+                std::error_code status;
+                const bool present = std::filesystem::exists(path, status);
+                if (!linked && !present && status)
+                    lookups(scratch, "a longer checkpoint whose path status fails is named when a shorter checkpoint wins");
+                else
+                    std::cout << "prefix cache: path-status case skipped (no self-referencing link on this filesystem)\n";
+                std::filesystem::remove_all(scratch);
+            }
+            {
+                const auto scratch = dir.parent_path() / (dir.filename().string() + "-marker");
+                std::filesystem::remove_all(scratch);
+                std::filesystem::copy(dir, scratch, std::filesystem::copy_options::recursive);
+                {
+                    // CheckpointHeader: magic (8), identity and digest (64), position (8), block_rows (4), reserved (4).
+                    std::fstream file(scratch / name, std::ios::in | std::ios::out | std::ios::binary);
+                    file.seekp(84);
+                    const std::uint32_t malformed = 2;
+                    file.write(reinterpret_cast<const char*>(&malformed), sizeof(malformed));
+                }
+                lookups(scratch, "a longer checkpoint with a malformed marker is named when a shorter checkpoint wins");
+                std::filesystem::remove_all(scratch);
+            }
         }
         {
             // Startup sweep: old temporaries and unreferenced segments go, referenced segments stay.
@@ -839,6 +1128,34 @@ int main(int argc, char** argv) {
             require(cache.counters().host_bytes==cache.stats().host_bytes,"released leases conserve gauges");
         }
         {
+            // Simultaneous lane lookups independently accept or reject the same
+            // immutable payload. Their leases continue to pin the budget.
+            strix::PrefixStateCache cache({1024,{},0,strix::PrefixCacheRetention::lru},heap);
+            const std::vector<std::uint32_t> prompt{1,2,3,4,5,6,7,8,9};
+            auto chain=build(cache,id,prompt);
+            require(cache.insert(chain.front()) && cache.insert(chain.back()),"cohort cache fixture");
+            const auto ticket=cache.prepare_lookup(id,prompt,T,8);
+            std::array<std::shared_ptr<const strix::PrefixCacheCheckpoint>,4> hits;
+            std::atomic<bool> failed=false;
+            {
+                std::vector<std::jthread> lanes;
+                for(std::size_t i=0;i<hits.size();++i) lanes.emplace_back([&,i] {
+                    try {
+                        hits[i]=cache.find_longest(ticket,true,{},[i](const auto& entry) {
+                            return entry.position <= (i%2 ? 8U : 4U);
+                        });
+                    } catch (const std::exception&) { failed=true; }
+                });
+            }
+            require(!failed && cache.counters().lookups==4 && cache.counters().host_hits==4,"concurrent lane lookup accounting");
+            for(std::size_t i=0;i<hits.size();++i)
+                require(hits[i] && same_payloads(*hits[i],*chain[i%2]),"each lane retains its own compatible frontier");
+            chain.clear();
+            require(!cache.reserve(800),"pinned cohort entries keep their bytes charged");
+            hits.fill(nullptr);
+            require(bool(cache.reserve(800)) && cache.counters().evicted>0,"budget reclaims entries after all lane leases release");
+        }
+        {
             // Many divergent branches cannot displace a quiet conversation or free its trunk.
             strix::PrefixStateCache cache({2048,{},0},heap);
             auto root=build(cache,id,{1,2,3,4})[0]->segments[0];
@@ -994,9 +1311,18 @@ int main(int argc, char** argv) {
                       require(writer.insert(c),"shorter seed");
                   writer.flush(); }
                 strix::PrefixStateCache reader({320,shorter_dir,0},heap);
-                auto shorter=reader.find_longest(id,std::vector<std::uint32_t>{1,2,3,4,5,6,7,8},T,8,false);
+                auto miss=strix::PrefixLookupMiss::none;
+                auto shorter=reader.find_longest(id,std::vector<std::uint32_t>{1,2,3,4,5,6,7,8},T,8,false,{},{},&miss);
                 require(shorter && shorter->position==4 && reader.counters().budget_skips==1 &&
                     reader.counters().host_bytes==320,"oversized disk candidate falls back to shorter reserved payload");
+                require(miss==strix::PrefixLookupMiss::disk_budget,
+                    "a longer checkpoint above today's quota is named when a shorter checkpoint wins");
+                // Every stored candidate is above the quota: a named budget miss, never an ordinary miss.
+                strix::PrefixStateCache small({200,shorter_dir,0},heap);
+                miss=strix::PrefixLookupMiss::none;
+                require(!small.find_longest(id,std::vector<std::uint32_t>{1,2,3,4,5,6,7,8},T,8,false,{},{},&miss) &&
+                    miss==strix::PrefixLookupMiss::disk_budget && small.counters().budget_skips==2,
+                    "a checkpoint persisted under a larger quota is a named budget miss");
             }
             strix::PrefixStateCache disk({100,diskdir,0},heap);
             auto held=disk.find_longest(id,std::vector<std::uint32_t>{1},1,1);
@@ -1064,10 +1390,11 @@ int main(int argc, char** argv) {
             const auto stats=named.counters();
             require(stats.evicted==0 && stats.evictions_explicit==1,"explicit reason does not change legacy evicted");
         }
-        {
+        for (const bool with_disk : {false, true}) {
             // Candidate validation owns a physical lease and runs outside the store mutex.
             // Refusal neither promotes/touches nor counts a hit; continue to shorter prefixes.
-            strix::PrefixStateCache cache({1U<<20,dir/"certified",0},heap);
+            const auto directory = with_disk ? dir / "certified" : std::filesystem::path{};
+            strix::PrefixStateCache cache({1U<<20,directory,0},heap);
             std::vector<std::uint32_t> candidate_tokens(21,7);
             auto checkpoints=build(cache,id,candidate_tokens);
             for(const auto& cp:checkpoints) {
@@ -1088,7 +1415,7 @@ int main(int argc, char** argv) {
             require(!hit && stats.plan_misses==6 && stats.host_hits==1 && stats.misses==1 && stats.restored_tokens==16,
                 "all refused is a miss, never a false restore");
             cache.flush();
-            require(cache.counters().disk_writes==5,"certified checkpoints persist in v1 store");
+            require(cache.counters().disk_writes == (with_disk ? 5U : 0U), "certified checkpoints persist only with disk enabled");
         }
         {
             // Restart: reconstruct the store, require the certificate before accounting a hit.
@@ -1155,6 +1482,29 @@ int main(int argc, char** argv) {
                 "certified candidate API cannot consume old v1 disk files");
             const auto legacy_hit=reader.find_longest(id,disk_tokens,T,8);
             require(legacy_hit && reader.counters().disk_hits==1,"explicit legacy disk API remains functional");
+        }
+        {
+            // cx-revcache7: a legacy disk candidate the memory guard refuses is a named miss (disk headroom), not a
+            // generic one; the same lookup with headroom hits and reports no refusal.
+            const auto tier=dir/"legacy-headroom";
+            const std::vector<std::uint32_t> disk_tokens(9,3);
+            strix::PrefixStateCachePolicy legacy{1U<<20,tier,0};legacy.legacy=true;
+            {
+                strix::PrefixStateCache writer(legacy,heap);
+                for(const auto& c:build(writer,id,disk_tokens)) require(writer.insert(c),"legacy headroom seed");
+                writer.flush();
+            }
+            strix::PrefixStateCache reader(legacy,heap);
+            bool headroom=false;
+            reader.set_allocation_guard([&headroom](std::uint64_t) {return headroom;});
+            auto miss=strix::PrefixLookupMiss::disk_budget;
+            require(!reader.find_longest(id,disk_tokens,T,8,false,{},{},&miss) && miss==strix::PrefixLookupMiss::disk_headroom &&
+                reader.counters().capture_skips_headroom>0 && reader.counters().disk_hits==0,
+                "legacy disk read refused by the memory guard names the miss");
+            headroom=true;
+            const auto hit=reader.find_longest(id,disk_tokens,T,8,false,{},{},&miss);
+            require(hit && miss==strix::PrefixLookupMiss::none && reader.counters().disk_hits==1,
+                "the same legacy lookup with headroom hits and names nothing");
         }
         {
             constexpr std::uint64_t budget=8192, metadata=1024;
@@ -1271,6 +1621,7 @@ int main(int argc, char** argv) {
             static_assert(static_cast<std::size_t>(strix::PrefixCertificateDecline::serial_capture_metadata_mismatch)==10);
         }
         prefix_dma_tests();
+        grouped_restore_plan_tests();
         std::cout << "prefix state cache tests passed\n";
         return 0;
     } catch (const std::exception& error) {

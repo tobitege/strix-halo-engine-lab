@@ -1,12 +1,13 @@
 # Existing host cache/hash closure, shared by core, serving and standalone adopters.
 include_guard(GLOBAL)
+include("${CMAKE_CURRENT_LIST_DIR}/StrixCpuIsa.cmake")
 get_filename_component(_strix_state_cache_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 find_package(Threads REQUIRED)
 add_library(strix_state_cache STATIC
     "${_strix_state_cache_root}/src/prefix_state_cache.cpp"
     "${_strix_state_cache_root}/src/session_state_cache.cpp"
     "${_strix_state_cache_root}/src/rotary_descriptor.cpp"
-    "${_strix_state_cache_root}/src/prompt_terminal_diagnostics.cpp"
+    "${_strix_state_cache_root}/tools/bench/prompt_terminal_diagnostics.cpp"
     "${_strix_state_cache_root}/src/model_content_hash.cpp"
     "${_strix_state_cache_root}/src/model_runtime_binding.cpp")
 # The common writer is supplied with real family adapters. A missing concurrent
@@ -18,7 +19,7 @@ else()
 endif()
 target_include_directories(strix_state_cache PUBLIC "${_strix_state_cache_root}/include")
 target_compile_features(strix_state_cache PUBLIC cxx_std_20)
-target_link_libraries(strix_state_cache PUBLIC Threads::Threads)
+target_link_libraries(strix_state_cache PUBLIC Threads::Threads PRIVATE strix_cpu_isa)
 # Session compatibility serializes the existing rotary identity. Keep its
 # strict arithmetic when this minimal closure is configured without the root.
 if(MSVC)

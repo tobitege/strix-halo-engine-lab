@@ -119,6 +119,11 @@ struct GpuDirectLink {
     transport::GpuQueueIo io;
     transport::GpuQueueExpected expected; // identity, ring frames, depth, terminal mode
     GpuDirectArena arena;
+    // Relative rate of this stream's cable (Mb/s of the raw link; 0: unknown). With GpuDirectOptions::weighted and a
+    // nonzero weight on every link the parts of a message are cut in proportion (64-byte boundaries), so a faster cable
+    // carries the larger part; both ranks must pass the same weights in the same (agreed) link order. Unknown or all
+    // equal: equal parts.
+    std::uint32_t weight = 0;
 };
 
 struct GpuDirectOptions {
@@ -126,6 +131,7 @@ struct GpuDirectOptions {
     std::uint64_t pool_identity = 0; // peer-agreed, nonzero
     std::chrono::milliseconds timeout{30000};
     std::size_t min_part = 4096;     // a message uses floor(bytes / min_part) streams (at least one)
+    bool weighted = false;           // cut parts by GpuDirectLink::weight (gpu_direct_parts.hpp); both ranks the same
 };
 
 // The exchange engine over its links, with the link-level steps of a bootstrap that has no host-mode stream.

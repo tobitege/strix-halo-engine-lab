@@ -1,0 +1,126 @@
+#pragma once
+// rot-lut4-g32-v1 / rot-lut6-g32-v1 matrices in the shared low-bit pack container (strix/weight/lowbit_pack.hpp): the
+// entry encoding, the pack identity and the loader. Host side, any model and backend.
+//
+// Entry. storage strix.rot_lut4_g32@1 / strix.rot_lut6_g32@1 (strix/weight/registry.hpp), rows x columns as the source
+// matrix [outputs, inputs], the tensor header of formats/rot_lut_g32.hpp in the entry line, and the payload
+//   row scales: rows x FP32 LE | tiles: rows x columns / 256 tiles (132 B lut4, 196 B lut6)
+// at a 4096-aligned file offset, so both planes are 4-byte aligned in a mapping (the device tensor schedule loads a
+// group's words as aligned words). The rows are in the rotated basis (W' = W R^T, iu4r-h256-v1): the consumer rotates
+// its input once.
+//
+// Identity. The coder label of an entry is its numerical identity (rot-lut4-g32-v1 or rot-lut6-g32-v1): the label says
+// which evaluation rule the bytes are for, never how they were chosen. What chose them (source bytes, calibration
+// statistics, coder options) is covered by the source digest, the calibration digest and the payload digest of the
+// entry, and by the pack's content identity. A pack is described by PackSummary::identity:
+//   rot-lut6-g32-v1      every entry 6-bit      (the candidate for the FAST gate)
+//   rot-lut4-g32-v1      every entry 4-bit
+//   rot-lut4+6-g32-v1    both widths
+// followed by '@' and the first 16 hex digits of the pack content identity in PackSummary::tag. A receipt quotes the
+// tag; a binding pins the full content identity (CalibratedPackBinding).
+//
+// Admission. open_pack takes the checked container version only (strix-lowbit-pack/v3: per-entry payload digests and
+// a whole-file digest), bound to the checkpoint it was coded from, and requires every entry to be a rot-lut matrix
+// with the coder label of its storage. LowbitPack::open (the loader the engines use for their existing storages)
+// refuses such a pack, so nothing consumes it unless a binding asks for this loader.
+// Home: shared (backend-neutral loading).
+#include "strix/weight/formats/rot_lut_g32.hpp"
+#include "strix/weight/lowbit_pack.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace strix::weight::rot_lut {
+
+[[nodiscard]] constexpr FormatId storage_of(unsigned bits) noexcept {
+    return bits == 4U ? kRotLut4G32WeightStorage : bits == 6U ? kRotLut6G32WeightStorage : FormatId{{}, 0};
+}
+[[nodiscard]] constexpr std::string_view identity_of(unsigned bits) noexcept {
+    return bits == 4U ? kLut4Identity : bits == 6U ? kLut6Identity : std::string_view{};
+}
+inline constexpr std::string_view kMixedIdentity = "rot-lut4+6-g32-v1";
+
+// The header and payload bytes of an entry.
+struct EncodedMatrix {
+    std::vector<std::uint8_t> header, payload;
+};
+template <unsigned Bits>
+[[nodiscard]] EncodedMatrix encode_entry(const Image<Bits>& image) {
+    using S = Storage<Bits>;
+    EncodedMatrix out;
+    out.header.resize(S::header_bytes);
+    image.header.write(out.header.data());
+    out.payload.resize(image.row_scale.size() * 4U + image.tiles.size());
+    std::uint8_t* p = out.payload.data();
+    for (const float s : image.row_scale) {
+        const auto bits = __builtin_bit_cast(std::uint32_t, s);
+        for (unsigned i = 0; i < 4U; ++i) *p++ = static_cast<std::uint8_t>(bits >> (8U * i));
+    }
+    std::copy(image.tiles.begin(), image.tiles.end(), p);
+    return out;
+}
+
+// One admitted matrix of an open pack. The spans point into `mapping`, which keeps the payload resident.
+struct PackMatrix {
+    std::string tensor, role;
+    unsigned bits = 0;
+    std::uint32_t rows = 0, columns = 0;
+    std::vector<std::uint8_t> header;          // Storage<bits>::header_bytes, validated
+    MappedBytes mapping;
+    std::span<const std::uint8_t> row_scales;  // rows x FP32 LE, 4-byte aligned
+    std::span<const std::uint8_t> tiles;       // rows x row_bytes(), 4-byte aligned
+    Digest256 source{}, calibration{}, payload{};
+
+    [[nodiscard]] std::uint64_t row_bytes() const noexcept {
+        return bits == 4U ? Lut4Storage::row_bytes(columns) : Lut6Storage::row_bytes(columns);
+    }
+    [[nodiscard]] float row_scale(std::size_t row) const noexcept {
+        return __builtin_bit_cast(float, detail::load32(row_scales.data() + 4U * row));
+    }
+    // A host copy for the reference evaluations. Throws std::invalid_argument when Bits is not the entry's width.
+    template <unsigned Bits>
+    [[nodiscard]] Image<Bits> image() const {
+        if (Bits != bits) throw std::invalid_argument("rot-lut: image width differs from the pack entry");
+        Header<Bits> h;
+        if (const char* why = Header<Bits>::read(header, h); *why != '\0') throw std::invalid_argument(why);
+        Image<Bits> out(h, rows, columns);
+        for (std::size_t r = 0; r < rows; ++r) out.row_scale[r] = row_scale(r);
+        std::copy(tiles.begin(), tiles.end(), out.tiles.begin());
+        return out;
+    }
+};
+
+// Checks one entry and maps it: rot-lut storage, coder label == the storage identity, header rules, payload size,
+// 4-byte alignment of both planes in the mapping, every row scale finite. The checked container verifies the payload
+// digest on this first access. No entry for the tensor is Error::malformed.
+[[nodiscard]] Status bind_matrix(const LowbitPack& pack, std::string_view tensor, PackMatrix& out);
+// The same, and the entry must have been coded from exactly `source` (shape and source digest).
+[[nodiscard]] Status bind_matrix(const LowbitPack& pack, std::string_view tensor, const PackMatrixSource& source,
+                                 PackMatrix& out);
+
+struct PackSummary {
+    std::string identity;      // rot-lut6-g32-v1 | rot-lut4-g32-v1 | rot-lut4+6-g32-v1
+    std::string tag;           // identity '@' first 16 hex digits of the pack content identity
+    std::string_view first_gate;  // "fast" for a pack of 6-bit entries only, "turbo" otherwise: the gate to run first
+    std::size_t lut4_entries = 0, lut6_entries = 0;
+    std::uint64_t weights = 0, payload_bytes = 0;
+    [[nodiscard]] double bits_per_weight() const noexcept {
+        return weights ? static_cast<double>(payload_bytes) * 8.0 / static_cast<double>(weights) : 0.0;
+    }
+};
+// Index-only description of an open pack (no payload read). Error::unsupported_arithmetic when the pack is not the
+// checked version or holds an entry that is not a rot-lut matrix with its identity label.
+[[nodiscard]] Status summarise(const LowbitPack& pack, PackSummary& out);
+
+// Opens a rot-lut pack bound to `checkpoint` (raw SHA-256 of the checkpoint the engine loads) and describes it.
+// `expected` (optional): the pinned content identity of a receipt; a different pack is Error::stale_source.
+[[nodiscard]] Status open_pack(const std::string& path, const Digest256& checkpoint,
+                               std::shared_ptr<const LowbitPack>& pack, PackSummary& summary,
+                               const Digest256* expected = nullptr);
+
+}  // namespace strix::weight::rot_lut

@@ -83,6 +83,96 @@ greedy selection. They are described in [sampled-decoding.md](../decode/sampled-
 
 ### Context n-gram extension of the draft chain
 
+The HIP CLI and HTTP server accept `--mtp-ngram-draft=first` with greedy MTP
+prefix windows and with `STRIX_MTP_SAMPLED_ACCEPT=rejection` for sampled
+requests. Both search the prompt and committed output before drafting. A full
+match supplies all candidates without a predictor forward. For a short match,
+the MTP chain consumes the copied tokens and supplies the remaining candidates.
+In rejection mode the copied tokens have point-mass proposal distributions.
+Neural candidates retain their own conditional distributions. The target
+verifier applies the request's sampling policy to the full proposed prefix.
+Coupled acceptance remains the sampling default and preserves its seeded stream.
+
+`STRIX_MTP_DECODE_POLICY=1` selects the declared greedy draft policy on FAST or
+TURBO. Qwen4 uses up to 32,768 Q4_0 proposal rows, min-p 0.75 for the single
+runner and 0.80 for batched execution, and depth grouping. The proposal head
+keeps the target token IDs. `STRIX_MTP_DECODE_VOCAB=0` and
+`STRIX_MTP_DECODE_CONFIDENCE=0` isolate the vocabulary and threshold respectively.
+For depth qualification use `STRIX_MTP_PROFILE_DRAFT_DEPTH=adaptive` with the
+registry-synthesized bundle and its 2/4/8-row verifier owners. `STRIX_MTP_PROFILE_MIN_P=P` replaces the
+profile's min-p in that bundle (`0` = no confidence cut, so `STRIX_MTP_PROFILE_DRAFT_DEPTH=3` drafts all three
+rows every cycle). A registry drafter may carry a FAST-tier min-p measured apart from its other tiers
+(`MtpDraftProfile::hip_min_probability_fast`): qwen4-1207 drafts to min-p 0.35 under `--profile fast` on the
+single-request greedy route (CLI, `--http-batch 0`) and keeps 0.5 in EXACT, TURBO, sampled decoding and served
+cohorts (0.35 measured slower in EXACT and TURBO, unmeasured on cohorts). `STRIX_MTP_PROFILE_MIN_P` wins in every
+tier; the applied value enters the bundle identity text (`--mtp-spec-min-p-fast`).
+
+The drafter's eleven projections run from the storage its target declares
+(`include/strix/spec/mtp/mtp_draft_projections.hpp`, `MtpDraftTarget::draft_projections`): Qwen4-35B-A3B keeps
+the loaded Q8_0 in its one-token draft chain; the batched draft launchers (prompt priming rows and the served
+multi-session draft batch), which implement only the copy branch, keep the load-time Q4_0 copies
+(`mtp_draft_cache_profile` `mixed-fast-q8-prime-q4-teacher-q8-v1`). The other drafters read the Q4_0 copies
+everywhere. `STRIX_MTP_DRAFT_Q4_ALL=0|1`
+overrides for every binding (CLI, served cohorts, prefix-state cache identity).
+
+`--mtp-confidence-cut=0.9` is an independent opt-in for `--profile fast`
+and `--profile turbo`. It bounds the proposal to seven candidates and stops
+the head at the first top-token probability below the threshold, discarding
+that candidate. The threshold is inclusive and accepts values in `[0, 1]`.
+It can be combined with lookup-first and applies only to MTP head candidates.
+Omitting the flag keeps the incumbent depth policy. Sampled and constrained
+requests use their existing proposal paths.
+The greedy HIP draft head applies the confidence cut on the device by default,
+including EXACT. `STRIX_MTP_DEVICE_CUT=1` also moves the ordinary min-p cut to
+the device. It stays opt-in because a member with an armed cut leaves the shared
+Q8 draft-head rows of a multi-session draft batch: served Qwen4 Q4_K FAST C4
+measured 143.1 tok/s with it and 159.6 without. For bounded chains with a supported cost
+controller, the head also evaluates a snapshot of the current verifier costs.
+It publishes the cut before later stages read it. Those stages leave their
+outputs unwritten after a cut. The host launches the whole chain without waiting
+and reads the final depth once when the chain completes. The gated MLP injection
+also publishes the next BF16 state, and the gated exact input projection combines
+its two separately rounded projections in the same launch.
+`STRIX_MTP_DEVICE_CUT_AHEAD=N` (1 to 16) keeps a bounded
+lookahead instead: with steps up to `k` launched the host waits for step
+`k - N` (or any cut) before launching `k + 1`. `STRIX_MTP_DEVICE_CUT=0`
+keeps per-step host decisions for every cut. With `STRIX_MTP_DRAFT_LOG=1`, the
+`strix-mtp-device-cut/v1` line records submitted and executed rows and the
+proposal depth. The last two can differ when a below-threshold row is dropped.
+
+`STRIX_MTP_DRAFT_HEAD_IU4=1` is an explicit TURBO experiment for greedy MTP
+with a vocabulary subset on the CLI and HTTP server. Enable the target Q4G64
+head with `STRIX_QWEN_HEAD_Q4=1` or a decode pack that supplies it. The draft
+gathers the same vocabulary rows from that resident copy. The target's Q4G64
+row computation feeds the draft probability reduction in the same launch.
+Use `STRIX_MTP_DRAFT_HEAD_IU4=split` to time the two launches with the same
+weights or `0` to restore the default format selected for the vocabulary.
+
+`STRIX_QWEN_HC_Q4_PACK` accepts an HC-down-only converted Q4G64 sidecar for the
+same base checkpoint on the eager HIP FAST/TURBO split-K route. The loader
+checks tensor roles, dimensions and model identity before registration. Leave
+the switch unset for the native HC weights.
+A registered Q4G64 HC-down copy serves every rows launch up to the row-view
+capacity (8 rows for a window, 32 for a cohort tile); each row replays its own
+split-K chain, so a joined cohort tile computes every row as the window launch
+does. `STRIX_HC_Q4_WIDE_ROWS=0` restores the earlier 8-row bound, where a
+9..32-row cohort tile used the Q8_0 down form. EXACT registers no Q4 copy.
+
+On Linux, `STRIX_PLE_PAGED=1` selects a shared 512-page cache for the table in
+native eager CLI and HTTP execution. `STRIX_PLE_RECLAIMABLE=1` also selects it
+in resident HTTP. The cache reads through an `O_DIRECT` descriptor with
+`io_uring` or the direct `pread` fallback. `--ple-max-inflight-ios` sets the
+read limit from 1 to 64 and defaults to 64 for paging. Draft warming uses the
+same cache for all lanes and can be disabled with `STRIX_PLE_WINDOW_WARM=0`.
+`STRIX_PLE_IO_STATS=1` prints `ple-paged-direct/v1` on stderr at exit with
+read counts, cache hits, peak in-flight reads, and exposed and hidden waits.
+
+For the CLI generation phase, `STRIX_SERVE_RECEIPT=1` records deferred
+priming and draft scope host time in `mtp_generation_wall` and verification
+host time by chosen width in `mtp_verify_wall_by_chosen_rows`. The draft
+scope can include waits on earlier queued predictor work. The verification
+buckets exclude reconciliation and wide history copy.
+
 `--mtp-ngram-draft[=on|off|auto]` lets the context continue a draft chain that stopped early. The default is
 `auto` (D-055): it runs wherever it is admissible (`--mtp-draft-chain`, prefix target windows, greedy
 selection, one request, the D-022 controller; in the HTTP server per request) and stays off elsewhere (sampling,
@@ -122,7 +212,12 @@ binary checks real cycles against the serial oracle with `STRIX_MTP_COPY_GATE=ct
 It helps requests that copy their context (correcting or editing a given document, code edits); on free
 prose, summaries and answers the gate stays closed and nothing changes. Cohort cycles do not use it.
 
-Wide copy verify (opt-in, `--mtp-copy-wide-rows 32`, `16` or `32,16`; absent or 0 = off): with `copy` on the tiled
+Wide copy verify (`--mtp-copy-wide-rows 32`, `16`, `32,16` or `auto`; 0 = off). On the CLI it is off unless listed.
+On `--http-serve` it is the default when the command names neither `--mtp-ngram-draft` nor `--mtp-copy-wide-rows`: the
+`auto` sizes of the shared wide-window rule (`include/strix/spec/verify/wide_window.hpp`, today 32 rows) with the observing
+copy drafter of `=wide`, while the n-gram extension keeps its own default policy. The resolved prompt route withdraws
+the default (no error) when it has no tiled tail block of the size; `--mtp-copy-wide-rows 0`, an explicit
+`--mtp-ngram-draft` mode or `STRIX_MTP_SERVE_WIDE=0` turn it off. It needs `copy` (or `wide`) on the tiled
 MTP prompt and one numerical profile (no split `--prefill-numerical-profile`), single requests only. A cycle whose
 anchor is unanimous, at least eight tokens long, continues for N-1 context tokens without an edited context token and
 whose learned 8+-token unanimous acceptance cells (rows 0, 1-2, 3+) are all at least 0.9 verifies those tokens in one
@@ -152,8 +247,8 @@ actual C and profile pair. A bare YaRN command discovers
 `<model>.mtp-bundle.json` beside the GGUF and selects MTP after verifying its
 sidecar through the persistent content-hash cache. Without a bundle it uses serial
 decode with one notice. `STRIX_QWEN_YARN_MTP=0` selects serial; `=1` requires a
-bundle (missing bundles refuse). Explicit `--mtp` remains available. HTTP, session/cache restore, cohorts, wide copy and sampling remain
-closed. Structurally non-serial verifier arithmetic refuses before mutation.
+bundle (missing bundles refuse). Explicit `--mtp` remains available. The single HTTP route (`--http-batch 0`) and an explicit prefix state cache
+budget are admitted (see serving.md); sessions, cohorts, wide copy and sampling remain closed. Structurally non-serial verifier arithmetic refuses before mutation.
 Host admission and compilation do not establish GPU exactness or model fidelity.
 
 Both `STRIX_QSA_MTP_POOL` and `STRIX_PLE_ROLLING` default on for admitted MTP
@@ -219,11 +314,11 @@ The drafter is a versioned model asset, resolved beside the model:
 Copy [the distill-g recipe](../../../recipes/qwen-distill-g-yarn.mtp-bundle.json) to
 `MODEL.gguf.mtp-bundle.json`; the same file serves the native and the YaRN route. `--mtp-bundle FILE` names
 another bundle. The distill-g sidecar is published at [hyukudan/Qwen3.8-Flash-Next-MTP-distillG-Q8_0](https://huggingface.co/hyukudan/Qwen3.8-Flash-Next-MTP-distillG-Q8_0) and the Qwen fetch recipe downloads and verifies it. It is the distilled draft registered in
-`include/strix/mtp_draft_profiles.hpp` (round 2 of the draft distillation, see
+`include/strix/qwen35/mtp/mtp_draft_profiles.hpp` (round 2 of the draft distillation, see
 [draft profiles](decode-defaults.md#draft-profiles-includestrixmtp_draft_profileshpp)); the base draft published with
 the model is a different file and must not be renamed.
 
-Selection is the shared default resolution in `include/strix/session/speculation_default.hpp`; the engine only
+Selection is the shared default resolution in `include/strix/spec/draft/speculation_default.hpp`; the engine only
 declares that its path is exact, faster and needs assets:
 
 - The command must be the plain one: model, at least 17 prompt tokens, `--generate N` with N >= 2, and
@@ -233,12 +328,35 @@ declares that its path is exact, faster and needs assets:
   replaces only the serial decode rows, and its windows are verified against the target, so the tokens equal the
   plain command's.
 - `--no-mtp` or `STRIX_MTP=0` selects plain decode. `--baseline` / `STRIX_BASELINE=1` also does.
-- No bundle beside the model: plain decode and one line,
+- For targets with optional MTP assets, discovery without a bundle or sidecar selects plain decode and prints one line,
   `MTP default (qwen) unavailable; using plain decode: no drafter bundle at ...`.
-- A bundle whose sidecar is missing or does not match, or a route that cannot be admitted: plain decode and one
-  line, `MTP bundle setup unavailable; using serial decode: ...`. Neither case is a failure.
+- A bundle setup failure eligible for plain decode prints `MTP bundle setup unavailable; using serial decode: ...`.
+  Qwen4 sidecar admission requires the 1207 pin and a matching file.
 - The first run of a prompt family generates the 16-row calibration golden once and caches it under
   `$XDG_CACHE_HOME/strix-engine/goldens` (or `~/.cache`); a `goldens/` directory beside the bundle is read first.
+
+Qwen4-35B-A3B uses the pinned **qwen4-1207** sidecar for MTP on the CLI, HTTP single and
+cohort runners, and pair routes that use MTP, across every performance tier. Place
+`MTP/qwen4-35b-a3b-mtp-1207-q8_0.gguf` beside the target, or point an explicit MTP bundle
+at the same sidecar. When automatic Qwen4 MTP is selected, startup refuses a missing
+1207 sidecar and names the required drafter and path. Use `--no-mtp` or `STRIX_MTP=0`
+for target-only generation.
+
+Both backends discover registry assets by the target's declared shape. The HIP
+single-request runner uses the CLI's window policy. HTTP cohort admission uses
+the available prefix windows and measured slot capacity. Those settings govern
+verification and scheduling. The HIP MTP startup receipt prints the admitted drafter
+and the draft cache profile as `drafter=...` and `cache=...`.
+
+Bundle depth and draft head switches: `STRIX_MTP_PROFILE_DRAFT_DEPTH=1..7` fixes the draft depth; the verify window
+is the smallest 2/4/8-row window holding depth + 1 rows and the draft fills it, so 2 runs as 3 and 4..6 run as 7
+(`fixed_depth_window_rows`). Every route (CLI, single HTTP runner and served cohort) gathers a target's static
+prefix draft vocabulary once as Q4_0 rows instead of reading the target's Q8_0 head rows every draft step (Qwen4:
+214 MB -> 113 MB per draft step; Q4_K FAST C1 generation -3.2 % on code, -5.0 % on prose, ids equal). The cohort
+draft batch reads the shared prefix rows once for all members, and each slot's compact copy is about half the size.
+Drafts are verified, so emitted ids are unchanged and only acceptance and draft cost move.
+`STRIX_MTP_PROFILE_DRAFT_Q4=0` restores the Q8_0 rows on every route. The served startup line
+`strix-mtp-draft/v1` names the drafter, the head form (`head=`) and the projection forms (`projections=`).
 
 Other engines use the same opt-out for their exact drafters (GLM MTP self-speculation, DeepSeek and MiniMax
 DSpark, Gemma4/Nemotron MTP drafter), which were already on by default.
@@ -273,3 +391,41 @@ is never written. Dump or cache write failure
 restarts a fresh serial YaRN session with a notice. Calibration is draft-side
 self-generated evidence, not an independent target reference; it changes no target
 arithmetic or output tokens. Native commands retain their existing routes.
+
+### History proposals with sampling
+
+On native prefix-window MTP, set `STRIX_MTP_SAMPLED_ACCEPT=rejection` and
+select a lookup source with `--mtp-ngram-draft=on|ctx|copy|first`. HTTP
+requests can also select the configured source with `ngram_draft: true`.
+Strict tool frames use `tool_draft: true` over HTTP or
+`STRIX_BATCH_TOOL_DRAFT=1` for CLI and HTTP. The model's tokenizer must name
+both frame markers.
+
+The runtime selects a history proposal before drawing from the MTP head.
+Each deterministic candidate has proposal mass one. The verifier applies
+the same acceptance and residual draw as it uses for predictor proposals.
+If there is no history match the predictor drafts normally. Automatic
+sampling continues to use the incumbent source policy.
+
+### Verify-width policy library
+
+`include/strix/spec/verify_width_optimizer.hpp` holds a backend-neutral
+policy for how many draft rows a verify round should carry (up to 15 drafts
+for one request, variable per-lane counts for up to eight lanes). It only
+proposes a width: the target verifier still decides every emitted token. No
+route binds it yet; a binding adds its switch, default off, in the same
+change.
+
+- The survival model is `MtpDraftSchedule::survival` from
+  `mtp_draft_cut.hpp`. There is one implementation of its coefficients.
+- Costs, thresholds and the admitted launch widths are configuration without
+  defaults. An unset configuration is rejected.
+- A width that was never timed is priced from the configured cost shape at
+  the scale of the widths that were, so one measurement moves all of them.
+- The burst gears (4, 8, 16 rows) use a hold threshold that is never above
+  the promote threshold. A steady acceptance count settles on one gear;
+  inverted thresholds are rejected at construction.
+- The decision is the largest expected-tokens per predicted-millisecond ratio
+  over the admitted widths, under the supplied model and cost table.
+
+Host test: `strix-verify-width-optimizer-tests`.

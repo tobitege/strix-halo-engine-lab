@@ -8,6 +8,13 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "strix/head_argmax.hpp"
+#include "strix/model/bind.hpp"
+#include "strix/model_data/nemotron_3_5_bolt_e4b.hpp"
+
+#include "strix/numeric/rsqrt_exact.hpp"
+#include "strix/weight/formats/ggml_exact.hpp"
+
 #if defined(__HIPCC__)
 #define STRIX_G4_HD __host__ __device__
 #else
@@ -17,13 +24,34 @@
 namespace strix::gemma4 {
 
 inline constexpr char arithmetic_id[] = "g4-v1";
-inline constexpr std::uint32_t hidden = 2560, layers = 42, inter = 10240, vocab = 262144;
-inline constexpr std::uint32_t heads = 8, kv_heads = 2, group = 4, ple_dim = 256;
-inline constexpr std::uint32_t window = 512, max_positions = 65536, attention_chunk = 64;
-inline constexpr std::uint32_t tap_layers[] = {5, 11, 17, 23, 35};
-inline constexpr float norm_eps = 1e-6F, attention_scale = 1.0F, logit_cap = 30.0F;
-inline constexpr float embedding_scale = 50.5F, ple_embedding_scale = 16.0F;
-inline constexpr float model_ple_scale = 0.019764235376052371F, ple_combine_scale = 0.707106781186547524F;
+// Model dimensions and constants come from models/nemotron-3.5-bolt-e4b.toml (generated header; see
+// strix/model/constants.hpp). The names and types below are the engine's binding of those values.
+namespace toml = strix::model_data::nemotron_3_5_bolt_e4b;
+using strix::model::exact_float;
+using strix::model::narrow;
+inline constexpr std::uint32_t hidden = narrow<std::uint32_t>(toml::dims::hidden);
+inline constexpr std::uint32_t layers = narrow<std::uint32_t>(toml::dims::layers);
+inline constexpr std::uint32_t inter = narrow<std::uint32_t>(toml::dims::intermediate);
+inline constexpr std::uint32_t vocab = narrow<std::uint32_t>(toml::dims::vocab);
+inline constexpr std::uint32_t heads = narrow<std::uint32_t>(toml::dims::n_heads);
+inline constexpr std::uint32_t kv_heads = narrow<std::uint32_t>(toml::dims::n_kv_heads);
+inline constexpr std::uint32_t group = narrow<std::uint32_t>(toml::attention::group);
+inline constexpr std::uint32_t ple_dim = narrow<std::uint32_t>(toml::dims::ple);
+inline constexpr std::uint32_t window = narrow<std::uint32_t>(toml::attention::window);
+inline constexpr std::uint32_t max_positions = narrow<std::uint32_t>(toml::dims::max_context);
+inline constexpr std::uint32_t attention_chunk = narrow<std::uint32_t>(toml::attention::chunk);
+static_assert(sizeof(toml::extras::tap_layers) == 5 * sizeof(std::int64_t), "gemma4 binds five tap layers");
+inline constexpr std::uint32_t tap_layers[] = {
+    narrow<std::uint32_t>(toml::extras::tap_layers[0]), narrow<std::uint32_t>(toml::extras::tap_layers[1]),
+    narrow<std::uint32_t>(toml::extras::tap_layers[2]), narrow<std::uint32_t>(toml::extras::tap_layers[3]),
+    narrow<std::uint32_t>(toml::extras::tap_layers[4])};
+inline constexpr float norm_eps = exact_float(toml::contract::norm_eps_f32);
+inline constexpr float attention_scale = exact_float(toml::attention::scale);
+inline constexpr float logit_cap = exact_float(toml::contract::logit_cap);
+inline constexpr float embedding_scale = exact_float(toml::extras::embedding_scale);
+inline constexpr float ple_embedding_scale = exact_float(toml::extras::ple_embedding_scale);
+inline constexpr float model_ple_scale = exact_float(toml::extras::model_ple_scale);
+inline constexpr float ple_combine_scale = exact_float(toml::extras::ple_combine_scale);
 
 template<class T, class U> STRIX_G4_HD inline T bit_cast(U x) {
 #if defined(__HIPCC__)
@@ -52,74 +80,20 @@ STRIX_G4_HD inline float fp16_value(std::uint16_t h) {
     return bit_cast<float>(sign | ((e + 112U) << 23U) | (m << 13U));
 }
 
-// Original packed blocks, little endian: Q8_0=34/32, Q4_K=144/256, Q6_K=210/256 bytes/values.
-STRIX_G4_HD inline float q8_0_value(const std::uint8_t* b, std::uint32_t i) {
-    const int q = b[2U + i] < 128U ? b[2U + i] : int(b[2U + i]) - 256;
-    return fp16_value(load16(b)) * float(q);
-}
-STRIX_G4_HD inline float q4_k_value(const std::uint8_t* b, std::uint32_t i) {
-    const auto j = i / 32U;
-    const auto* s = b + 4;
-    const int scale = j < 4U ? s[j] & 63 : (s[j + 4U] & 15) | ((s[j - 4U] >> 6U) << 4U);
-    const int minimum = j < 4U ? s[j + 4U] & 63 : (s[j + 4U] >> 4U) | ((s[j] >> 6U) << 4U);
-    const auto qbyte = b[16U + (i / 64U) * 32U + i % 32U];
-    const int q = (qbyte >> ((j & 1U) * 4U)) & 15;
-    return fp16_value(load16(b)) * float(scale * q) - fp16_value(load16(b + 2)) * float(minimum);
-}
-STRIX_G4_HD inline float q6_k_value(const std::uint8_t* b, std::uint32_t i) {
-    const auto half = i / 128U, quarter = (i % 128U) / 32U, l = i % 32U;
-    const auto low = b[half * 64U + l + (quarter & 1U) * 32U];
-    const auto high = b[128U + half * 32U + l];
-    const int q = ((low >> (quarter >= 2U ? 4U : 0U)) & 15) | (((high >> (2U * quarter)) & 3) << 4);
-    const auto raw = b[192U + i / 16U];
-    const int s = raw < 128U ? raw : int(raw) - 256;
-    return fp16_value(load16(b + 208)) * float(s * (q - 32));
-}
+using strix::weight::ggml_exact::q8_0_value;
+using strix::weight::ggml_exact::q4_k_value;
+using strix::weight::ggml_exact::q6_k_value;
 
 namespace detail {
 STRIX_G4_HD inline float pow2(int k) { return bit_cast<float>(std::uint32_t(k + 127) << 23U); }
-// Compare mx * my^2 * 2^exponent with 1, exactly (at most 74 significant bits).
-STRIX_G4_HD inline int square_compare(std::uint32_t mx, std::uint32_t my, int exponent) {
-    const std::uint64_t sq = std::uint64_t(my) * my;
-    const std::uint64_t a = (sq & 0xffffffffULL) * mx, b = (sq >> 32U) * mx;
-    const std::uint64_t lo = a + (b << 32U), hi = (b >> 32U) + (lo < a ? 1U : 0U);
-    const int k = -exponent;
-    if (k < 0) return 1;
-    if (k >= 96) return -1;
-    const std::uint64_t th = k >= 64 ? std::uint64_t(1) << (k - 64) : 0;
-    const std::uint64_t tl = k < 64 ? std::uint64_t(1) << k : 0;
-    if (hi != th) return hi < th ? -1 : 1;
-    return lo == tl ? 0 : (lo < tl ? -1 : 1);
-}
-STRIX_G4_HD inline void dyadic(std::uint32_t bits, std::uint32_t& m, int& e) {
-    const auto field = bits >> 23U;
-    m = (bits & 0x7fffffU) | (field != 0 ? 0x800000U : 0U);
-    e = field != 0 ? int(field) - 150 : -149;
-}
+// The exact dyadic helpers of the correctly rounded rsqrt are the shared ones (strix/numeric/rsqrt_exact.hpp).
+using ::strix::numeric::rsqrt_detail::square_compare;
+using ::strix::numeric::rsqrt_detail::dyadic;
 }
 
-// Correctly rounded x^(-1/2), checked using integer dyadics, including midpoint ties.
-// No approximate rsqrt, sqrt/divide equivalence, native reciprocal or host libm assumption.
-STRIX_G4_HD inline float pow32_rsqrt(float x) {
-    const auto bits = bit_cast<std::uint32_t>(x);
-    if ((bits & 0x7fffffffU) == 0) return bit_cast<float>((bits & 0x80000000U) | 0x7f800000U);
-    if ((bits >> 31U) != 0 || bits > 0x7f800000U) return bit_cast<float>(0x7fc00000U);
-    if (bits == 0x7f800000U) return 0.0F;
-    std::uint32_t mx; int ex;
-    detail::dyadic(bits, mx, ex);
-    std::uint32_t lo = 0x00800000U, hi = 0x7f7fffffU;
-    while (lo < hi) {
-        const auto mid = lo + (hi - lo + 1U) / 2U;
-        std::uint32_t my; int ey;
-        detail::dyadic(mid, my, ey);
-        if (detail::square_compare(mx, my, ex + 2 * ey) <= 0) lo = mid;
-        else hi = mid - 1U;
-    }
-    std::uint32_t my; int ey;
-    detail::dyadic(lo, my, ey);
-    const int c = detail::square_compare(mx, 2U * my + 1U, ex + 2 * (ey - 1));
-    return bit_cast<float>(lo + (c < 0 || (c == 0 && (lo & 1U)) ? 1U : 0U));
-}
+// Correctly rounded x^(-1/2): the shared integer-dyadic form (strix::numeric::rsqrt_correctly_rounded), the same
+// comparisons and midpoint rule. No approximate rsqrt, sqrt/divide equivalence, native reciprocal or host libm assumption.
+STRIX_G4_HD inline float pow32_rsqrt(float x) { return ::strix::numeric::rsqrt_correctly_rounded(x); }
 
 // MiniMax declared_exp copied verbatim in constants/order/saturation; portable RNE intrinsic spelling.
 STRIX_G4_HD inline float declared_exp(float x) {
@@ -158,7 +132,7 @@ STRIX_G4_HD inline float gelu_tanh(float x) {
 }
 STRIX_G4_HD inline float softcap(float x) { return declared_tanh(x / logit_cap) * logit_cap; }
 STRIX_G4_HD inline bool better(float x, std::uint32_t id, float best, std::uint32_t best_id) {
-    return x > best || (x == best && id < best_id);
+    return head_argmax::ordered_better(x, id, best, best_id);
 }
 STRIX_G4_HD inline float embedding_value(float decoded, float scale = embedding_scale) {
     return bf16_value(bf16_bits(bf16_value(bf16_bits(decoded)) * scale));

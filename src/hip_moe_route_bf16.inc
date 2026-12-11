@@ -1,4 +1,4 @@
-// Shared only by the DA16 storage epilogue and its matching ordered merge readers.
+// Shared raw-slot storage for the ordered down/merge pairs.
 template<bool BF16,bool I8=false>
 __device__ __forceinline__ float moe_route_load(const float* base, std::uint64_t index,unsigned hidden=0U,unsigned top_k=0U) {
     if constexpr (I8) {
@@ -11,7 +11,7 @@ __device__ __forceinline__ float moe_route_load(const float* base, std::uint64_t
             return __uint_as_float(static_cast<unsigned>(reinterpret_cast<const std::uint16_t*>(bytes+layout.fallback)[index])<<16U);
         return static_cast<float>(reinterpret_cast<const std::int8_t*>(bytes)[index])*ldexpf(1.0F,static_cast<int>(e));
     } else if constexpr (BF16)
-        return __uint_as_float(static_cast<unsigned>(reinterpret_cast<const std::uint16_t*>(base)[index]) << 16U);
+        return strix::moe_route_bf16_load(reinterpret_cast<const std::uint16_t*>(base), index);
     else return base[index];
 }
 
@@ -60,9 +60,6 @@ __device__ __forceinline__ float2 moe_route_i8_store_pair(float* base,std::uint6
 }
 template<bool BF16>
 __device__ __forceinline__ float moe_route_store(float* base, std::uint64_t index, float dot) {
-    if constexpr (BF16) {
-        const auto bits = strix::moe_route_bf16_bits(__float_as_uint(dot));
-        reinterpret_cast<std::uint16_t*>(base)[index] = bits;
-        return __uint_as_float(static_cast<unsigned>(bits) << 16U);
-    } else { base[index] = dot; return dot; }
+    if constexpr (BF16) return strix::moe_route_bf16_store(reinterpret_cast<std::uint16_t*>(base), index, dot);
+    else { base[index] = dot; return dot; }
 }

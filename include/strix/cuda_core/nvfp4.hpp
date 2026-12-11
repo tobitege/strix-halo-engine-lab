@@ -1,6 +1,6 @@
 #pragma once
 // TURBO weights, NVFP4 on sm_120 (Home: shared, backend core CUDA; arch specialisation by capability: needs sm_120a
-// cvt.e2m1x2 / mma.sync f16, see src/cuda_core/dense/nvfp4.cu).
+// cvt.e2m1x2 / mma.sync f16, see src/cuda/core/dense/nvfp4.cu).
 //
 // Format = standard NVFP4: values are e2m1 (4 bit: s e1 e0 m; magnitudes 0 .5 1 1.5 2 3 4 6), one e4m3 scale per 16
 // consecutive INPUT features, one FP32 global scale per tensor. Dequantised weight = e2m1 * e4m3 * gscale.
@@ -23,6 +23,7 @@
 // warp partials in ascending order (the split count depends only on (out, in), never on rows), then * gscale, then the
 // optional residual add: rows 1..32 are bitwise identical to rows 1. Activations must satisfy |x| < 65504.
 #include "strix/cuda_core/types.hpp"
+#include "strix/split_k_policy.hpp"
 #include <vector>
 
 namespace strix::cuda_core {
@@ -49,6 +50,7 @@ constexpr std::uint32_t kNvfp4MaxRows = 32;
 constexpr std::uint32_t kNvfp4RecordBytes = 1152;
 
 [[nodiscard]] constexpr bool nvfp4_shape_ok(std::uint32_t out, std::uint32_t in) { return out % 16 == 0 && in % 128 == 0; }
+[[nodiscard]] bool nvfp4_supported();
 [[nodiscard]] constexpr std::size_t nvfp4_bytes(std::uint32_t out, std::uint32_t in) {
     return static_cast<std::size_t>(out / 16) * (in / 128) * kNvfp4RecordBytes;
 }
@@ -81,10 +83,45 @@ cudaError_t nvfp4_reserve_workspace(std::size_t bytes, cudaStream_t stream = nul
 void nvfp4_release_workspace(cudaStream_t stream);
 // Tuning/test hook: target number of blocks used to pick the split-K factor (default 1000; 0 = default).
 void nvfp4_set_split_target(std::uint32_t warps);
+// Split-K policy of the process (strix/split_k_policy.hpp): false = EXACT (target 1000 for every shape, today's bits),
+// true = FAST nvfp4-splitk-fast-v1 (per-shape targets keyed by the current device's SM count + compute capability; shapes
+// or devices without a row keep 1000). Process-wide like the target; set before workspaces, graphs and prefill tables.
+cudaError_t nvfp4_set_split_profile(bool fast);
+// Identity of the effective policy on the device last set (nvfp4-splitk-exact-v1 | nvfp4-splitk-fast-v1).
+const char* nvfp4_split_identity();
+// Device key of the last nvfp4_set_split_profile (units = SM count, arch = 10 * major + minor); {0, 0} before any set.
+split_k::Device nvfp4_split_device();
+// Device key of the current device (what nvfp4_set_split_profile would record).
+cudaError_t nvfp4_device_key(split_k::Device* key);
 // Split-K factor used for (out, in) (diagnostics / tests).
 std::uint32_t nvfp4_split_k(std::uint32_t out, std::uint32_t in);
+// Cross-kernel weight read-ahead under graph capture (strix/decode_weight_sweep.hpp rule; bitwise: prefetch only):
+// when a GEMV is captured after another GEMV on the same stream, a side node that depends only on that previous GEMV
+// prefetches the head of this GEMV's weights into L2 while the window kernels between the two run.
+// mode -1 = lever STRIX_CUDA_WEIGHT_READAHEAD (default on; =0 turns it off), 0 = off, 1 = on.
+// Consumers with rows > kNvfp4ReadaheadMaxRows (the RB4 tile, bound by its row work) never get a side node.
+constexpr std::uint32_t kNvfp4ReadaheadMaxRows = 24;
+void nvfp4_set_readahead(int mode);
+// This thread's read-ahead mode (-1 = follow nvfp4_set_readahead / the lever, 0 = off, 1 = on); returns the previous one.
+// Captures are thread-local (cudaStreamCaptureModeThreadLocal), so a capture site scopes it with Nvfp4ReadaheadScope.
+// Slot forwards (several sequences per forward, qwen35 forward_slots) capture with it off: there the read-ahead loses
+// (RTX PRO 6000, dense 27B cohort, 8 requests x 128 tokens: draft=on C4 / C8 -31 / -30 %, draft=off C8 -4 %; ids equal),
+// while the single-sequence verify chain gains (bench rows 8..24 -1.2..-6.9 %, served verify B/A 1.0044).
+int nvfp4_thread_readahead(int mode);
+class Nvfp4ReadaheadScope {
+public:
+    explicit Nvfp4ReadaheadScope(int mode) : prev_(nvfp4_thread_readahead(mode)) {}
+    ~Nvfp4ReadaheadScope() { nvfp4_thread_readahead(prev_); }
+    Nvfp4ReadaheadScope(const Nvfp4ReadaheadScope&) = delete;
+    Nvfp4ReadaheadScope& operator=(const Nvfp4ReadaheadScope&) = delete;
 
-// Large-M prefill support (src/cuda_core/dense/dense_big.cu): expands a tile-layout tensor to f16 [out][in] (e2m1 * e4m3, EXACT,
+private:
+    int prev_;
+};
+// Bytes requested by the last read-ahead node added (0 = none since the last call), for tests.
+std::uint64_t nvfp4_take_readahead_bytes();
+
+// Large-M prefill support (src/cuda/core/dense/dense_big.cu): expands a tile-layout tensor to f16 [out][in] (e2m1 * e4m3, EXACT,
 // WITHOUT gscale). Inside every 32-input block the elements are stored in the mma k-fragment order (position 8q + 4s + 2p + e holds
 // input 16s + 2q + 8p + e), so one 8-byte shared-memory read gives a thread's four k of a k16 step.
 cudaError_t nvfp4_expand_f16(const DenseWeight& w, void* dst_f16, cudaStream_t stream);

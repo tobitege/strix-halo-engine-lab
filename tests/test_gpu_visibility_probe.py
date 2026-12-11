@@ -19,7 +19,7 @@ class VisibilityProbeTests(unittest.TestCase):
         subprocess.run([os.environ.get('CXX','g++'),'-std=c++20','-O1','-g','-Wall','-Wextra','-Werror',
             '-fsanitize=address,undefined', '-fno-pie', '-no-pie','-fno-omit-frame-pointer','-fno-strict-aliasing','-pthread',
             '-I',str(ROOT/'tests/hip_visibility_shim'),'-I',str(ROOT/'include'),'-x','c++',
-            str(ROOT/'src/hip_gpu_visibility_probe.hip'),str(ROOT/'tests/hip_gpu_visibility_probe_test.cpp'),
+            str(ROOT/'tools/bench/hip/hip_gpu_visibility_probe.hip'),str(ROOT/'tests/hip_gpu_visibility_probe_test.cpp'),
             '-o',str(cls.exe)],check=True)
     def run_case(self,case):
         p=subprocess.run([str(self.exe),case],capture_output=True,text=True,timeout=10,

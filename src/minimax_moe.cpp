@@ -1,4 +1,5 @@
 #include "strix/minimax_moe.hpp"
+#include "strix/moe/route_policy.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -21,30 +22,16 @@ void post_exchange_row(float* h, const float* part0, const float* part1, const f
 }
 
 RouteRow route_row(const float* y, const float* router_w, const float* bias) {
-    float s[kExperts], c[kExperts];
+    float s[kExperts];
     for (unsigned e = 0; e < kExperts; ++e) {
-        const float* w = router_w + static_cast<std::size_t>(e) * kHidden;
-        float lanes[kRouterLanes];
-        for (unsigned l = 0; l < kRouterLanes; ++l) {
-            float acc = 0.0F;
-            for (unsigned j = l; j < kHidden; j += kRouterLanes) acc = std::fmaf(y[j], w[j], acc);
-            lanes[l] = acc;
-        }
-        msa::butterfly(lanes);
-        s[e] = 1.0F / (1.0F + msa::exp_f(-lanes[0]));
-        c[e] = s[e] + bias[e];
+        const auto weights = std::span(router_w + static_cast<std::size_t>(e) * kHidden, kHidden);
+        const float logit = strix::moe::RouteStridedFmaXor32::dot_ref(std::span(y, kHidden), weights);
+        s[e] = 1.0F / (1.0F + msa::exp_f(-logit));
     }
-    std::uint32_t order[kExperts];
-    std::iota(order, order + kExperts, 0U);
-    std::partial_sort(order, order + kTopE, order + kExperts,
-                      [&](std::uint32_t a, std::uint32_t b) { return c[a] != c[b] ? c[a] > c[b] : a < b; });
+    // Selection and weights: the shared router on kRoutePolicy (= the device route_topk serial scan; the former
+    // partial_sort gave the same picks for finite choices and was not a strict weak order for NaN).
     RouteRow out{};
-    float sum = 0.0F;
-    for (unsigned k = 0; k < kTopE; ++k) sum = sum + s[order[k]];
-    for (unsigned k = 0; k < kTopE; ++k) {
-        out.ids[k] = order[k];
-        out.weights[k] = (s[order[k]] / (sum + kSumEps)) * kRouteScale;
-    }
+    strix::moe::route_select_ref(kRoutePolicy, s, std::span<const float>(bias, kExperts), out.ids, out.weights);
     return out;
 }
 

@@ -27,19 +27,41 @@ struct P1Args { unsigned* counter; unsigned* done; unsigned* stats; unsigned bat
 constexpr unsigned p1_stats_words=8U;
 // The LDS image of one f16x CTA of tile shape T (stage + rows table).
 template<class T> struct F16LdsOf {
-    using Stage=F16Stage<T::Batch,T::Columns,T::LTune>;
+    using Stage=typename F16StageOf<T>::type;
     using Rows=F16Rows<T::Table?T::Batch:1U>;
 };
 // The base kernel bodies (the same source the kernels include) for one (batch, tile) item, LDS passed in.
-template<bool Q5K,unsigned Tune,unsigned Core,bool Reuse=false,unsigned Tag=0U>
+template<bool Q5K,unsigned Tune,unsigned Core,bool Reuse=false,unsigned Tag=0U,class Tile=F16TileX<Tune,Core>>
 __device__ __forceinline__ void project_f16x_body(const unsigned char* gate,const unsigned char* up,const PrefillRows& view,
     unsigned hidden,unsigned outputs,const uint4* a16,const unsigned p1_batch,const unsigned p1_tile,
-    typename F16LdsOf<F16TileX<Tune,Core>>::Stage* const p1_sb,typename F16LdsOf<F16TileX<Tune,Core>>::Rows& p1_rows) {
+    typename F16LdsOf<Tile>::Stage* const p1_sb,typename F16LdsOf<Tile>::Rows& p1_rows) {
 #define STRIX_F16X_BATCH_TILE const unsigned batch=p1_batch,tile=p1_tile;
 #define STRIX_F16X_LDS(S,R) S* const sb=p1_sb; R& rows=p1_rows;
 #define STRIX_F16X_HDR_REUSE Reuse
 #include "strix/env_flags.hpp"
+#define STRIX_F16X_TILE Tile
 #include "hip_moe_f16x_project_body.inc"
+#undef STRIX_F16X_TILE
+#undef STRIX_F16X_HDR_REUSE
+#undef STRIX_F16X_BATCH_TILE
+#undef STRIX_F16X_LDS
+}
+// Clamp trait of the same body (project_quantized_prefill_f16x_clamped's lines: h = silu(min(g, L)) * clamp(u, -L, L)), Q4_K, Core 0;
+// the item form of the K-quant envelope's DA16 gate/up (hip_moe_prefill_da16.inc).
+template<unsigned Tune,bool Reuse,class Tile=F16TileX<Tune,0U>>
+__device__ __forceinline__ void project_f16x_body_clamped(const unsigned char* gate,const unsigned char* up,const PrefillRows& view,
+    unsigned hidden,unsigned outputs,const uint4* a16,const unsigned p1_batch,const unsigned p1_tile,
+    typename F16LdsOf<Tile>::Stage* const p1_sb,typename F16LdsOf<Tile>::Rows& p1_rows,float p1_limit) {
+    constexpr bool Q5K=false;
+    constexpr unsigned Core=0U;
+#define STRIX_F16X_BATCH_TILE const unsigned batch=p1_batch,tile=p1_tile;
+#define STRIX_F16X_LDS(S,R) S* const sb=p1_sb; R& rows=p1_rows;
+#define STRIX_F16X_HDR_REUSE Reuse
+#define STRIX_F16X_SWIGLU_LIMIT p1_limit
+#define STRIX_F16X_TILE Tile
+#include "hip_moe_f16x_project_body.inc"
+#undef STRIX_F16X_TILE
+#undef STRIX_F16X_SWIGLU_LIMIT
 #undef STRIX_F16X_HDR_REUSE
 #undef STRIX_F16X_BATCH_TILE
 #undef STRIX_F16X_LDS
@@ -70,7 +92,7 @@ inline unsigned* p1_counter_pool(bool setup = false) {
 // STRIX_QPF2K_MOE_LAG (tests / measurement; 1..65535, default 6): the lag L in batches (>= the batch count: every gate/up
 // ticket before every down ticket; 65535: the strict control, see P1Args).
 inline unsigned p1_lag() {
-    static const unsigned lag=[]{const char* v=std::getenv("STRIX_QPF2K_MOE_LAG");const int n=v?std::atoi(v):6;
+    static const unsigned lag=[]{const char* v=::strix::levers::raw("STRIX_QPF2K_MOE_LAG");const int n=v?std::atoi(v):6;
         return n>=1&&n<=65535?static_cast<unsigned>(n):6U;}();
     return lag;
 }

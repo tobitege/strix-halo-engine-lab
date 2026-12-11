@@ -290,14 +290,22 @@ void test_registry() {
     expect_throw([&] { (void)registry.begin(begin_request(l, 3)); }, "begin before the layout");
     registry.set_layout(l);
     expect_throw([&] { registry.set_layout(l); }, "layout published once");
+    registry.require_layout(l);
+    auto incompatible = l;
+    ++incompatible.generations_per_row.front();
+    expect_throw([&] { registry.require_layout(incompatible); }, "lane with different generations cannot bind");
+    incompatible = l;
+    ++incompatible.runtime_compatibility_identity;
+    expect_throw([&] { registry.require_layout(incompatible); }, "lane with different runtime identity cannot bind");
     const std::uint64_t p = 3;
-    const auto payload = canonical_payload(l, p);
-    const auto fill = [&](const std::string& id) {
-        auto s = registry.find(id);
+    const auto fill = [&](strix::RtxStateImportRegistry& target, const std::string& id) {
+        auto s = target.find(id);
+        const auto position = s->position();
+        const auto payload = canonical_payload(l, position);
         std::vector<strix::ModelContentIdentity> digests;
         std::uint64_t bytes = 0;
-        for (auto body : {rows_body(l, p, payload, 0, 64, bytes), fixed_body(l, p, payload, 0, bytes), fixed_body(l, p, payload, 1, bytes),
-                 fixed_body(l, p, payload, 2, bytes)}) {
+        for (auto body : {rows_body(l, position, payload, 0, 64, bytes), fixed_body(l, position, payload, 0, bytes), fixed_body(l, position, payload, 1, bytes),
+                 fixed_body(l, position, payload, 2, bytes)}) {
             strix::RtxStateChunkRecord record; record.digest = strix::rtx_chunk_digest(body);
             s->write_chunk(strix::parse_rtx_chunk_segments(*s, body), record);
             digests.push_back(record.digest);
@@ -308,7 +316,7 @@ void test_registry() {
     const auto b = registry.begin(begin_request(l, p));
     expect_throw([&] { (void)registry.begin(begin_request(l, p)); }, "in-flight limit");
     require(registry.abort(b) && !registry.find(b) && !registry.abort(b), "abort");
-    (void)registry.commit(a, fill(a));
+    (void)registry.commit(a, fill(registry, a));
     require(!registry.find(a), "committed leaves the in-flight set");
     std::vector<std::uint32_t> prompt = {100, 101, 102};
     require(!registry.take(prompt), "a prompt as long as the state leaves no row to run");
@@ -319,11 +327,51 @@ void test_registry() {
     require(taken && taken->position() == p && !registry.take(prompt), "one-shot take");
     auto keep = begin_request(l, p); keep.keep = true;
     const auto c = registry.begin(keep);
-    (void)registry.commit(c, fill(c));
+    (void)registry.commit(c, fill(registry, c));
     require(registry.take(prompt) && registry.take(prompt), "keep stays parked");
     require(registry.abort(c) && !registry.take(prompt), "abort the parked state");
     const auto st = registry.stats();
     require(st.begun == 3 && st.committed == 2 && st.taken == 3 && st.misses == 2 && st.aborted == 2, "stats");
+
+    strix::RtxStateImportRegistry multiple(heap, 2, 0, 2);
+    multiple.set_layout(l);
+    const auto park = [&](strix::RtxStateBeginRequest request) {
+        const auto id = multiple.begin(std::move(request));
+        (void)multiple.commit(id, fill(multiple, id));
+        return id;
+    };
+    const auto shorter = park(keep);
+    const auto longer = park(begin_request(l, 4));
+    const auto longest = multiple.take(prompt);
+    require(longest && longest->id() == longer, "longest verified prefix wins");
+    require(multiple.status().size() == 1 && multiple.status().front().id == shorter,
+            "taking the one-shot leaves the other image parked");
+    require(multiple.take(prompt)->id() == shorter && multiple.take(prompt)->id() == shorter,
+            "the retained shorter image remains usable");
+    auto other = begin_request(l, 2);
+    other.tokens[0] = 17;
+    const auto second = park(other);
+    auto newest = begin_request(l, 2);
+    newest.tokens[0] = 23;
+    const auto third = park(newest);
+    require(!multiple.abort(shorter) && !multiple.take(prompt), "oldest image evicted at capacity");
+    require(multiple.abort(second) && multiple.abort(third), "unrelated parked imports remain addressable");
+    require(longest->payload_bytes() == l.payload_bytes(4), "a taken image survives eviction of registry entries");
+
+    // Two lane restores share a registry and keep the producer of each image.
+    other.producer.numerical = 111;
+    newest.producer.numerical = 222;
+    const auto first_lane = park(other);
+    const auto second_lane = park(newest);
+    require(!multiple.take(prompt), "unrelated lane prompt misses both images");
+    const std::uint32_t lane_b_prompt[] = {23, newest.tokens[1], 42};
+    const std::uint32_t lane_a_prompt[] = {17, other.tokens[1], 13};
+    const auto lane_b = multiple.take(lane_b_prompt);
+    const auto lane_a = multiple.take(lane_a_prompt);
+    require(lane_a && lane_b && lane_a->id() == first_lane && lane_b->id() == second_lane &&
+            lane_a->request().producer.numerical == 111U && lane_b->request().producer.numerical == 222U,
+            "each request takes its own verified producer image");
+    require(!multiple.take(lane_a_prompt) && !multiple.take(lane_b_prompt), "each lane's image is consumed once");
 }
 
 void test_file() {

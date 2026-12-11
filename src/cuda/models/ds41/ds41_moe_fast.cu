@@ -4,6 +4,7 @@
 #include "ds41_moe_device.cuh"
 #include "strix/cuda/ds41_moe_fast.hpp"
 #include "strix/ds41_formats.hpp"
+#include "strix/levers.hpp"
 
 #include <cuda_fp16.h>
 
@@ -959,7 +960,7 @@ void enqueue_moe_fast_layer(const MoeFastLayerView& l, cudaStream_t stream) {
     if (l.signed_lut) upload_sign_masks();
     const FastSpace w = carve(l.workspace, l.capacity, s);
     // STRIX_FMOE_TIMES: device ms per phase on stderr (synchronizes; diagnostics only)
-    static const bool times = std::getenv("STRIX_FMOE_TIMES") != nullptr;
+    static const bool times = ::strix::levers::raw("STRIX_FMOE_TIMES") != nullptr;
     static cudaEvent_t ev[8];
     int nev = 0;
     const char* names[8] = {};

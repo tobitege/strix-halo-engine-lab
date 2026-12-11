@@ -5,7 +5,7 @@
 // usage: glm_attn_tierb_bench
 #include "glm/attn/glm_attn_fast.hpp"
 
-#include <strix_trellis.h>
+#include "strix/core/trellis_sdk.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -72,7 +72,7 @@ strix_weights make_k6(strix_context ctx, const strix_stream* st, unsigned N, uns
     pd.suh = {suh.data(), suh.size() * 2};
     pd.svh = {svh.data(), svh.size() * 2};
     strix_weights w{};
-    sok(strix_weights_prepare_parts(ctx, &pd, st, &w), "prepare");
+    sok(strix_stage_resident_weights_parts(ctx, &pd, st, &w), "prepare");
     return w;
 }
 
@@ -208,7 +208,7 @@ int main() {
             pd.trellis = {trellis.data(), tb};
             pd.suh = {suh.data(), suh.size() * 2};
             pd.svh = {svh.data(), svh.size() * 2};
-            sok(strix_weights_prepare_parts(ctx, &pd, &ss1, &w[c]), "prepare");
+            sok(strix_stage_resident_weights_parts(ctx, &pd, &ss1, &w[c]), "prepare");
         }
         float *x = nullptr, *y = nullptr;
         hok(hipMalloc(&x, 8ULL * sh.I * 4), "m");

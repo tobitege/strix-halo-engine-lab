@@ -45,6 +45,15 @@ Configure y compile ambos ranks de forma idéntica, ejecute el mismo perfil en a
 Para DeepSeek, [`scripts/pair/ds41-pair`](pair-setup.es.md) hace todo esto desde un checkout limpio: comprobación
 previa, controlador, compilación, pesos verificados, arranque y una prueba exacta.
 
+### Compatibilidad del kernel con USB4
+
+Un kernel de distribución con `thunderbolt_stream` puede usar los streams USB4 de host si carece de `gpu_direct`.
+Es el caso del kernel 7.2.15 de la incidencia #1411. `ds41-pair driver` puede usar ese módulo y preparar la disposición.
+La serie fijada sobre Linux 7.3-rc5 añade `gpu_direct` con `CONFIG_USB4_GPU_STREAM=y`. Es una extensión externa
+a mainline, por lo que la versión de Linux por sí sola no determina la compatibilidad. Consulte la
+[tabla de compatibilidad](pair.md#usb4-kernel-support) y la [receta DKMS](usb4-dkms.md) para kernels de distribución.
+`ds41-pair check` (también `doctor`) comprueba los canales existentes. Use la misma disposición en ambos ranks.
+
 La configuración del kernel/IOMMU corresponde al propietario de la máquina. Mantenga traducidos los controladores USB4; nunca desactive
 el IOMMU para ganar velocidad. Registre el kernel en ejecución y `amdgpu.iommu_perfopt` en los recibos de tiempos y compare
 PerfOpt activado/desactivado solo con el mismo kernel.

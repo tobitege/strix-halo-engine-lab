@@ -7,6 +7,7 @@
 #include "strix/dispatch_resources.hpp"
 #include "strix/model_content_hash.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -273,18 +274,30 @@ inline void run(decode_cli::MtpDecodeQualificationContext& c, const std::filesys
     out << "],\"case_count\":" << cases << ",\"passed\":true,\"full_logits_bits_equal\":true,\"all_seven_committed_state_components_equal\":true}\n";
     out.close();
     std::filesystem::rename(destination / "result.pending.json", destination / "result.json");
+    // The loop above covers every committed prefix of each physical width.
+    // Publish proof keys only after the full-logit and committed-state checks succeed.
+    const auto width4 = c.window->verify_width_identity(4U);
+    const auto width8 = c.window->verify_width_identity(8U);
+    if (!width4.empty() && !width8.empty()) {
+        std::ofstream proof(destination / "verify-widths.pending", std::ios::binary);
+        proof.exceptions(std::ios::failbit | std::ios::badbit);
+        proof << spec::mtp_verify_proof_schema << '\n' << "4 " << width4 << '\n' << "8 " << width8 << '\n';
+        proof.close();
+        std::filesystem::rename(destination / "verify-widths.pending", destination / "verify-widths.proof");
+        std::cout << "mtp-verify-width-proof widths=4,8 full_logits=equal committed_state=equal\n";
+    }
     // Optional wide copy verify gate (see hip_mtp_wide_gate.hpp): the decoder's wide cycle against its own serial
     // oracle from the restored frontier. It attaches the verifier to the greedy runtime, so it runs without the
     // copy cycle gate below (a separate process). The ordinary decoder never reads this switch.
-    if (const char* wide_gate_mode = std::getenv("STRIX_MTP_WIDE_GATE"); wide_gate_mode && std::string_view(wide_gate_mode) == "1") {
-        require(!std::getenv("STRIX_MTP_COPY_GATE"), "the wide gate and the copy cycle gate run in separate processes");
+    if (const char* wide_gate_mode = ::strix::levers::raw("STRIX_MTP_WIDE_GATE"); wide_gate_mode && std::string_view(wide_gate_mode) == "1") {
+        require(!::strix::levers::raw("STRIX_MTP_COPY_GATE"), "the wide gate and the copy cycle gate run in separate processes");
         wide_gate::run(c, destination, [&](std::uint64_t frontier) { return state.hashes(frontier); }, reset);
     }
     // Optional real-drafter qualification, separate from the fixed-schedule receipt above.
     // The ordinary decoder never reads this diagnostic switch. The serial oracle is
     // already captured at every frontier, so changing proposal/cycle lengths cannot
     // hide a token, committed-state or full-vocabulary logit difference.
-    if (const char* mode = std::getenv("STRIX_MTP_COPY_GATE")) {
+    if (const char* mode = ::strix::levers::raw("STRIX_MTP_COPY_GATE")) {
         const std::string_view selected(mode);
         require(selected == "ctx" || selected == "copy", "copy cycle gate is ctx or copy");
         reset();
@@ -375,7 +388,7 @@ inline void run(decode_cli::MtpDecodeQualificationContext& c, const std::filesys
     }
     // Optional S0 cost diagnostic of wide verify windows (see hip_mtp_wide_cost.hpp). The ordinary decoder never
     // reads this switch; it times from the restored frontier on the oracle above and restores the session.
-    if (const char* wide = std::getenv("STRIX_MTP_WIDE_COST"); wide && std::string_view(wide) == "1")
+    if (const char* wide = ::strix::levers::raw("STRIX_MTP_WIDE_COST"); wide && std::string_view(wide) == "1")
         wide_cost::run(c, destination, owners, tokens, logits, reset);
     std::cout << "{\"profile\":" << profile_json << ",\"mode\":\"native-mtp-prefix-gate\",\"cases\":" << cases << ",\"passed\":true,\"performance_qualified\":false}\n";
 }

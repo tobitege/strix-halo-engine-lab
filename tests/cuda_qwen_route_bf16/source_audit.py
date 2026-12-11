@@ -67,7 +67,7 @@ def select_false(source, condition):
 # The CUDA backend moved under src/cuda/{core,models/<model>} and include/strix/cuda/ (bytes unchanged apart
 # from path names): historical parents are read at their old paths, with the same renames applied.
 CUDA_MOVES = [("src/cuda/core/amd_math_tables.cu", "src/cuda/qwen_amd_math_tables.cu"),
-              ("src/cuda/core/trellis.cu", "src/cuda/trellis.cu"),
+              ("src/cuda/core/lowprec/trellis.cu", "src/cuda/trellis.cu"),
               ("include/strix/cuda/amd_math.cuh", "src/cuda/qwen_amd_math.cuh"),
               ("include/strix/cuda/amd_math_tables.hpp", "src/cuda/qwen_amd_math_tables.hpp"),
               ("src/cuda/models/qwen/", "src/cuda/"), ("src/cuda/models/ds41/", "src/cuda/"),
@@ -80,7 +80,7 @@ CUDA_PATH_MOVES = [("../../src/cuda/qwen_amd_math", "strix/cuda/amd_math"),
                    ('"qwen_amd_math.cuh"', '"strix/cuda/amd_math.cuh"'),
                    ('"qwen_amd_math_tables.hpp"', '"strix/cuda/amd_math_tables.hpp"'),
                    ("qwen_amd_math_tables.hpp", "amd_math_tables.hpp"), ("qwen_amd_math.cuh", "amd_math.cuh"),
-                   ("src/cuda/trellis.cu", "src/cuda/core/trellis.cu"),
+                   ("src/cuda/trellis.cu", "src/cuda/core/lowprec/trellis.cu"),
                    ("src/cuda/ds41_", "src/cuda/models/ds41/ds41_"), ("src/cuda/qwen_", "src/cuda/models/qwen/qwen_"),
                    ("strix/cuda_", "strix/cuda/"),
                    ('"../hip_moe_route_bf16.inc"', '"../../../hip_moe_route_bf16.inc"')]

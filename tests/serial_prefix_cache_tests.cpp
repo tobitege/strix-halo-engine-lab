@@ -551,6 +551,22 @@ int main() {
     auto tokens_b = prefix_tokens; tokens_b.back() ^= 1U;
     auto tokens_c = prefix_tokens; tokens_c.back() ^= 2U;
     {
+        // A hit refreshes the oldest slot before the next admission.
+        strix::SerialPrefixCache lru(2, snapshot_bytes * 2U);
+        const auto find = [&](std::span<const std::uint32_t> tokens) {
+            return lru.find(tokens, session.execution_identity,
+                session.runtime_compatibility_identity, session.state_layout_identity);
+        };
+        expect(lru.insert(capture_variant(0), cache_allocator) == strix::SerialPrefixCacheAdmission::inserted &&
+            lru.insert(capture_variant(1), cache_allocator) == strix::SerialPrefixCacheAdmission::inserted,
+            "serial LRU trace fills both slots");
+        expect(find(prefix_tokens) != nullptr, "serial LRU trace touches the oldest key");
+        expect(lru.insert(capture_variant(2), cache_allocator) == strix::SerialPrefixCacheAdmission::inserted &&
+            !find(tokens_b) && find(prefix_tokens) && find(tokens_c) &&
+            lru.size() == 2U && lru.snapshot_bytes() == snapshot_bytes * 2U,
+            "serial LRU trace evicts the untouched key with the same byte charge");
+    }
+    {
         strix::SerialPrefixCache pool(2, snapshot_bytes * 2U);
         expect(pool.insert(std::move(first_entry), cache_allocator) == strix::SerialPrefixCacheAdmission::inserted,
             "bounded cache admits the first complete snapshot");

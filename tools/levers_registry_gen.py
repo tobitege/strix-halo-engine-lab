@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Generate the lever registry (include/strix/levers_registry.inc) and its reference (docs/levers/README.md).
+
+One row per STRIX_* switch the engine reads (the env switch census, tools/env_switch_census.py: raw getenv sites,
+envcfg / env_* governed reads and `.env = "..."` table rows): name, type, default, tier, doc.
+
+  type     flag | integer | number | bytes | choice | text, from the governed helper that reads it; raw getenv
+           sites and strix::levers::raw() reads are "text" (the value is parsed at the read site).
+  default  "on" / "off" for governed boolean flags; "site" otherwise (the default lives at the read site).
+  tier     "profile" for a profile-table export, "exact"/"fast"/"turbo" for a declared numerical class,
+           "operational" for all-tier controls, "diagnostic" for instrumentation, or "unclassified".
+  doc      first file under docs/, README.md, AGENTS.md, models/ or recipes/ that names it; empty = undocumented.
+
+The reference also lists unreferenced candidates: switches whose name occurs in the tracked tree only at their own
+read sites (nothing sets, documents, tests or scripts them). That is a removal candidate, not proof of dead code.
+
+--check fails when either generated file differs from what the tree would generate now.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+_spec = importlib.util.spec_from_file_location("env_switch_census", HERE / "env_switch_census.py")
+census = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(census)  # type: ignore[union-attr]
+
+NAME = census.NAME
+HELPER_TYPE = re.compile(
+    r'\b(envcfg\s*::\s*[a-z_]+|env_[a-z_0-9]+|levers\s*::\s*raw|qpf2k\s*::\s*(?:raw|flag|integer))\s*(?:<[^;{}()]*>\s*)?\(\s*"(STRIX_[A-Z0-9_]+)"')
+DIAGNOSTIC = re.compile(r'_(TIMING|TIMER|TIMERS|TRACE|DUMP|DEBUG|CHECK|PROBE|LOG|VERBOSE|PROFILE_LOG|STATS)(_|$)')
+NUMERICAL_TIERS = {"exact", "fast", "turbo"}
+
+# Site policies with explicit evidence in prose. A class describes the controlled route; it grants no admission.
+SITE_TIERS = {
+    # docs/engine/serving/serving.md: native EXACT R1 scratch is reused after completion.
+    "STRIX_MTP_SERIAL_SCRATCH_POOL": "exact",
+    # docs/measured-gains.md (Nemotron: paired multiply-add issue in the exact rows tiles): issue schedule only, the
+    # same products and ascending additions per accumulator; rows-linear device gate and committed digests equal.
+    "STRIX_G4_ROWS_VOPD": "exact",
+    # tests/hip_q8_rows_projection_tests.hip shared_down_short_k_fixture: the K=512 rows schedule equals the generic one.
+    "STRIX_Q8_ROWS_SHORT_K": "exact",
+    # docs/engine/prefill/index-score-wmma.md: the paired index-score schedule has the single schedule's bits.
+    "STRIX_QSA_INDEX_PAIRED": "exact",
+    # docs/engine/qsa-committed-pool.md: window maxima selection (select_row_body) and packed BF16 window-pool keys.
+    "STRIX_QSA_WINDOW_SELECT": "exact",
+    "STRIX_QSA_WINDOW_POOL_BF16": "exact",
+    # C1 schedule candidates preserve the bound projection's reduction order.
+    "STRIX_Q8_C1_HEAD": "exact",
+    "STRIX_Q8_C1_HC": "exact",
+    "STRIX_Q8_C1_HC_ORDERED": "exact",
+    "STRIX_Q8_C1_HC_UP": "exact",
+    "STRIX_Q8_C1_SHARED_DOWN": "exact",
+    # docs/engine/scheduling/multi-request-cohort.md: merged QSA part 2 is bitwise equal.
+    "STRIX_COHORT_QSA2_MERGED": "exact",
+    # docs/engine/scheduling/joint-serving-windows.md: merged verify form keeps each session's window bytes.
+    "STRIX_COHORT_QSA2_VERIFY": "exact",
+    # docs/engine/scheduling/joint-serving-windows.md: the irregular QSA tile keeps each session's window bytes.
+    "STRIX_COHORT_QSA_IRREGULAR_TILE": "exact",
+    "STRIX_COHORT_EXACT_WEIGHT_REUSE": "exact",
+    # docs/getting-started/engine-reference.md: GDN window columns retain identical outputs and state.
+    "STRIX_GDN_ROW_SPAN_COLUMNS": "exact",
+    # tests/recur_gdn_commit_span_tests.cpp: every unit runs once and each head's update is the per-layer commit's;
+    # device comparison: STRIX_GDN_COMMIT_SPANS_CHECK.
+    "STRIX_GDN_COMMIT_SPANS": "exact",
+    "STRIX_GDN_COMMIT_SPANS_LAYERS": "exact",
+    "STRIX_GDN_COMMIT_SPANS_GROUPS": "exact",
+    # docs/engine/recurrent-state.md: a 16-bit stored recurrent state changes bits (FAST and TURBO admit it); the
+    # window rounding cadence of that state trades more bits and is refused outside TURBO
+    # (include/strix/recurrent_state_policy.hpp require_recurrent_state_tier).
+    "STRIX_RECURRENT_STATE": "fast",
+    "STRIX_RECURRENT_STATE_ACCUM": "turbo",
+    # tests/recur_gdn_out_prologue_tests.cpp: the 4-lane norm is the serial halving tree; device comparison:
+    # STRIX_QPF2K_GDN_OUT_PROLOGUE_CHECK.
+    "STRIX_QPF2K_GDN_OUT_PROLOGUE": "exact",
+    "STRIX_QPF2K_GDN_OUT_PROLOGUE_BYTES": "exact",
+    # docs/decisions/decision-register.md X-007: bit-exact split-K normalized rows.
+    "STRIX_HC_ROWS_FUSED_NORM": "exact",
+    # docs/optimizations.md#qwen-qsa: exact stages and batch scheduling.
+    "STRIX_QPF2K_QSA": "exact",
+    "STRIX_QPF2K_QSA_MASK": "exact",
+    # docs/measured-gains.md: byte-compared QSA value/gate image, codes and scales.
+    "STRIX_QSA_WINDOW_OUT_GROUP": "exact",
+    # docs/optimizations.md#qwen-qsa-window-grouped-score: byte-compared scores, outputs and codes.
+    "STRIX_QSA_WINDOW_ATTN_V2": "exact",
+    # docs/optimizations.md#qwen-ple-warm: only page residency changes.
+    "STRIX_PLE_WINDOW_WARM": "exact",
+    # docs/minimax-grouped-prefill.md: scheduling on existing buffers and identical group math.
+    "STRIX_MM_PF_ASYNC_MIN_ROWS": "exact",
+    "STRIX_MM_PF_ASYNC_START": "exact",
+    "STRIX_MM_PF_LATE_SRC_FENCE": "exact",
+    # docs/optimizations.md: exact exchange epilogue and cache warming.
+    "STRIX_MM_XB_POSTILP": "exact",
+    "STRIX_MM_XB_POSTILP_MODE": "exact",
+    "STRIX_MM_XB_WARM": "exact",
+    "STRIX_MM_XB_WARM_O": "exact",
+    # docs/engine/prefill/prefill-numerical-profile.md: retain an FP16 view for the FAST HC route.
+    "STRIX_HCW_NORM16": "fast",
+    "STRIX_QWEN_PAIR_NATIVE_TAIL": "fast",
+    "STRIX_SERVE_KV_LOOKAHEAD_ROWS": "operational",
+    # GLM pair schedule and MTP transfers apply to every admitted numerical profile.
+    "STRIX_GLM_MTP_PINNED_REPLY": "operational",
+    "STRIX_GLM_SERVE_G2_PRICE_SEED": "operational",
+    # docs/optimizations.md: default-on schedule on native HIP TURBO H32 packs (=0 off).
+    "STRIX_MOE_H32_DECODE_STAGE": "turbo",
+    # docs/optimizations.md: the CUDA GQA batch requires the TURBO W8A8 row-band image.
+    "STRIX_CUDA_GQA_WIDE_PROJECTION_BATCH": "turbo",
+    "STRIX_HC_LOADS_AHEAD": "exact",
+    "STRIX_HC_C1_INJECT_NORM": "exact",
+    "STRIX_MOE_WAVE_AHEAD": "exact",
+    # docs/engine/scheduling/multi-request-cohort.md: opt-in cohort forms. The singleton batch and the one-pass head
+    # keep every operand, expression and order; the A8 head and the WMMA HC step change bits.
+    "STRIX_MOE_WINDOW_SINGLETON": "exact",
+    "STRIX_LM_HEAD_COHORT_ONE_PASS": "exact",
+    "STRIX_LM_HEAD_COHORT_A8_WMMA": "fast",
+    "STRIX_HC_COHORT_WMMA": "fast",
+    # docs/engine/prefill/teacher-forced-tiled-prefill.md: step scope of the FAST A8 envelope union.
+    "STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS": "fast",
+    # docs/engine/paged-kv-binding.md, include/strix/paged_levers.hpp. Opt-in candidates (default off / unset).
+    # The mode is listed at the lowest tier that admits a bound value (exact_bf16, a permutation of the canonical
+    # BF16 rows); kv_tier_refusal() refuses fast_f16v / fast_hybrid_int8 below FAST and turbo_int8 below TURBO.
+    "STRIX_PAGED_KV_MODE": "exact",
+    # Parameters of fast_hybrid_int8 only; both enter its identity (kv-int8-hybrid-s<S>-r<R>-v1).
+    "STRIX_PAGED_KV_SINK_PAGES": "fast",
+    "STRIX_PAGED_KV_RECENT_PAGES": "fast",
+    # Drafts only (the target verifies every token); FAST and TURBO admit it, EXACT declines it until an identity
+    # receipt covers its verify windows (the rule of the suffix-copy family it owns).
+    "STRIX_PAGED_TRIGRAM_LOOKUP": "fast",
+}
+
+
+def catalog_tiers(root: Path) -> dict[str, str]:
+    candidates: dict[str, set[str]] = {}
+    items = json.loads((root / "docs/optimizations.json").read_text(encoding="utf-8"))
+    for item in items:
+        arm = item.get("all_on")
+        if isinstance(arm, dict) and NAME.fullmatch(arm.get("env", "")) and arm.get("class") in NUMERICAL_TIERS:
+            candidates.setdefault(arm["env"], set()).add(arm["class"])
+            continue
+        names = set(NAME.findall(item.get("flag_or_env", "")))
+        tier = item.get("tier", "").lower()
+        if len(names) == 1 and tier in NUMERICAL_TIERS | {"all"}:
+            candidates.setdefault(names.pop(), set()).add("operational" if tier == "all" else tier)
+    return {name: choices.pop() for name, choices in candidates.items() if len(choices) == 1}
+
+
+def helper_type(helper: str) -> str:
+    h = re.sub(r"\s+", "", helper)
+    if h.startswith(("envcfg::", "qpf2k::")):
+        h = h.split("::", 1)[1]
+        return {"flag": "flag", "integer": "integer", "number": "number", "text": "text",
+                "choice": "choice"}.get(h, "text")
+    if h in ("levers::raw", "levers::process_raw"):
+        return "text"
+    if h.startswith("env_flag"):
+        return "flag"
+    if "bytes" in h:
+        return "bytes"
+    if "choice" in h:
+        return "choice"
+    if "number" in h or "int" in h or "uint" in h or "size" in h or "double" in h:
+        return "number"
+    return "text"
+
+
+def tracked_text(root: Path) -> str:
+    try:
+        files = subprocess.run(["git", "-C", str(root), "ls-files"], capture_output=True, text=True,
+                               check=True).stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        files = [p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()]
+    out = []
+    for rel in files:
+        if rel.startswith("docs/levers/") or rel == "include/strix/levers_registry.inc" \
+                or rel == "tools/env_switch_baseline.txt":
+            continue
+        path = root / rel
+        if path.suffix.lower() in {".png", ".jpg", ".gz", ".bin", ".pdf", ".bundle", ".safetensors"}:
+            continue
+        try:
+            out.append(path.read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            pass
+    return "\n".join(out)
+
+
+def documented_where(root: Path) -> dict[str, str]:
+    where: dict[str, str] = {}
+    for entry in census.DOC_PATHS:
+        path = root / entry
+        # Order by the case-sensitive path parts (the PurePosixPath order of the CI) on every host: a Windows Path
+        # compares case-insensitively and would name another first document for some switches.
+        files = [path] if path.is_file() else sorted(
+            (p for p in path.rglob("*") if p.suffix in census.DOC_EXT),
+            key=lambda p: p.relative_to(root).parts) if path.is_dir() else []
+        for file in files:
+            rel = file.relative_to(root).as_posix()
+            if rel.startswith("docs/levers/"):
+                continue
+            try:
+                text = file.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for name in NAME.findall(text):
+                where.setdefault(name, rel)
+    return where
+
+
+def collect(root: Path):
+    raw, governed, defaults, _ = census.scan(root)
+    declared_tiers = catalog_tiers(root) | SITE_TIERS
+    types: dict[str, set[str]] = {}
+    table: set[str] = set()
+    sites: Counter[str] = Counter()
+    for path in census.source_files(root):
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "STRIX_" not in text:
+            continue
+        code = census.strip_comments(text)
+        for helper, name in HELPER_TYPE.findall(code):
+            types.setdefault(name, set()).add(helper_type(helper))
+            sites[name] += 1
+        table.update(census.TABLE.findall(code))
+    names = sorted(set(raw) | set(governed) | set(types))
+    for name, files in raw.items():
+        sites[name] += sum(files.values())
+    rows = []
+    for name in names:
+        t = types.get(name, set())
+        if name in raw:
+            t = t | {"text"}
+        typed = t - {"text"}
+        typ = "text" if not typed else next(iter(typed)) if len(typed) == 1 else "mixed"
+        side = defaults.get(name, {})
+        default = "on" if "on" in side else "off" if "off" in side else "site"
+        tier = "profile" if name in table else declared_tiers.get(name)
+        if tier is None:
+            tier = "diagnostic" if DIAGNOSTIC.search(name) else "unclassified"
+        rows.append((name, typ, default, tier))
+    return rows, sites
+
+
+def generate(root: Path) -> tuple[str, str]:
+    rows, sites = collect(root)
+    where = documented_where(root)
+    corpus = tracked_text(root)
+    occurrences = Counter(NAME.findall(corpus))
+    inc = ["// Generated by tools/levers_registry_gen.py. Do not edit: run the tool after adding or removing a switch.\n",
+           "// {name, type, default, tier, doc}; doc is the first reference file, empty = undocumented.\n"]
+    for name, typ, default, tier in rows:
+        inc.append(f'{{"{name}", "{typ}", "{default}", "{tier}", "{where.get(name, "")}"}},\n')
+    undocumented = [r for r in rows if r[0] not in where]
+    unreferenced = [r[0] for r in rows if r[0] not in where and occurrences[r[0]] <= max(1, sites[r[0]])]
+    md = ["# Lever reference (generated)\n\n",
+          "Generated by `tools/levers_registry_gen.py` from the switch census; the same rows are compiled into\n",
+          "`include/strix/levers_registry.inc` (`strix::levers::registry()`). Do not edit by hand.\n\n",
+          "Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` helpers). The resolved\n",
+          "set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an\n",
+          "input layer and, until every site is converted, a compatibility export.\n\n",
+          f"Switches: {len(rows)}. Undocumented: {len(undocumented)}. Unreferenced candidates: {len(unreferenced)}.\n\n",
+          "Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =\n",
+          "decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).\n\n",
+          "Tier labels come from the profile tables and the optimization catalog. `profile` uses that table's\n",
+          "runtime column. `exact`, `fast` and `turbo` describe the declared numerical class, including\n",
+          "candidates awaiting qualification. `operational` marks all-tier controls. `diagnostic` marks\n",
+          "instrumentation. `unclassified` means the evidence does not establish a single tier. These labels\n",
+          "never admit a lever or change its default.\n\n",
+          "## Unreferenced candidates\n\n",
+          "Name occurs in the tracked tree only at its read site(s): nothing sets, documents, tests or scripts it.\n",
+          "Removal candidates, not proven dead.\n\n"]
+    md += [f"- `{n}`\n" for n in unreferenced] or ["- none\n"]
+    md += ["\n## All switches\n\n", "| name | type | default | tier | doc |\n", "|---|---|---|---|---|\n"]
+    for name, typ, default, tier in rows:
+        doc = where.get(name)
+        md.append(f"| `{name}` | {typ} | {default} | {tier} | {('`' + doc + '`') if doc else '**UNDOCUMENTED**'} |\n")
+    return "".join(inc), "".join(md)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--root", type=Path, default=HERE.parent)
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    root = args.root.resolve()
+    inc, md = generate(root)
+    targets = {root / "include/strix/levers_registry.inc": inc, root / "docs/levers/README.md": md}
+    if args.check:
+        stale = [str(p.relative_to(root)) for p, text in targets.items()
+                 if not p.is_file() or p.read_text(encoding="utf-8") != text]
+        if stale:
+            print("levers registry: stale " + ", ".join(stale) + "; run tools/levers_registry_gen.py", file=sys.stderr)
+            return 1
+        print("levers registry: up to date")
+        return 0
+    for path, text in targets.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
+    print(f"levers registry: {inc.count(chr(10)) - 2} rows written")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

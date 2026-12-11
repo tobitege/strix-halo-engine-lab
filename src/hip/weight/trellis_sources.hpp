@@ -131,7 +131,7 @@ template<unsigned Bits>
 using LegacyMul1Source = OperandSource<Exl3Mul1TilesTag<Bits>, TrellisTileTag, Gfx1151, TrellisMul1LegacyArithmetic>;
 
 // Gemma: the shared tile codec and the transport addressing only. Its flagged RN32/RN16 transforms, preload barriers and the
-// per-identity cores stay in src/gemma4/exl3/device.hip; the generic mul1 input transform is never bound here.
+// per-identity cores stay in src/core/lowprec_hip/exl3_device.hip; the generic mul1 input transform is never bound here.
 template<unsigned Bits, class Arithmetic>
 struct GemmaTransportSource : core::trellis::Codec<static_cast<int>(Bits), core::trellis::Mul1> {
     static_assert(Bits == 4 || Bits == 5 || Bits == 6 || Bits == 8);

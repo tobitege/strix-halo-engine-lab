@@ -52,6 +52,18 @@ Json floats(std::span<const float> values) {
     }
     return out;
 }
+unsigned route_format_code(WeightFormat format) {
+    // The feature receipt hashes the original Gemma format ordinals.
+    switch (format) {
+        case WeightFormat::bf16: return 0;
+        case WeightFormat::f32: return 1;
+        case WeightFormat::q8_0: return 2;
+        case WeightFormat::q4_k: return 3;
+        case WeightFormat::q6_k: return 4;
+        case WeightFormat::exl3_mul1: return 5;
+        default: throw std::invalid_argument("unsupported feature weight format");
+    }
+}
 Json row_json(const HiddenRow& row, bool data) {
     Json j(Json::Object{{"branch_position",std::uint64_t(row.branch_position)},{"absolute_position",row.absolute_position}});
     if (data) j.set("hidden",floats(row.values));
@@ -69,7 +81,7 @@ Identity freeze(const ModelManifest& model, std::string tokenizer_hash) {
     i.chat_template = STRIX_G4_FEATURE_TEMPLATE_HASH;
     std::string route;
     for (const auto& t : model.tensors) {
-        route += t.name+":"+std::to_string(int(t.view.format))+":"+std::to_string(t.view.row_bytes);
+        route += t.name+":"+std::to_string(route_format_code(t.view.format))+":"+std::to_string(t.view.row_bytes);
         for (auto d : t.shape) route += ":"+std::to_string(d);
         route += "\n";
     }
@@ -148,7 +160,7 @@ Result Exporter::export_features(const Request& r) {
             if (many && r.prefix->size()-p > 8) {
                 const auto n = std::min<std::size_t>(r.prefix->size()-p,many-p%many);
                 auto tx = temporary.state->begin();
-                (void)backend_.prefill_rows(*tx,{r.prefix->data()+p,n},false,false);
+                (void)backend_.prefill_rows(*tx,{r.prefix->data()+p,n},HiddenDemand::none,false);
                 tx->commit(n); p += n;
                 continue;
             }
@@ -203,7 +215,7 @@ Result Exporter::export_features(const Request& r, engine::StreamState& prefix) 
         const auto many = r.chunk_rows == 8 ? backend_.prefill_chunk_rows() : 0;
         if (many && b.tokens.size() > 8 && b.tokens.size() <= many) {
             tx.reset(); tx = prefix.begin();
-            const auto rows = backend_.prefill_rows(*tx,b.tokens,true,false);
+            const auto rows = backend_.prefill_rows(*tx,b.tokens,HiddenDemand::all_rows,false);
             const auto hidden_rows = rows.hidden_rows();
             if (hidden_rows.size() != b.tokens.size()*c.hidden) throw std::runtime_error("backend returned incomplete feature rows");
             const auto row = [&](std::size_t position) {

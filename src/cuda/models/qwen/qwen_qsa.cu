@@ -2,15 +2,23 @@
 // HIP references: src/hip_indexed_attention_launcher.hip (H: line numbers below), ISA
 // the gfx1151 disassembly of hip_indexed_attention_launcher (S: line numbers).
 // Every FP operation is an explicit IEEE intrinsic (__fadd_rn, __fmul_rn, __fmaf_rn, __fdiv_rn) in the HIP order.
-#include "../../core/attention_tile.cuh"
+#include "../../core/attn_rowgroup_launch.cuh"
+#include "cuda/core/norms/row_math.cuh"
+#include "cuda/core/kv_scalar16.cuh"
+#include "../../core/select_rows.cuh"
+#include "../../core/select_relu_screen.cuh"
+#include "qsa_fused_order.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/cuda/core/decode_rows.hpp"
 #include "strix/lever.hpp"
 #include "strix/cuda/qwen_qsa.hpp"
+#include "qwen_qsa_rowgroup.hpp"
+#include "qwen_qsa_segments.hpp"
 #include "strix/cuda/vram_guard.hpp"
 
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -18,6 +26,7 @@ namespace strix::cuda::qwen_qsa {
 namespace {
 
 namespace am = strix::cuda::amdmath;
+namespace selection = strix::cuda::core::select;
 
 constexpr unsigned kFull = 0xffffffffU;
 #define kInf __uint_as_float(0x7f800000U)
@@ -34,199 +43,8 @@ void check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("qwen_qsa: ") + what + ": " + cudaGetErrorString(e));
 }
 
-// ------------------------------------------------------------------------------------------------------------------
-// Indexer projection: linear_to_float_rows_kernel<bf16,16> (H:3566-3591; S:182274 = ..._kernelILNS0_10WeightKindE2ELj16E..).
-// Per (row, output o): thread t (256) keeps sum = fma(act[t+256k], w[o][t+256k], sum), k = 0..9 ascending from 0
-// (S:182477-182494 v_fmac_f32 vSUM, vW, vACT: contracted); then the LDS tree strides 128, 64, ..., 1
-// (scratch[t] += scratch[t+stride], S:182536-), round_bf16. One addition commutes, so any (lower, upper) operand order.
-// CUDA: block = 8 rows x a slice of 64 outputs, 4 outputs per pass; the 8 activation rows staged once in shared memory
-// (BF16), each activation read from shared memory feeds 4 FMAs (4 weight rows in registers); strides 128/64/32 in shared
-// memory, 16..1 by shuffles (4 (row, output) pairs per warp).
-constexpr unsigned kIdxRows = 8, kIdxOuts = 4, kIdxOutputs = kIndexQWidth + kIndexDim, kIdxSlice = 64;
-constexpr unsigned kIdxPairs = kIdxRows * kIdxOuts;  // 32
-constexpr std::size_t kIdxSmem = kIdxRows * kHidden * sizeof(std::uint16_t) + kIdxPairs * 256U * sizeof(float);
-// Decode form (rows <= 8): kIdxWide outputs per CTA (same per-output arithmetic), 640/kIdxWide CTAs instead of 10.
-constexpr unsigned kIdxWide = 4;
-static_assert(kIdxSlice % kIdxOuts == 0 && kIdxOutputs % kIdxSlice == 0 && kIdxWide % kIdxOuts == 0 && kIdxOutputs % kIdxWide == 0);
+#include "cuda/core/attn_index_prepare_body.inc"
 
-template <unsigned kSlice>
-__global__ __launch_bounds__(256) void indexer_kernel(const std::uint16_t* __restrict__ hidden, std::uint32_t rows,
-    const std::uint16_t* __restrict__ wq, const std::uint16_t* __restrict__ wk, float* __restrict__ iq, float* __restrict__ ik) {
-    extern __shared__ __align__(16) unsigned char smem[];
-    auto* act = reinterpret_cast<std::uint16_t*>(smem);
-    auto* red = reinterpret_cast<float*>(smem + kIdxRows * kHidden * sizeof(std::uint16_t));  // [pair = r*4+oo][256]
-    const unsigned t = threadIdx.x, lane = t & 31U, warp = t >> 5U;
-    const std::uint32_t r0 = blockIdx.x * kIdxRows;
-    const unsigned nr = min(kIdxRows, rows - r0);
-    {
-        const auto* src = reinterpret_cast<const uint4*>(hidden + static_cast<std::uint64_t>(r0) * kHidden);
-        auto* dst = reinterpret_cast<uint4*>(act);
-        const unsigned n = nr * kHidden / 8U, total = kIdxRows * kHidden / 8U;
-        for (unsigned i = t; i < total; i += 256U) dst[i] = i < n ? src[i] : make_uint4(0, 0, 0, 0);
-    }
-    __syncthreads();
-    for (unsigned o0 = blockIdx.y * kSlice; o0 < (blockIdx.y + 1U) * kSlice; o0 += kIdxOuts) {
-        float w[kIdxOuts][10];
-#pragma unroll
-        for (unsigned oo = 0; oo < kIdxOuts; ++oo) {
-            const unsigned o = o0 + oo;
-            const std::uint16_t* wrow = o < kIndexQWidth ? wq + static_cast<std::uint64_t>(o) * kHidden
-                                                         : wk + static_cast<std::uint64_t>(o - kIndexQWidth) * kHidden;
-#pragma unroll
-            for (unsigned k = 0; k < 10U; ++k) w[oo][k] = bf16f(__ldg(wrow + t + 256U * k));
-        }
-#pragma unroll 2
-        for (unsigned r = 0; r < kIdxRows; ++r) {
-            float sum[kIdxOuts];
-#pragma unroll
-            for (unsigned oo = 0; oo < kIdxOuts; ++oo) sum[oo] = 0.0F;
-#pragma unroll
-            for (unsigned k = 0; k < 10U; ++k) {
-                const float a = bf16f(act[r * kHidden + t + 256U * k]);
-#pragma unroll
-                for (unsigned oo = 0; oo < kIdxOuts; ++oo) sum[oo] = __fmaf_rn(a, w[oo][k], sum[oo]);
-            }
-#pragma unroll
-            for (unsigned oo = 0; oo < kIdxOuts; ++oo) red[(r * kIdxOuts + oo) * 256U + t] = sum[oo];
-        }
-        __syncthreads();
-#pragma unroll
-        for (unsigned level = 0; level < 3U; ++level) {
-            const unsigned half = 128U >> level, shift = 7U - level;
-            for (unsigned i = t; i < kIdxPairs * half; i += 256U) {
-                const unsigned pr = i >> shift, j = i & (half - 1U);
-                red[pr * 256U + j] = __fadd_rn(red[pr * 256U + j], red[pr * 256U + j + half]);
-            }
-            __syncthreads();
-        }
-#pragma unroll
-        for (unsigned pp = 0; pp < kIdxPairs / 8U; ++pp) {
-            const unsigned pr = warp * (kIdxPairs / 8U) + pp, r = pr / kIdxOuts, o = o0 + pr % kIdxOuts;
-            float v = red[pr * 256U + lane];
-#pragma unroll
-            for (unsigned d = 16U; d > 0U; d >>= 1U) v = __fadd_rn(v, __shfl_down_sync(kFull, v, d));
-            if (lane == 0U && r < nr) {
-                const auto row = static_cast<std::uint64_t>(r0 + r);
-                if (o < kIndexQWidth) iq[row * kIndexQWidth + o] = round_bf16(v);
-                else ik[row * kIndexDim + (o - kIndexQWidth)] = round_bf16(v);
-            }
-        }
-        __syncthreads();
-    }
-}
-
-// ------------------------------------------------------------------------------------------------------------------
-// norm_rope_body (H:865-996), kernel norm_rope_rows_kernel<f32,64> (S:314600-315315). One block per (head, row), one
-// thread per feature:
-//   red[f] = x*x (S:314638 v_mul), LDS tree strides hd/2..1 (S:314662 v_add);
-//   mean = red/hd + eps (S:314676-314694: correctly rounded v_div sequence, then v_add); inv = rsqrtf(mean) (S:314696-314701
-//   OCML: scale by 2^24 below 2^-126, v_rsq, scale 2^12) = amd_rsqrtf;
-//   y = round_bf16((x*inv)*w) (S:314704, 314707: two v_mul);
-//   RoPE f < 64, pair = f % 32: res = a*cos (S:315272 v_mul) then f >= 32: fma(b, sin, a*cos) (S:315293 v_fmac),
-//   f < 32: fma(-b, sin, a*cos) (S:315302 v_fma -v0); b = y[f -/+ 32]; round_bf16.
-__device__ __forceinline__ void norm_rope_kernel_body(float* __restrict__ values, std::uint64_t row_stride, std::uint32_t head_dim,
-    std::uint32_t head_stride, const float* __restrict__ norm, std::uint64_t first_position, const float2* __restrict__ cs,
-    am::Tables tables) {
-    extern __shared__ float nsm[];
-    float* source = nsm;
-    float* reduction = nsm + head_dim;
-    const auto head = blockIdx.x, row = blockIdx.y, f = threadIdx.x;
-    const auto position = first_position + row;
-    float* v = values + row * row_stride + static_cast<std::uint64_t>(head) * head_stride;
-    const float input = v[f];
-    source[f] = input;
-    reduction[f] = __fmul_rn(input, input);
-    __syncthreads();
-    for (std::uint32_t stride = head_dim / 2U; stride > 0; stride >>= 1U) {
-        if (f < stride) reduction[f] = __fadd_rn(reduction[f], reduction[f + stride]);
-        __syncthreads();
-    }
-    const float mean = __fadd_rn(__fdiv_rn(reduction[0], static_cast<float>(head_dim)), kEpsilon);
-    const float inv = am::amd_rsqrtf(tables, mean);
-    const float y = round_bf16(__fmul_rn(__fmul_rn(input, inv), norm[f]));
-    source[f] = y;
-    __syncthreads();
-    float result = y;
-    if (f < kRotaryDim) {
-        const auto pair = f % kRotaryPairs;
-        const float2 c = cs[position * kRotaryPairs + pair];
-        const float ac = __fmul_rn(y, c.x);
-        result = f < kRotaryPairs ? __fmaf_rn(-source[f + kRotaryPairs], c.y, ac) : __fmaf_rn(source[f - kRotaryPairs], c.y, ac);
-    }
-    v[f] = round_bf16(result);
-}
-__global__ void norm_rope_kernel(float* __restrict__ values, std::uint64_t row_stride, std::uint32_t head_dim,
-    std::uint32_t head_stride, const float* __restrict__ norm, std::uint64_t first_position, const float2* __restrict__ cs,
-    am::Tables tables) {
-    norm_rope_kernel_body(values, row_stride, head_dim, head_stride, norm, first_position, cs, tables);
-}
-
-// ------------------------------------------------------------------------------------------------------------------
-// store_rows_kernel<Rows> (H:3647-3671): raw index key, K, V -> BF16 (exact for BF16-valued inputs).
-__device__ __forceinline__ void store_kernel_body(const float* __restrict__ ik, const float* __restrict__ k, const float* __restrict__ v,
-    std::uint64_t first_position, std::uint16_t* __restrict__ raw, std::uint16_t* __restrict__ kv) {
-    const auto r = blockIdx.y;
-    const auto f = blockIdx.x * blockDim.x + threadIdx.x;
-    const auto position = first_position + r;
-    if (f < kIndexDim) raw[position * kIndexDim + f] = to_bf16(ik[static_cast<std::uint64_t>(r) * kIndexDim + f]);
-    if (f < kKvWidth) {
-        const auto base = position * kKvWidth * 2ULL;
-        kv[base + f] = to_bf16(k[static_cast<std::uint64_t>(r) * kKvWidth + f]);
-        kv[base + kKvWidth + f] = to_bf16(v[static_cast<std::uint64_t>(r) * kKvWidth + f]);
-    }
-}
-__global__ void store_kernel(const float* __restrict__ ik, const float* __restrict__ k, const float* __restrict__ v,
-    std::uint64_t first_position, std::uint16_t* __restrict__ raw, std::uint16_t* __restrict__ kv) {
-    store_kernel_body(ik, k, v, first_position, raw, kv);
-}
-
-// ------------------------------------------------------------------------------------------------------------------
-// block_pool_kernel<f32> (H:4172-4208 via the listing at H:3973-4010; S:317565-318324). One block per 4-token block,
-// 128 threads:
-//   mean = 0 + k0 + k1 + k2 + k3 (S:317611 v_add chain), mean /= 4 (correctly rounded div S:317616-317631), round_bf16;
-//   sq = mean*mean (S:317641), LDS tree 64..1; inv = rsqrtf(sq/128 + eps) (S:317677-317705);
-//   round_bf16((mean*inv)*w) (S:317706, 317709); RoPE at position 4*block: fma(+-b, sin, a*cos) (S:318275, 318296,
-//   318305) exactly as norm_rope; round_bf16.
-// block = the pooled block this CTA computes (the launchers pass first_block + blockIdx.x, or a grid-stride index)
-__device__ __forceinline__ void block_pool_kernel_body(const std::uint16_t* __restrict__ raw, std::uint32_t block,
-    const float* __restrict__ key_norm, const float2* __restrict__ cs, am::Tables tables, float* __restrict__ pooled_keys) {
-    __shared__ float pooled[kIndexDim], scratch[kIndexDim];
-    const auto f = threadIdx.x;
-    const auto token_start = static_cast<std::uint64_t>(block) * kRatio;
-    float mean = 0.0F;
-    for (std::uint32_t o = 0; o < kRatio; ++o) mean = __fadd_rn(mean, bf16f(raw[(token_start + o) * kIndexDim + f]));
-    mean = __fdiv_rn(mean, static_cast<float>(kRatio));
-    mean = round_bf16(mean);
-    pooled[f] = mean;
-    scratch[f] = __fmul_rn(mean, mean);
-    __syncthreads();
-    for (std::uint32_t stride = kIndexDim / 2U; stride > 0; stride >>= 1U) {
-        if (f < stride) scratch[f] = __fadd_rn(scratch[f], scratch[f + stride]);
-        __syncthreads();
-    }
-    const float inv = am::amd_rsqrtf(tables, __fadd_rn(__fdiv_rn(scratch[0], static_cast<float>(kIndexDim)), kEpsilon));
-    const float y = round_bf16(__fmul_rn(__fmul_rn(mean, inv), key_norm[f]));
-    pooled[f] = y;
-    __syncthreads();
-    float rotated = y;
-    if (f < kRotaryDim) {
-        const auto pair = f % kRotaryPairs;
-        const float2 c = cs[token_start * kRotaryPairs + pair];
-        const float ac = __fmul_rn(y, c.x);
-        rotated = f < kRotaryPairs ? __fmaf_rn(-pooled[f + kRotaryPairs], c.y, ac) : __fmaf_rn(pooled[f - kRotaryPairs], c.y, ac);
-    }
-    pooled_keys[static_cast<std::uint64_t>(block) * kIndexDim + f] = round_bf16(rotated);
-}
-__global__ void block_pool_kernel(const std::uint16_t* __restrict__ raw, std::uint32_t first_block,
-    const float* __restrict__ key_norm, const float2* __restrict__ cs, am::Tables tables, float* __restrict__ pooled_keys) {
-    block_pool_kernel_body(raw, first_block + blockIdx.x, key_norm, cs, tables, pooled_keys);
-}
-
-// ------------------------------------------------------------------------------------------------------------------
-// Lane-xor reduce-scatter qsa_scatter<P> (H:3882-3913): step D = 16 (permlanex16 identity = lane ^ 16), 8, 4, 2, 1
-// (DPP row_xmask = lane ^ D) halves the carried values, the lower lane keeping the lower half; each step adds the
-// partials of lanes L and L ^ D (one addition: operand order irrelevant). Per value this is the 32-lane tree
-// x_L + x_{L^16}, then ^8, ^4, ^2, ^1, i.e. lane 0's shfl_down 16..1 tree.
 template <unsigned P, unsigned Step = 0U> __device__ __forceinline__ void scatter(float (&v)[P], unsigned lane) {
     if constexpr (Step < 5U) {
         constexpr unsigned D = 16U >> Step, Count = (P >> Step) > 0U ? (P >> Step) : 1U;
@@ -252,84 +70,10 @@ template <unsigned P> __device__ __forceinline__ unsigned scatter_head(unsigned 
 }
 
 // ------------------------------------------------------------------------------------------------------------------
-// block_score_pooled_rows_kernel<Rows,4> (H:4211-4259, `#pragma clang fp contract(off)`; S:322261). One warp scores 4
-// consecutive rows against 32 consecutive blocks. Per (row, block, head): lane l, p_j = q[l+32j]*k[l+32j] (j=0..3),
-// partial = (p0+p2)+(p1+p3), scatter<4>; total = 0 + relu(h0) + relu(h1) + relu(h2) + relu(h3) (head order),
-// score = total / sqrtf(128). Written for blocks < complete(row) of rows with complete > 512.
 constexpr unsigned kScoreRowsPerWave = 4;
-__device__ __forceinline__ void block_score_body(const float* __restrict__ index_query, std::uint32_t rows,
-    std::uint64_t first_position, const float* __restrict__ pooled_keys, std::uint32_t scored_blocks,
-    float* __restrict__ block_scores, std::uint32_t max_blocks, std::uint32_t wave) {
-    // wave = this warp's wave within the segment (blockIdx.x * 8 + warp, minus the segment's first wave)
-    constexpr unsigned R = kScoreRowsPerWave;
-    const unsigned lane = threadIdx.x & 31U;
-    const auto chunks = (scored_blocks + 31U) / 32U;
-    const auto r0 = wave / chunks * R, base = wave % chunks * 32U;
-    if (r0 >= rows) return;
-    float q[R][kIndexHeads][4];
-    std::uint32_t blocks[R];
-    bool any = false;
-#pragma unroll
-    for (unsigned rr = 0; rr < R; ++rr) {
-        const auto r = r0 + rr;
-        std::uint32_t complete = 0;
-        if (r < rows) complete = static_cast<std::uint32_t>((first_position + r + 1U) / kRatio);
-        blocks[rr] = complete > kTopK ? complete : 0U;
-        any = any || base < blocks[rr];
-#pragma unroll
-        for (unsigned h = 0; h < kIndexHeads; ++h)
-#pragma unroll
-            for (unsigned j = 0; j < 4U; ++j)
-                q[rr][h][j] = r < rows ? index_query[static_cast<std::uint64_t>(r) * kIndexQWidth + h * kIndexDim + lane + 32U * j] : 0.0F;
-    }
-    if (!any) return;  // uniform per warp; such a wave writes nothing in HIP either
-    float result[R];
-#pragma unroll
-    for (unsigned rr = 0; rr < R; ++rr) result[rr] = 0.0F;
-    const float scale = __fsqrt_rn(static_cast<float>(kIndexDim));
-    const auto last = min(32U, scored_blocks - base);
-    for (unsigned i = 0; i < last; ++i) {
-        const auto* key = pooled_keys + static_cast<std::uint64_t>(base + i) * kIndexDim + lane;
-        const float k0 = key[0], k1 = key[32], k2 = key[64], k3 = key[96];
-#pragma unroll
-        for (unsigned rr = 0; rr < R; ++rr) {
-            float partial[kIndexHeads];
-#pragma unroll
-            for (unsigned h = 0; h < kIndexHeads; ++h) {
-                const float p0 = __fmul_rn(q[rr][h][0], k0), p1 = __fmul_rn(q[rr][h][1], k1);
-                const float p2 = __fmul_rn(q[rr][h][2], k2), p3 = __fmul_rn(q[rr][h][3], k3);
-                partial[h] = __fadd_rn(__fadd_rn(p0, p2), __fadd_rn(p1, p3));
-            }
-            scatter<kIndexHeads>(partial, lane);
-            float total = 0.0F;
-#pragma unroll
-            for (unsigned h = 0; h < kIndexHeads; ++h)
-                total = __fadd_rn(total, fmaxf(__shfl_sync(kFull, partial[0], static_cast<int>(8U * h)), 0.0F));
-            if (lane == i) result[rr] = __fdiv_rn(total, scale);
-        }
-    }
-#pragma unroll
-    for (unsigned rr = 0; rr < R; ++rr)
-        if (lane < last && base + lane < blocks[rr]) block_scores[static_cast<std::uint64_t>(r0 + rr) * max_blocks + base + lane] = result[rr];
-}
-__global__ __launch_bounds__(256) void block_score_kernel(const float* __restrict__ index_query, std::uint32_t rows,
-    std::uint64_t first_position, const float* __restrict__ pooled_keys, std::uint32_t scored_blocks,
-    float* __restrict__ block_scores, std::uint32_t max_blocks) {
-    block_score_body(index_query, rows, first_position, pooled_keys, scored_blocks, block_scores, max_blocks,
-        blockIdx.x * 8U + threadIdx.x / 32U);
-}
-
-// block_score_tree_kernel: the SAME score bits as block_score_body without its 13 shuffles per (row, block). One thread
-// owns (row, head) and keeps q[128] in registers; the CTA (64 rows x 4 heads) streams 32-block key tiles through shared
-// memory (broadcast reads). Per (row, block, head) the thread forms v[L] = (q[L]k[L] + q[L+64]k[L+64]) + (q[L+32]k[L+32] +
-// q[L+96]k[L+96]) for L = 0..31 (lane L's `partial` above) and adds them in scatter's pairing tree (L + L^16, then ^8, ^4,
-// ^2, ^1; IEEE addition is commutative, so only the pairing matters). Heads combine in order 0 + relu(h0) + .. + relu(h3)
-// through 4 shuffles inside the row's lane quad, then / sqrtf(128). Scores are staged per tile and written row-coalesced
-// with the incumbent's write condition (row < rows, block < complete(row) when complete > 512).
-// STRIX_QRTX_QSA_SCORE_TREE=0: the warp-shuffle block_score_kernel (off switch). Bitwise: same products, tree and head order.
 inline constexpr strix::lever::Decl score_tree_lever{
     .name = "qwen_qsa_score_tree", .env = "STRIX_QRTX_QSA_SCORE_TREE", .exactness = strix::lever::Exactness::bitwise,
-    .default_on = true, .source = "tests/cuda/qwen_qsa_tests.cu: byte equality vs block_score_kernel"};
+    .default_on = true, .source = "tests/cuda/qwen_qsa_score_tree_test.cu: byte equality vs frozen scorers"};
 bool score_tree_enabled() {
     static const bool on = strix::lever::select(score_tree_lever, {}).on;
     return on;
@@ -337,193 +81,22 @@ bool score_tree_enabled() {
 // The tree body reads the query rows and pooled keys as float4; the shuffle scorer reads floats. A base pointer that is
 // not 16-B aligned gets the shuffle scorer (same bits) instead of a misaligned vector load.
 bool tree_aligned(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U; }
-constexpr unsigned kTreeRows = 64, kTreeTile = 32, kTreeSeg = 256;
-static_assert(kIndexHeads == 4U && kIndexDim == 128U, "block_score_tree_kernel maps 4 heads x 128 features");
-__device__ __forceinline__ void block_score_tree_body(const float* __restrict__ index_query, std::uint32_t rows,
-    std::uint64_t first_position, const float* __restrict__ pooled_keys, std::uint32_t scored_blocks,
-    float* __restrict__ block_scores, std::uint32_t max_blocks, std::uint32_t tile_x, std::uint32_t tile_y) {
-    __shared__ __align__(16) float sk[kTreeTile * kIndexDim];
-    __shared__ float ss[kTreeRows][kTreeTile + 1U];
-    const unsigned tid = threadIdx.x, lane = tid & 31U, rr = tid / 4U, h = tid & 3U;
-    const std::uint32_t r0 = tile_x * kTreeRows, r = r0 + rr;
-    if (r0 >= rows) return;  // uniform per CTA (multi-segment grids are sized by the largest segment)
-    const std::uint32_t s0 = tile_y * kTreeSeg, s1 = min(scored_blocks, s0 + kTreeSeg);
-    const std::uint32_t last_row = min(rows, r0 + kTreeRows) - 1U;  // complete() is nondecreasing in the row
-    const auto limit_of = [&](std::uint32_t row) -> std::uint32_t {
-        const auto complete = static_cast<std::uint32_t>((first_position + row + 1U) / kRatio);
-        return complete > kTopK ? complete : 0U;
-    };
-    if (s0 >= s1 || s0 >= limit_of(last_row)) return;  // uniform per CTA, before any barrier
-    float q[kIndexDim];
-#pragma unroll
-    for (unsigned d = 0; d < kIndexDim; d += 4U) {
-        float4 v = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
-        if (r < rows) v = *reinterpret_cast<const float4*>(index_query + static_cast<std::uint64_t>(r) * kIndexQWidth + h * kIndexDim + d);
-        q[d] = v.x; q[d + 1U] = v.y; q[d + 2U] = v.z; q[d + 3U] = v.w;
-    }
-    const float scale = __fsqrt_rn(static_cast<float>(kIndexDim));
-    for (std::uint32_t b0 = s0; b0 < s1; b0 += kTreeTile) {
-        const unsigned nb = min(kTreeTile, s1 - b0);
-        __syncthreads();  // previous tile's sk / ss fully consumed
-        for (unsigned e = tid; e < kTreeTile * kIndexDim / 4U; e += 256U) {
-            const unsigned blk = e / (kIndexDim / 4U);
-            float4 v = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
-            if (blk < nb) v = reinterpret_cast<const float4*>(pooled_keys + static_cast<std::uint64_t>(b0) * kIndexDim)[e];
-            reinterpret_cast<float4*>(sk)[e] = v;
-        }
-        __syncthreads();
-        for (unsigned i = 0; i < nb; ++i) {
-            const float* k = sk + i * kIndexDim;
-            float a[16];
-#pragma unroll
-            for (unsigned g = 0; g < 4U; ++g) {
-                float v[8];  // v[0..3] = lanes 4g..4g+3, v[4..7] = lanes 4g+16..4g+19
-#pragma unroll
-                for (unsigned half = 0; half < 2U; ++half) {
-                    const unsigned L = 4U * g + 16U * half;
-                    const float4 k0 = *reinterpret_cast<const float4*>(k + L), k1 = *reinterpret_cast<const float4*>(k + L + 32U);
-                    const float4 k2 = *reinterpret_cast<const float4*>(k + L + 64U), k3 = *reinterpret_cast<const float4*>(k + L + 96U);
-                    const float kk0[4] = {k0.x, k0.y, k0.z, k0.w}, kk1[4] = {k1.x, k1.y, k1.z, k1.w};
-                    const float kk2[4] = {k2.x, k2.y, k2.z, k2.w}, kk3[4] = {k3.x, k3.y, k3.z, k3.w};
-#pragma unroll
-                    for (unsigned c = 0; c < 4U; ++c) {
-                        const float p0 = __fmul_rn(q[L + c], kk0[c]), p1 = __fmul_rn(q[L + c + 32U], kk1[c]);
-                        const float p2 = __fmul_rn(q[L + c + 64U], kk2[c]), p3 = __fmul_rn(q[L + c + 96U], kk3[c]);
-                        v[4U * half + c] = __fadd_rn(__fadd_rn(p0, p2), __fadd_rn(p1, p3));
-                    }
-                }
-#pragma unroll
-                for (unsigned c = 0; c < 4U; ++c) a[4U * g + c] = __fadd_rn(v[c], v[4U + c]);  // L + (L ^ 16)
-            }
-#pragma unroll
-            for (unsigned l = 0; l < 8U; ++l) a[l] = __fadd_rn(a[l], a[l + 8U]);  // ^8
-#pragma unroll
-            for (unsigned l = 0; l < 4U; ++l) a[l] = __fadd_rn(a[l], a[l + 4U]);  // ^4
-#pragma unroll
-            for (unsigned l = 0; l < 2U; ++l) a[l] = __fadd_rn(a[l], a[l + 2U]);  // ^2
-            const float head_sum = __fadd_rn(a[0], a[1]);                         // ^1
-            float total = 0.0F;
-#pragma unroll
-            for (unsigned hh = 0; hh < kIndexHeads; ++hh)
-                total = __fadd_rn(total, fmaxf(__shfl_sync(kFull, head_sum, static_cast<int>((lane & ~3U) | hh)), 0.0F));
-            if (h == 0U) ss[rr][i] = __fdiv_rn(total, scale);
-        }
-        __syncthreads();
-        for (unsigned e = tid; e < kTreeRows * kTreeTile; e += 256U) {
-            const unsigned row_in = e / kTreeTile, i = e % kTreeTile;
-            const std::uint32_t row = r0 + row_in;
-            if (row < rows && i < nb && b0 + i < limit_of(row))
-                block_scores[static_cast<std::uint64_t>(row) * max_blocks + b0 + i] = ss[row_in][i];
-        }
-    }
-}
-__global__ __launch_bounds__(256, 1) void block_score_tree_kernel(const float* __restrict__ index_query, std::uint32_t rows,
-    std::uint64_t first_position, const float* __restrict__ pooled_keys, std::uint32_t scored_blocks,
-    float* __restrict__ block_scores, std::uint32_t max_blocks) {
-    block_score_tree_body(index_query, rows, first_position, pooled_keys, scored_blocks, block_scores, max_blocks, blockIdx.x, blockIdx.y);
-}
+constexpr unsigned kTreeRows = 64, kTreeSeg = 256;
+static_assert(kMaxSegments == ScoreMap::capacity);
+constexpr selection::ScoreSpec kBlockScoreSpec{kTopK, kIndexHeads, kIndexDim, kRatio};
+constexpr selection::PickSpec kBlockPickSpec{kTopK, kRatio, selection::KeyOrder::eligible_float};
 
-// ------------------------------------------------------------------------------------------------------------------
-// select_rows_kernel<Rows> (H:3756-3766) -> select_blocks_parallel_body (H:1472-1557), 1024 threads per row: radix
-// top-512 over the ordered key (11/11/10 bits, +0 == -0, NaN / -inf never counted), ties to the lowest block index,
-// output blocks ascending (4 tokens each), the first `zeros` slots tokens 0..3 repeated when fewer than 512 finite
-// scores (block 0 then set to -inf), then the partial tail tokens. Integer histogram atomics are order-free.
-constexpr unsigned kSelectThreads = 1024, kSelectWaves = 32;
-__device__ __forceinline__ std::uint32_t select_key(float value) {
-    auto bits = __float_as_uint(value);
-    if ((bits & 0x7fffffffU) == 0) bits = 0;
-    return bits & 0x80000000U ? ~bits : bits | 0x80000000U;
-}
-__device__ __forceinline__ std::uint32_t select_scan(std::uint32_t value, std::uint32_t* waves, std::uint32_t& total) {
-    const auto lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
-    for (unsigned d = 1; d < 32U; d <<= 1U) { const auto up = __shfl_up_sync(kFull, value, d); if (lane >= d) value += up; }
-    if (lane == 31U) waves[wave] = value;
-    __syncthreads();
-    if (wave == 0) {
-        auto sum = waves[lane];
-        for (unsigned d = 1; d < 32U; d <<= 1U) { const auto up = __shfl_up_sync(kFull, sum, d); if (lane >= d) sum += up; }
-        waves[lane] = sum;
+template <class Map>
+void enqueue_block_scores(selection::SegmentRows<Map> input, selection::SegmentScoreShape shape, bool tree,
+    cudaStream_t stream, unsigned shuffle_blocks = 0) {
+    constexpr auto relu = selection::ScoreForm::relu_tree;
+    if (tree) {
+        check(selection::enqueue_scores<relu, selection::ScoreSchedule::row_tree>(input, shape, kBlockScoreSpec, stream),
+            "block score tree launch");
+    } else {
+        check(selection::enqueue_scores<relu, selection::ScoreSchedule::warp_shuffle>(input, shape, kBlockScoreSpec, stream,
+            shuffle_blocks), "block score launch");
     }
-    __syncthreads();
-    total = waves[kSelectWaves - 1U];
-    value += wave ? waves[wave - 1U] : 0U;
-    __syncthreads();
-    return value;
-}
-__device__ __forceinline__ void select_kernel_body(float* __restrict__ all_scores, std::uint32_t max_blocks,
-    std::uint64_t first_position, std::uint32_t* __restrict__ all_selected) {
-    const auto r = blockIdx.x;
-    const auto tid = threadIdx.x;
-    const auto visible = static_cast<std::uint32_t>(first_position + r + 1U);
-    const auto num_blocks = visible / kRatio;
-    std::uint32_t* selected = all_selected + static_cast<std::uint64_t>(r) * kMaxSelected;
-    if (num_blocks <= kTopK) {
-        for (std::uint32_t index = tid; index < visible; index += kSelectThreads) selected[index] = index;
-        return;
-    }
-    float* block_scores = all_scores + static_cast<std::uint64_t>(r) * max_blocks;
-    __shared__ std::uint32_t histogram[2048];
-    __shared__ std::uint32_t waves[kSelectWaves];
-    __shared__ std::uint32_t found_digit, found_need, found_count;
-    std::uint32_t prefix = 0, mask = 0, need = kTopK, zeros = 0;
-    for (unsigned pass = 0; pass < 3U; ++pass) {
-        const unsigned shift = pass == 0 ? 21U : pass == 1 ? 10U : 0U;
-        const auto digits = pass == 2 ? 1024U : 2048U;
-        for (auto i = tid; i < 2048U; i += kSelectThreads) histogram[i] = 0;
-        __syncthreads();
-        for (std::uint32_t base = 0; base < num_blocks; base += kSelectThreads) {
-            const auto block = base + tid;
-            const float value = block < num_blocks ? block_scores[block] : (-kInf);
-            const auto key = select_key(value);
-            const bool counted = value > (-kInf) && (key & mask) == prefix;
-            if (counted) atomicAdd(&histogram[(key >> shift) & (digits - 1U)], 1U);
-        }
-        __syncthreads();
-        const auto high = 2U * tid + 1U < digits ? histogram[2U * tid + 1U] : 0U;
-        const auto low = 2U * tid < digits ? histogram[2U * tid] : 0U;
-        std::uint32_t counted_total = 0;
-        const auto inclusive = select_scan(high + low, waves, counted_total);
-        const auto above = counted_total - inclusive;
-        if (pass == 0 && counted_total <= need) { zeros = need - counted_total; need = counted_total; break; }
-        if (above < need && need <= above + high) { found_digit = 2U * tid + 1U; found_need = need - above; found_count = high; }
-        else if (above + high < need && need <= above + high + low) { found_digit = 2U * tid; found_need = need - above - high; found_count = low; }
-        __syncthreads();
-        prefix |= found_digit << shift; mask |= (digits - 1U) << shift; need = found_need;
-        if (found_count == need) break;
-    }
-    for (auto token = tid; token < zeros * kRatio; token += kSelectThreads) selected[token] = token % kRatio;
-    std::uint32_t greater_before = 0, equal_before = 0;
-    for (std::uint32_t base = 0; base < num_blocks; base += 4U * kSelectThreads) {
-        const auto first = base + 4U * tid;
-        unsigned kind[4], greater = 0, equal = 0;
-        for (unsigned j = 0; j < 4U; ++j) {
-            const auto block = first + j;
-            const float value = block < num_blocks ? block_scores[block] : (-kInf);
-            const auto masked = select_key(value) & mask;
-            kind[j] = !(value > (-kInf)) ? 0U : masked > prefix ? 1U : masked == prefix ? 2U : 0U;
-            greater += kind[j] == 1U; equal += kind[j] == 2U;
-        }
-        std::uint32_t tile = 0;
-        const auto packed = select_scan((greater << 16U) | equal, waves, tile);
-        auto g = greater_before + (packed >> 16U) - greater, e = equal_before + (packed & 0xffffU) - equal;
-        for (unsigned j = 0; j < 4U; ++j) {
-            if (kind[j] == 1U || (kind[j] == 2U && e < need)) {
-                const auto block = first + j, slot = zeros + g + min(e, need);
-                for (std::uint32_t offset = 0; offset < kRatio; ++offset) selected[slot * kRatio + offset] = block * kRatio + offset;
-                block_scores[block] = (-kInf);
-            }
-            g += kind[j] == 1U; e += kind[j] == 2U;
-        }
-        greater_before += tile >> 16U; equal_before += tile & 0xffffU;
-    }
-    if (zeros && tid == 0) block_scores[0] = (-kInf);
-    const auto complete_tokens = num_blocks * kRatio, selected_complete = kTopK * kRatio;
-    for (auto token = complete_tokens + tid; token < visible; token += kSelectThreads)
-        selected[selected_complete + token - complete_tokens] = token;
-}
-__global__ __launch_bounds__(kSelectThreads) void select_kernel(float* __restrict__ all_scores, std::uint32_t max_blocks,
-    std::uint64_t first_position, std::uint32_t* __restrict__ all_selected) {
-    select_kernel_body(all_scores, max_blocks, first_position, all_selected);
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -531,523 +104,50 @@ __global__ __launch_bounds__(kSelectThreads) void select_kernel(float* __restric
 // group = KV head, 16-slot run). Lane l holds q features l+32j (j=0..7) of the 12 heads; per slot k from the KV row;
 // p_j = q*k; p[j] += p[j+4] (j<4); p0 += p2; p1 += p3; partial = p0 + p1; scatter<16> (heads 12..15 zero); lane with
 // head h (lane & 1 == 0) writes partial / sqrtf(256) (= /16, exact). = the 256-feature tree strides 128..1.
-constexpr unsigned kG = 12, kSlots = 16;
-__global__ __launch_bounds__(256) void attention_score_kernel(const float* __restrict__ q_gate, std::uint32_t rows,
-    std::uint64_t first_position, const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv,
-    float* __restrict__ all_scores, std::uint32_t slots) {
-    const unsigned lane = threadIdx.x & 31U;
-    const auto wave = blockIdx.x * 8U + threadIdx.x / 32U;
-    const auto groups = (slots + kSlots - 1U) / kSlots;
-    constexpr unsigned head_groups = kHeads / kG;
-    const auto r = wave / (head_groups * groups);
-    if (r >= rows) return;
-    const auto count = selected_count(first_position + r);
-    const auto head0 = wave / groups % head_groups * kG, first = wave % groups * kSlots;
-    if (first >= count) return;
-    const auto kv_head = head0 / (kHeads / kKvHeads);
-    float qv[kG][8];
-#pragma unroll
-    for (unsigned h = 0; h < kG; ++h) {
-        const float* q = q_gate + static_cast<std::uint64_t>(r) * kQGateWidth + static_cast<std::uint64_t>(head0 + h) * kHeadDim * 2ULL;
-#pragma unroll
-        for (unsigned j = 0; j < 8U; ++j) qv[h][j] = q[lane + 32U * j];
-    }
-    const float scale = __fsqrt_rn(static_cast<float>(kHeadDim));
-    const auto last = min(first + kSlots, count);
-    const std::uint32_t* selected = all_selected + static_cast<std::uint64_t>(r) * kMaxSelected;
-    const auto tokens = lane < last - first ? selected[first + lane] : 0U;
-    float* const scores = all_scores + static_cast<std::uint64_t>(r) * kHeads * kMaxSelected;
-    const std::uint16_t* kbase = kv + static_cast<std::uint64_t>(kv_head) * kHeadDim + lane;
-    std::uint16_t raw[8];
-    const auto load = [&](unsigned index) {
-        const auto token = __shfl_sync(kFull, tokens, static_cast<int>(index));
-        const auto* row = kbase + static_cast<std::uint64_t>(token) * (kKvWidth * 2ULL);
-#pragma unroll
-        for (unsigned j = 0; j < 8U; ++j) raw[j] = row[32U * j];
-    };
-    load(0U);
-    constexpr unsigned P = 16;
-    for (auto slot = first; slot < last; ++slot) {
-        float kf[8];
-#pragma unroll
-        for (unsigned j = 0; j < 8U; ++j) kf[j] = bf16f(raw[j]);
-        if (slot + 1U < last) load(slot + 1U - first);
-        float partial[P];
-#pragma unroll
-        for (unsigned h = 0; h < P; ++h) {
-            if (h >= kG) { partial[h] = 0.0F; continue; }
-            float p[8];
-#pragma unroll
-            for (unsigned j = 0; j < 8U; ++j) p[j] = __fmul_rn(qv[h][j], kf[j]);
-#pragma unroll
-            for (unsigned j = 0; j < 4U; ++j) p[j] = __fadd_rn(p[j], p[j + 4U]);
-            p[0] = __fadd_rn(p[0], p[2]); p[1] = __fadd_rn(p[1], p[3]);
-            partial[h] = __fadd_rn(p[0], p[1]);
-        }
-        scatter<P>(partial, lane);
-        const auto h = scatter_head<P>(lane);
-        if (h < kG && (lane & 1U) == 0U)
-            scores[static_cast<std::uint64_t>(head0 + h) * kMaxSelected + slot] = __fdiv_rn(partial[0], scale);
-    }
-}
-
-// Same scores, half-warp form (default): the HIP kernel's shuffles bound it on sm_120 (60 SHFL per slot for 12 heads).
-// A half-warp of 16 lanes serves one slot, lane l holding features l + 16j (j = 0..15) of 6 heads; the in-lane pairs
-// (j, j+8), (j, j+4), (j, j+2), (0, 1) are strides 128, 64, 32, 16 and the xor reduce-scatter over lanes 8, 4, 2, 1
-// (scatter over 16 lanes, 8 values) the strides 8..1: the identical 256-feature tree (strides 128..1), now with 15 SHFL
-// per (2 slots x 6 heads). Block = 4 warps = (2 head halves) x (2 slot pairs) of one (row, KV head, 32-slot run); both
-// head halves read the same K rows (L1).
-constexpr unsigned kHalfHeads = 6, kRun = 32;
-template <unsigned P, unsigned Step = 1U> __device__ __forceinline__ void scatter16(float (&v)[P], unsigned lane) {
-    // steps D = 8, 4, 2, 1 of scatter (Step 1..4); P <= 8 values over the 16 lanes of a half-warp
-    if constexpr (Step < 5U) {
-        constexpr unsigned D = 16U >> Step, Count = (P >> (Step - 1U)) > 0U ? (P >> (Step - 1U)) : 1U;
-        if constexpr (Count > 1U) {
-            constexpr unsigned H = Count / 2U;
-            const bool upper = (lane & D) != 0U;
-#pragma unroll
-            for (unsigned j = 0; j < H; ++j) {
-                const float low = __shfl_xor_sync(kFull, v[j], D), high = __shfl_xor_sync(kFull, v[j + H], D);
-                v[j] = upper ? __fadd_rn(v[j + H], high) : __fadd_rn(v[j], low);
-            }
-        } else {
-            v[0] = __fadd_rn(v[0], __shfl_xor_sync(kFull, v[0], D));
-        }
-        scatter16<P, Step + 1U>(v, lane);
-    }
-}
-__device__ __forceinline__ void attention_score_half_kernel_body(const float* __restrict__ q_gate, std::uint64_t first_position,
-    const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv, float* __restrict__ all_scores) {
-    const unsigned lane = threadIdx.x & 31U, warp = threadIdx.x >> 5U, l = lane & 15U, half = lane >> 4U;
-    const auto run = blockIdx.x, kvh = blockIdx.y, r = blockIdx.z;
-    const auto count = selected_count(first_position + r);
-    const auto first = run * kRun;
-    if (first >= count) return;
-    const unsigned hh = warp & 1U, sp = warp >> 1U;
-    const auto head0 = kvh * kG + hh * kHalfHeads;
-    float qv[kHalfHeads][16];
-#pragma unroll
-    for (unsigned h = 0; h < kHalfHeads; ++h) {
-        const float* qp = q_gate + static_cast<std::uint64_t>(r) * kQGateWidth + static_cast<std::uint64_t>(head0 + h) * kHeadDim * 2ULL + l;
-#pragma unroll
-        for (unsigned j = 0; j < 16U; ++j) qv[h][j] = qp[16U * j];
-    }
-    const float scale = __fsqrt_rn(static_cast<float>(kHeadDim));
-    const std::uint32_t* selected = all_selected + static_cast<std::uint64_t>(r) * kMaxSelected;
-    float* const scores = all_scores + static_cast<std::uint64_t>(r) * kHeads * kMaxSelected;
-    const std::uint16_t* kbase = kv + static_cast<std::uint64_t>(kvh) * kHeadDim + l;
-    // slot of iteration i for this half-warp: first + 4i + 2sp + half (i = 0..7)
-    const auto slot_of = [&](unsigned i) { return first + 4U * i + 2U * sp + half; };
-    std::uint16_t raw[16];
-    const auto load = [&](unsigned i) {
-        const auto slot = slot_of(i);
-        const auto token = slot < count ? selected[slot] : 0U;
-        const auto* row = kbase + static_cast<std::uint64_t>(token) * (kKvWidth * 2ULL);
-#pragma unroll
-        for (unsigned j = 0; j < 16U; ++j) raw[j] = row[16U * j];
-    };
-    load(0U);
-#pragma unroll 1
-    for (unsigned i = 0; i < kRun / 4U; ++i) {
-        if (first + 4U * i >= count) break;  // uniform per block
-        float kf[16];
-#pragma unroll
-        for (unsigned j = 0; j < 16U; ++j) kf[j] = bf16f(raw[j]);
-        if (i + 1U < kRun / 4U) load(i + 1U);
-        float partial[8];
-#pragma unroll
-        for (unsigned h = 0; h < 8U; ++h) {
-            if (h >= kHalfHeads) { partial[h] = 0.0F; continue; }
-            float p[16];
-#pragma unroll
-            for (unsigned j = 0; j < 16U; ++j) p[j] = __fmul_rn(qv[h][j], kf[j]);
-#pragma unroll
-            for (unsigned j = 0; j < 8U; ++j) p[j] = __fadd_rn(p[j], p[j + 8U]);
-#pragma unroll
-            for (unsigned j = 0; j < 4U; ++j) p[j] = __fadd_rn(p[j], p[j + 4U]);
-            p[0] = __fadd_rn(p[0], p[2]); p[1] = __fadd_rn(p[1], p[3]);
-            partial[h] = __fadd_rn(p[0], p[1]);
-        }
-        scatter16<8>(partial, lane);
-        const unsigned h = ((l & 8U) ? 4U : 0U) + ((l & 4U) ? 2U : 0U) + ((l & 2U) ? 1U : 0U);
-        const auto slot = slot_of(i);
-        if (h < kHalfHeads && (l & 1U) == 0U && slot < count)
-            scores[static_cast<std::uint64_t>(head0 + h) * kMaxSelected + slot] = __fdiv_rn(partial[0], scale);
-    }
-}
-__global__ __launch_bounds__(128) void attention_score_half_kernel(const float* __restrict__ q_gate, std::uint64_t first_position,
-    const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv, float* __restrict__ all_scores) {
-    attention_score_half_kernel_body(q_gate, first_position, all_selected, kv, all_scores);
-}
-
-// attention_softmax_rows_kernel<64> -> attention_softmax_body (H:1680-1786; S:408329-408725). Grid (24 heads, rows),
-// 256 threads. max: fmaxf over slots l, l+256, ... then LDS fmaxf tree (order-free); local_sum += expf(s - max)
-// ascending (S:408533-408553: v_sub, OCML expf, v_add); LDS tree 128..1 (S:408571-408655);
-// weight = round_bf16(expf(s - max) / den) (S:408678-408712: correctly rounded division).
-__device__ __forceinline__ void softmax_kernel_body(float* __restrict__ all_scores, std::uint64_t first_position, am::Tables tables) {
-    __shared__ float scratch[256];
-    const auto head = blockIdx.x, r = blockIdx.y, lane = threadIdx.x;
-    const auto count = selected_count(first_position + r);
-    float* scores = all_scores + (static_cast<std::uint64_t>(r) * kHeads + head) * kMaxSelected;
-    float local_max = (-kInf);
-    for (std::uint32_t i = lane; i < count; i += 256U) local_max = fmaxf(local_max, scores[i]);
-    scratch[lane] = local_max;
-    __syncthreads();
-    for (std::uint32_t stride = 128U; stride > 0; stride >>= 1U) {
-        if (lane < stride) scratch[lane] = fmaxf(scratch[lane], scratch[lane + stride]);
-        __syncthreads();
-    }
-    const float maximum = scratch[0];
-    __syncthreads();
-    float local_sum = 0.0F;
-    // HIP recomputes expf(s - max) in the weight pass; the value is the same, so it is kept in place of the score.
-    for (std::uint32_t i = lane; i < count; i += 256U) {
-        const float e = am::amd_expf(tables, __fsub_rn(scores[i], maximum));
-        scores[i] = e;
-        local_sum = __fadd_rn(local_sum, e);
-    }
-    scratch[lane] = local_sum;
-    __syncthreads();
-    for (std::uint32_t stride = 128U; stride > 0; stride >>= 1U) {
-        if (lane < stride) scratch[lane] = __fadd_rn(scratch[lane], scratch[lane + stride]);
-        __syncthreads();
-    }
-    const float denominator = scratch[0];
-    for (std::uint32_t i = lane; i < count; i += 256U)
-        scores[i] = round_bf16(__fdiv_rn(scores[i], denominator));
-}
-__global__ __launch_bounds__(256) void softmax_kernel(float* __restrict__ all_scores, std::uint64_t first_position, am::Tables tables) {
-    softmax_kernel_body(all_scores, first_position, tables);
-}
-
-// attention_output_rows_group_prefetch_kernel<64,12> (H:4102-4163; S:414951). Per (row, head, feature):
-// sum = fma(w[slot], v[slot], sum) over all selected slots ascending from 0 (S: v_fmac/v_fma chain, `__builtin_fmaf`);
-// attn = round_bf16(sum); gate = round_bf16(1 / (1 + expf(-g))) (S:415646-415678: OCML expf with the negation folded
-// into the constants = expf(-g) exactly, v_add 1.0, correctly rounded division); out = round_bf16(attn * gate).
-// CUDA: block per (row, KV head), 128 threads x 2 features x 12 heads (24 chains per thread); the weights of a chunk of
-// slots are staged in shared memory as [slot][12] (3 x 16-byte broadcast loads per slot), tokens too.
-constexpr unsigned kOutThreads = 128, kOutChunk = 256;
-__device__ __forceinline__ void attention_output_kernel_body(const float* __restrict__ q_gate,
-    std::uint64_t first_position, const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv,
-    const float* __restrict__ all_scores, float* __restrict__ output, am::Tables tables) {
-    __shared__ __align__(16) float ws[kOutChunk * kG];
-    __shared__ std::uint32_t tok[kOutChunk];
-    const auto kvh = blockIdx.x, r = blockIdx.y, t = threadIdx.x;
-    const auto head0 = kvh * kG;
-    const auto count = selected_count(first_position + r);
-    const std::uint32_t* selected = all_selected + static_cast<std::uint64_t>(r) * kMaxSelected;
-    const float* scores = all_scores + (static_cast<std::uint64_t>(r) * kHeads + head0) * kMaxSelected;
-    const std::uint16_t* vbase = kv + kKvWidth + kvh * kHeadDim + 2U * t;
-    float s0[kG], s1[kG];
-#pragma unroll
-    for (unsigned h = 0; h < kG; ++h) { s0[h] = 0.0F; s1[h] = 0.0F; }
-    for (std::uint32_t c0 = 0; c0 < count; c0 += kOutChunk) {
-        const auto n = min(kOutChunk, count - c0);
-        __syncthreads();
-        for (unsigned i = t; i < n * kG; i += kOutThreads) {
-            const unsigned slot = i % n, h = i / n;
-            ws[slot * kG + h] = scores[static_cast<std::uint64_t>(h) * kMaxSelected + c0 + slot];
-        }
-        for (unsigned i = t; i < n; i += kOutThreads) tok[i] = selected[c0 + i];
-        __syncthreads();
-        constexpr unsigned B = 8;
-        unsigned i = 0;
-        for (; i + B <= n; i += B) {
-            std::uint32_t raw[B];
-#pragma unroll
-            for (unsigned b = 0; b < B; ++b)
-                raw[b] = *reinterpret_cast<const std::uint32_t*>(vbase + static_cast<std::uint64_t>(tok[i + b]) * (kKvWidth * 2ULL));
-#pragma unroll
-            for (unsigned b = 0; b < B; ++b) {
-                const float v0 = __uint_as_float(raw[b] << 16U), v1 = __uint_as_float(raw[b] & 0xffff0000U);
-                const float4* wp = reinterpret_cast<const float4*>(ws + (i + b) * kG);
-                const float4 a = wp[0], bq = wp[1], cq = wp[2];
-                const float w[kG] = {a.x, a.y, a.z, a.w, bq.x, bq.y, bq.z, bq.w, cq.x, cq.y, cq.z, cq.w};
-#pragma unroll
-                for (unsigned h = 0; h < kG; ++h) { s0[h] = __fmaf_rn(w[h], v0, s0[h]); s1[h] = __fmaf_rn(w[h], v1, s1[h]); }
-            }
-        }
-        for (; i < n; ++i) {
-            const auto raw = *reinterpret_cast<const std::uint32_t*>(vbase + static_cast<std::uint64_t>(tok[i]) * (kKvWidth * 2ULL));
-            const float v0 = __uint_as_float(raw << 16U), v1 = __uint_as_float(raw & 0xffff0000U);
-#pragma unroll
-            for (unsigned h = 0; h < kG; ++h) {
-                const float w = ws[i * kG + h];
-                s0[h] = __fmaf_rn(w, v0, s0[h]); s1[h] = __fmaf_rn(w, v1, s1[h]);
-            }
-        }
-    }
-    const float* qg = q_gate + static_cast<std::uint64_t>(r) * kQGateWidth;
-    float* out = output + static_cast<std::uint64_t>(r) * kAttnWidth;
-#pragma unroll
-    for (unsigned h = 0; h < kG; ++h) {
-        const auto head = head0 + h;
-#pragma unroll
-        for (unsigned e = 0; e < 2U; ++e) {
-            const auto f = 2U * t + e;
-            const float attn = round_bf16(e ? s1[h] : s0[h]);
-            const float g = qg[static_cast<std::uint64_t>(head) * kHeadDim * 2ULL + kHeadDim + f];
-            const float gate = round_bf16(__fdiv_rn(1.0F, __fadd_rn(1.0F, am::amd_expf(tables, -g))));
-            out[static_cast<std::uint64_t>(head) * kHeadDim + f] = round_bf16(__fmul_rn(attn, gate));
-        }
-    }
-}
-__global__ __launch_bounds__(kOutThreads) void attention_output_kernel(const float* __restrict__ q_gate,
-    std::uint64_t first_position, const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv,
-    const float* __restrict__ all_scores, float* __restrict__ output, am::Tables tables) {
-    attention_output_kernel_body(q_gate, first_position, all_selected, kv, all_scores, output, tables);
-}
-
-// Decode shape (few rows): one block per (query head, row), so a row runs 24 blocks instead of 2. Each thread keeps the
-// same two chains sum = fma(w[slot], v[slot], sum), slots ascending from 0, and the same epilogue.
-// STRIX_QRTX_DECODE_KERNELS=0 keeps the per-KV-head kernel (reference seam).
-bool decode_rows_enabled() {
-    static const bool on = strix::envcfg::flag("STRIX_QRTX_DECODE_KERNELS", true);
-    return on;
-}
-__device__ __forceinline__ void attention_output_head_kernel_body(const float* __restrict__ q_gate,
-    std::uint64_t first_position, const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv,
-    const float* __restrict__ all_scores, float* __restrict__ output, am::Tables tables) {
-    __shared__ float ws[kOutChunk];
-    __shared__ std::uint32_t tok[kOutChunk];
-    const auto head = blockIdx.x, r = blockIdx.y, t = threadIdx.x, kvh = head / kG;
-    const auto count = selected_count(first_position + r);
-    const std::uint32_t* selected = all_selected + static_cast<std::uint64_t>(r) * kMaxSelected;
-    const float* scores = all_scores + (static_cast<std::uint64_t>(r) * kHeads + head) * kMaxSelected;
-    const std::uint16_t* vbase = kv + kKvWidth + kvh * kHeadDim + 2U * t;
-    float s0 = 0.0F, s1 = 0.0F;
-    for (std::uint32_t c0 = 0; c0 < count; c0 += kOutChunk) {
-        const auto n = min(kOutChunk, count - c0);
-        __syncthreads();
-        for (unsigned i = t; i < n; i += kOutThreads) { ws[i] = scores[c0 + i]; tok[i] = selected[c0 + i]; }
-        __syncthreads();
-        constexpr unsigned B = 8;
-        unsigned i = 0;
-        for (; i + B <= n; i += B) {
-            std::uint32_t raw[B];
-#pragma unroll
-            for (unsigned b = 0; b < B; ++b)
-                raw[b] = *reinterpret_cast<const std::uint32_t*>(vbase + static_cast<std::uint64_t>(tok[i + b]) * (kKvWidth * 2ULL));
-#pragma unroll
-            for (unsigned b = 0; b < B; ++b) {
-                const float w = ws[i + b];
-                s0 = __fmaf_rn(w, __uint_as_float(raw[b] << 16U), s0);
-                s1 = __fmaf_rn(w, __uint_as_float(raw[b] & 0xffff0000U), s1);
-            }
-        }
-        for (; i < n; ++i) {
-            const auto raw = *reinterpret_cast<const std::uint32_t*>(vbase + static_cast<std::uint64_t>(tok[i]) * (kKvWidth * 2ULL));
-            s0 = __fmaf_rn(ws[i], __uint_as_float(raw << 16U), s0);
-            s1 = __fmaf_rn(ws[i], __uint_as_float(raw & 0xffff0000U), s1);
-        }
-    }
-    const float* qg = q_gate + static_cast<std::uint64_t>(r) * kQGateWidth;
-    float* out = output + static_cast<std::uint64_t>(r) * kAttnWidth;
-#pragma unroll
-    for (unsigned e = 0; e < 2U; ++e) {
-        const auto f = 2U * t + e;
-        const float attn = round_bf16(e ? s1 : s0);
-        const float g = qg[static_cast<std::uint64_t>(head) * kHeadDim * 2ULL + kHeadDim + f];
-        const float gate = round_bf16(__fdiv_rn(1.0F, __fadd_rn(1.0F, am::amd_expf(tables, -g))));
-        out[static_cast<std::uint64_t>(head) * kHeadDim + f] = round_bf16(__fmul_rn(attn, gate));
-    }
-}
-__global__ __launch_bounds__(kOutThreads) void attention_output_head_kernel(const float* __restrict__ q_gate,
-    std::uint64_t first_position, const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv,
-    const float* __restrict__ all_scores, float* __restrict__ output, am::Tables tables) {
-    attention_output_head_kernel_body(q_gate, first_position, all_selected, kv, all_scores, output, tables);
-}
-
-// STRIX_QRTX_QSA_HEAD (default 1): same per-thread chains (s0/s1 = fma(w[slot], v, s), slots ascending from 0) and epilogue as the
-// body above, but the V rows (512 B per slot for this KV head) are streamed by cp.async into a ring of 7 stages x 8 slots
-// (6 stages in flight, one __syncthreads per stage) and the scores/tokens of every slot are preloaded once, so the walk over the
-// slots no longer pays one L2 round trip per 8 slots. Static smem 45 KB.
-constexpr unsigned kPipeKeys = 8, kPipeStages = 7, kVRowBytes = kHeadDim * 2U;
-__device__ __forceinline__ void qsa_cp16(void* dst, const void* src) {
-    const auto d = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(d), "l"(src) : "memory");
-}
-__device__ __forceinline__ void qsa_cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
-template <int N>
-__device__ __forceinline__ void qsa_cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
-__device__ __forceinline__ void attention_output_head_pipe_body(const float* __restrict__ q_gate,
-    std::uint64_t first_position, const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv,
-    const float* __restrict__ all_scores, float* __restrict__ output, am::Tables tables) {
-    __shared__ __align__(16) unsigned char ring[kPipeStages * kPipeKeys * kVRowBytes];
-    __shared__ float ws[kMaxSelected];
-    __shared__ std::uint32_t tok[kMaxSelected];
-    const auto head = blockIdx.x, r = blockIdx.y, t = threadIdx.x, kvh = head / kG;
-    const auto count = selected_count(first_position + r);
-    const std::uint32_t* selected = all_selected + static_cast<std::uint64_t>(r) * kMaxSelected;
-    const float* scores = all_scores + (static_cast<std::uint64_t>(r) * kHeads + head) * kMaxSelected;
-    const std::uint16_t* vsrc = kv + kKvWidth + kvh * kHeadDim;
-    for (unsigned i = t; i < count; i += kOutThreads) { ws[i] = scores[i]; tok[i] = selected[i]; }
-    __syncthreads();
-    const unsigned nst = (count + kPipeKeys - 1U) / kPipeKeys;
-    auto issue = [&](unsigned st) {
-        if (st < nst) {
-            unsigned char* slot = ring + (st % kPipeStages) * kPipeKeys * kVRowBytes;
-            for (unsigned j = t; j < kPipeKeys * 32U; j += kOutThreads) {
-                const unsigned b = j >> 5U, key = st * kPipeKeys + b;
-                if (key < count) qsa_cp16(slot + b * kVRowBytes + (j & 31U) * 16U, vsrc + static_cast<std::uint64_t>(tok[key]) * (kKvWidth * 2ULL) + (j & 31U) * 8U);
-            }
-        }
-        qsa_cp_commit();
-    };
-#pragma unroll
-    for (unsigned s = 0; s + 1U < kPipeStages; ++s) issue(s);
-    float s0 = 0.0F, s1 = 0.0F;
-    for (unsigned st = 0; st < nst; ++st) {
-        qsa_cp_wait<static_cast<int>(kPipeStages) - 2>();
-        __syncthreads();
-        issue(st + kPipeStages - 1U);
-        const unsigned char* slot = ring + (st % kPipeStages) * kPipeKeys * kVRowBytes + 4U * t;
-        const unsigned n = min(kPipeKeys, count - st * kPipeKeys);
-        if (n == kPipeKeys) {
-#pragma unroll
-            for (unsigned b = 0; b < kPipeKeys; ++b) {
-                const auto raw = *reinterpret_cast<const std::uint32_t*>(slot + b * kVRowBytes);
-                const float w = ws[st * kPipeKeys + b];
-                s0 = __fmaf_rn(w, __uint_as_float(raw << 16U), s0);
-                s1 = __fmaf_rn(w, __uint_as_float(raw & 0xffff0000U), s1);
-            }
-        } else {
-            for (unsigned b = 0; b < n; ++b) {
-                const auto raw = *reinterpret_cast<const std::uint32_t*>(slot + b * kVRowBytes);
-                const float w = ws[st * kPipeKeys + b];
-                s0 = __fmaf_rn(w, __uint_as_float(raw << 16U), s0);
-                s1 = __fmaf_rn(w, __uint_as_float(raw & 0xffff0000U), s1);
-            }
-        }
-    }
-    const float* qg = q_gate + static_cast<std::uint64_t>(r) * kQGateWidth;
-    float* out = output + static_cast<std::uint64_t>(r) * kAttnWidth;
-#pragma unroll
-    for (unsigned e = 0; e < 2U; ++e) {
-        const auto f = 2U * t + e;
-        const float attn = round_bf16(e ? s1 : s0);
-        const float g = qg[static_cast<std::uint64_t>(head) * kHeadDim * 2ULL + kHeadDim + f];
-        const float gate = round_bf16(__fdiv_rn(1.0F, __fadd_rn(1.0F, am::amd_expf(tables, -g))));
-        out[static_cast<std::uint64_t>(head) * kHeadDim + f] = round_bf16(__fmul_rn(attn, gate));
-    }
-}
-__global__ __launch_bounds__(kOutThreads) void attention_output_head_pipe_kernel(const float* __restrict__ q_gate,
-    std::uint64_t first_position, const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv,
-    const float* __restrict__ all_scores, float* __restrict__ output, am::Tables tables) {
-    attention_output_head_pipe_body(q_gate, first_position, all_selected, kv, all_scores, output, tables);
-}
-bool head_pipe_enabled() {
-    static const bool on = strix::envcfg::flag("STRIX_QRTX_QSA_HEAD", true);
-    return on;
-}
-bool idx_wide_enabled() {
-    static const bool on = strix::envcfg::flag("STRIX_QRTX_QSA_IDX", true);
-    return on;
-}
+constexpr unsigned kG = ::strix::cuda::qwen_exp::kShape.qsa_group(), kSlots = 16;
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kG == 12U, "flash next: GQA group 12");
+static_assert(kG == kHeads / kKvHeads && kG <= kSlots, "qsa score scatter<16> holds the heads of one KV group");
+#include "cuda/core/attn_selected_exact_body.inc"
 
 // ------------------------------------------------------------------------------------------------------------------
-// FAST form (Config::forms.qsa_mma): the whole attention of a prefill row (scores + softmax + weighted values + gate) as one
-// flash kernel on BF16 tensor cores (core/attention_tile.cuh). CTA = (KV head, row), 3 warps; the row's selected keys are
-// split in chunks of 16 (warp w owns chunks w, w+3, ...); the 12 heads of the KV head are the M rows (padded to 16 with
-// zeros). K / V chunks of a warp stream through a 3-slot cp.async ring (two items in flight); the KV cache is BF16 so no
-// conversion. Per warp running (max, sum, O) in registers, merged through shared memory. Keys past count are excluded
-// exactly (P = 0). Not bit-comparable with the exact path: BF16 Q, base-2 online softmax with ex2.approx, P in BF16,
-// gate via __expf; accumulation FP32.
-constexpr unsigned kMmaWarps = 3, kMmaChunk = 16, kMmaQS = kHeadDim + 8U, kMmaSlot = kMmaChunk * kMmaQS;  // elements
-constexpr std::size_t kMmaSmem = (16U * kMmaQS + kMmaWarps * 3U * kMmaSlot) * sizeof(std::uint16_t);
-static_assert(kMmaSmem <= 99U * 1024U, "qsa mma msm");
-__global__ __launch_bounds__(kMmaWarps * 32, 1) void attention_mma_kernel(const float* __restrict__ q_gate,
-    std::uint64_t first_position, const std::uint32_t* __restrict__ all_selected, const std::uint16_t* __restrict__ kv,
-    float* __restrict__ output) {
-    extern __shared__ __align__(16) std::uint16_t msm[];
-    std::uint16_t* const qs = msm;
-    const unsigned tid = threadIdx.x, warp = tid >> 5U, lane = tid & 31U;
-    const auto kvh = blockIdx.x, r = blockIdx.y;
-    const auto count = selected_count(first_position + r);
-    const unsigned nchunks = (count + kMmaChunk - 1U) / kMmaChunk;
-    const unsigned mine = nchunks > warp ? (nchunks - warp + kMmaWarps - 1U) / kMmaWarps : 0U;
-    const float* qrow = q_gate + static_cast<std::uint64_t>(r) * kQGateWidth + static_cast<std::uint64_t>(kvh) * kG * kHeadDim * 2ULL;
-    for (unsigned i = tid; i < 16U * kHeadDim; i += kMmaWarps * 32U) {
-        const unsigned h = i / kHeadDim, d = i % kHeadDim;
-        qs[h * kMmaQS + d] = h < kG ? to_bf16(qrow[static_cast<std::uint64_t>(h) * kHeadDim * 2ULL + d]) : static_cast<std::uint16_t>(0);
+// FAST form (Config::forms.qsa_mma, identity qwen-cuda-qsa-bf16mma-v2): the whole attention of a prefill row (scores +
+// softmax + weighted values + gate) on BF16 tensor cores through the shared row-group core (core/attention_rowgroup.cuh).
+// Four neighbouring rows walk the union of their selections (selected[] is ascending: blocks, then the tail, see
+// the shared picker), so each K/V row is gathered from L2 once per 4 rows instead of once per row; one warp per row with
+// its 12 heads as the M rows. Numerics: BF16 Q (RNE), BF16 K/V (the cache), FP32 accumulation, base-2 online softmax with
+// ex2.approx over the union chunks ascending, P in BF16, attn = round_bf16(O / l), gate via __expf. Not bit-comparable
+// with the exact path (v1, the per-row 3-warp kernel, merged three warp partials and is retired).
+struct QsaRowgroup {
+    static constexpr unsigned D = kHeadDim, Heads = kG, Rows = 4, Cap = kMaxSelected;
+    static constexpr float kScaleLog2 = 0.0625F * 1.44269504088896341F;  // 1/sqrt(256) * log2(e)
+    const float* q_gate;
+    std::uint64_t first_position;
+    const std::uint32_t* selected;
+    const std::uint16_t* kv;
+    float* output;
+    std::uint32_t rows;
+    __device__ unsigned count(unsigned row) const { return selected_count(first_position + row); }
+    __device__ std::uint32_t key(unsigned row, unsigned j) const { return selected[static_cast<std::uint64_t>(row) * kMaxSelected + j]; }
+    __device__ const std::uint16_t* key_row(std::uint32_t token, unsigned kvh) const {
+        return kv + static_cast<std::uint64_t>(token) * (kKvWidth * 2ULL) + static_cast<std::uint64_t>(kvh) * kHeadDim;
     }
-    __syncthreads();
-    namespace cp = strix::cuda::core::ptx;
-    namespace at = strix::cuda::core::attn;
-    std::uint16_t* const ring = msm + 16U * kMmaQS + warp * 3U * kMmaSlot;
-    const std::uint32_t* selected = all_selected + static_cast<std::uint64_t>(r) * kMaxSelected;
-    const auto issue = [&](unsigned item) {  // item 2c = K of local chunk c, 2c + 1 = V
-        if (item < 2U * mine) {
-            const unsigned chunk = warp + kMmaWarps * (item >> 1U), slot = chunk * kMmaChunk + (lane & 15U);
-            const auto tok = slot < count ? selected[slot] : 0U;
-            const std::uint16_t* src = kv + static_cast<std::uint64_t>(kvh) * kHeadDim + ((item & 1U) ? kKvWidth : 0U) + lane * 8U;
-            std::uint16_t* dst = ring + (item % 3U) * kMmaSlot + lane * 8U;
-#pragma unroll
-            for (unsigned i = 0; i < kMmaChunk; ++i) {
-                const auto t = __shfl_sync(kFull, tok, static_cast<int>(i));
-                cp::cp_async16(dst + i * kMmaQS, src + static_cast<std::uint64_t>(t) * (kKvWidth * 2ULL));
-            }
-        }
-        cp::cp_async_commit();
-    };
-    constexpr int NT = kHeadDim / 8;
-    float o[NT][4];
-#pragma unroll
-    for (int i = 0; i < NT; ++i) { o[i][0] = 0.0F; o[i][1] = 0.0F; o[i][2] = 0.0F; o[i][3] = 0.0F; }
-    float m[2] = {__uint_as_float(0xff800000U), __uint_as_float(0xff800000U)}, l[2] = {0.0F, 0.0F};
-    constexpr float kScale = 0.0625F * 1.44269504088896341F;  // 1/sqrt(256) * log2(e)
-    issue(0U); issue(1U);
-#pragma unroll 1
-    for (unsigned c = 0; c < mine; ++c) {
-        const unsigned valid = min(kMmaChunk, count - (warp + kMmaWarps * c) * kMmaChunk);
-        cp::cp_async_wait<1>();
-        __syncwarp();
-        issue(2U * c + 2U);
-        float s[2][4];
-        at::qk_tile16<kHeadDim, kMmaQS, kMmaQS>(s, qs, ring + ((2U * c) % 3U) * kMmaSlot, lane);
-        unsigned pa[4];
-        at::online_softmax16<NT>(s, valid, kScale, m, l, o, pa, lane);
-        cp::cp_async_wait<1>();
-        __syncwarp();
-        issue(2U * c + 3U);
-        at::pv_tile16<kHeadDim, kMmaQS>(o, pa, ring + ((2U * c + 1U) % 3U) * kMmaSlot, lane);
+    __device__ const std::uint16_t* value_row(std::uint32_t token, unsigned kvh) const { return key_row(token, kvh) + kKvWidth; }
+    __device__ float query(unsigned row, unsigned kvh, unsigned h, unsigned d) const {
+        return q_gate[static_cast<std::uint64_t>(row) * kQGateWidth + static_cast<std::uint64_t>(kvh * kG + h) * kHeadDim * 2ULL + d];
     }
-    cp::cp_async_wait<0>();
-    __syncthreads();
-    // merge the warps: O [warp][12][256] f32 over the ring memory, m / l [warp][16] over the Q tile
-    float* const ow = reinterpret_cast<float*>(msm + 16U * kMmaQS) + warp * (16U * kHeadDim);
-    float* const ml = reinterpret_cast<float*>(msm);
-    const unsigned g = lane >> 2U, t = lane & 3U;
-    l[0] += __shfl_xor_sync(kFull, l[0], 1); l[0] += __shfl_xor_sync(kFull, l[0], 2);
-    l[1] += __shfl_xor_sync(kFull, l[1], 1); l[1] += __shfl_xor_sync(kFull, l[1], 2);
-    if (t == 0) {
-        ml[warp * 32U + g] = m[0]; ml[warp * 32U + 16U + g] = l[0];
-        ml[warp * 32U + g + 8U] = m[1]; ml[warp * 32U + 16U + g + 8U] = l[1];
-    }
-#pragma unroll
-    for (int i = 0; i < NT; ++i) {
-        *reinterpret_cast<float2*>(ow + g * kHeadDim + i * 8 + 2 * t) = make_float2(o[i][0], o[i][1]);
-        *reinterpret_cast<float2*>(ow + (g + 8U) * kHeadDim + i * 8 + 2 * t) = make_float2(o[i][2], o[i][3]);
-    }
-    __syncthreads();
-    const float* const qg = q_gate + static_cast<std::uint64_t>(r) * kQGateWidth;
-    float* const out = output + static_cast<std::uint64_t>(r) * kAttnWidth;
-    for (unsigned i = tid; i < kG * kHeadDim; i += kMmaWarps * 32U) {
-        const unsigned h = i / kHeadDim, f = i % kHeadDim;
-        float mx = ml[h];
-        for (unsigned w = 1; w < kMmaWarps; ++w) mx = fmaxf(mx, ml[w * 32U + h]);
-        float num = 0.0F, den = 0.0F;
-        for (unsigned w = 0; w < kMmaWarps; ++w) {
-            const float a = at::ex2(ml[w * 32U + h] - mx);
-            num += a * reinterpret_cast<const float*>(msm + 16U * kMmaQS)[w * (16U * kHeadDim) + h * kHeadDim + f];
-            den += a * ml[w * 32U + 16U + h];
-        }
+    __device__ void store2(unsigned row, unsigned kvh, unsigned h, unsigned d, float a0, float a1) const {
         const auto head = kvh * kG + h;
-        const float attn = round_bf16(num / den);
-        const float gate = round_bf16(1.0F / (1.0F + __expf(-qg[static_cast<std::uint64_t>(head) * kHeadDim * 2ULL + kHeadDim + f])));
-        out[static_cast<std::uint64_t>(head) * kHeadDim + f] = round_bf16(attn * gate);
+        const float* g = q_gate + static_cast<std::uint64_t>(row) * kQGateWidth + static_cast<std::uint64_t>(head) * kHeadDim * 2ULL + kHeadDim + d;
+        const float g0 = round_bf16(1.0F / (1.0F + __expf(-g[0]))), g1 = round_bf16(1.0F / (1.0F + __expf(-g[1])));
+        *reinterpret_cast<float2*>(output + static_cast<std::uint64_t>(row) * kAttnWidth + static_cast<std::uint64_t>(head) * kHeadDim + d) =
+            make_float2(round_bf16(round_bf16(a0) * g0), round_bf16(round_bf16(a1) * g1));
     }
-}
+};
+namespace rg = strix::cuda::core::rowgroup;
+using QsaRg = rg::Shape<QsaRowgroup>;
+static_assert(QsaRg::FlashSmem <= 48U * 1024U && QsaRg::UnionSmem <= 99U * 1024U, "qsa rowgroup smem");
+// attention() hands its scores workspace ([rows][24][2051] f32) to the FAST form: 4 rows need 41 KB of union, scores give 788 KB.
+static_assert(rg::workspace_bytes<QsaRowgroup>(1) <= std::size_t{QsaRowgroup::Rows} * kHeads * kMaxSelected * sizeof(float), "union fits the scores workspace");
 
 // ------------------------------------------------------------------------------------------------------------------
 // Multi-segment launches (decode cohort windows, layer_core_multi): one launch per step for every session of a window.
@@ -1066,96 +166,7 @@ __device__ __forceinline__ std::uint64_t base_position(const SegmentMap& m, unsi
 __device__ __forceinline__ const SegmentMap& map_of(const SegmentMap& m) { return m; }
 __device__ __forceinline__ const SegmentMap& map_of(const SegmentMap* m) { return *m; }
 
-template <class MapArg>
-__global__ void norm_rope_multi_kernel(float* __restrict__ values, std::uint64_t row_stride, std::uint32_t head_dim,
-    std::uint32_t head_stride, const float* __restrict__ norm, MapArg mapa, const float2* __restrict__ cs, am::Tables tables) {
-    const SegmentMap& map = map_of(mapa);
-    norm_rope_kernel_body(values, row_stride, head_dim, head_stride, norm, base_position(map, seg_of(map, blockIdx.y)), cs, tables);
-}
-template <class MapArg>
-__global__ void store_multi_kernel(const float* __restrict__ ik, const float* __restrict__ k, const float* __restrict__ v, MapArg mapa) {
-    const SegmentMap& map = map_of(mapa);
-    const unsigned seg = seg_of(map, blockIdx.y);
-    store_kernel_body(ik, k, v, base_position(map, seg), map.raw_index[seg], map.kv[seg]);
-}
-// grid-stride over the window's pooled blocks (eager grid = the block count: one pass per CTA)
-template <class MapArg>
-__global__ void block_pool_multi_kernel(MapArg mapa, const float* __restrict__ key_norm, const float2* __restrict__ cs,
-    am::Tables tables) {
-    const SegmentMap& map = map_of(mapa);
-    const unsigned total = map.pool_begin[map.n];
-    for (unsigned i = blockIdx.x; i < total; i += gridDim.x) {
-        unsigned seg = 0;
-        while (seg + 1U < map.n && i >= map.pool_begin[seg + 1U]) ++seg;
-        block_pool_kernel_body(map.raw_index[seg], map.pool_first[seg] - map.pool_begin[seg] + i, key_norm, cs, tables, map.pooled[seg]);
-        __syncthreads();  // the next block reuses the shared buffers
-    }
-}
-// grid-stride over the waves (8 per CTA; eager grid = ceil(waves / 8): one pass)
-template <class MapArg>
-__global__ __launch_bounds__(256) void block_score_multi_kernel(const float* __restrict__ index_query, MapArg mapa,
-    float* __restrict__ block_scores, std::uint32_t max_blocks) {
-    const SegmentMap& map = map_of(mapa);
-    const unsigned total = map.score_begin[map.n];
-    for (unsigned wave = blockIdx.x * 8U + threadIdx.x / 32U; wave < total; wave += gridDim.x * 8U) {
-        unsigned seg = 0;
-        while (seg + 1U < map.n && wave >= map.score_begin[seg + 1U]) ++seg;
-        const auto row = map.first_row[seg];
-        block_score_body(index_query + static_cast<std::uint64_t>(row) * kIndexQWidth, map.first_row[seg + 1U] - row, map.position[seg],
-            map.pooled[seg], map.scored[seg], block_scores + static_cast<std::uint64_t>(row) * max_blocks, max_blocks,
-            wave - map.score_begin[seg]);
-    }
-}
-// Multi-segment tree scores: blockIdx.z = segment; the grid covers the largest segment and the body exits for tiles past a
-// segment's rows / scored blocks, so every segment gets exactly block_scores()'s entries and bits.
-template <class MapArg>
-__global__ __launch_bounds__(256, 1) void block_score_tree_multi_kernel(const float* __restrict__ index_query, MapArg mapa,
-    float* __restrict__ block_scores, std::uint32_t max_blocks) {
-    const SegmentMap& map = map_of(mapa);
-    const unsigned seg = blockIdx.z;
-    const auto row = map.first_row[seg];
-    block_score_tree_body(index_query + static_cast<std::uint64_t>(row) * kIndexQWidth, map.first_row[seg + 1U] - row, map.position[seg],
-        map.pooled[seg], map.scored[seg], block_scores + static_cast<std::uint64_t>(row) * max_blocks, max_blocks, blockIdx.x, blockIdx.y);
-}
-template <class MapArg>
-__global__ __launch_bounds__(kSelectThreads) void select_multi_kernel(float* __restrict__ all_scores, std::uint32_t max_blocks,
-    MapArg mapa, std::uint32_t* __restrict__ all_selected) {
-    const SegmentMap& map = map_of(mapa);
-    select_kernel_body(all_scores, max_blocks, base_position(map, seg_of(map, blockIdx.x)), all_selected);
-}
-template <class MapArg>
-__global__ __launch_bounds__(128) void attention_score_half_multi_kernel(const float* __restrict__ q_gate, MapArg mapa,
-    const std::uint32_t* __restrict__ all_selected, float* __restrict__ all_scores) {
-    const SegmentMap& map = map_of(mapa);
-    const unsigned seg = seg_of(map, blockIdx.z);
-    attention_score_half_kernel_body(q_gate, base_position(map, seg), all_selected, map.kv[seg], all_scores);
-}
-template <class MapArg>
-__global__ __launch_bounds__(256) void softmax_multi_kernel(float* __restrict__ all_scores, MapArg mapa, am::Tables tables) {
-    const SegmentMap& map = map_of(mapa);
-    softmax_kernel_body(all_scores, base_position(map, seg_of(map, blockIdx.y)), tables);
-}
-template <class MapArg>
-__global__ __launch_bounds__(kOutThreads) void attention_output_multi_kernel(const float* __restrict__ q_gate, MapArg mapa,
-    const std::uint32_t* __restrict__ all_selected, const float* __restrict__ all_scores, float* __restrict__ output, am::Tables tables) {
-    const SegmentMap& map = map_of(mapa);
-    const unsigned seg = seg_of(map, blockIdx.y);
-    attention_output_kernel_body(q_gate, base_position(map, seg), all_selected, map.kv[seg], all_scores, output, tables);
-}
-template <class MapArg>
-__global__ __launch_bounds__(kOutThreads) void attention_output_head_multi_kernel(const float* __restrict__ q_gate, MapArg mapa,
-    const std::uint32_t* __restrict__ all_selected, const float* __restrict__ all_scores, float* __restrict__ output, am::Tables tables) {
-    const SegmentMap& map = map_of(mapa);
-    const unsigned seg = seg_of(map, blockIdx.y);
-    attention_output_head_kernel_body(q_gate, base_position(map, seg), all_selected, map.kv[seg], all_scores, output, tables);
-}
-template <class MapArg>
-__global__ __launch_bounds__(kOutThreads) void attention_output_head_multi_pipe_kernel(const float* __restrict__ q_gate, MapArg mapa,
-    const std::uint32_t* __restrict__ all_selected, const float* __restrict__ all_scores, float* __restrict__ output, am::Tables tables) {
-    const SegmentMap& map = map_of(mapa);
-    const unsigned seg = seg_of(map, blockIdx.y);
-    attention_output_head_pipe_body(q_gate, base_position(map, seg), all_selected, map.kv[seg], all_scores, output, tables);
-}
+#include "cuda/core/attn_selected_segment_body.inc"
 
 }  // namespace
 
@@ -1211,7 +222,11 @@ void norm_rope(float* values, std::uint32_t rows, std::uint64_t row_stride, std:
 void store_rows(const float* index_key, const float* k, const float* v, std::uint32_t rows, std::uint64_t first_position,
     const LayerState& state, cudaStream_t stream) {
     if (!rows) return;
-    store_kernel<<<dim3(kKvWidth / 256U, rows), 256, 0, stream>>>(index_key, k, v, first_position, state.raw_index, state.kv);
+    const dim3 grid(kKvWidth / 256U, rows);
+    if (state.kv_fp16)
+        store_kernel<true><<<grid, 256, 0, stream>>>(index_key, k, v, first_position, state.raw_index, state.kv);
+    else
+        store_kernel<false><<<grid, 256, 0, stream>>>(index_key, k, v, first_position, state.raw_index, state.kv);
     check(cudaGetLastError(), "store launch");
 }
 
@@ -1231,86 +246,180 @@ void block_scores(const float* index_query, std::uint32_t rows, std::uint64_t fi
 void block_scores_form(ScoreForm form, const float* index_query, std::uint32_t rows, std::uint64_t first_position,
     const float* pooled_keys, float* scores, std::uint32_t max_blocks, cudaStream_t stream) {
     if (!rows) return;
-    const auto scored = static_cast<std::uint32_t>((first_position + rows) / kRatio);  // complete blocks of the last row
-    if (scored <= kTopK) return;
-    if (form == ScoreForm::tree && tree_aligned(index_query) && tree_aligned(pooled_keys)) {
-        const dim3 grid((rows + kTreeRows - 1U) / kTreeRows, (scored + kTreeSeg - 1U) / kTreeSeg);
-        block_score_tree_kernel<<<grid, 256, 0, stream>>>(index_query, rows, first_position, pooled_keys, scored, scores, max_blocks);
-        check(cudaGetLastError(), "block score tree launch");
-        return;
-    }
-    const auto waves = static_cast<std::uint64_t>((rows + kScoreRowsPerWave - 1U) / kScoreRowsPerWave) * ((scored + 31U) / 32U);
-    block_score_kernel<<<static_cast<std::uint32_t>((waves + 7U) / 8U), 256, 0, stream>>>(index_query, rows, first_position,
-        pooled_keys, scored, scores, max_blocks);
-    check(cudaGetLastError(), "block score launch");
+    if (first_position > std::numeric_limits<std::uint64_t>::max() - rows)
+        throw std::invalid_argument("qwen_qsa block_scores: visible length exceeds uint64_t");
+    const auto groups = (first_position + rows) / kRatio;
+    if (groups <= kTopK) return;
+    const selection::ScoreSegmentInput segment{rows, first_position, pooled_keys};
+    ScoreMap map;
+    const selection::SegmentScoreShape shape{rows, rows, max_blocks};
+    if (!selection::pack_score_segments(std::span{&segment, 1U}, shape, kBlockScoreSpec, map))
+        throw std::invalid_argument("qwen_qsa block_scores: invalid segment");
+    const selection::SegmentRows input{{index_query, nullptr, scores, nullptr}, {kIndexQWidth, max_blocks, 0}, map};
+    enqueue_block_scores(input, {rows, rows, static_cast<unsigned>(groups)},
+        form == ScoreForm::tree && tree_aligned(index_query) && tree_aligned(pooled_keys), stream);
+}
+
+// The largest selected count of rows [first_position, first_position + rows) (kMaxSelected at most).
+static std::uint32_t max_selected_count(std::uint64_t first_position, std::uint32_t rows) {
+    std::uint32_t slots = 0;
+    for (std::uint64_t p = first_position; p < first_position + rows && slots < kMaxSelected; ++p) slots = std::max(slots, selected_count(p));
+    return slots;
+}
+
+bool block_scores_screened(const float* index_query, std::uint32_t rows, std::uint64_t first_position,
+    const float* pooled_keys, float* scores, std::uint32_t max_blocks, void* scratch, std::size_t bytes,
+    cudaStream_t stream) {
+    if (!rows || first_position > std::numeric_limits<std::uint32_t>::max() - rows) return false;
+    const auto groups = static_cast<unsigned>((first_position + rows) / kRatio);
+    if (groups <= kTopK || groups > max_blocks || bytes < selection::screened_score_bytes(rows, groups)) return false;
+    const selection::AffineRows input{{index_query, pooled_keys, scores, nullptr},
+        {kIndexQWidth, max_blocks, 0}, static_cast<std::uint32_t>(first_position)};
+    check(selection::enqueue_screened_scores(input, rows, groups, kBlockScoreSpec, scratch, bytes, stream),
+        "screened block scores");
+    return true;
 }
 
 void select_rows(float* scores, std::uint32_t max_blocks, std::uint32_t rows, std::uint64_t first_position,
     std::uint32_t* selected, cudaStream_t stream) {
     if (!rows) return;
-    select_kernel<<<rows, kSelectThreads, 0, stream>>>(scores, max_blocks, first_position, selected);
-    check(cudaGetLastError(), "select launch");
+    if (first_position > std::numeric_limits<std::uint32_t>::max() - rows)
+        throw std::invalid_argument("qwen_qsa select_rows: visible length exceeds uint32_t");
+    const selection::AffineRows affine{{nullptr, nullptr, scores, selected}, {0, max_blocks, kMaxSelected},
+        static_cast<std::uint32_t>(first_position)};
+    check(selection::enqueue_pick(affine, rows, kBlockPickSpec, stream), "select launch");
 }
 
-void attention_scores(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+template <bool Fp16>
+void attention_scores_storage(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
     const std::uint16_t* kv, float* scores, cudaStream_t stream) {
     if (!rows) return;
-    std::uint32_t slots = 0;
-    for (std::uint64_t p = first_position; p < first_position + rows && slots < kMaxSelected; ++p) slots = std::max(slots, selected_count(p));
+    const auto slots = max_selected_count(first_position, rows);
     static const bool wave = strix::envcfg::flag("STRIX_QSA_SCORE_WAVE", false);
     if (wave) {
         const auto waves = static_cast<std::uint64_t>(rows) * (kHeads / kG) * ((slots + kSlots - 1U) / kSlots);
-        attention_score_kernel<<<static_cast<std::uint32_t>((waves + 7U) / 8U), 256, 0, stream>>>(q_gate, rows, first_position,
+        attention_score_kernel<Fp16><<<static_cast<std::uint32_t>((waves + 7U) / 8U), 256, 0, stream>>>(q_gate, rows, first_position,
             selected, kv, scores, slots);
     } else {
-        attention_score_half_kernel<<<dim3((slots + kRun - 1U) / kRun, kKvHeads, rows), 128, 0, stream>>>(q_gate, first_position,
+        attention_score_half_kernel<Fp16><<<dim3((slots + kRun - 1U) / kRun, kKvHeads, rows), 128, 0, stream>>>(q_gate, first_position,
             selected, kv, scores);
     }
     check(cudaGetLastError(), "score launch");
+}
+void attention_scores(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+    const std::uint16_t* kv, float* scores, cudaStream_t stream) {
+    attention_scores_storage<false>(q_gate, rows, first_position, selected, kv, scores, stream);
 }
 void attention_softmax(std::uint32_t rows, std::uint64_t first_position, float* scores, const amdmath::Tables& tables, cudaStream_t stream) {
     if (!rows) return;
     softmax_kernel<<<dim3(kHeads, rows), 256, 0, stream>>>(scores, first_position, tables);
     check(cudaGetLastError(), "softmax launch");
 }
-void attention_values(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+template <bool Fp16>
+void attention_values_storage(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
     const std::uint16_t* kv, const float* scores, float* attention_output, const amdmath::Tables& tables, cudaStream_t stream) {
     if (!rows) return;
     if (rows <= core::decode_rows_max() && decode_rows_enabled() && head_pipe_enabled())   // per-(head, row) blocks: any row count
-        attention_output_head_pipe_kernel<<<dim3(kHeads, rows), kOutThreads, 0, stream>>>(q_gate, first_position, selected, kv, scores,
+        attention_output_head_pipe_kernel<Fp16><<<dim3(kHeads, rows), kOutThreads, 0, stream>>>(q_gate, first_position, selected, kv, scores,
             attention_output, tables);
     else if (rows <= core::decode_rows_max() && decode_rows_enabled())
-        attention_output_head_kernel<<<dim3(kHeads, rows), kOutThreads, 0, stream>>>(q_gate, first_position, selected, kv, scores,
+        attention_output_head_kernel<Fp16><<<dim3(kHeads, rows), kOutThreads, 0, stream>>>(q_gate, first_position, selected, kv, scores,
             attention_output, tables);
     else
-        attention_output_kernel<<<dim3(kKvHeads, rows), kOutThreads, 0, stream>>>(q_gate, first_position, selected, kv, scores,
+        attention_output_kernel<Fp16><<<dim3(kKvHeads, rows), kOutThreads, 0, stream>>>(q_gate, first_position, selected, kv, scores,
             attention_output, tables);
     check(cudaGetLastError(), "output launch");
 }
-void attention(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
-    const std::uint16_t* kv, float* scores, float* attention_output, const amdmath::Tables& tables, cudaStream_t stream, bool mma) {
-    if (mma) { attention_mma(q_gate, rows, first_position, selected, kv, attention_output, stream); return; }
-    attention_scores(q_gate, rows, first_position, selected, kv, scores, stream);
-    attention_softmax(rows, first_position, scores, tables, stream);
-    attention_values(q_gate, rows, first_position, selected, kv, scores, attention_output, tables, stream);
+void attention_values(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+    const std::uint16_t* kv, const float* scores, float* attention_output, const amdmath::Tables& tables, cudaStream_t stream) {
+    attention_values_storage<false>(q_gate, rows, first_position, selected, kv, scores, attention_output, tables, stream);
 }
-void attention_mma(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
-    const std::uint16_t* kv, float* attention_output, cudaStream_t stream) {
-    if (!rows) return;
+template <bool Fp16>
+void attention_fused_storage(const float* q_gate, std::uint32_t rows, std::uint64_t first_position,
+    const std::uint32_t* selected, const std::uint16_t* kv, float* attention_output, const amdmath::Tables& tables,
+    cudaStream_t stream);
+
+template <bool Fp16>
+void attention_storage(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+    const std::uint16_t* kv, float* scores, float* attention_output, const amdmath::Tables& tables, cudaStream_t stream) {
+    // the decode shape keeps the per-head output kernels (attention_values); the fused form serves the prefill shape
+    if (fused_enabled() && !(rows <= core::decode_rows_max() && decode_rows_enabled())) {
+        attention_fused_storage<Fp16>(q_gate, rows, first_position, selected, kv, attention_output, tables, stream);
+        return;
+    }
+    attention_scores_storage<Fp16>(q_gate, rows, first_position, selected, kv, scores, stream);
+    attention_softmax(rows, first_position, scores, tables, stream);
+    attention_values_storage<Fp16>(q_gate, rows, first_position, selected, kv, scores, attention_output, tables, stream);
+}
+namespace {
+template <bool Fp16 = false>
+void fused_smem_attr() {
     static const bool attr = [] {
-        check(cudaFuncSetAttribute(attention_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kMmaSmem)), "mma smem attr");
+        check(cudaFuncSetAttribute(attention_fused_kernel<Fp16>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(fused_smem_bytes(kMaxSelected))), "fused smem attr");
         return true;
     }();
     (void)attr;
-    attention_mma_kernel<<<dim3(kKvHeads, rows), kMmaWarps * 32U, kMmaSmem, stream>>>(q_gate, first_position, selected, kv, attention_output);
-    check(cudaGetLastError(), "attention_mma launch");
+}
+}  // namespace
+template <bool Fp16>
+void attention_fused_storage(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+    const std::uint16_t* kv, float* attention_output, const amdmath::Tables& tables, cudaStream_t stream) {
+    if (!rows) return;
+    fused_smem_attr<Fp16>();
+    attention_fused_kernel<Fp16><<<dim3(kKvHeads, rows), kFusedThreads, fused_smem_bytes(max_selected_count(first_position, rows)), stream>>>(
+        q_gate, first_position, selected, kv, attention_output, tables);
+    check(cudaGetLastError(), "fused attention launch");
+}
+void attention(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+    const std::uint16_t* kv, float* scores, float* attention_output, const amdmath::Tables& tables, cudaStream_t stream, bool mma) {
+    if (mma) { attention_mma(q_gate, rows, first_position, selected, kv, scores, attention_output, stream); return; }
+    attention_storage<false>(q_gate, rows, first_position, selected, kv, scores, attention_output, tables, stream);
 }
 
-void layer_core(const RowBuffers& b, std::uint32_t rows, std::uint64_t first_position, const LayerWeights& w,
+void attention_fused(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+    const std::uint16_t* kv, float* attention_output, const amdmath::Tables& tables, cudaStream_t stream) {
+    attention_fused_storage<false>(q_gate, rows, first_position, selected, kv, attention_output, tables, stream);
+}
+
+std::size_t attention_mma_workspace_bytes(std::uint32_t rows) {
+    const auto tiles = rows ? 1U + (rows - 1U) / QsaRowgroup::Rows : 0U;
+    return rg::workspace_bytes<QsaRowgroup>(tiles);
+}
+void prepare_attention_mma() {
+    rg::prepare_rowgroup<QsaRowgroup>();
+}
+void enqueue_attention_mma(const float* q_gate, std::uint32_t rows, std::uint64_t first_position,
+    const std::uint32_t* selected, const std::uint16_t* kv, void* workspace, float* attention_output,
+    cudaStream_t stream) {
+    const QsaRowgroup p{q_gate, first_position, selected, kv, attention_output, rows};
+    rg::enqueue_rowgroup(p, kKvHeads, workspace, attention_mma_workspace_bytes(rows), stream);
+}
+namespace {
+// Keep direct eager callers working. Streaming engine enqueues use the explicit
+// prepare call at context setup. A direct captured call must be warmed first.
+void prepare_attention_mma_if_eager(cudaStream_t stream) {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (stream != nullptr && stream != cudaStreamLegacy)
+        check(cudaStreamIsCapturing(stream, &capture), "rowgroup capture status");
+    if (capture == cudaStreamCaptureStatusNone) prepare_attention_mma();
+}
+}  // namespace
+
+void attention_mma(const float* q_gate, std::uint32_t rows, std::uint64_t first_position, const std::uint32_t* selected,
+    const std::uint16_t* kv, void* workspace, float* attention_output, cudaStream_t stream) {
+    if (!rows) return;
+    prepare_attention_mma_if_eager(stream);
+    enqueue_attention_mma(q_gate, rows, first_position, selected, kv, workspace, attention_output, stream);
+}
+
+void layer_core_prepared(const RowBuffers& b, std::uint32_t rows, std::uint64_t first_position, const LayerWeights& w,
     const LayerState& state, const RopeTable* cs, const amdmath::Tables& tables, Workspace& ws, cudaStream_t stream, bool mma_attention) {
     if (!rows) return;
     if (first_position + rows > static_cast<std::uint64_t>(ws.max_blocks) * kRatio + kRatio)
         throw std::invalid_argument("qwen_qsa layer_core: workspace too small for the positions");
+    if (state.kv_fp16 && mma_attention)
+        throw std::invalid_argument("QSA FP16 K/V requires the FP32 attention body");
     indexer_projection(b.hidden, rows, w, b.index_query, b.index_key, stream);
     // H:4588-4599: index_q, q, k norms (each row only touches its own values; launch order irrelevant).
     norm_rope(b.index_query, rows, kIndexQWidth, kIndexHeads, kIndexDim, kIndexDim, w.index_q_norm, first_position, cs, tables, stream);
@@ -1331,11 +440,27 @@ void layer_core(const RowBuffers& b, std::uint32_t rows, std::uint64_t first_pos
     for (std::uint32_t c = 0; c < rows; c += ws.chunk_rows) {
         const auto n = std::min(ws.chunk_rows, rows - c);
         const auto p0 = first_position + c;
-        block_scores(b.index_query + static_cast<std::uint64_t>(c) * kIndexQWidth, n, p0, pooled, ws.block_scores, ws.max_blocks, stream);
+        const auto* query = b.index_query + static_cast<std::uint64_t>(c) * kIndexQWidth;
+        static const bool screen = envcfg::flag("STRIX_QRTX_QSA_SCORE_SCREEN", false, EnvFlagMatch::exact);
+        constexpr unsigned screen_min_groups = 16384U;
+        constexpr unsigned screen_min_rows = 32U;
+        const auto score_scratch_bytes = std::size_t{ws.chunk_rows} * kHeads * kMaxSelected * sizeof(float);
+        if (!(screen && n >= screen_min_rows && (p0 + n) / kRatio >= screen_min_groups &&
+            block_scores_screened(query, n, p0, pooled, ws.block_scores, ws.max_blocks, ws.scores, score_scratch_bytes, stream)))
+            block_scores(query, n, p0, pooled, ws.block_scores, ws.max_blocks, stream);
         select_rows(ws.block_scores, ws.max_blocks, n, p0, ws.selected, stream);
-        attention(b.q_gate + static_cast<std::uint64_t>(c) * kQGateWidth, n, p0, ws.selected, state.kv, ws.scores,
-            b.attention_output + static_cast<std::uint64_t>(c) * kAttnWidth, tables, stream, mma_attention);
+        const auto* q_gate = b.q_gate + static_cast<std::uint64_t>(c) * kQGateWidth;
+        auto* out = b.attention_output + static_cast<std::uint64_t>(c) * kAttnWidth;
+        if (mma_attention) enqueue_attention_mma(q_gate, n, p0, ws.selected, state.kv, ws.scores, out, stream);
+        else if (state.kv_fp16) attention_storage<true>(q_gate, n, p0, ws.selected, state.kv, ws.scores, out, tables, stream);
+        else attention_storage<false>(q_gate, n, p0, ws.selected, state.kv, ws.scores, out, tables, stream);
     }
+}
+
+void layer_core(const RowBuffers& b, std::uint32_t rows, std::uint64_t first_position, const LayerWeights& w,
+    const LayerState& state, const RopeTable* cs, const amdmath::Tables& tables, Workspace& ws, cudaStream_t stream, bool mma_attention) {
+    if (rows && mma_attention) prepare_attention_mma_if_eager(stream);
+    layer_core_prepared(b, rows, first_position, w, state, cs, tables, ws, stream, mma_attention);
 }
 
 bool prepare_multi(const SegmentState* segs, std::uint32_t n, const Workspace& ws, SegmentMap& map, MultiShape& shape,
@@ -1349,8 +474,11 @@ bool prepare_multi(const SegmentState* segs, std::uint32_t n, const Workspace& w
     std::uint32_t rows = 0, max_rows = 0, min_rows = 0xffffffffU;
     for (std::uint32_t i = 0; i < n; ++i) {
         const auto& g = segs[i];
+        if (g.state.kv_fp16 != segs[0].state.kv_fp16)
+            throw std::invalid_argument("QSA window has mixed K/V storage");
         if (g.rows == 0) throw std::invalid_argument("qwen_qsa layer_core_multi: empty segment");
-        if (g.first_position + g.rows > static_cast<std::uint64_t>(ws.max_blocks) * kRatio + kRatio)
+        if (g.first_position > std::numeric_limits<std::uint32_t>::max() - g.rows ||
+            g.first_position + g.rows > static_cast<std::uint64_t>(ws.max_blocks) * kRatio + kRatio)
             throw std::invalid_argument("qwen_qsa layer_core: workspace too small for the positions");
         if (!g.state.pooled && n > 1) throw std::invalid_argument("qwen_qsa layer_core_multi: sessions need their own pooled cache");
         if (static_cast<std::uint32_t>((g.first_position + g.rows) / kRatio) > ws.max_blocks && (g.first_position + g.rows) / kRatio > kTopK)
@@ -1364,6 +492,7 @@ bool prepare_multi(const SegmentState* segs, std::uint32_t n, const Workspace& w
         min_rows = std::min(min_rows, g.rows);
     }
     map.first_row[n] = rows;
+    shape = MultiShape{};
     // the output kernel per-segment layer_core chooses for each segment (head kernel: <= 8 rows with the decode kernels on);
     // the multi launch needs one choice for all, else per segment
     const bool head_all = max_rows <= core::decode_rows_max() && decode_rows_enabled(), rows_all = !decode_rows_enabled() || min_rows > core::decode_rows_max();
@@ -1399,6 +528,7 @@ bool prepare_multi(const SegmentState* segs, std::uint32_t n, const Workspace& w
     map.score_begin[n] = waves;
     shape.rows = rows;
     shape.head_all = head_all;
+    shape.kv_fp16 = segs[0].state.kv_fp16;
     shape.pool_grid = pool;
     shape.score_grid = (waves + 7U) / 8U;
     shape.tree_grid = dim3(tree_x, tree_y, n);
@@ -1408,9 +538,60 @@ bool prepare_multi(const SegmentState* segs, std::uint32_t n, const Workspace& w
 }
 
 namespace {
-template <class MapArg>
-void launch_multi(const RowBuffers& b, MapArg map, const MultiShape& shape, const LayerWeights& w, const RopeTable* cs,
-    const amdmath::Tables& tables, Workspace& ws, cudaStream_t stream) {
+selection::SegmentScoreShape score_shape(const MultiShape& shape, const Workspace& ws) {
+    // The existing Qwen shape records rounded launch extents.
+    const auto max_rows = std::min<std::uint64_t>(shape.rows, std::uint64_t{shape.tree_grid.x} * kTreeRows);
+    const auto groups = std::min<std::uint64_t>(ws.max_blocks, std::uint64_t{shape.tree_grid.y} * kTreeSeg);
+    return {shape.rows, static_cast<unsigned>(max_rows), static_cast<unsigned>(groups)};
+}
+
+ScoreMap pack_scores(const SegmentMap& map, const Workspace& ws, std::uint32_t rows) {
+    selection::ScoreSegmentInput input[kMaxSegments]{};
+    for (std::uint32_t i = 0; i < map.n; ++i)
+        input[i] = {map.first_row[i + 1U] - map.first_row[i], map.position[i], map.pooled[i]};
+    ScoreMap packed;
+    // A dense prefix can have more groups than its unused score storage.
+    if (!selection::pack_score_segments(std::span<const selection::ScoreSegmentInput>{input, map.n},
+            {rows, rows, std::max(ws.max_blocks, kTopK)}, kBlockScoreSpec, packed))
+        throw std::invalid_argument("qwen_qsa layer_core_multi: invalid score segments");
+    return packed;
+}
+
+// The public launcher also accepts an older, state-only device descriptor.
+// Project its fields into K5B's segment layout. Capture reads the fixed count
+// and shuffle grid from MultiShape; only device code reads the replay payload.
+struct StateMapScoreView {
+    static constexpr auto capacity = kMaxSegments;
+    struct Count {
+        const SegmentMap* device;
+        unsigned captured;
+        __host__ __device__ operator unsigned() const {
+#if defined(__CUDA_ARCH__)
+            return device->n;
+#else
+            return captured;
+#endif
+        }
+    } count;
+    struct Segments {
+        const SegmentMap* device;
+        __host__ __device__ selection::detail::ScoreSegment operator[](unsigned i) const {
+#if defined(__CUDA_ARCH__)
+            return {device->position[i], device->pooled[i], device->first_row[i],
+                device->first_row[i + 1U] - device->first_row[i], device->scored[i], device->score_begin[i + 1U]};
+#else
+            // A nonzero marker keeps the node in the graph even for a cold
+            // descriptor. launch_multi supplies the fixed shuffle budget.
+            (void)i;
+            return {.wave_end = 1};
+#endif
+        }
+    } segments;
+};
+
+template <bool Fp16, class MapArg, class ScoreArg>
+void launch_multi(const RowBuffers& b, MapArg map, ScoreArg score_map, const MultiShape& shape, const LayerWeights& w,
+    const RopeTable* cs, const amdmath::Tables& tables, Workspace& ws, cudaStream_t stream) {
     const auto rows = shape.rows;
     indexer_projection(b.hidden, rows, w, b.index_query, b.index_key, stream);  // row-wise
     norm_rope_multi_kernel<<<dim3(kIndexHeads, rows), kIndexDim, 2U * kIndexDim * sizeof(float), stream>>>(b.index_query, kIndexQWidth,
@@ -1420,34 +601,39 @@ void launch_multi(const RowBuffers& b, MapArg map, const MultiShape& shape, cons
     norm_rope_multi_kernel<<<dim3(kKvHeads, rows), kHeadDim, 2U * kHeadDim * sizeof(float), stream>>>(b.k, kKvWidth, kHeadDim, kHeadDim,
         w.k_norm, map, cs, tables);
     check(cudaGetLastError(), "norm_rope multi launch");
-    store_multi_kernel<<<dim3(kKvWidth / 256U, rows), 256, 0, stream>>>(b.index_key, b.k, b.v, map);
+    store_multi_kernel<Fp16><<<dim3(kKvWidth / 256U, rows), 256, 0, stream>>>(b.index_key, b.k, b.v, map);
     check(cudaGetLastError(), "store multi launch");
     if (shape.pool_grid) {
         block_pool_multi_kernel<<<shape.pool_grid, kIndexDim, 0, stream>>>(map, w.index_k_norm, cs, tables);
         check(cudaGetLastError(), "block pool multi launch");
     }
-    if (shape.score_grid && score_tree_enabled() && shape.tree_aligned && tree_aligned(b.index_query)) {
-        block_score_tree_multi_kernel<<<shape.tree_grid, 256, 0, stream>>>(b.index_query, map, ws.block_scores, ws.max_blocks);
-        check(cudaGetLastError(), "block score tree multi launch");
-    } else if (shape.score_grid) {
-        block_score_multi_kernel<<<shape.score_grid, 256, 0, stream>>>(b.index_query, map, ws.block_scores, ws.max_blocks);
-        check(cudaGetLastError(), "block score multi launch");
+    const selection::SegmentRows input{{b.index_query, nullptr, ws.block_scores, ws.selected},
+        {kIndexQWidth, ws.max_blocks, kMaxSelected}, score_map};
+    if (shape.score_grid)
+        enqueue_block_scores(input, score_shape(shape, ws),
+            score_tree_enabled() && shape.tree_aligned && tree_aligned(b.index_query), stream, shape.score_grid);
+    check(selection::enqueue_pick(input, rows, kBlockPickSpec, stream), "select multi launch");
+    if (!shape.head_all && fused_enabled()) {   // a prefill-shaped segment: the exact fused form (same bits as below)
+        fused_smem_attr<Fp16>();
+        const auto slots = std::min<std::uint32_t>(shape.slot_runs * kRun, kMaxSelected);
+        attention_fused_multi_kernel<Fp16><<<dim3(kKvHeads, rows), kFusedThreads, fused_smem_bytes(slots), stream>>>(b.q_gate, map,
+            ws.selected, b.attention_output, tables);
+        check(cudaGetLastError(), "fused attention multi launch");
+        return;
     }
-    select_multi_kernel<<<rows, kSelectThreads, 0, stream>>>(ws.block_scores, ws.max_blocks, map, ws.selected);
-    check(cudaGetLastError(), "select multi launch");
-    attention_score_half_multi_kernel<<<dim3(shape.slot_runs, kKvHeads, rows), 128, 0, stream>>>(b.q_gate, map, ws.selected, ws.scores);
+    attention_score_half_multi_kernel<Fp16><<<dim3(shape.slot_runs, kKvHeads, rows), 128, 0, stream>>>(b.q_gate, map, ws.selected, ws.scores);
     check(cudaGetLastError(), "score multi launch");
     softmax_multi_kernel<<<dim3(kHeads, rows), 256, 0, stream>>>(ws.scores, map, tables);
     check(cudaGetLastError(), "softmax multi launch");
     // keyed on the segment rows (as per-segment layer_core), not on the window total
     if (shape.head_all && head_pipe_enabled())
-        attention_output_head_multi_pipe_kernel<<<dim3(kHeads, rows), kOutThreads, 0, stream>>>(b.q_gate, map, ws.selected, ws.scores,
+        attention_output_head_multi_pipe_kernel<Fp16><<<dim3(kHeads, rows), kOutThreads, 0, stream>>>(b.q_gate, map, ws.selected, ws.scores,
             b.attention_output, tables);
     else if (shape.head_all)
-        attention_output_head_multi_kernel<<<dim3(kHeads, rows), kOutThreads, 0, stream>>>(b.q_gate, map, ws.selected, ws.scores,
+        attention_output_head_multi_kernel<Fp16><<<dim3(kHeads, rows), kOutThreads, 0, stream>>>(b.q_gate, map, ws.selected, ws.scores,
             b.attention_output, tables);
     else
-        attention_output_multi_kernel<<<dim3(kKvHeads, rows), kOutThreads, 0, stream>>>(b.q_gate, map, ws.selected, ws.scores,
+        attention_output_multi_kernel<Fp16><<<dim3(kKvHeads, rows), kOutThreads, 0, stream>>>(b.q_gate, map, ws.selected, ws.scores,
             b.attention_output, tables);
     check(cudaGetLastError(), "output multi launch");
 }
@@ -1467,12 +653,14 @@ void layer_core_multi(const RowBuffers& b, const SegmentState* segs, std::uint32
         }
         return;
     }
-    launch_multi(b, map, shape, w, cs, tables, ws, stream);
+    const auto scores = pack_scores(map, ws, shape.rows);
+    if (shape.kv_fp16) launch_multi<true>(b, map, scores, shape, w, cs, tables, ws, stream);
+    else launch_multi<false>(b, map, scores, shape, w, cs, tables, ws, stream);
     for (std::uint32_t i = 0; i < n; ++i)
         if (segs[i].state.pooled) *segs[i].state.pooled_valid = valid_after[i];
 }
 
-bool graph_shape(const std::uint32_t* seg_rows, std::uint32_t n, const Workspace& ws, MultiShape& shape) {
+bool graph_shape(const std::uint32_t* seg_rows, std::uint32_t n, const Workspace& ws, MultiShape& shape, bool kv_fp16) {
     if (n == 0 || n > kMaxSegments) return false;
     static const bool score_wave = strix::envcfg::flag("STRIX_QSA_SCORE_WAVE", false);
     std::uint32_t rows = 0, max_rows = 0, min_rows = 0xffffffffU, waves = 0;
@@ -1493,6 +681,7 @@ bool graph_shape(const std::uint32_t* seg_rows, std::uint32_t n, const Workspace
     }();
     shape.rows = rows;
     shape.head_all = head_all;
+    shape.kv_fp16 = kv_fp16;
     // Replay may start with a cold pool, regardless of the window's row count. Empty CTAs exit in the existing kernel.
     shape.pool_grid = 2U * sms;
     shape.score_grid = std::max(1U, std::min((waves + 7U) / 8U, 2U * sms));   // grid-stride beyond
@@ -1501,21 +690,36 @@ bool graph_shape(const std::uint32_t* seg_rows, std::uint32_t n, const Workspace
     return true;
 }
 
-void layer_core_device(const RowBuffers& b, const SegmentMap* device_map, const MultiShape& shape, const LayerWeights& w,
+void layer_core_device(const RowBuffers& b, const ReplaySegmentMap* device_map, const MultiShape& shape, const LayerWeights& w,
     const RopeTable* cs, const amdmath::Tables& tables, Workspace& ws, cudaStream_t stream) {
-    launch_multi(b, device_map, shape, w, cs, tables, ws, stream);
+    if (shape.kv_fp16) launch_multi<true>(b, &device_map->state, &device_map->score, shape, w, cs, tables, ws, stream);
+    else launch_multi<false>(b, &device_map->state, &device_map->score, shape, w, cs, tables, ws, stream);
 }
 
-void prepare_replay(const SegmentState* segs, std::uint32_t n, const Workspace& ws, SegmentMap& map) {
+void layer_core_device(const RowBuffers& b, const SegmentMap* device_map, const MultiShape& shape, const LayerWeights& w,
+    const RopeTable* cs, const amdmath::Tables& tables, Workspace& ws, cudaStream_t stream) {
+    const StateMapScoreView scores{{device_map, shape.tree_grid.z}, {device_map}};
+    if (shape.kv_fp16) launch_multi<true>(b, device_map, scores, shape, w, cs, tables, ws, stream);
+    else launch_multi<false>(b, device_map, scores, shape, w, cs, tables, ws, stream);
+}
+
+void prepare_replay(const SegmentState* segs, std::uint32_t n, const Workspace& ws, ReplaySegmentMap& map) {
     MultiShape shape{};
     std::uint32_t valid_after[kMaxSegments] = {};
-    if (!prepare_multi(segs, n, ws, map, shape, valid_after))
+    if (!prepare_multi(segs, n, ws, map.state, shape, valid_after))
         throw std::logic_error("qwen_qsa prepare_replay: window outside the captured multi-launch shape");
     // a captured graph keeps the scorer chosen at capture: refuse pooled keys the captured tree scorer cannot read
     if (score_tree_enabled() && !shape.tree_aligned)
         throw std::logic_error("qwen_qsa prepare_replay: pooled keys not 16-B aligned for the captured tree scorer");
+    map.score = pack_scores(map.state, ws, shape.rows);
     for (std::uint32_t i = 0; i < n; ++i)
         if (segs[i].state.pooled) *segs[i].state.pooled_valid = valid_after[i];
+}
+
+void prepare_replay(const SegmentState* segs, std::uint32_t n, const Workspace& ws, SegmentMap& map) {
+    ReplaySegmentMap replay;
+    prepare_replay(segs, n, ws, replay);
+    map = replay.state;
 }
 
 }  // namespace strix::cuda::qwen_qsa

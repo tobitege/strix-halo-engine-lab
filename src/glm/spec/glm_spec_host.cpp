@@ -1,6 +1,8 @@
 // GLM speculative decoding host reference (see glm_spec_host.hpp). Build with -ffp-contract=off -fno-fast-math.
 #include "glm/spec/glm_spec_host.hpp"
 
+#include "strix/spec/verify/greedy_prefix.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -8,13 +10,23 @@
 
 namespace strix::glm::spec {
 
+Accepted accept_decided(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t> target, unsigned accepted,
+                        unsigned first_flagged, Terminal term) {
+    if (accepted > drafts.size()) throw std::invalid_argument("accept_decided: more accepted rows than drafts");
+    const auto decided = drafts.first(std::min<std::size_t>(accepted, target.size()));
+    if (::strix::spec::greedy_matching_prefix(decided, target) != decided.size())
+        throw std::invalid_argument("accept_decided: an accepted row's token is not its draft");
+    return accept_greedy(drafts.first(accepted), target, first_flagged, term);
+}
+
 Accepted accept_greedy(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t> target, unsigned first_flagged,
                        Terminal term) {
     const std::size_t valid = std::min<std::size_t>(drafts.size() + 1, first_flagged);
     if (target.size() < valid) throw std::invalid_argument("accept_greedy: target rows missing");
     if (term.budget == 0) throw std::invalid_argument("accept_greedy: no budget left (the request already ended)");
+    const auto comparable = std::min<std::size_t>(valid, term.budget);
+    const auto matching = ::strix::spec::greedy_matching_prefix(drafts, target.first(comparable));
     Accepted r;
-    unsigned emitted = 0;
     for (unsigned j = 0;; ++j) {  // row j is required: plain greedy processes it
         if (j >= first_flagged) {  // emits d1 .. dj (produced by valid rows), then fails at row j
             r.m = j;
@@ -23,9 +35,8 @@ Accepted accept_greedy(std::span<const std::uint32_t> drafts, std::span<const st
             return r;
         }
         const std::uint32_t g = target[j];
-        ++emitted;
-        const bool terminal = g == term.eos || emitted >= term.budget;
-        if (j < drafts.size() && drafts[j] == g) {  // d_{j+1} accepted and emitted
+        const bool terminal = g == term.eos || j + 1U >= term.budget;
+        if (j < matching) {  // d_{j+1} accepted and emitted
             if (terminal) {
                 r.m = j + 1;
                 r.stop = true;

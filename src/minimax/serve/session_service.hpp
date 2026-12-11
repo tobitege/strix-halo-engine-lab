@@ -1,5 +1,10 @@
 #pragma once
+
+#include "strix/session/kv_precision.hpp"
 #include "strix/serve/run.hpp"
+#include "strix/serve/pair_round_pricing.hpp"
+#include <filesystem>
+#include <string>
 #include "minimax/serve/minimax_api.hpp"
 #include "minimax/serve/minimax_lead.hpp"
 #include "minimax/engine/deployment.hpp"
@@ -13,8 +18,10 @@ struct ServeOptions {
     std::uint32_t max_rows = defaults::Cli{}.max_rows;
 };
 struct ServePreparation final : strix::serve::ServicePreparation {
+    strix::session::kv_precision::Resolution kv;
     ServeOptions opt;
-    std::string transport_spec = "usb4gpu", bind = "127.0.0.1", model_id = "minimax-m3.1-flash";
+    // The host route by default (defaults::parse_cli): GPU-direct is an explicit --transport usb4gpu.
+    std::string transport_spec = "usb4-auto", bind = "127.0.0.1", model_id = "minimax-m3.1-flash";
     std::string dspark_dir, dspark_exl3, check, check_nested;
     std::uint16_t port = 8080;
     std::uint32_t max_tokens = 4096, check_tokens = 256, check_child_layers = ~0U;
@@ -24,6 +31,11 @@ struct ServePreparation final : strix::serve::ServicePreparation {
     dspark::Mode dspark_mode = dspark::Mode::automatic;
     dspark::Prior dspark_prior = dspark::Prior::structural_v1;
     std::uint32_t dspark_inflight = 1;
+    strix::serve::PairLaneSpec lane_spec = strix::serve::PairLaneSpec::legacy;
+    bool lane_spec_regime = false;
+    bool grouped_draft = false;
+    std::optional<strix::serve::PairRoundPrices> round_prices;
+    std::vector<std::string> token_prompts;
     std::vector<std::string> session_arguments;
     std::optional<strix::deploy::Spec> deploy_spec;
     std::shared_ptr<engine::FootprintProvider> deploy_provider;
@@ -37,6 +49,7 @@ struct ServiceAssets {
     lead::Shared shared;
     SessionService sessions;
     bool session_enabled = false;
+    bool session_admin = false;  // the private session runtime serves /v1/sessions (the shared home has no admin route yet)
     // Construct once after the existing resolver admits the service RAM budget.
     // Named payloads and resident metadata consume the SAME credits; no second B.
     std::shared_ptr<PrefixStateCache> cache_owner;
@@ -51,17 +64,17 @@ struct ServiceAssets {
     template<class Engine, class Runner, class Time = std::chrono::steady_clock>
     auto make_lead(Engine& engine, Runner& runner, std::uint64_t max_rows, bool taps,
         std::atomic<bool>& stop,
-        std::function<std::string(const std::vector<std::uint32_t>&)> prompt = {},
         SessionService* service = nullptr) {
         prepare_cache_owner(UINT64_MAX);
         return std::make_unique<lead::Lead<Engine, Runner, Time>>(engine, runner, queue,
-            shared, max_rows, taps, stop, std::move(prompt), service, cache_owner);
+            shared, max_rows, taps, stop, service, cache_owner);
     }
     ObserverInfo info;
     ApiTokenizer tokenizer;
     strix::serve::DeploymentCallbacks deployment;
     virtual ~ServiceAssets() = default;
     virtual std::optional<int> startup() { return {}; }
+    [[nodiscard]] virtual bool supports_sampling() const noexcept { return false; }
     virtual strix::serve::SessionRuntime& runtime() = 0;
     virtual int follow() = 0;
     virtual void fail() noexcept { close(); }
@@ -70,5 +83,7 @@ struct ServiceAssets {
 using SessionAssetLoader = std::function<std::unique_ptr<ServiceAssets>(const ServePreparation&)>;
 void install_session_service(strix::serve::ServiceFactories&, SessionAssetLoader);
 void install_session_service(strix::serve::ServiceFactories&);
-int legacy_serve(int argc, char** argv);
+// The registry root of the legacy entry point: the compiled source tree when it holds models/registry.toml, else
+// `shipped_root` (the launcher's data directory, strix::cli::data_directory) when given.
+int legacy_serve(int argc, char** argv, const std::filesystem::path& shipped_root = {});
 } // namespace strix::minimax::serve

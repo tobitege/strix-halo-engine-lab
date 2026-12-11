@@ -101,7 +101,7 @@ per row, GEMV with R = 1..8 rows (two row offsets), GEMM R = 1..32, repeat deter
   q_b, kv one class.
 - GEMM (strix_gemm, WMMA) differs from GEMV for every R: never used.
 
-Hence the per-shape submission sizes of `trellis_submit_sizes` (ds41_trellis.hpp / hip_ds41_trellis.hip): a chunk of
+Hence the per-shape submission sizes of `trellis_submit_sizes` (ds41_trellis.hpp / src/core/lowprec_hip/ds41_trellis.hip): a chunk of
 n rows is submitted with the smallest allowed count >= n, padded with copies of its last row; R > max allowed is cut in
 chunks of the max. Every allowed count of a shape is in one R class, so a row's bits never depend on the window or
 batch it is in. Table (v12, K5): o_a group 4096x1024 {1, 4, 8}; shared w1/w3 5120x2304 {2..7} (R1 padded to 2,

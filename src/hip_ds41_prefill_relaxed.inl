@@ -22,7 +22,7 @@ constexpr unsigned relaxed_down_lds_bytes = relaxed_stage_bytes + relaxed_tile_w
 // layout the views accept is covered exactly once (no assumption that batches are full or contiguous).
 struct RelaxedRows { unsigned expert, first, batches, count; };
 template <unsigned R = relaxed_rows>
-__device__ __forceinline__ bool relaxed_rows_of(const PrefillRoutesView& routes, RelaxedRows& b, unsigned i) {
+__device__ __forceinline__ bool relaxed_rows_of(const PrefillExpertAssignmentsView& routes, RelaxedRows& b, unsigned i) {
     const unsigned total = *routes.batch_total;
     if (i >= total) return false;
     const unsigned e = routes.batch_expert[i];
@@ -38,7 +38,7 @@ __device__ __forceinline__ bool relaxed_rows_of(const PrefillRoutesView& routes,
     }
 }
 // Entry of the group's row r (r < count)
-__device__ __forceinline__ unsigned relaxed_entry(const PrefillRoutesView& routes, const RelaxedRows& b, unsigned r) {
+__device__ __forceinline__ unsigned relaxed_entry(const PrefillExpertAssignmentsView& routes, const RelaxedRows& b, unsigned r) {
     for (unsigned k = b.first; k < b.first + b.batches; ++k) {
         if (r < routes.batch_count[k]) return routes.batch_begin[k] + r;
         r -= routes.batch_count[k];
@@ -80,10 +80,10 @@ __device__ __forceinline__ void relaxed_store(unsigned char* lds, const RelaxedI
         if constexpr (Q2) {
             const int ones = 0x01010101;
             int sum = 0;
-            sum = __builtin_amdgcn_sudot4(false, ones, true, v.x, sum, false);
-            sum = __builtin_amdgcn_sudot4(false, ones, true, v.y, sum, false);
-            sum = __builtin_amdgcn_sudot4(false, ones, true, v.z, sum, false);
-            sum = __builtin_amdgcn_sudot4(false, ones, true, v.w, sum, false);
+            sum = STRIX_HIP_SUDOT4(false, ones, true, v.x, sum, false);
+            sum = STRIX_HIP_SUDOT4(false, ones, true, v.y, sum, false);
+            sum = STRIX_HIP_SUDOT4(false, ones, true, v.z, sum, false);
+            sum = STRIX_HIP_SUDOT4(false, ones, true, v.w, sum, false);
             sums[2U * (gg * R + at) + kh] = static_cast<short>(sum);
         }
     }

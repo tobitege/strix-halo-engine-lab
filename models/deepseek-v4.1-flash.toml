@@ -66,13 +66,119 @@ n_routed_experts = 384
 n_shared_experts = 1
 norm_topk_prob = true
 num_experts_per_tok = 6
+prefill_operands = [
+  { id = "ds41-sm120-nvfp4-4096-8192", device = "sm_120", operand = "nvfp4", first = 4096, last = 8192 },
+  { id = "ds41-gfx1151-iu4-4096-8192", device = "gfx1151", operand = "iu4", first = 4096, last = 8192 },
+]
 routed_scaling_factor = 1.5
 scoring_func = "sqrtsoftplus"
 swiglu_limit = 10.0
 topk_method = "noaux_tc"
+
+[moe.a4_policy]
+a8_layers = ["0:all", "39:all"]
+evidence = "tools/a4_quality/README.md"
+group = [32, 32]
+rotation = [128, 128]
+smooth_alpha = 0.5
+smooth_down = "off"
+smooth_gate_up = "off"
+weight = "mse_clip"
 
 [tokens]
 bos_token_id = 0
 eos_token_id = 1
 image_token_id = 129264
 pad_token_id = 2
+
+[weights.role]
+experts = ["iq2_xxs", "q2_k"]
+dense = "q8_0"
+
+[drafter]
+kind = "block"
+block = 5
+file_suffix = "-DSpark-MXFP4.gguf"
+lookup_tokens = 65536
+
+# Batched decode / verify step (serve::RowLimits::rows_per_forward): physical rows of one forward step over every
+# request, and the longest window of one request inside it. Sixteen rows let eight served requests each carry a
+# speculative window (with eight, a step at eight requests has no row left for a draft). forward_rows is the widest step
+# the forward and the rank packets carry; default_rows the step width without STRIX_DS41_BATCH_ROWS16 (=1: forward_rows,
+# =0: window_rows). Served FAST pair, decode B=1 + C8 8x128, three A/B pairs: sixteen-row steps 65.45-65.83 tok/s at C8
+# against 67.05-68.14 with eight (B=1 equal, 56.0-56.6): at eight requests the drafter runs for every request and
+# the window controller buys almost no window, so the default stays eight.
+# physical_rows is the widest step the forward, the rank packets and the control frame carry: a step above
+# forward_rows is explicit (STRIX_DS41_BATCH_ROWS=N, a multiple of window_rows up to physical_rows) and runs one pass
+# over the weights and one exchange per join for all its rows, the row-capped kernel sites in parts of sixteen rows
+# (strix/deepseek41_batch_rows.hpp). Such a step is admitted at load against the rank's residency: the budget is what
+# the device reports, or the deployment's STRIX_DS41_RANK_BUDGET_MIB; no memory size is model data.
+[drafter.policy]
+forward_rows = 16
+default_rows = 8
+window_rows = 8
+physical_rows = 64
+
+# Launchers project these columns into the engine's native, gated registry.
+[presets]
+# FAST is the product default; the presets resolve the native granted cells, as the native CLI does for --profile fast.
+default = "fast"
+native_kv = "fp8 ring + fp4 compressed (model-defined)"
+
+[presets.exact]
+levers = "exact"
+
+[presets.fast]
+levers = "fast"
+
+[presets.turbo]
+levers = "turbo"
+
+[presets.turbo.cuda]
+# The RTX replica supports the FAST column; native TURBO is implemented by the pair engine.
+levers = "fast"
+
+# Explicit experimental placement exposed for inspection pending the native adapter.
+[multi_device]
+version = 1
+
+# Two whole-model replicas behind the shared router (strix-router --pair --placement replica). Declared, not a
+# default: the HIP pair startup (--pair-mode auto) chooses replica only when the co-resident ledger admits both EP2
+# ranks on each node (192 GiB class); the 128 GiB class runs split.
+[multi_device.forms.replica]
+ranks = 2
+objective = "throughput"
+
+[multi_device.forms.hybrid_ep_tp]
+ranks = 2
+components = ["moe"]
+expert_partition = "expert_ids"
+expert_schedule = "route-balanced"
+wire = "reference"
+
+# Engine-read switches of this model that a [multi_device] key is planned to replace (listed in the effective
+# config when set; they still act inside the engine).
+[multi_device.legacy_env]
+STRIX_DS41_EXPERT_TP = "forms.tensor.expert_partition"
+STRIX_DS41_EXPERT_TP_LAYOUT = "forms.tensor.expert_partition"
+STRIX_DS41_EXPERT_SLOTS = "forms.tensor.expert_partition"
+
+# Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
+[catalogue]
+engines = ["deepseek", "deepseek-rtx", "deepseek41", "deepseek-v4.1-flash"]
+
+[multi_device.partition]
+# Weight byte counts are derived from the selected tensor table.
+layers = 40
+width = 5120
+mixer_units = 64
+dense_units = 1
+experts = 384
+top_k = 6
+vocab_units = 129280
+join_bytes_per_row = 20480
+seam_bytes_per_row = 10240
+join = "reduce"
+expert_join = "slots"
+reduce_reference_world = 2
+drafter = true

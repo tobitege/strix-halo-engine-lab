@@ -3,6 +3,7 @@
 #include "strix/mapped_model_file.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/model_runtime_binding.hpp"
+#include "strix/moe/expert_gemm_override.hpp"
 #include "strix/runtime_allocator.hpp"
 #include "strix/uma_owner_inventory.hpp"
 #include "strix/ple_discard_safety.hpp"
@@ -23,7 +24,7 @@ class HipSetupQuiescenceGuard;
 enum class HipModelCopyTier : std::uint8_t { none, normalization, hot_nonexpert, experts, all };
 // STRIX_MODEL_COPY_ALL=1|fine|uc (opt-in, default off): 1 = hipMalloc arena, fine = fine-grained device memory,
 // uc = uncached device memory (the MTYPE the fine-grained registered mapping streams with). 0 when unset.
-// Where host memory is a separate pool (strix/host_memory.hpp: Windows), a registered mapping would keep the
+// Where host memory is a separate pool (strix/host_memory_pool.hpp: Windows), a registered mapping would keep the
 // model in host RAM: the arena is the only form there, unset and 0 mean 1, and the value selects only its memory.
 [[nodiscard]] unsigned hip_model_copy_all_mode() noexcept;
 [[nodiscard]] std::string_view hip_model_copy_tier_name(HipModelCopyTier);
@@ -50,6 +51,9 @@ struct HipModelResidencyPolicy {
     HipModelCopyTier copy_tier = HipModelCopyTier::none;
     // Exact selected tensor payload pin, independent of page-padded backing.
     std::optional<std::uint64_t> copy_payload_bytes;
+    // Keep an extra packed view for explicitly labeled Q8 tensors. The
+    // ordinary runtime binding always points to the native Q8 image.
+    bool keep_q8_planes4 = false;
 };
 
 struct HipModelResidencyReservation {
@@ -62,6 +66,7 @@ struct HipModelResidencyReservation {
     std::uint64_t setup_peak_reserved_bytes = 0;
     std::uint64_t setup_staging_reserved_bytes = 0;
     std::uint64_t copy_payload_bytes = 0, copy_tensor_count = 0, copy_range_count = 0;
+    std::uint64_t q8_planes4_reserved_bytes = 0;
 };
 [[nodiscard]] HipModelResidencyReservation plan_hip_model_residency_reservation(
     const MappedModelFile&, const ModelManifest&, HipModelResidencyPolicy = {});
@@ -140,6 +145,20 @@ public:
 
     // Setup-only, after host admission and before any capture/consumer.
     void prepare_qwen_moe_direct_b(const MappedModelFile&, const ModelManifest&);
+    // Setup-only, same point: the integer W4A4 images of the routed experts of every layer of the plan
+    // (strix/moe_w4a4_images.hpp: the model's a4_policy recipe, the arm, an optional explicit form), bound as
+    // binding().moe_w4a4. smooth_prefix: the calibration moments of the smoothing folds (PREFIX.L<layer>.moments), read
+    // when the recipe folds one (arm p3 or a calibrated policy). stream (STRIX_MOE_W4A4_IMAGE, default stream): the rot form
+    // keeps only the step table and the folds resident and encodes each layer's codes from the stored experts per pass.
+    void prepare_moe_w4a4(const MappedModelFile&, const ModelManifest&, moe_core::expert_gemm::W4a4Arm arm,
+                          bool activation_given, moe_core::expert_gemm::W4a4Activation activation,
+                          const std::string& smooth_prefix = {}, bool stream = true);
+    // Setup-only, same point: the H32 IQ4_NL images of the routed experts (strix/moe/h32_image.hpp; rule
+    // strix/moe/h32_repack.hpp), bound as binding().moe_h32. Returns the layers imaged.
+    std::uint32_t prepare_moe_h32(const MappedModelFile&, const ModelManifest&);
+    // Setup-only: opens the calibration tap at `dir` (STRIX_IU4_TAP_DIR) and names the routed-expert tensors of every
+    // layer of a class geometry; returns the layers named. Empty dir: nothing.
+    std::uint32_t prepare_moe_tap(const ModelManifest&, const std::string& dir);
 
     [[nodiscard]] HipModelResidencyMode
     mode() const noexcept {

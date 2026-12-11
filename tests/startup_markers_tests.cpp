@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
+#include "strix/levers.hpp"
 
 namespace {
 void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
@@ -31,7 +32,7 @@ void exercise() {
 }
 }
 int main() try {
-    const char* prior = std::getenv("STRIX_STARTUP_MARKERS");
+    const char* prior = ::strix::levers::raw("STRIX_STARTUP_MARKERS");
     const bool had = prior != nullptr; const std::string saved = prior ? prior : "";
     for (const char* value : std::array<const char*,4>{nullptr, "0", "off", "10"}) {
         if (value) setenv("STRIX_STARTUP_MARKERS", value, 1); else unsetenv("STRIX_STARTUP_MARKERS");

@@ -11,6 +11,7 @@
 // Nothing here changes what is enqueued or computed; with the variable unset no StepTrace exists.
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -26,11 +27,11 @@ class StepTrace {
 public:
     using clock = std::chrono::steady_clock;
     static int env_level() {
-        const char* v = std::getenv("STRIX_DS41_STEP_TRACE");
+        const char* v = ::strix::levers::raw("STRIX_DS41_STEP_TRACE");
         return v == nullptr ? 0 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
     }
     StepTrace(int level, std::uint32_t rank) : level_(level) {
-        const char* o = std::getenv("STRIX_DS41_STEP_TRACE_OUT");
+        const char* o = ::strix::levers::raw("STRIX_DS41_STEP_TRACE_OUT");
         const std::string path = o != nullptr && *o != 0 ? std::string(o) : "ds41-step-trace-r" + std::to_string(rank) + ".csv";
         out_ = std::fopen(path.c_str(), "w");
         if (out_ != nullptr) std::fprintf(out_, "step,rows,kind,name,layer,site,host_t0_us,host_t1_us,comm_us,gpu_t_us,step_wall_us,events_us\n");

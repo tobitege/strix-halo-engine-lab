@@ -10,10 +10,11 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::qwen_pp {
 inline bool dump_enabled() {
-    const char* directory = std::getenv("STRIX_QWEN_PF_PIPE_DUMP");
+    const char* directory = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_DUMP");
     return directory && directory[0] != '\0';
 }
 inline std::uint64_t dump_hash(std::span<const std::byte> bytes,
@@ -29,7 +30,7 @@ inline std::string dump_stem(std::string_view owner, std::uint64_t position, std
 }
 // The caller supplies only generated filenames; the directory is a private debug artifact destination.
 inline void dump_write(const std::string& name, std::span<const std::byte> bytes) {
-    const char* directory = std::getenv("STRIX_QWEN_PF_PIPE_DUMP");
+    const char* directory = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_DUMP");
     if (!directory || directory[0] == '\0') return;
     std::filesystem::create_directories(directory);
     if (bytes.size() > static_cast<std::size_t>((std::numeric_limits<std::streamsize>::max)()))

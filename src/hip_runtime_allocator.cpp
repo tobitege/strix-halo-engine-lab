@@ -70,12 +70,13 @@ bool valid_alignment(
 }  // namespace
 
 
-void initialize_hip_fresh_runtime_memory(
-    const ExecutionMemoryBinding& scratch,
+namespace {
+void initialize_hip_runtime_memory(
+    const ExecutionMemoryBinding* scratch,
     const SessionStateMemoryBinding& state) {
-    if (scratch.arena_base == 0 ||
-        scratch.arena_bytes == 0 ||
-        scratch.allocation_generation == 0) {
+    if (scratch && (scratch->arena_base == 0 ||
+        scratch->arena_bytes == 0 ||
+        scratch->allocation_generation == 0)) {
         throw std::invalid_argument(
             "fresh HIP runtime initialization requires bound scratch memory");
     }
@@ -88,22 +89,19 @@ void initialize_hip_fresh_runtime_memory(
          (state.host_base == 0 || state.host_allocation_generation == 0))) {
         throw std::invalid_argument("fresh HIP runtime initialization requires bound state");
     }
-    if (scratch.arena_bytes > std::numeric_limits<std::size_t>::max() ||
+    if ((scratch && (scratch->arena_bytes > std::numeric_limits<std::size_t>::max() ||
+            scratch->arena_bytes > std::numeric_limits<std::uintptr_t>::max() - scratch->arena_base)) ||
         state.device_bytes > std::numeric_limits<std::size_t>::max() ||
         state.host_bytes > std::numeric_limits<std::size_t>::max() ||
-        scratch.arena_bytes > std::numeric_limits<std::uintptr_t>::max() - scratch.arena_base ||
         state.device_bytes > std::numeric_limits<std::uintptr_t>::max() - state.device_base ||
         state.host_bytes > std::numeric_limits<std::uintptr_t>::max() - state.host_base) {
         throw std::overflow_error("fresh HIP runtime initialization size does not fit size_t");
     }
     const HipSetupQuiescenceGuard setup_guard;
     setup_guard.run([&] {
-        check_hip(
-            hipMemset(
-                reinterpret_cast<void*>(scratch.arena_base),
-                0,
-                static_cast<std::size_t>(scratch.arena_bytes)),
-            "hipMemset(fresh scratch)");
+        if (scratch)
+            check_hip(hipMemset(reinterpret_cast<void*>(scratch->arena_base), 0,
+                static_cast<std::size_t>(scratch->arena_bytes)), "hipMemset(fresh scratch)");
 
         if (state.device_bytes != 0) {
             check_hip(
@@ -120,6 +118,17 @@ void initialize_hip_fresh_runtime_memory(
                 static_cast<std::size_t>(state.host_bytes));
         }
     });
+}
+} // namespace
+
+void initialize_hip_fresh_runtime_memory(
+    const ExecutionMemoryBinding& scratch, const SessionStateMemoryBinding& state) {
+    initialize_hip_runtime_memory(&scratch, state);
+}
+
+void initialize_hip_fresh_runtime_memory(const RuntimeExecutionMemoryOwner& memory) {
+    if (!memory.valid()) throw std::invalid_argument("fresh HIP runtime initialization requires a memory owner");
+    initialize_hip_runtime_memory(memory.borrows_serial_scratch() ? nullptr : &memory.scratch(), memory.state());
 }
 
 HipRuntimeAllocator::HipRuntimeAllocator(

@@ -10,6 +10,7 @@
 #include "strix/hip_ds41_layer.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -200,13 +201,13 @@ std::vector<float> random_floats(std::mt19937& rng, std::size_t n, float scale) 
 void bench_hc_site(std::mt19937& rng, int iterations) {
     constexpr std::uint32_t H = 5120, n = H * hc_copies, max_r = 8, burst = 20;
     // STRIX_DS41_HC_SITE_BENCH_COPIES (default 48; 1: warm fn), STRIX_DS41_HC_SITE_BENCH_ITERS (Sinkhorn, default 20)
-    const char* copies_env = std::getenv("STRIX_DS41_HC_SITE_BENCH_COPIES");
-    const char* iters_env = std::getenv("STRIX_DS41_HC_SITE_BENCH_ITERS");
+    const char* copies_env = ::strix::levers::raw("STRIX_DS41_HC_SITE_BENCH_COPIES");
+    const char* iters_env = ::strix::levers::raw("STRIX_DS41_HC_SITE_BENCH_ITERS");
     const std::size_t fn_count = std::size_t{hc_mix_count} * n, copies = copies_env ? std::max(1UL, std::stoul(copies_env)) : 48;
     const std::uint32_t iters = iters_env ? static_cast<std::uint32_t>(std::max(1UL, std::stoul(iters_env))) : 20U;
     // STRIX_DS41_HC_SITE_BENCH_TILE / _PART: HcSiteView::tile / norm_part of the fast form (default 0, by the row count)
-    const char* tile_env = std::getenv("STRIX_DS41_HC_SITE_BENCH_TILE");
-    const char* part_env = std::getenv("STRIX_DS41_HC_SITE_BENCH_PART");
+    const char* tile_env = ::strix::levers::raw("STRIX_DS41_HC_SITE_BENCH_TILE");
+    const char* part_env = ::strix::levers::raw("STRIX_DS41_HC_SITE_BENCH_PART");
     const auto tile = static_cast<std::uint32_t>(tile_env ? std::stoul(tile_env) : 0UL);
     const auto norm_part = static_cast<std::uint32_t>(part_env ? std::stoul(part_env) : 0UL);
     std::vector<std::uint16_t> fn(fn_count);
@@ -310,7 +311,7 @@ void bench_hc_site(std::mt19937& rng, int iterations) {
 // and a device-to-device copy of the stream as the reachable bandwidth. STRIX_DS41_HC_COLLAPSE_BENCH=1, _ROWS (4096).
 bool bench_hc_collapse(std::mt19937& rng, int iterations) {
     constexpr std::uint32_t H = 5120, n = H * hc_copies;
-    const char* rows_env = std::getenv("STRIX_DS41_HC_COLLAPSE_BENCH_ROWS");
+    const char* rows_env = ::strix::levers::raw("STRIX_DS41_HC_COLLAPSE_BENCH_ROWS");
     const auto R = static_cast<std::uint32_t>(rows_env ? std::stoul(rows_env) : 4096UL);
     std::vector<std::uint16_t> fn(std::size_t{hc_mix_count} * n);
     {
@@ -395,11 +396,11 @@ bool bench_hc_collapse(std::mt19937& rng, int iterations) {
 int main(int argc, char** argv) {
     const int iterations = argc > 1 ? std::atoi(argv[1]) : 50;
     std::mt19937 rng(20261019);
-    if (const char* b = std::getenv("STRIX_DS41_HC_SITE_BENCH"); b && b[0] == '1') {
+    if (const char* b = ::strix::levers::raw("STRIX_DS41_HC_SITE_BENCH"); b && b[0] == '1') {
         bench_hc_site(rng, iterations);
         return 0;
     }
-    if (const char* b = std::getenv("STRIX_DS41_HC_COLLAPSE_BENCH"); b && b[0] == '1') {
+    if (const char* b = ::strix::levers::raw("STRIX_DS41_HC_COLLAPSE_BENCH"); b && b[0] == '1') {
         return bench_hc_collapse(rng, iterations) ? 0 : 1;
     }
     const Site sites[] = {

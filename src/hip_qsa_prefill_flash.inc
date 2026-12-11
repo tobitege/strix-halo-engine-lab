@@ -20,8 +20,9 @@
 // non-finite value is not zero). Otherwise it runs the separate products. Same bits either way.
 // Stats (fixtures only): counts of fused / separate (row, block tile) iterations and of selection paths.
 namespace qsa_flash {
-constexpr unsigned kHeads = 4U, kDim = 128U;
+constexpr unsigned kHeads = qsa_shape::kIndexHeads, kDim = qsa_shape::kIndexHeadDim; // strix/qsa_shape.hpp
 constexpr unsigned kScoreRows = 16U, kScoreWaves = 8U; // engine geometry: rows per CTA, waves (32-block tiles) per CTA
+#if !defined(STRIX_QSA_SCORER_ONLY)
 // STRIX_QPF2K_SCORE_ROWS=32 / 64 / auto (stage-batch scorer only, unset 16; decoder injects auto): each CTA keeps its wave's 32 keys in
 // registers across 32 / 64 query rows instead of 16. Every score is the same lane's block_score of the same row and key
 // with the same guard (row range per row, key range per 32-block wave tile), so the bits do not depend on RowsPerCta.
@@ -29,19 +30,13 @@ constexpr unsigned kScoreRows = 16U, kScoreWaves = 8U; // engine geometry: rows 
 // outgrow the cache), 16 below (measured: 32 rows lose 5-10 % on calls of <= 4096 blocks); 64 rows from
 // 65536 (beyond the native context; tests/qsa_score_rows.hip, T8192: 65536 blocks -7 % vs 32 rows,
 // 129024 / 262144 blocks -6 % / -8 %), unless STRIX_QSA_SCORE_ROWS64=0.
-constexpr unsigned kScoreRowsAuto = 1U;
 inline unsigned score_rows_mode() {
-    static const unsigned rows = [] {
-        const char* v = std::getenv("STRIX_QPF2K_SCORE_ROWS");
-        if (v && std::strcmp(v, "auto") == 0) return kScoreRowsAuto;
-        const int n = v ? std::atoi(v) : 16;
-        return n == 32 || n == 64 ? static_cast<unsigned>(n) : kScoreRows;
-    }();
+    static const unsigned rows = qsa_score_rows_mode(::strix::qpf2k::raw("STRIX_QPF2K_SCORE_ROWS"));
     return qpf2k::suppressed(qpf2k::Item::score_rows) ? kScoreRows : rows;
 }
 inline unsigned score_rows(std::uint32_t max_blocks) {
     const unsigned mode = score_rows_mode();
-    if (mode != kScoreRowsAuto) return mode;
+    if (mode != qsa_score_rows_auto) return mode;
     return qsa_auto_score_rows(max_blocks, qpf2k::long_context_item_enabled("STRIX_QSA_SCORE_ROWS64"));
 }
 // STRIX_QSA_SCORE_SPLIT_LOADS (default on; 0 = the previous merged-load form): score_kernel's SplitLoads (see
@@ -69,6 +64,7 @@ inline bool index_band() {
     }();
     return supported; // startup-cached; restart between arms/devices
 }
+#endif
 constexpr unsigned kGroup = 4U; // blocks per selection group (score_kernel maxima, select_kernel)
 typedef __attribute__((address_space(4))) const float* uniform_ptr;
 
@@ -96,10 +92,11 @@ __device__ __forceinline__ unsigned wave_max_u(unsigned v) {
     for (unsigned d = 16U; d > 0U; d >>= 1U) v = max(v, static_cast<unsigned>(strix::qwen_dpp::xor32(static_cast<int>(v), d)));
     return v;
 }
+#if !defined(STRIX_QSA_SCORER_ONLY)
 // Per pooled block (first .. first + count - 1): its magnitude range (lo, hi) for score_kernel's guard. Launched
 // after every block_pool_kernel launch over the same blocks.
-template <bool Batch = false>
-__global__ __launch_bounds__(256) void key_range_kernel(const float* pooled_keys, std::uint32_t first, std::uint32_t count, uint2* ranges,
+template <bool Batch = false, class Key = float>
+__global__ __launch_bounds__(256) void key_range_kernel(const Key* pooled_keys, std::uint32_t first, std::uint32_t count, uint2* ranges,
     const uint2* bounds = nullptr, std::uint32_t groups = 0U, float* key_norm = nullptr) {
     auto i = static_cast<std::uint32_t>(blockIdx.x) * 256U + threadIdx.x;
     if (i >= count) return;
@@ -113,13 +110,19 @@ __global__ __launch_bounds__(256) void key_range_kernel(const float* pooled_keys
         first = range.x; count = range.y;
     }
     if (i >= count) return;
-    const auto* key = reinterpret_cast<const float4*>(pooled_keys + static_cast<std::uint64_t>(first + i) * kDim);
+    const auto* key = pooled_keys + static_cast<std::uint64_t>(first + i) * kDim;
     unsigned lo = 0xffffffffU, hi = 0U;
     float norm2 = 0.0F;
     bool safe = true;
 #pragma unroll 8
     for (unsigned j = 0; j < kDim / 4U; ++j) {
-        const float4 x = key[j];
+        const float4 x = [&] {
+            if constexpr (std::is_same_v<Key, std::uint16_t>) {
+                const uint2 b = reinterpret_cast<const uint2*>(key)[j];
+                return make_float4(__uint_as_float(b.x << 16U), __uint_as_float(b.x & 0xffff0000U),
+                    __uint_as_float(b.y << 16U), __uint_as_float(b.y & 0xffff0000U));
+            } else return reinterpret_cast<const float4*>(key)[j];
+        }();
         magnitude_range(x.x, lo, hi); magnitude_range(x.y, lo, hi); magnitude_range(x.z, lo, hi); magnitude_range(x.w, lo, hi);
         if (key_norm) {
             safe = safe && fabsf(x.x) < strix::attn_core::idx::kF16Safe && fabsf(x.y) < strix::attn_core::idx::kF16Safe &&
@@ -132,6 +135,7 @@ __global__ __launch_bounds__(256) void key_range_kernel(const float* pooled_keys
     ranges[first + i] = make_uint2(lo, hi);
 }
 
+#endif
 template <bool Fused, class Q>
 __device__ __forceinline__ float leaf(Q q, const float (&k)[kDim], unsigned l) {
 #pragma clang fp contract(off)
@@ -205,7 +209,7 @@ __device__ __forceinline__ bool fused_exact(int row_lo, int row_hi, int key_lo, 
     if (row_lo > row_hi || key_lo > key_hi) return true;      // one side all zero (and both finite): zero products
     return row_hi + key_hi <= 125 && row_lo + key_lo >= -120; // every product normal and finite
 }
-enum Stat : unsigned { kFused, kSeparate, kSelectCandidates, kSelectFewMaxima, kSelectCapacity, kSelectDense, kCandidateGroups, kCandidateMax, kBandSize, kBandOverflow, kStats };
+enum Stat : unsigned { kFused, kSeparate, kSelectCandidates, kSelectFewMaxima, kSelectCapacity, kSelectDense, kCandidateGroups, kCandidateMax, kBandSize, kBandOverflow, kBandCut, kStats };
 // QueryLds: the CTA stages its rows' queries in LDS (32 KB for 16 rows) and the waves read them as wave-uniform
 // LDS broadcasts instead of scalar loads (the same values, so the same arithmetic).
 template <unsigned Rows> struct ScoreGroup {
@@ -213,6 +217,7 @@ template <unsigned Rows> struct ScoreGroup {
     std::uint32_t blocks, maxima_stride;
     float* maxima;
 };
+#if !defined(STRIX_QSA_SPLIT_SCORE_TUS)
 // Packed: pooled_keys holds the pool's packed BF16 copy (u16 per feature, block_pool_kernel's packed_keys); each key is
 // widened back to the identical float, so every product, tree and guard is unchanged and the key reads halve.
 template <unsigned Rows, unsigned RowsPerCta, unsigned W, bool Stats = false, bool QueryLds = false, bool Fence = true, unsigned RowUnroll = 1U, bool Batch = false,
@@ -308,6 +313,9 @@ __global__ __launch_bounds__(W * 32U) void score_kernel(QsaRowsScoreViews<Rows> 
     }
 }
 
+#endif
+
+#if !defined(STRIX_QSA_SCORER_ONLY)
 #include "hip_qsa_index_band.inc"
 
 // Selection of a prefill row (select_rows_kernel's outputs) from the group maxima. select_blocks_parallel_body
@@ -323,7 +331,12 @@ __global__ __launch_bounds__(W * 32U) void score_kernel(QsaRowsScoreViews<Rows> 
 // more candidate groups than fit, run select_blocks_parallel_body itself.
 constexpr unsigned kCandidates = 6144U;
 template <bool Band> struct SelectBandStorage {};
-template <> struct SelectBandStorage<true> { BandState state; float slots[kSelectWaves]; };
+// hit / take: one bit per candidate (rescored band member / band member taken); list: the band members (candidate
+// indices, arrival order; the rank below is order-free) while they fit idx::kBandRankCapacity.
+template <> struct SelectBandStorage<true> {
+    BandState state; float slots[kSelectWaves];
+    std::uint32_t hit[kCandidates / 32U], take[kCandidates / 32U], list[idx::kBandRankCapacity], count, taken;
+};
 template <bool Stats, bool Band = false>
 __device__ __forceinline__ void select_row_body(float* const scores, std::uint32_t* const selected, const std::uint32_t visible,
     const float* const row_max, std::uint32_t compress_ratio, std::uint32_t block_topk, std::uint32_t* stats, bool preserve_scores = false, BandRow band = {}) {
@@ -354,48 +367,16 @@ __device__ __forceinline__ void select_row_body(float* const scores, std::uint32
         }
     }
     const auto groups = (complete + kGroup - 1U) / kGroup;
-    __shared__ std::uint32_t histogram[2048];
+    __shared__ std::uint32_t histogram[radix3::kBins];
     __shared__ std::uint32_t waves[kSelectWaves];
     __shared__ std::uint32_t found_digit, found_need, found_count;
+    const radix3::Lds<kSelectThreads> rs{histogram, waves, &found_digit, &found_need, &found_count};
     __shared__ float cand[kCandidates];
     __shared__ std::uint32_t cand_group[kCandidates / kGroup];
-    // The radix passes of select_blocks_parallel_body over n values value(i): (prefix, mask) of the need-th
-    // largest key; false when fewer than need values are > -inf.
+    // The radix passes of select_blocks_parallel_body (shared radix3::radix_prefix) over n values value(i): (prefix, mask) of
+    // the need-th largest key; false when fewer than need values are > -inf.
     const auto radix = [&](auto value, std::uint32_t n, std::uint32_t& prefix, std::uint32_t& mask, std::uint32_t& need) {
-        prefix = 0; mask = 0;
-        for (unsigned pass = 0; pass < 3U; ++pass) {
-            const unsigned shift = pass == 0 ? 21U : pass == 1 ? 10U : 0U;
-            const auto digits = pass == 2 ? 1024U : 2048U;
-            for (auto i = tid; i < 2048U; i += kSelectThreads) histogram[i] = 0;
-            __syncthreads();
-            for (std::uint32_t base = 0; base < n; base += kSelectThreads) {
-                const auto i = base + tid;
-                const float v = i < n ? value(i) : -INFINITY;
-                const auto key = select_key(v);
-                const bool counted = v > -INFINITY && (key & mask) == prefix;
-                const auto digit = (key >> shift) & (digits - 1U);
-                const auto votes = __ballot(counted);
-                if (votes) {
-                    const auto leader = static_cast<unsigned>(__builtin_ctzll(votes));
-                    const auto lead = __shfl(digit, static_cast<int>(leader), 32);
-                    const auto same = __ballot(counted && digit == lead);
-                    if (counted && digit != lead) atomicAdd(&histogram[digit], 1U);
-                    else if (tid % 32U == leader) atomicAdd(&histogram[lead], static_cast<std::uint32_t>(__popcll(same)));
-                }
-            }
-            __syncthreads();
-            const auto high = 2U * tid + 1U < digits ? histogram[2U * tid + 1U] : 0U;
-            const auto low = 2U * tid < digits ? histogram[2U * tid] : 0U;
-            std::uint32_t counted_total = 0;
-            const auto above = [&] { const auto inclusive = select_scan(high + low, waves, counted_total); return counted_total - inclusive; }();
-            if (pass == 0 && counted_total <= need) return counted_total == need; // prefix = mask = 0: every counted value
-            if (above < need && need <= above + high) { found_digit = 2U * tid + 1U; found_need = need - above; found_count = high; }
-            else if (above + high < need && need <= above + high + low) { found_digit = 2U * tid; found_need = need - above - high; found_count = low; }
-            __syncthreads();
-            prefix |= found_digit << shift; mask |= (digits - 1U) << shift; need = found_need;
-            if (found_count == need) break;
-        }
-        return true;
+        return radix3::radix_prefix<kSelectThreads>(rs, value, n, prefix, mask, need);
     };
     std::uint32_t prefix = 0, mask = 0, need = block_topk;
     const bool enough = radix([&](std::uint32_t g) { return row_max[g]; }, groups, prefix, mask, need);
@@ -415,7 +396,7 @@ __device__ __forceinline__ void select_row_body(float* const scores, std::uint32
         const float m = g < groups ? row_max[g] : -INFINITY;
         const bool keep = m > -INFINITY && (band_on ? m >= group_cut : (select_key(m) & mask) >= prefix);
         std::uint32_t tile = 0;
-        const auto at = taken + select_scan(keep ? 1U : 0U, waves, tile) - (keep ? 1U : 0U);
+        const auto at = taken + select_scan(keep ? 1U : 0U, rs.waves, tile) - (keep ? 1U : 0U);
         if (keep && at < kCandidates / kGroup) cand_group[at] = g;
         taken += tile;
         if (taken > kCandidates / kGroup) exact = false; // uniform: tile is the workgroup total
@@ -448,6 +429,9 @@ __device__ __forceinline__ void select_row_body(float* const scores, std::uint32
         for (unsigned i = tid; i < n; i += kSelectThreads)
             if (cand[i] > -INFINITY && (select_key(cand[i]) & mask) == prefix) t = fminf(t, cand[i]);
         t = idx::group_reduce(t, band_storage.slots, [](float x, float y) { return fminf(x, y); });
+        for (unsigned w = tid; w < kCandidates / 32U; w += kSelectThreads) { band_storage.hit[w] = 0U; band_storage.take[w] = 0U; }
+        if (tid == 0U) { band_storage.count = 0U; band_storage.taken = 0U; }
+        __syncthreads();
         // Wave w tests candidates [32 c, + 32) for c = w, w + 32, ...; every band hit is rescored by the whole wave.
         for (unsigned c0 = (tid / 32U) * 32U; c0 < n; c0 += kSelectThreads) {
             const unsigned i = c0 + tid % 32U;
@@ -456,11 +440,77 @@ __device__ __forceinline__ void select_row_body(float* const scores, std::uint32
             for (unsigned long long m = __ballot(hit); m; m &= m - 1ULL) {
                 const unsigned l = static_cast<unsigned>(__builtin_ctzll(m)), bi = __shfl(b, static_cast<int>(l), 32);
                 const float v = band_exact_score_wave(band, band_storage.state, bi);
-                if (tid % 32U == l) { cand[i] = v; scores[b] = v; }
+                if (tid % 32U == l) {
+                    cand[i] = v; scores[b] = v;
+                    atomicOr(&band_storage.hit[i / 32U], 1U << (i % 32U));
+                    const unsigned at = atomicAdd(&band_storage.count, 1U);
+                    if (at < idx::kBandRankCapacity) band_storage.list[at] = i;
+                }
                 if constexpr (Stats) if (tid % 32U == 0U) atomicAdd(&stats[kBandSize], 1U);
             }
         }
         __syncthreads();
+        // Band cut (idx::band_take_valid): the G candidates above the band are taken, the band ranks itself for the
+        // other k - G slots; then one ordered compaction. Larger bands keep the full radix pass below.
+        std::uint32_t above = 0U;
+        for (std::uint32_t base = 0; base < n; base += kSelectThreads) {
+            const auto i = base + tid;
+            const bool up = i < n && !((band_storage.hit[i / 32U] >> (i % 32U)) & 1U) && idx::band_above(cand[i], t, band_storage.state.delta);
+            std::uint32_t tile = 0;
+            (void)select_scan(up ? 1U : 0U, rs.waves, tile);
+            above += tile;
+        }
+        const unsigned nb = band_storage.count;
+        if (idx::band_take_valid(above, block_topk, nb)) {
+            const unsigned slots = block_topk - above;
+            if (tid < nb) {
+                const unsigned j = band_storage.list[tid];
+                const float vj = cand[j];
+                const unsigned kj = select_key(vj);
+                unsigned rank = 0U;
+                for (unsigned e = 0; e < nb; ++e) {
+                    const unsigned l = band_storage.list[e];
+                    const float vl = cand[l];
+                    rank += (vl > -INFINITY && idx::band_ranks_before(select_key(vl), l, kj, j)) ? 1U : 0U;
+                }
+                if (vj > -INFINITY && rank < slots) {
+                    atomicOr(&band_storage.take[j / 32U], 1U << (j % 32U));
+                    atomicAdd(&band_storage.taken, 1U);
+                }
+            }
+            __syncthreads();
+            if (band_storage.taken == slots) {  // uniform; fewer counting band values than slots -> full pass
+                if constexpr (Stats) if (tid == 0U) atomicAdd(&stats[kBandCut], 1U);
+                std::uint32_t before = 0U;
+                for (std::uint32_t base = 0; base < n; base += kSelectThreads) {
+                    const auto i = base + tid;
+                    bool take = false;
+                    if (i < n) take = ((band_storage.hit[i / 32U] >> (i % 32U)) & 1U) ? ((band_storage.take[i / 32U] >> (i % 32U)) & 1U) != 0U
+                                                                                        : idx::band_above(cand[i], t, band_storage.state.delta);
+                    std::uint32_t tile = 0;
+                    const auto slot = before + select_scan(take ? 1U : 0U, rs.waves, tile) - (take ? 1U : 0U);
+                    if (take) {
+                        const auto block = cand_group[i / kGroup] * kGroup + i % kGroup;
+                        for (std::uint32_t offset = 0; offset < compress_ratio; ++offset)
+                            selected[slot * compress_ratio + offset] = block * compress_ratio + offset;
+                        if (!preserve_scores) scores[block] = -INFINITY;
+                    }
+                    before += tile;
+                }
+                if (preserve_scores) {
+                    __syncthreads();
+                    for (unsigned s = tid / 32U; s < block_topk; s += kSelectWaves) {
+                        const unsigned block = selected[s * compress_ratio] / compress_ratio;
+                        const float v = band_exact_score_wave(band, band_storage.state, block);
+                        if (tid % 32U == 0U) scores[block] = v;
+                    }
+                }
+                const auto complete_tokens = complete * compress_ratio, selected_complete = block_topk * compress_ratio;
+                for (auto token = complete_tokens + tid; token < visible; token += kSelectThreads)
+                    selected[selected_complete + token - complete_tokens] = token;
+                return;
+            }
+        }
     }
     need = block_topk;
     radix([&](std::uint32_t i) { return cand[i]; }, n, prefix, mask, need); // >= block_topk counted: one per group
@@ -471,7 +521,7 @@ __device__ __forceinline__ void select_row_body(float* const scores, std::uint32
         const auto masked = select_key(value) & mask;
         const unsigned kind = !(value > -INFINITY) ? 0U : masked > prefix ? 1U : masked == prefix ? 2U : 0U;
         std::uint32_t tile = 0;
-        const auto packed = select_scan(((kind == 1U ? 1U : 0U) << 16U) | (kind == 2U ? 1U : 0U), waves, tile);
+        const auto packed = select_scan(((kind == 1U ? 1U : 0U) << 16U) | (kind == 2U ? 1U : 0U), rs.waves, tile);
         const auto g = greater_before + (packed >> 16U) - (kind == 1U ? 1U : 0U);
         const auto e = equal_before + (packed & 0xffffU) - (kind == 2U ? 1U : 0U);
         if (kind == 1U || (kind == 2U && e < need)) {
@@ -536,6 +586,10 @@ __global__ __launch_bounds__(256) void row_maxima_kernel(const float* scores, st
     for (unsigned i = 0; i < kGroup; ++i) s[i] = kGroup * g + i < blocks ? scores[kGroup * g + i] : -INFINITY;
     maxima[g] = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[2], s[3]));
 }
+// Verify windows (STRIX_QSA_WINDOW_SELECT): row_maxima_kernel's expression for every row of a 2/4/8-row window, row r at
+// maxima + r * stride, over the row's complete blocks visible / compress_ratio. Rows at or under block_topk are not
+// scored and select_row_body selects them densely without reading maxima, so they write none.
+#include "attn_core/qsa_rows_maxima_kernel.inc"
 __global__ __launch_bounds__(kSelectThreads) void select_one_kernel(float* scores, std::uint32_t* selected, std::uint32_t visible,
     const float* maxima, std::uint32_t compress_ratio, std::uint32_t block_topk) {
     select_row_body<false>(scores, selected, visible, maxima, compress_ratio, block_topk, nullptr);
@@ -568,87 +622,16 @@ __global__ __launch_bounds__(256) void trace_kernel(TraceViews<Rows> views, std:
     if (t == 0U) atomicAdd(&acc[kind], static_cast<unsigned long long>(mix64(partial[0] ^ mix64(views.position[r] * 0x100000001b3ULL ^
         (static_cast<std::uint64_t>(call) << 40U) ^ kind) ^ views.count[r])));
 }
-// STRIX_QPF2K_QSA bit 2: qsa_index::norm_rope_group_kernel with one wave per (row, head) and no workgroup barriers.
-// Lane l holds features l + 32j (j < dim / 32). The LDS tree reduction[f] += reduction[f + stride] (stride dim / 2 .. 1)
-// is, for strides >= 32, the in-lane pairs (j, j + stride / 32) and, for 16 .. 1, lane l plus lane l + stride
-// (__shfl_down): the same pairs in the same order (own + upper). mean, inv_rms, the weighted BF16 rounding and the
-// rotation (partner feature f + half or f - half, half = rotary_dim / 2 = 32 a multiple of 32: the same lane) are
-// norm_rope_group_kernel's statements. grid (ceil(waves / 8)), block 256; waves = Rows x (heads[0] + heads[1] + heads[2]).
-// The squares are rounded before the tree (production stores them to LDS): no contraction here. Every lane gets the sum.
-__device__ __forceinline__ float wave_square_sum(const float (&input)[8], unsigned J) {
-#pragma clang fp contract(off)
-    float sq[8];
-#pragma unroll
-    for (unsigned j = 0; j < 8U; ++j) sq[j] = input[j] * input[j];
-    // strides head_dim / 2 .. 32 in lane
-#pragma unroll
-    for (unsigned d = 4U; d > 0U; d >>= 1U)
-        if (d < J)
-#pragma unroll
-            for (unsigned j = 0; j < d; ++j) sq[j] += sq[j + d];
-    float x = sq[0];
-#pragma unroll
-    for (unsigned d = 16U; d > 0U; d >>= 1U) x += __shfl_down(x, d, 32);
-    return __shfl(x, 0, 32);
-}
-template <SmallWeightKind Kind, unsigned Rows, bool Batch = false>
-__global__ __launch_bounds__(256) void norm_rope_wave_kernel(qsa_index::NormGroupViews<Rows> single, float epsilon, std::uint32_t rotary_dim,
-    const qsa_index::NormGroupViews<Rows>* groups = nullptr) {
-    const auto& views = [&]() -> const qsa_index::NormGroupViews<Rows>& {
-        if constexpr (Batch) return groups[blockIdx.y];
-        else return single;
-    }();
-    const unsigned lane = threadIdx.x % 32U;
-    const unsigned heads_total = views.heads[0] + views.heads[1] + views.heads[2];
-    const unsigned wave = blockIdx.x * 8U + threadIdx.x / 32U;
-    if (wave >= Rows * heads_total) return;
-    const unsigned row = wave / heads_total;
-    unsigned head = wave % heads_total;
-    unsigned s = 0;
-    while (s < 2U && head >= views.heads[s]) head -= views.heads[s++];
-    const auto head_dim = views.dim[s];
-    float* values = views.values[s][row];
-    const auto base = static_cast<std::uint64_t>(head) * views.stride[s];
-    const unsigned J = head_dim / 32U; // 1 .. 8 (head_dim a power of two, 32 .. 256; checked by the caller)
-    float input[8];
-#pragma unroll
-    for (unsigned j = 0; j < 8U; ++j) input[j] = j < J ? values[base + lane + 32U * j] : 0.0F;
-    const float total = wave_square_sum(input, J);
-    const float mean = total / static_cast<float>(head_dim) + epsilon;
-    const float inv_rms = rsqrtf(mean);
-    float src[8];
-#pragma unroll
-    for (unsigned j = 0; j < 8U; ++j) src[j] = j < J ? round_bf16(input[j] * inv_rms * load_small_weight<Kind>(views.weights[s], lane + 32U * j)) : 0.0F;
-    const auto half = rotary_dim / 2U;
-#pragma unroll
-    for (unsigned j = 0; j < 8U; ++j) {
-        if (j >= J) continue;
-        const unsigned feature = lane + 32U * j;
-        float result = src[j];
-        if (feature < rotary_dim) {
-            const auto pair = feature % half;
-            const float2 cs = views.table[static_cast<std::uint64_t>(row) * half + pair];
-            const float cosine = cs.x;
-            const float sine = cs.y;
-            const unsigned hj = half / 32U;
-            const auto at = [&](unsigned k) { float v = 0.0F;
-#pragma unroll
-                for (unsigned i = 0; i < 8U; ++i) if (i == k) v = src[i];
-                return v; };
-            if (feature < half) result = src[j] * cosine - at(j + hj) * sine;
-            else result = src[j] * cosine + at(j - hj) * sine;
-        }
-        values[base + feature] = round_bf16(result);
-    }
-}
+#include "attn_core/qsa_norm_rope_wave_hip.inc"
+
 // STRIX_QPF2K_QSA bit 3: qsa_index::rows_kernel (indexer q/k projections of a prefill group, BF16 weights) with RB = 16
 // rows per workgroup instead of 4, so each weight read from L2 serves 4x more rows. The rows are staged in LDS in slices
 // of 512 features (2 x 256: the chain step), one output per wave; lane l owns chains l + 32j (j < 8) of every row, each
 // the ascending sum over the 256-feature steps k of the contracted a * w (the same expression as rows_kernel), and the
 // same tree (in-lane strides 128 / 64 / 32, lane_down 16 .. 1) into lane 0. grid (ceil(outputs / W), Rows / RB),
 // block W * 32; width % 512 == 0 and 16-byte aligned rows (checked by the caller).
-template <unsigned Rows, unsigned RB, unsigned W>
-__global__ __launch_bounds__(W * 32U) void index_rows_kernel(QsaRowsInputViews<Rows> views, std::uint32_t width) {
+template <bool Compact, unsigned Rows, unsigned RB, unsigned W>
+__device__ __forceinline__ void index_rows_form(const QsaRowsInputViews<Rows>& views, std::uint32_t width) {
     static_assert(Rows % RB == 0U && RB % 4U == 0U);
     constexpr unsigned Slice = 512U;
     __shared__ __align__(16) float act[Slice * RB];
@@ -706,7 +689,18 @@ __global__ __launch_bounds__(W * 32U) void index_rows_kernel(QsaRowsInputViews<R
         x = x + qsa_index::lane_down<4U>(x);
         x = x + qsa_index::lane_down<2U>(x);
         x = x + qsa_index::lane_down<1U>(x);
-        if (lane == 0U && g < outputs) views.output[m][r0 + r][mrow] = round_bf16(x);
+        if (lane == 0U && g < outputs) views.template image<Compact>(m, r0 + r)[mrow] = round_bf16(x);
     }
 }
+
+template <unsigned Rows, unsigned RB, unsigned W>
+__global__ __launch_bounds__(W * 32U) void index_rows_kernel(QsaRowsInputViews<Rows> views, std::uint32_t width) {
+    index_rows_form<false, Rows, RB, W>(views, width);
+}
+
+template <unsigned Rows, unsigned RB, unsigned W>
+__global__ __launch_bounds__(W * 32U) void index_rows_kernel_compact(QsaRowsInputViews<Rows> views, std::uint32_t width) {
+    index_rows_form<true, Rows, RB, W>(views, width);
+}
+#endif
 } // namespace qsa_flash

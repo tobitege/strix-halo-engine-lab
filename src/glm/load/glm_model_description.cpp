@@ -1,7 +1,9 @@
 #include "glm_model_description.hpp"
+#include "strix/levers.hpp"
 
 #include "../rtxpf/import/glm_dims.hpp"
 #include "glm_rank_plan_graph.hpp"
+#include "strix/model/a4_policy_value.hpp"
 #include "strix/serve/json.hpp"
 
 #include <cstdint>
@@ -12,6 +14,7 @@
 #include <locale>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace strix::glm::model {
 namespace {
@@ -19,7 +22,10 @@ using Description = model_description::ModelDescription;
 using Value = model_description::Value;
 using Json = serve::Json;
 using Errors = std::vector<std::string>;
-struct Dimension { const char* field; unsigned value; };
+struct Dimension { const char* field; unsigned value; bool optional = false; };
+namespace select = ::strix::model_data::glm_5_3_flash::attention::select;
+constexpr auto* kPrefillOperands = "moe.prefill_operands";
+constexpr auto* kA4Policy = "moe.a4_policy";
 constexpr Dimension dimensions[] = {
     {"dims.hidden", kHidden}, {"dims.layers", kLayers}, {"dims.vocab", kVocab},
     {"dims.intermediate", kDenseI},
@@ -31,6 +37,9 @@ constexpr Dimension dimensions[] = {
     {"attention.select.heads", kIdxHeads}, {"attention.select.head_dim", kIdxDim},
     {"attention.select.pool", kKpool}, {"attention.select.top_k", kIdxTopk},
     {"attention.select.pools", kIdxPools},
+    {"attention.select.score_rk1_max_pools", select::score_rk1_max_pools, true},
+    {"attention.select.score_rk2_min_pools", select::score_rk2_min_pools, true},
+    {"attention.select.score_rk2_max_rows", select::score_rk2_max_rows, true},
     {"moe.experts", kExperts}, {"moe.top_k", kTopE}, {"moe.intermediate", kExpertI},
     {"moe.first_layer", kFirstMoe}, {"moe.shared", 1},
     {"extras.hyper_connections.rank", kHc}, {"extras.hyper_connections.mix", kHcMix},
@@ -68,7 +77,13 @@ bool known_field(const std::string& field) {
 }
 void unknown_fields(Errors& errors, const Value::Table& table, const std::string& prefix = {}) {
     for (const auto& [key, value] : table) {
+        if (prefix.empty() && model_description::is_launch_metadata(key)) continue;
         const auto field = prefix.empty() ? key : prefix + "." + key;
+        // [moe.route] and [pair] are bound by typed code from the generated constants (moe::route_policy_named,
+        // pair::state::pieces_of), which rejects a wrong word or width at compile time; not part of this contract.
+        if (field == "pair" || field.starts_with("pair.") || field == "moe.route" || field.starts_with("moe.route.") ||
+            field == kPrefillOperands || field == kA4Policy)
+            continue;
         if (const auto* child = std::get_if<Value::Table>(&value.data)) {
             // Empty declarations must not disappear during leaf traversal.
             if (child->empty())
@@ -125,6 +140,7 @@ std::vector<std::string> description_mismatches(const Description& d) {
     string_field(errors, d, "graph.ffn_pattern", "dense:0-2,moe:3-44");
     for (const auto& dimension : dimensions) {
         const auto* v = d.find(dimension.field);
+        if (!v && dimension.optional) continue;  // older deployed model descriptions
         if (!v || !std::holds_alternative<std::int64_t>(v->data) ||
             std::get<std::int64_t>(v->data) != static_cast<std::int64_t>(dimension.value))
             mismatch(errors, dimension.field, "integer " + std::to_string(dimension.value), actual(v));
@@ -133,6 +149,36 @@ std::vector<std::string> description_mismatches(const Description& d) {
         const auto* v = d.find(scalar.field);
         if (!v || !std::holds_alternative<double>(v->data) || std::get<double>(v->data) != scalar.value)
             mismatch(errors, scalar.field, "float " + number(scalar.value), actual(v));
+    }
+    if (const auto* configured = d.find(kPrefillOperands)) {
+        namespace bands = ::strix::model_data::glm_5_3_flash::moe::prefill_operands;
+        Value::Array expected;
+        for (std::size_t i = 0; i < bands::count; ++i) {
+            expected.push_back(Value{Value::Table{
+                {"id", Value{std::string(bands::id[i])}}, {"device", Value{std::string(bands::device[i])}},
+                {"operand", Value{std::string(bands::operand[i])}}, {"first", Value{bands::first[i]}},
+                {"last", Value{bands::last[i]}},
+            }});
+        }
+        if (*configured != Value{std::move(expected)})
+            mismatch(errors, kPrefillOperands, "compiled operand bands", actual(configured));
+    }
+    // W4A4 expert recipe (strix/lowprec/a4_policy.hpp): when present it must equal the compiled copy.
+    if (const auto* configured = d.find(kA4Policy)) {
+        const auto expected = STRIX_A4_POLICY_VALUE(::strix::model_data::glm_5_3_flash::moe);
+        const auto& leaves = std::get<Value::Table>(expected.data);
+        for (const auto& [key, leaf] : leaves) {
+            const auto field = std::string(kA4Policy) + "." + key;
+            const auto* value = d.find(field);
+            if (!value || *value != leaf) mismatch(errors, field, "compiled W4A4 policy value", actual(value));
+        }
+        if (const auto* table = std::get_if<Value::Table>(&configured->data)) {
+            for (const auto& [key, value] : *table)
+                if (!leaves.contains(key))
+                    mismatch(errors, std::string(kA4Policy) + "." + key, "supported GLM field", actual(&value));
+        } else {
+            mismatch(errors, kA4Policy, "W4A4 policy table", actual(configured));
+        }
     }
     // Reject typos/unknown fields rather than silently accepting an unused
     // dimension or a request to change an unimplemented graph/state effect.
@@ -209,7 +255,7 @@ bool description_check_enabled() {
     std::free(value);
     return !off;
 #else
-    const char* value = std::getenv("STRIX_GLM_MODEL_DESCRIPTION_CHECK");
+    const char* value = ::strix::levers::raw("STRIX_GLM_MODEL_DESCRIPTION_CHECK");
     return value == nullptr || std::string_view(value) != "0";
 #endif
 }
@@ -318,7 +364,7 @@ std::string print_model_graph(const std::string& directory) {
     check_directory(directory, false);
     const std::filesystem::path root(directory);
     // The description may live in the repository instead of next to the weights: STRIX_GLM_MODEL_DESCRIPTION names it.
-    const char* described = std::getenv("STRIX_GLM_MODEL_DESCRIPTION");
+    const char* described = ::strix::levers::raw("STRIX_GLM_MODEL_DESCRIPTION");
     const auto description = described && *described ? std::filesystem::path(described) : root / "glm-5.3-flash.toml";
     const auto graph = build_model_graph(model_description::load(description.string()));
     const auto index = serve::parse_json_unique(read(root / "model.safetensors.index.json"));

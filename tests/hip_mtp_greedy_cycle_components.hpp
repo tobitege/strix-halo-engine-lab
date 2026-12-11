@@ -1,6 +1,6 @@
 #pragma once
-#include "strix/hip_mtp_greedy_runtime.hpp"
-#include "strix/hip_mtp_window_verifier.hpp"
+#include "strix/spec/mtp/hip_mtp_greedy_runtime.hpp"
+#include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
 #include <array>
 namespace strix::tests {
 struct HipMtpGreedyCycleGoldenRow {

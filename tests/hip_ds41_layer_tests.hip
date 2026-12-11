@@ -13,6 +13,7 @@
 #include "strix/hip_ds41_layer.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -241,7 +242,7 @@ __global__ void f16_select_kernel(std::uint32_t* out) {
 // lossless-packing check. Exercise both wave counts, partial output blocks and F16
 // subnormals against the original F16 weights and the serial host operator.
 void f8_rows16(std::mt19937& rng) {
-    for (const std::uint32_t rows : {9U, 16U})
+    for (const std::uint32_t rows : {9U, 16U, 17U, 24U, 40U, 64U})  // above 16: a wide step's rows in parts of 16
         for (const auto [width, count] : {std::pair{6144U, 37U}, std::pair{256U, 8193U}}) {
             std::vector<std::uint16_t> weight(std::size_t{width} * count);
             for (std::size_t i = 0; i < weight.size(); ++i)
@@ -261,7 +262,46 @@ void f8_rows16(std::mt19937& rng) {
                    "F8 projection equals original F16 operator, rows=" + std::to_string(rows) +
                        " width=" + std::to_string(width) + " count=" + std::to_string(count));
         }
-    std::cout << "explicit F8 rows9/16 checked against original F16 operator\n";
+    std::cout << "explicit F8 rows9/16 and wide-step parts checked against original F16 operator\n";
+}
+
+// The F16 rows of a decode step wider than site_part_rows: enqueue_f16_step_rows launches them in parts, each the launch
+// enqueue_f16_rows makes for those rows alone. Checked against the host operator and against those launches made one
+// by one; the pair form against the two single views.
+void f16_step_rows(std::mt19937& rng) {
+    for (const std::uint32_t rows : {1U, 8U, 16U, 17U, 24U, 40U, 56U, 64U})
+        for (const auto [width, count] : {std::pair{5120U, 512U}, std::pair{1024U, 64U}, std::pair{6144U, 37U}}) {
+            std::vector<std::uint16_t> weight(std::size_t{width} * count), weight_b(std::size_t{width} * 16U);
+            for (std::size_t i = 0; i < weight.size(); ++i)
+                weight[i] = to_f16(std::ldexp(static_cast<float>(static_cast<int>(i % 16U) - 8), static_cast<int>((i / 32U) % 10U) - 20));
+            for (std::size_t i = 0; i < weight_b.size(); ++i)
+                weight_b[i] = to_f16(std::ldexp(static_cast<float>(static_cast<int>(i % 14U) - 7), static_cast<int>((i / 64U) % 8U) - 12));
+            const auto input = random_vector(rng, std::size_t{rows} * width, 1.0F);
+            Device<std::uint16_t> dw(weight), dwb(weight_b);
+            Device<float> dx(input), out(std::size_t{rows} * count), parts(std::size_t{rows} * count), pair_a(std::size_t{rows} * count),
+                pair_b(std::size_t{rows} * 16U);
+            const auto view = [&](const std::uint16_t* w, std::uint32_t n, float* o) {
+                F16RowsView v;
+                v.weight = w; v.width = width; v.count = n; v.rows = rows;
+                v.x = dx.p; v.x_stride = width; v.out = o; v.out_stride = n;
+                return v;
+            };
+            enqueue_f16_step_rows(view(dw.p, count, out.p), nullptr);
+            for (std::uint32_t first = 0; first < rows; first += site_part_rows) {
+                auto part = view(dw.p, count, parts.p + std::size_t{first} * count);
+                part.rows = std::min(site_part_rows, rows - first);
+                part.x = dx.p + std::size_t{first} * width;
+                enqueue_f16_rows(part, nullptr);
+            }
+            enqueue_f16_step_rows_pair(view(dw.p, count, pair_a.p), view(dwb.p, 16U, pair_b.p), nullptr);
+            const std::string at = " rows=" + std::to_string(rows) + " width=" + std::to_string(width) + " count=" + std::to_string(count);
+            const auto got = out.down();
+            expect(same_bits(got, host_f16(weight, width, count, input, rows)), "F16 step rows = host F16 operator," + at);
+            expect(same_bits(got, parts.down()), "F16 step rows = the launches of its parts alone," + at);
+            expect(same_bits(pair_a.down(), got) && same_bits(pair_b.down(), host_f16(weight_b, width, 16U, input, rows)),
+                   "F16 step rows pair = the two views," + at);
+        }
+    std::cout << "F16 decode-step rows 1..64 checked in parts of " << site_part_rows << " rows\n";
 }
 
 void synthetic(std::mt19937& rng) {
@@ -380,6 +420,7 @@ void synthetic(std::mt19937& rng) {
         for (std::size_t i = 5; i < lo.size(); i += 1009) lo[i] = specials[(i / 1009) % 7];
         for (std::size_t i = 7; i < hi.size(); i += 1013) hi[i] = specials[(i / 1013) % 7];
         Device<float> dsh(sb), dlo(lo), dhi(hi), sterm(std::size_t{sr} * n), xterm(std::size_t{sr} * hidden);
+        Device<float> dnorm(std::vector<float>(hidden, 1.0F));
         stored_sum_kernel<<<static_cast<unsigned>((sb.size() + 255U) / 256U), 256>>>(dsh.p, dlo.p, dhi.p, sb.size(), dsb.p);
         check(hipGetLastError(), "stored sum launch");
         // the separate kernels (STRIX_DS41_PREFILL_HC_FUSE=0): expansion, mixes, collapse
@@ -431,6 +472,33 @@ void synthetic(std::mt19937& rng) {
             expect(same_bits(sterm.down(), stream_ref) && same_mix(mixes.down(), mix_ref) && same_bits(xterm.down(), x_ref) &&
                        counters.down() == std::vector<std::uint32_t>(hc_site_counter_count(sr), 0U),
                    "site launch with the canonical sum in place bitwise, rows=" + std::to_string(sr) + " pass " + std::to_string(pass));
+            // Decode/batch use the non-collapse mix site, with the same input policy.
+            for (const std::uint32_t form : {1U, 2U}) {
+                t.collapse_out = nullptr;
+                t.form = form;
+                sterm.up(std::vector<float>(std::size_t{sr} * n, -1.0F));
+                enqueue_hc_site(t, nullptr);
+                expect(same_bits(sterm.down(), stream_ref) && same_mix(mixes.down(), mix_ref),
+                       "non-collapse canonical input bitwise, form=" + std::to_string(form) + " pass=" + std::to_string(pass));
+                // The production decode/batch consumer also collapses and normalizes in the same site.
+                t.norm_weight = dnorm.p;
+                t.norm_eps = 1e-20F;
+                t.collapse_mixes = dem.p;
+                t.out = xterm.p;
+                t.out_stride = hidden;
+                auto stored = t;
+                stored.sub = dsb.p;
+                stored.sub_low = stored.sub_high = nullptr;
+                stored.stream = sref.p;
+                stored.out = xref.p;
+                enqueue_hc_site(stored, nullptr);
+                enqueue_hc_site(t, nullptr);
+                expect(same_bits(xterm.down(), xref.down()),
+                       "non-collapse canonical input norm bitwise, form=" + std::to_string(form) + " pass=" + std::to_string(pass));
+                t.norm_weight = nullptr;
+                t.out = nullptr;
+
+            }
         }
     }
     {
@@ -571,7 +639,8 @@ void synthetic(std::mt19937& rng) {
             v.packed = 4;
             std::memcpy(v.table, cb_table.data(), 16);
         };
-        for (const std::uint32_t r : {1U, 2U, 3U, 5U, 8U, 9U, 12U, 16U}) {
+        // 17..64 rows: a wide step's rows in parts of site_part_rows (16 + 1, 16 + 8, 16 + 16 + 8, 4 x 16)
+        for (const std::uint32_t r : {1U, 2U, 3U, 5U, 8U, 9U, 12U, 16U, 17U, 24U, 40U, 64U}) {
             const std::uint32_t width = 4096, count = 2048, groups = 2;
             const auto [emu, packed] = cb4_pair(count, width);
             const auto xa = host_a8(random_vector(rng, std::size_t{r} * groups * width, 1.0F), r, groups * width);
@@ -682,7 +751,7 @@ void synthetic(std::mt19937& rng) {
             const auto [emu_b, packed_b] = cb4_pair(cb, width);
             Device<std::uint8_t> da(wa), db(wb), pa(packed_a), pb(packed_b);
             for (const bool cb4 : {false, true})
-                for (const std::uint32_t r : {1U, 2U, 3U, 4U, 5U, 8U}) {
+                for (const std::uint32_t r : {1U, 2U, 3U, 4U, 5U, 8U, 9U, 16U, 17U, 24U, 40U, 64U}) {  // above 16: each site in parts
                     const auto xa = host_a8(random_vector(rng, std::size_t{r} * width, 1.0F), r, width);
                     DevA8 dx(xa);
                     Device<float> oa(std::size_t{r} * ca), ob(std::size_t{r} * cb), pa_out(std::size_t{r} * ca), pb_out(std::size_t{r} * cb);
@@ -1290,16 +1359,20 @@ void f16_bench(std::uint32_t rows) {
 }
 
 int main() {
-    if (const char* b = std::getenv("STRIX_DS41_F16_BENCH")) {
+    if (const char* b = ::strix::levers::raw("STRIX_DS41_F16_BENCH")) {
         f16_bench(static_cast<std::uint32_t>(std::stoul(b)));
         return 0;
     }
     std::mt19937 rng(20261019);
-    if (std::getenv("STRIX_DS41_F8_ROWS16_ONLY")) f8_rows16(rng);
+    if (::strix::levers::raw("STRIX_DS41_F8_ROWS16_ONLY")) {
+        f8_rows16(rng);
+        f16_step_rows(rng);
+    }
     else {
         synthetic(rng);
         f8_rows16(rng);
-        if (const char* path = std::getenv("STRIX_DEEPSEEK41_GGUF")) real_chain(path);
+        f16_step_rows(rng);
+        if (const char* path = ::strix::levers::raw("STRIX_DEEPSEEK41_GGUF")) real_chain(path);
     }
     if (failures) {
         std::cerr << failures << " failure(s)\n";

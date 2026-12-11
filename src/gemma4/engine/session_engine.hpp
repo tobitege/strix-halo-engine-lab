@@ -15,10 +15,11 @@ struct ForwardPlan final : session::ExecutionPlan {
     ForwardResult result;
 };
 struct PrefillPlan final : session::ExecutionPlan {
-    PrefillPlan(session::Backend& b, std::span<const PrefillItem> i, bool h, bool t, bool grouped)
+    PrefillPlan(session::Backend& b, std::span<const PrefillItem> i, HiddenDemand h, bool t, bool grouped)
         : ExecutionPlan(b), items(i), hidden(h), taps(t), batch(grouped) {}
     std::span<const PrefillItem> items;
-    bool hidden, taps, batch;
+    HiddenDemand hidden;
+    bool taps, batch;
     std::vector<PrefillRows> result;
 };
 
@@ -27,6 +28,7 @@ public:
     SessionEngine(Backend&, DraftFactory, std::shared_ptr<CostModel>, std::mutex&,
                   std::size_t slots, std::size_t prefill_limit, std::size_t prefill_budget);
     ~SessionEngine();
+    [[nodiscard]] bool supports_sampling() const noexcept;
     session::KvStore& store();
     void prepare(session::KvHandle, Request);
     void start(session::KvHandle);

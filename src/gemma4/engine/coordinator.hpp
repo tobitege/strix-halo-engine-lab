@@ -1,14 +1,22 @@
 #pragma once
 
+#include "strix/session/prompt_windows.hpp"
+
 #include "gemma4/contracts/g4_types.hpp"
 #include "gemma4/dflash/dflash.hpp"
 #include "auto_policy.hpp"
 #include "native_memory.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/serial_request.hpp"
+#include "strix/serve/deployment.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/spec/lane/round_depth.hpp"
+#include "strix/token_sampling.hpp"
 #include <functional>
 #include <map>
 #include <optional>
 #include <stdexcept>
+#include <tuple>
 
 // Optional DraftSession hooks for autoregressive drafters are available (e4b-eagle / MTP check these).
 #define STRIX_G4_DRAFT_ROWS_API 1
@@ -17,6 +25,10 @@
 #define STRIX_G4_DRAFT_MULTI_API 1
 // DraftSession::confidence_capable / propose_confident (drafter-confidence-gated C1 window, STRIX_G4_MTP_CONF).
 #define STRIX_G4_DRAFT_CONFIDENCE_API 1
+
+namespace strix::serve { struct SamplingParameters; }
+
+#include "strix/serve/cohort_decode.hpp"
 
 namespace strix::gemma4::engine {
 
@@ -27,8 +39,7 @@ namespace strix::gemma4::engine {
 // prefill_rows. 0 = none left. The two-node route (pair.hpp) schedules its stage A with the same rule.
 [[nodiscard]] inline std::size_t prompt_chunk_rows(std::size_t prompt, std::size_t processed, std::uint64_t position,
                                                   std::size_t chunk) {
-    if (!chunk || processed+1+8 >= prompt) return 0;
-    return std::min<std::size_t>(prompt-1-processed, chunk-position%chunk);
+    return session::prompt_windows::next_aligned_chunk(prompt, processed, position, chunk, 8, 1);
 }
 class StreamState {
 public:
@@ -48,9 +59,32 @@ public:
     // Unknown payloads must not claim a complete host retention budget.
     [[nodiscard]] virtual std::optional<std::uint64_t> retained_bytes() const { return std::nullopt; }
     [[nodiscard]] virtual std::optional<memory::Payload> native_payload() const { return {}; }
+    // Called once by the coordinator right after the stream is created or forked for a request (before any pass):
+    // `prompt_tokens` of the request and `lanes` = requests live on the coordinator including this one. A backend
+    // whose numerics depend on the request regime (the TURBO decode attention bands) binds them here.
+    virtual void bind_request(std::uint32_t prompt_tokens, std::uint32_t lanes) { (void)prompt_tokens; (void)lanes; }
+    // The decode attention form bind_request chose for this request (for example "exact" or "g4-dattn-f2": the KV
+    // precision its decode reads), named in the request's receipt. Empty when the backend has no per-request form (the
+    // process form of the effective configuration applies).
+    [[nodiscard]] virtual std::string decode_attention() const { return {}; }
 };
+// The per-request decode attention resolver of a serving backend: strix::attn::cache_shadow::Form value (0 exact,
+// 2 kv8) of a request with `prompt_tokens`, a stream admitting `admitted` positions and `lanes` live requests. It is
+// the profile resolution the one-prompt CLI uses (profile::resolve + its decode regime), called per request.
+using DecodeAttentionBands = std::function<std::int32_t(std::uint32_t prompt_tokens, std::uint32_t admitted, std::uint32_t lanes)>;
+// Many-row prompt prefill observer, bound by the two-node route (pair.hpp PairDecoder) and empty otherwise: begin()
+// runs before the first chunk of a prompt prefilled from position 0, chunk() after every single-stream chunk call.
+// While begin() has engaged the observer (it returns true) a multi-stream prefill call refuses.
+struct PromptPrefillHook {
+    std::function<bool(std::span<const std::uint32_t> prompt)> begin;
+    std::function<void()> chunk;
+    std::function<bool()> engaged;
+};
+inline PromptPrefillHook prompt_prefill_hook;
 // Rows of one exact many-row prefill call (no logits): taps per row and, when
-// requested, the final-norm hidden rows that RowPlan::export_hidden returns.
+// requested, the final-norm hidden rows that RowPlan::export_hidden returns: every row for HiddenDemand::all_rows;
+// for last_committed at least the call's (each item's) last row: one row, or every row from a backend that
+// does not narrow (the consumer reads the last).
 // A backend may return either as a view of its own memory instead (valid until
 // its next prefill_rows call), and may omit taps nobody asked for.
 struct PrefillRows {
@@ -80,15 +114,22 @@ public:
     // for a prefill whose arithmetic differs from decode (an int8-activation decode beside an FP32 prefill, a WMMA
     // prefill identity): the coordinator keeps prompt chunk boundaries independent of scheduling.
     [[nodiscard]] virtual bool prefill_matches_decode() const { return false; }
-    virtual PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, bool hidden, bool taps) {
+    // A qualified many-row route can defer a drafter's replaceable hidden row until later prompt rows.
+    [[nodiscard]] virtual bool defer_prefill_draft_hidden() const { return false; }
+    virtual PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, HiddenDemand hidden, bool taps) {
         (void)transaction; (void)tokens; (void)hidden; (void)taps;
         throw std::logic_error("backend has no many-row prefill");
     }
     // Whether this backend's prefill route has a byte record for batched passes; false keeps one call per stream.
     virtual bool prefill_batch_supported() const { return false; }
+    // Distinguish chunks that need their own arithmetic from chunks that can share the pass.
+    // Zero is a solo pass. Other values only group with the same route class.
+    virtual std::uint32_t prefill_batch_class(std::size_t rows, HiddenDemand) const {
+        return prefill_batch_supported() && (prefill_matches_decode() || rows > 8U) ? 1U : 0U;
+    }
     // Several streams' fresh transactions in one many-row pass, at most prefill_chunk_rows() rows in total: one
-    // PrefillRows per item, each equal to prefill_rows on that item alone. Empty = unsupported (one call per stream).
-    virtual std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items, bool hidden, bool taps) {
+    // PrefillRows per item, each equal to prefill_rows on that item alone. Called only for admitted batch classes.
+    virtual std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items, HiddenDemand hidden, bool taps) {
         (void)items; (void)hidden; (void)taps;
         return {};
     }
@@ -105,6 +146,7 @@ public:
     [[nodiscard]] virtual std::optional<std::uint64_t> native_turn_work_bound() const { return {}; }
     // Existing device/pinned buffer payload only; not full service memory/RSS.
     [[nodiscard]] virtual std::optional<memory::Payload> native_buffer_payload() const { return {}; }
+    [[nodiscard]] virtual bool uses_packed_serve() const { return false; }
     virtual std::unique_ptr<StreamState> create_stream() = 0;
     virtual std::unique_ptr<StreamState> create_stream(std::uint32_t admitted_context) {
         (void)admitted_context;
@@ -133,8 +175,11 @@ public:
     }
     // Called once after creation with the request's own stream (drafters that read committed target KV).
     virtual void attach(StreamState& state) { (void)state; }
-    // Request RowPlan::export_hidden on this stream's rows (post-final-norm tap, zero cost when false).
-    [[nodiscard]] virtual bool wants_hidden() const { return false; }
+    // Final-norm hidden rows this session reads from the target (RowPlan::export_hidden; none = zero cost).
+    // last_committed: stage_rows reads only the hidden of positions.back(); the caller then passes that one row with
+    // the group holding the last committed row (hidden may also hold every row of the group: the last is read) and
+    // empty hidden with the other groups, so prefill keeps no other row alive. all_rows: one row per position.
+    [[nodiscard]] virtual HiddenDemand hidden_demand() const { return HiddenDemand::none; }
     // false: stage_rows ignores its taps, so prompt prefill may skip copying them.
     [[nodiscard]] virtual bool wants_taps() const { return true; }
     // true: a drafter whose cost grows per depth from a small base (MTP). Only such sessions are planned, probed
@@ -143,7 +188,7 @@ public:
     [[nodiscard]] virtual bool multi_stream_candidate() const { return false; }
     // Optional: start from a committed prefix restored without staging its rows. tokens = the committed tokens
     // [0, F) followed by the token after them; hidden = the final hidden row of position F-1 (empty when
-    // wants_hidden() is false). Must leave the session as staging and publishing those rows would. false = unsupported.
+    // hidden_demand() is none). Must leave the session as staging and publishing those rows would. false = unsupported.
     virtual bool seed(std::span<const std::uint32_t> tokens, std::span<const float> hidden) {
         (void)tokens; (void)hidden; return false;
     }
@@ -155,6 +200,21 @@ public:
         std::uint32_t window = 0, drafted = 0;
         bool rule = true; // false: the window did not come from the confidence rule (prompt-lookup proposal)
     };
+    // Return the actual number of proposals when a drafter cannot fill its admitted window.
+    virtual Confident propose_admitted(std::uint32_t anchor, std::uint64_t position, std::uint32_t k, bool forced) {
+        (void)forced;
+        return {propose_window(anchor, position, k), k, k, false};
+    }
+    // A native drafter can submit a lane's proposal before another lane
+    // waits for its result. Returning false keeps the existing scalar offer.
+    struct RoundProposal {
+        Confident draft;
+        double draft_ms = 0.0;
+    };
+    virtual bool enqueue_proposal(const strix::serve::CohortProposal&) { return false; }
+    // A caller which already chose the model arm may enqueue through a hybrid too.
+    virtual bool enqueue_model_proposal(const strix::serve::CohortProposal& lane) { return enqueue_proposal(lane); }
+    virtual RoundProposal finish_proposal() { throw std::logic_error("Gemma4: no pending draft offer"); }
     [[nodiscard]] virtual bool confidence_capable() const { return false; }
     // The window configuration this session runs with: an env-explicit config as is, a per-drafter (default ON) one
     // resolved from the drafter's config file / builtin default. Non-capable sessions never run the window.
@@ -193,21 +253,36 @@ private:
     std::vector<float> pending_taps_;
     std::vector<std::uint64_t> pending_positions_;
 };
+struct DraftRoundOffer {
+    DraftSession* session = nullptr;
+    strix::serve::CohortProposal lane;
+    bool model_only = false;
+    bool pending = false;
+
+    bool enqueue() const {
+        return model_only ? session->enqueue_model_proposal(lane) : session->enqueue_proposal(lane);
+    }
+};
+
 using DraftFactory = std::function<std::unique_ptr<DraftSession>()>;
 
 enum class DraftMode { off, on, automatic };
 struct Sampling {
     float temperature = 0.0F, top_p = 1.0F;
     std::uint32_t top_k = 0;
-    std::uint64_t seed = 0, draws = 0;
+    std::uint64_t seed = 0, draws = 0; // draws is the session progress cursor, independent of the RNG key
+    float min_p = 0.0F;
+    std::uint64_t request_identity = 0;
+    bool explicit_temperature = false;  // distinguishes a startup override of zero from a default
+    [[nodiscard]] TokenSamplingPolicy policy() const noexcept { return {temperature,top_k,top_p,min_p,seed}; }
+    [[nodiscard]] std::optional<TokenSampler> make_sampler() const;
     void validate() const;
 };
-// splitmix64-cdf-v1: state=seed+draws*0x9e3779b97f4a7c15; one 53-bit uniform
-// per sampled token. Descending capped logit, low-ID ties; top-k then top-p;
-// declared FP32 exp weights, FP64 ordered CDF. Greedy consumes no random draws.
-std::uint32_t select_token(std::span<const float> logits, const Sampling& sampling, std::uint64_t& draws);
-// Ids in select_token's candidate order (descending capped logit, low-ID ties; the first top_k when set), via
-// distinct integer keys instead of a comparator sort over the whole vocabulary.
+[[nodiscard]] Sampling sampling_from_request(const strix::serve::SamplingParameters&, std::uint64_t draws);
+// Standalone selection for a capped row. Sampled selection requires the output token's absolute position.
+std::uint32_t select_token(std::span<const float> logits, const Sampling& sampling, std::uint64_t& draws,
+                           std::optional<std::uint64_t> position = std::nullopt);
+// Diagnostic ranking of raw capped logits (descending, low-ID ties).
 std::vector<std::uint32_t> candidate_order(std::span<const float> logits, std::uint32_t top_k = 0);
 
 struct Request {
@@ -216,9 +291,18 @@ struct Request {
     Sampling sampling;
     DraftMode dflash = DraftMode::automatic;
     std::uint32_t draft_k = 7;
+    // Shared quality-kit hook (strix/serial_request.hpp; apps/bitcalc_measurement.hpp): called once per decode
+    // selection with (step, logits row position, greedy winner, FP32 logits); the token it returns is emitted and fed
+    // back (teacher forcing). Needs greedy plain decode (temperature 0, dflash off); arithmetic is unchanged.
+    strix::GreedyEmissionHook emission_hook{};
 };
 [[nodiscard]] strix::serve::Json effective_config(const Backend& backend, const Request& request,
     bool drafter_available, std::size_t streams = 1);
+// Replica router admission (strix::serve::bind_worker_execution_identity): `deployment` with the execution identity
+// of this worker, from the loaded backend's identity (model, rope tables, arithmetic) and the effective configuration
+// of `request` (the text the session cache keys on) under profile `tier`. Unchanged when the backend reports no model.
+[[nodiscard]] strix::serve::DeploymentCallbacks router_deployment(strix::serve::DeploymentCallbacks deployment,
+    const Backend& backend, const Request& request, bool drafter_available, std::string_view tier);
 // Private cost partition: identical model/assets and prompt. This is stricter
 // than pooling unrelated languages; the key is never published in receipts.
 [[nodiscard]] std::string measurement_key(const Backend& backend, const Request& request);
@@ -248,11 +332,15 @@ struct Result {
     double setup_ms = 0, prefill_ms = 0, decode_ms = 0, draft_ms = 0, context_ms = 0, verify_ms = 0, commit_ms = 0;
     std::uint64_t target_calls = 0, target_rows = 0;
     std::size_t peak_streams = 1;
+    std::string decode_attention; // StreamState::decode_attention of the request ("" = the process form)
     std::array<std::uint64_t, 8> windows{};
     std::uint64_t probes = 0;
     std::uint64_t multistream_auto_cycles = 0, multistream_auto_proposals = 0;
     std::uint32_t multistream_auto_max_window = 0; // largest auto window drafted while >1 stream was live
     std::uint64_t cached_tokens = 0; // prompt rows restored from a prefix snapshot instead of prefilled
+    // Why an offered prefix snapshot was not restored (the request then prefilled from row 0); null when none was
+    // offered or it was restored. A static string: the receipt names it as prefix_decline.
+    const char* prefix_decline = nullptr;
     std::uint64_t prefill_frontier = 0; // rows [0, prefill_frontier) were all written by prefill_rows
     // Drafter-confidence-gated C1 cycles (STRIX_G4_MTP_CONF): cycles, depths drafted, drafted depths not verified.
     std::uint64_t confidence_cycles = 0, confidence_drafted = 0, confidence_unverified = 0;
@@ -269,6 +357,10 @@ struct Result {
     double prefill_host_ms = 0;
     // PREFILL_BATCH: this request's chunks that shared a prefill call with other streams, and the widest such call.
     std::uint64_t prefill_batched_calls = 0, prefill_batch_streams = 0;
+    // Executed, not scheduled: the most streams whose decode rows one forward_rows pass carried with this request's,
+    // and this request's decode passes that ran in a step where another stream executed a prefill_rows call
+    // (receipts with STRIX_SERVE_RECEIPT=1 or STRIX_G4_LOGITS_DIGEST=1).
+    std::uint64_t decode_pass_streams_max = 0, decode_beside_prefill_calls = 0;
 };
 const char* status_name(Status status);
 
@@ -302,6 +394,9 @@ public:
     // Quiescent successful terminal transition; caller protects the complete
     // slot with capture_lane/restore_lane through logical publication too.
     void commit_pending(std::size_t slot);
+    // Releases the drafter of a finished (stopped / length) request lane, keeping its receipt keys. commit_pending
+    // does it; a caller that takes a rollback checkpoint of the lane first calls it before the checkpoint.
+    void retire_draft(std::size_t slot);
     [[nodiscard]] bool sealed_turn(std::size_t slot) const;
     [[nodiscard]] std::shared_ptr<PrefixSnapshot> turn_snapshot(std::size_t slot) const;
     [[nodiscard]] bool input_mode(std::size_t slot) const;
@@ -341,10 +436,15 @@ public:
     [[nodiscard]] strix::serve::Json receipt(std::size_t slot) const;
 private:
     struct Slot;
+    [[nodiscard]] StreamCandidate stream_candidate(const Slot&) const;
+    bool advance_bounded(std::span<const LaneAdvance>, bool subset, const spec::RoundDepth::Choice* depth);
+    bool advance_with_depth(std::span<const LaneAdvance>, spec::RoundDepth&, const spec::RoundDepth::Choice&);
     Backend& backend_;
     DraftFactory drafts_;
     std::shared_ptr<CostModel> costs_;
     MultiStreamPolicy multi_;
+    const bool adaptive_draft_depth_ = envcfg::flag("STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", false);
+    std::map<std::tuple<std::size_t, std::size_t, std::uint32_t>, spec::RoundDepth> draft_depths_;
     ConfidenceConfig confidence_ = ConfidenceConfig::from_environment();
     std::vector<std::unique_ptr<Slot>> slots_;
     std::uint64_t generation_ = 0, steps_ = 0;

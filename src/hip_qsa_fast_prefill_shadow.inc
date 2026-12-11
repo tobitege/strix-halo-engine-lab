@@ -19,7 +19,7 @@ __global__ __launch_bounds__(256) void kv_to_f16_kernel(const unsigned* in, unsi
     }
 }
 
-template <unsigned Rows, unsigned TR, unsigned G, unsigned D>
+template <bool Compact, unsigned Rows, unsigned TR, unsigned G, unsigned D>
 __device__ __forceinline__ void attend_shadow_body(const Views<Rows>& v, const std::uint16_t* kv, std::uint32_t kv_heads,
     std::uint32_t heads, std::uint32_t union_at, unsigned tile, unsigned yb) {
     constexpr unsigned HPW = 16U / TR, HG = G * HPW, Loaders = 128U, Compute = 2U * G;
@@ -98,7 +98,7 @@ __device__ __forceinline__ void attend_shadow_body(const Views<Rows>& v, const s
         };
         const auto stage = [&](const R& g, uint2 m, unsigned buf) {
             // wave-uniform: zeroing only when some slot of this wave's tasks is past the visible prefix
-            if (__builtin_amdgcn_ballot_w32(g.valid != all_valid) == 0U) stage_with.template operator()<false>(g, m, buf);
+            if (STRIX_HIP_BALLOT32(g.valid != all_valid) == 0U) stage_with.template operator()<false>(g, m, buf);
             else stage_with.template operator()<true>(g, m, buf);
         };
         if (c0 < c1) {
@@ -138,10 +138,10 @@ __device__ __forceinline__ void attend_shadow_body(const Views<Rows>& v, const s
     float score_scale;
     f16x16 qf[8];
     {
-        const float* q = v.q_gate[r] + static_cast<std::uint64_t>(head) * 2U * kDim;
+        const auto q = v.template query<Compact>(r) + static_cast<std::uint64_t>(head) * 2U * kDim;
         float peak = 0.0F;
         for (unsigned i = half * (kDim / 2U); i < (half + 1U) * (kDim / 2U); i += 4U) {
-            const float4 x = *reinterpret_cast<const float4*>(q + i);
+            const float4 x = query4<Compact>(q, i);
             peak = fmaxf(peak, fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
         }
         peak = fmaxf(peak, swap16(peak));
@@ -152,7 +152,7 @@ __device__ __forceinline__ void attend_shadow_body(const Views<Rows>& v, const s
         for (unsigned k = 0; k < 8U; ++k)
 #pragma unroll
             for (unsigned i = 0; i < 16U; i += 4U) {
-                const float4 x = *reinterpret_cast<const float4*>(q + fh * (kDim / 2U) + 16U * k + i);
+                const float4 x = query4<Compact>(q, fh * (kDim / 2U) + 16U * k + i);
                 qf[k][i] = static_cast<_Float16>(x.x * scale); qf[k][i + 1U] = static_cast<_Float16>(x.y * scale);
                 qf[k][i + 2U] = static_cast<_Float16>(x.z * scale); qf[k][i + 3U] = static_cast<_Float16>(x.w * scale);
             }
@@ -171,7 +171,7 @@ __device__ __forceinline__ void attend_shadow_body(const Views<Rows>& v, const s
         strix::attn_core::selected_flash_step(qf, acc, k_lds[buf], v_lds[buf], xch[grp], col, half, fh, lane,
             m_run, l_run, SelectedFlashPolicy<false>{meta, bit, visible, weights, half, score_scale, nullptr});
     }
-    const float* gate_in = v.q_gate[r] + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
+    const auto gate_in = v.template query<Compact>(r) + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
     auto out = v.image(r) + static_cast<std::uint64_t>(head) * kDim;
 #pragma unroll
     for (unsigned n = 0; n < 8U; ++n)
@@ -185,17 +185,29 @@ __device__ __forceinline__ void attend_shadow_body(const Views<Rows>& v, const s
 }
 // One launch over every group of a call (as attend_multi_kernel): blockIdx.x = group * (Rows / TR) + tile. kv is the
 // FP16 shadow (kv_to_f16_kernel of the BF16 KV, same layout).
+template <bool Compact, unsigned Rows, unsigned TR, unsigned G, unsigned D>
+__device__ __forceinline__ void attend_shadow_multi_form(const Views<Rows>* groups, const std::uint16_t* kv,
+    std::uint32_t kv_heads, std::uint32_t heads, std::uint32_t union_at) {
+    attend_shadow_body<Compact, Rows, TR, G, D>(groups[blockIdx.x / (Rows / TR)], kv, kv_heads, heads, union_at, blockIdx.x % (Rows / TR), blockIdx.y);
+}
+
 template <unsigned Rows, unsigned TR, unsigned G, unsigned D = 3U>
 __global__ __launch_bounds__((2U * G + 4U) * 32U) void attend_shadow_multi_kernel(const Views<Rows>* groups, const std::uint16_t* kv,
     std::uint32_t kv_heads, std::uint32_t heads, std::uint32_t union_at) {
-    attend_shadow_body<Rows, TR, G, D>(groups[blockIdx.x / (Rows / TR)], kv, kv_heads, heads, union_at, blockIdx.x % (Rows / TR), blockIdx.y);
+    attend_shadow_multi_form<false, Rows, TR, G, D>(groups, kv, kv_heads, heads, union_at);
+}
+
+template <unsigned Rows, unsigned TR, unsigned G, unsigned D = 3U>
+__global__ __launch_bounds__((2U * G + 4U) * 32U) void attend_shadow_multi_kernel_compact(const Views<Rows>* groups, const std::uint16_t* kv,
+    std::uint32_t kv_heads, std::uint32_t heads, std::uint32_t union_at) {
+    attend_shadow_multi_form<true, Rows, TR, G, D>(groups, kv, kv_heads, heads, union_at);
 }
 // Occupancy probe: the same body with a 3-workgroups-per-WGP register budget (bench only).
 template <unsigned Rows, unsigned TR, unsigned G, unsigned D = 2U>
 __global__ __attribute__((amdgpu_flat_work_group_size(1, (2U * G + 4U) * 32U), amdgpu_waves_per_eu(8, 8)))
 void attend_shadow_occ_multi_kernel(const Views<Rows>* groups, const std::uint16_t* kv, std::uint32_t kv_heads, std::uint32_t heads,
     std::uint32_t union_at) {
-    attend_shadow_body<Rows, TR, G, D>(groups[blockIdx.x / (Rows / TR)], kv, kv_heads, heads, union_at, blockIdx.x % (Rows / TR), blockIdx.y);
+    attend_shadow_body<false, Rows, TR, G, D>(groups[blockIdx.x / (Rows / TR)], kv, kv_heads, heads, union_at, blockIdx.x % (Rows / TR), blockIdx.y);
 }
 // Candidate I (scheduling only, same body): one-dimensional grid ordered group-major with the (kv head, head group)
 // index between group and tile, x = (group * ys + y) * (Rows / TR) + tile, so the workgroups resident at a time
@@ -206,6 +218,6 @@ __global__ __launch_bounds__((2U * G + 4U) * 32U) void attend_shadow_order_kerne
     std::uint32_t kv_heads, std::uint32_t heads, std::uint32_t union_at, std::uint32_t ys) {
     constexpr unsigned tiles = Rows / TR;
     const unsigned bx = blockIdx.x, tile = bx % tiles, y = (bx / tiles) % ys, g = bx / (tiles * ys);
-    attend_shadow_body<Rows, TR, G, D>(groups[g], kv, kv_heads, heads, union_at, tile, y);
+    attend_shadow_body<false, Rows, TR, G, D>(groups[g], kv, kv_heads, heads, union_at, tile, y);
 }
 } // namespace qsa_fast

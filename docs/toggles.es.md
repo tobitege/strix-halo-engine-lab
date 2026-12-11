@@ -20,37 +20,37 @@ Solo necesitas esta página para inspeccionar una ruta, depurar o llevar el moto
 - Si falta una precondición (pack, biblioteca, memoria), el elemento se descarta y se imprime una línea en stderr.
 - Las apps de par necesitan el mismo valor en los dos ranks.
 
-## Perfiles: exacto frente a FAST
+## Registro de palancas
 
-| Perfil | Qué hace |
-|---|---|
-| `--profile default` | Ruta de producción actual; no exporta cambios de perfil. Es el valor por defecto. |
-| `--profile fast` | Añade solo opciones cualificadas que cambian bits. Las filas aún no cualificadas siguen apagadas (ver `--allow-pending`). |
-| `--profile quality` | Un pack de mayor precisión donde existe (Nemotron EXL3). Si no, igual que `default`. |
+La [referencia generada de palancas](levers/README.md) enumera las variables `STRIX_*`
+con sus tipos, valores por defecto o lugares donde se deciden, metadatos de tier
+y documentación. `tools/levers_registry_gen.py` actualiza esa referencia y la
+tabla compilada `levers_registry.inc` a partir del censo de variables. Modifica
+la declaración que las gobierna y regenera ambos archivos. Las filas de perfil
+gobiernan la cualificación, la admisión y los valores por tier. La CLI y el servidor
+publican los valores resueltos mediante `strix::levers`. Usa `levers::raw()` o los
+accesores de `envcfg` y consulta `--print-effective-config` para ver los valores
+que aplicó la ruta.
 
-Existen perfiles con nombre para Qwen, el par DeepSeek, Gemma4/Nemotron y `strix-glm5-rank`.
-MiniMax no tiene perfiles de producto con nombre: `--profile NAME:PROMPT.u32:STEPS` ejecuta una sesión con tiempos.
-GLM rank acepta `--profile default|fast|quality` (también `--profile=NAME`); `--profile` sin valor sigue activando
-los tiempos de kernels y se puede combinar con un perfil con nombre. En GLM, `fast` solo activa `STRIX_GLM_PF_WMMA=1`;
-un valor explícito del entorno prevalece y `--baseline` / `STRIX_GLM_BASELINE=1` veta la adición del perfil.
-`quality` usa los ajustes por defecto y lo avisa. Ambos ranks deben acordar el valor efectivo de WMMA;
-siguen vigentes las guardas de arranque existentes.
+<a id="perfiles-exacto-frente-a-fast"></a>
 
-Véanse los [perfiles Qwen](optimizations.md#qwen-product-profiles),
-[perfiles del par DeepSeek](optimizations.md#product-profiles-pair) y la [fila FAST de GLM](optimizations.md#glm-pf-wmma-x).
-FAST cambia la numérica. Úsalo cuando el rendimiento importe más que una salida idéntica bit a bit.
+## Perfiles y admisión automática
 
-| Interruptor | Motor | Por defecto | Qué hace |
-|---|---|---|---|
-| `STRIX_QPF2K_MOE_ROUTE_BF16=1`, `--prefill-moe-route-bf16` | qwen | off (on en `fast`) | Enrutado MoE en BF16 durante el prefill. |
-| `STRIX_QPF2K_GDN_FP16_CHUNK=1`, `--gdn-fp16-chunk` | qwen | off (on en `fast`) | Chunk GDN en FP16 durante el prefill. |
-| `--prefill-exact-fp16` | qwen | off | Fuerza la ruta de prefill FP16 exacta. |
-| `STRIX_DS41_FAST_MOE=1` | deepseek | off (`fast`) | Epílogo MoE relajado. |
-| `STRIX_DS41_FAST_PREFILL=1` | deepseek | off | Opcional. Perfil `ds41-fast-pf-v1` (un solo resolvedor, `include/strix/ds41_fast_profile.hpp`): `STRIX_DS41_FAST_ATTN=2` + `STRIX_DS41_FAST_MOE=1` + `STRIX_DS41_FAST_DENSE=1`; una variable de palanca fijada manda. Cambia los logits. Puerta del par frente a exacto (1,280 filas teacher-forced, 20 prompts, etiquetas reales del siguiente token, ambos ranks iguales): KL agregada 0.0108, top-1 97.7 %, dNLL +0.0049: pasa KL <= 0.02, top-1 >= 93 % y el límite de dNLL relativo al suelo +0.0155 (media + 2 sd de tres brazos nulos de un ulp en la capa 0 con el mismo binario, `strix-gate --dnll-rule floor`; ver [tools/strix-gate](../tools/strix-gate/README.md)). Prefill del par en caliente, motor, proceso nuevo: 2,952 / 8,192 / 11,594 / 32,768 tokens 893 -> 1,037, 1,165 -> 1,377, 1,203 -> 1,425, 1,285 -> 1,546 tok/s; ciclos de GPU por token a 8K 2.17 M -> 1.89 M. |
-| `STRIX_DS41_FAST_ATTN=2` | deepseek | off | Opcional. Atención dispersa BF16 de una pasada sobre el núcleo flash compartido (`ds41-attn-bf16flash-v1`; `1` = la forma f16 WMMA anterior, más lenta que exacto). Puerta sola (1,280 filas): KL 0.0108, top-1 97.2 %, dNLL +0.0120: pasa el límite relativo al suelo +0.0155, falla el límite fijo de dNLL 0.01. |
-| `STRIX_DS41_FAST_DENSE=1` | deepseek | off | Opcional. Productos densos Q8_0 x A8 (q_b, o_a, o_b; llamadas de al menos `STRIX_DS41_FAST_DENSE_MIN_ROWS`, por defecto 128) en una cadena FP16 WMMA sobre el núcleo denso compartido, política `dense-q8a8-f16-v1`. Puerta sola (1,280 filas): KL 0.0100, top-1 98.1 %, dNLL +0.0146: pasa el límite relativo al suelo +0.0155, falla el límite fijo de dNLL 0.01. |
-| `STRIX_F16_Q8A8_WPACK=0` | compartido (lo enlaza DeepSeek) | on | Decodificación de pesos de la política `dense-q8a8-f16-v1`: on = dos pesos Q8_0 por operación FP16 empaquetada (perm, resta y producto empaquetados); `0` = un producto FP32 por peso, la forma anterior. Mismos bits (las 65.536 escalas x 256 códigos por el stager y todas las formas DS41); denso DS41 rango 0 a 11,6K entre -1,2 % (trozos de 1.024 filas) y -3,3 % (cola de 680). Kit: `ds41/dense-forms` (docs/benchmarking.md). |
-| `STRIX_GLM_PF_WMMA=1` | glm | off (on con `--profile fast` en rank) | Prefill WMMA. Identidad FAST opcional; `=0` la desactiva incluso en `fast`. |
+`--profile exact|fast|turbo` solicita un nivel. EXACT conserva la identidad de referencia del
+motor. FAST habilita las variantes cualificadas en sus regímenes medidos. TURBO se solicita
+de forma explícita, hereda las filas FAST admisibles y aplica las adicionales donde hay una
+ganancia medida frente a FAST. El perfil que el modelo elige si se omite la opción se
+declara por separado. Consulta la [tabla de perfiles por modelo](toggles.md#profiles-and-automatic-admission).
+
+`--print-effective-config` muestra la decisión con los datos disponibles antes de cargar el
+motor. Un prompt, una capacidad o un número de peticiones aún desconocidos pueden dejar
+una decisión pendiente. Si una palanca solicitada no se aplica, `strix-decline/v1`
+indica el valor solicitado, el efectivo, el origen, el régimen y el motivo.
+
+El [manifiesto de promoción](../data/profile/promotion-receipts.json) vincula calidad y
+rendimiento al producto del dispositivo, el contenido del pack, la ruta y el número
+de rangos. En esta versión el manifiesto está vacío y se aplican las filas ya
+admitidas en las tablas de perfil.
 
 ## La regla de régimen
 
@@ -90,6 +90,7 @@ Las tablas listan los flags seleccionados. La lista completa de variables de ent
 | `--known-prefix-*` | qwen | auto | Presupuestos de la caché de prefijos conocidos. | Más bajo con menos memoria. |
 | `--prefix-cache on\|off` | qwen-rtx | on | Caché de prefijos. | Off cuando la VRAM va justa. |
 | `--no-prefix-cache`, `--no-prefix-disk`, `--prefix-cache-mb`, `--prefix-cache-dir` | deepseek serve | on | Caché de prefijos en RAM y en disco. | `--prefix-cache-mb` menor con menos memoria; `--prefix-cache-dir` en almacenamiento rápido. |
+| `--prefix-cache-ceiling-mb` | deepseek serve | 1024 MiB o `--prefix-cache-mb` | Caché de host que pueden reservar en total los servidores de un usuario en una máquina; una petición que no cabe falla al arrancar. | Súbelo cuando dos rangos comparten máquina (al menos el doble de `--prefix-cache-mb`). |
 | `--capacity`, `--slots` | minimax / deepseek serve | según modelo | Contexto por slot y número de slots. | Menos slots o menos capacidad con menos memoria. |
 | `--prefill-rows auto\|N` | deepseek serve | `auto` | Tamaño de pieza de prefill que cabe en los dos ranks tras pesos y drafter. | Fija `N` cuando auto se niega, o para cambiar memoria por velocidad de prefill. |
 
@@ -98,9 +99,14 @@ Las tablas listan los flags seleccionados. La lista completa de variables de ent
 | Flag | Motor | Por defecto | Qué hace | Cuándo lo quiere otro hardware |
 |---|---|---|---|---|
 | `--block-schedule default\|tail-large` | qwen-rtx | `tail-large` | Orden de bloques en los kernels grandes. | `default` en GPUs con otro número de CUs. |
+| `--prefill-tile-feed bulk\|lsu` | qwen-rtx (CLI de decode del denso 27B, prefill FAST4) | `lsu` | Alimentación de etapas de las GEMM tile FAST4: `bulk` = warpgroup productor con copias bulk (optativo), `lsu` = copias por hilo y barrera de CTA de la ruta anterior. Bits idénticos en el fixture del operador. [Detalles](optimizations.md#qwen-dense-cuda-fast4-tile-bulk-feed) | Mantener `lsu` hasta validar el prefill completo. |
 | `--prefill auto` | glm | `auto` | Elige la ruta de prefill. | - |
 | `--prefill-chunk N` | glm | 512 | Tamaño de chunk de prefill en filas. | Mayor con más cómputo; menor con menos memoria. |
+| `--prefill-route windows\|large`, `--prefill-chunk N` | qwen-rtx (CLI spec 27B) | `windows` | `large`: el prompt pasa por el prefill grande del CLI de decode (`--prefill-chunk N` filas por chunk; 0 = valor del motor) y sus filas alimentan la cadena MTP. Opcional, aún sin medir frente a `windows`. | - |
 | `--prefill-path device` | deepseek serve | `device` | Prefill en la GPU. | - |
+| `--wide-exact N` | qwen (app decode HIP 27B) | off (ventanas de 16 filas) | Ventanas de prefill EXACT de N filas, cada fila bit a bit igual al resultado de 16 filas; solo si todas las proyecciones densas grandes son IU4 (otros formatos resuelven a 16 filas). `--wide N` (> 16) es la clase FAST ancha. [Detalles](optimizations.md#qwen27-hip-decode-step). | 64 es el mejor medido en Strix (la atención exacta cuesta más por fila en rejillas más anchas). |
+| `--prefill-rows N`, `--prefill-exact` | qwen (app spec HIP 27B) | ventanas EXACT de 64 filas (proyecciones densas IU4; 16 filas en otro caso) | `--prefill-rows 16` = ventanas de 16 filas; N > 16 = la clase FAST ancha salvo con `--prefill-exact`. [Detalles](optimizations.md#qwen27-hip-decode-step). | - |
+| `--profile exact\|fast` | qwen (apps decode y spec HIP 27B) | `exact` (= `default`) | Palabra de nivel; `exact` no cambia nada. `fast` elige ventanas de prefill FAST anchas de 64 filas cuando pase su gate compuesto; hasta entonces queda pendiente (se informa, no se aplica) salvo `--allow-pending`. `--wide N` / `--prefill-rows N` mandan sobre la palabra. | App pair: sin enlazar (su `--wide 512` ya es la clase FAST). |
 | `--vision FILE` | deepseek serve (rank 0) | desactivado | Entrada de imágenes: carga el GGUF de visión y acepta partes `image_url`. Requiere `--prefill-path device`. [Entrada de imágenes](engine/vision.es.md). | - |
 | `STRIX_VISION_RESIDENT` | deepseek serve | 1 | `1`: la torre de imagen se sube al arrancar; `0`: con la primera imagen. | `0` para dejar la memoria libre hasta que llegue una imagen. |
 | `STRIX_VISION_CACHE_MIB` | deepseek serve | 256 | Tamaño en MiB de la caché de embeddings de imagen; `0` desactiva el almacenamiento. | Mayor si las mismas imágenes se repiten. |
@@ -110,6 +116,8 @@ Las tablas listan los flags seleccionados. La lista completa de variables de ent
 | Flag | Motor | Por defecto | Qué hace | Cuándo lo quiere otro hardware |
 |---|---|---|---|---|
 | `--mtp-bundle`, `--rope-yarn 2\|4 --context C` | qwen | - | Bundle de draft MTP; YaRN para contexto largo. | - |
+| `--prelaunch 0\|1` | qwen-rtx (CLI spec densa 27B) | `0` | Lanza el verify detrás del draft MTP alimentado en el dispositivo (mismos ids). | - |
+| `--mtp-catchup kv\|full` | qwen-rtx (CLI spec 27B) | `kv` | Catch-up MTP solo K/V: los chunks de catch-up cuyas salidas nadie lee escriben solo la K/V del MTP (misma K/V, mismos drafts). `full` = la pasada MTP completa (interruptor de apagado). [Detalles](optimizations.md#qwen27-cuda-mtp-kv-catchup) | - |
 | `--mtp 0\|1` | glm | resuelto (ver `--print-effective-config`) | Apaga o enciende el draft MTP. | `0` cuando falta memoria. |
 | `--identity r1b\|r1` | glm | `r1b` | Identidad de decode. | `r1` para comparar. |
 | `--dspark`, `--no-dspark`, `--dspark-vocab auto\|full` | deepseek | on si se encuentra el draft | Draft especulativo DSpark. | `--no-dspark` cuando falta memoria. |
@@ -129,6 +137,11 @@ Las tablas listan los flags seleccionados. La lista completa de variables de ent
 | `--engram-direct`, `--engram-mapped` | deepseek | `direct` | Acceso a la tabla engram. | `mapped` cuando falta memoria. |
 | `--decode-xch xfer\|comm`, `STRIX_GLM_DECODE_XCH` | glm | `xfer` (`comm` en baseline) | Modo de intercambio en decode. | Compara ambos en otra interconexión. |
 | `--wb-defer`, `--wb-stream`, `--ce-pacing` (`--no-*`) | deepseek-rtx | on | Write-back y ritmo del copy engine. También `STRIX_DS41_WB_STREAM`, `STRIX_DS41_CE_PACING`. | Off en enlaces donde el copy engine no es el cuello de botella. |
+| `--tp-rank 0\|1`, `--tp-transport`, `--tp-rates A,B`, `--tp-trip-us`, `--tp-gap-us`, `--tp-force` | qwen dense decode (HIP) | off (un nodo) | Decode exacto en paralelo de tensores sobre dos ranks: reparto por columnas / cabezas, gathers exactos. Colocación por el planificador compartido con la pasada de un nodo medida al arrancar y el viaje sondeado (línea `plan:`; un plan perdedor decodifica en un nodo en ambos ranks). `--tp-rates` (GB/s por rank) sustituye las tasas de la topología, `--tp-trip-us` la latencia medida del viaje, `--tp-gap-us` el hueco de host medido por unión de la ruta staged (desconocido = la división se rechaza), `--tp-force` mantiene el grupo cuando el planificador dice que pierde. [Entrada](optimizations.md#qwen-27b-exact-tensor-parallel-decode-over-two-nodes). | Las tasas por rank salen de la declaración de topología; un par en la misma caja mide su propio viaje al arrancar. |
+| `--topology FILE --node ID`, `STRIX_TOPOLOGY` | qwen dense decode (HIP) | ninguno | Declaración de topología leída para las tasas del paralelo de tensores (`memory_gbytes_ps` de ambos nodos). | Declara la tasa de memoria medida de cada nodo. |
+| `STRIX_PAIR_DECODE_RELAY=0` | qwen pair prefill (HIP) | on | Tras el prefill por capas, mueve una vez el estado de cada etapa a un nodo que tiene el modelo entero y decodifica allí (exacto; decode +5,7 % a 8K); `=0` mantiene el decode por capas. [Entrada](optimizations.md#qwen-27b-pair-prefill-decode-relay-to-one-node). | Cuando un nodo tiene el modelo entero y el reparto por capas serializa el decode. |
+| `STRIX_TP_CHANNEL=0` | qwen dense decode + `strix-hy4-rank` (HIP, `--tp-rank`) | on | `=0` vuelve a la ruta por host (espera del host por gather). On: lleva los gathers del paralelo de tensores por el canal compartido con espera en el dispositivo: sin espera del host por gather; los últimos mensajes se comprueban al final de la ejecución. Mismos bytes, mismos slots, mismos kernels de unión. [Entrada](optimizations.md#qwen-27b-exact-tensor-parallel-decode-over-two-nodes). | Cualquier par donde la espera del host por gather cuesta más que el hilo de progreso del canal. |
+| `STRIX_TP_XPORT_DEPTH`, `_FOLD`, `_PUBLISH`, `_CRC` (`0\|1\|deferred`), `_TX_MEM`, `_RX_MEM`, `_PROGRESS_CPU`, `_CRC_CPU`, `_IDLE_SPIN_US`, `_TIMEOUT_MS`, `_TEST_CORRUPT` | qwen dense decode (HIP, ruta canal) | valores del canal (CRC diferido por encima de 1 KB) | Ajustes del canal por el que van los gathers: profundidad del anillo, publicación, comprobación de integridad, memoria de los búferes, CPUs de progreso / CRC, espera activa, timeout del peer; `_TEST_CORRUPT` inyecta un mensaje corrupto (solo pruebas). Ambos ranks deben coincidir. | Fija la CPU de progreso lejos del hilo del motor en hosts cargados. |
 | `STRIX_DS41_OB_SPLIT=K` | deepseek | off | Parte el intercambio o_b en K trozos que se solapan con el cómputo. Exacto. Más lento en la ruta por host. | Prueba en una interconexión más rápida o con GPU-direct. |
 
 Montaje del par: [pair-setup.es.md](pair-setup.es.md).
@@ -153,8 +166,8 @@ llegar el núcleo en mosaico compartido (`src/core`), con los mismos bits.
 |---|---|---|---|
 | `STRIX_DS41_PF_CORE=0\|moe\|dense\|1` | deepseek | por forma | Qué productos del prefill corren en el núcleo compartido en lugar de los kernels de DeepSeek: `moe` = gate/up y down de expertos, `dense` = los productos densos Q8_0 x A8, `1` = ambos, `0` = ninguno. Mismos bits en todos los casos. Sin definir: el núcleo compartido donde el fixture de rango lo mide más rápido, el gate/up (-0,6..-2,2 %) y el down (-6,0..-7,2 %) Q8_0 del experto compartido (-2,8..-3,9 % en conjunto), y solo en lotes de 16 filas con `STRIX_DS41_FAST_MOE` desactivado y `STRIX_DS41_PREFILL_STAGE` distinto de `1`, y el gate/up IQ2_XXS (-7,1..-8,2 % con 2048 / 4096 / 8192 filas) y el down Q2_K (-2,4..-3,4 %) enrutados, que corren ahí sin el tile de pesos en LDS para que dos workgroups compartan un WGP; los productos densos siguen en los kernels de DeepSeek. Se resuelve una vez por ejecución; cualquier otro valor, incluido el vacío, se rechaza. |
 | `STRIX_DS41_FAST_I4=1` | deepseek | off | Prefill borrador con pérdida: los pesos GGUF de los expertos se decodifican a INT4 en el kernel y la entrada A8 se recuantiza a A4. Corre en el núcleo compartido. `STRIX_DS41_FAST_I4_SCOPE=all\|gu` elige gate/up/down (por defecto) o solo gate/up. Sin cualificar en calidad. |
-| `STRIX_GLM_MODEL_FORMAT=fast_i4` | glm | `exl3` | Formato con pérdida: los expertos enrutados gate/up de las capas MoE tardías se guardan en INT4 (prefill W4A4, decode W4A16) y se libera su copia EXL3. Rechaza las identidades exactas. Frente a FAST en el par: KL de los logits de prefill 0,0145, top-1 95,4 %, NLL -0,002 (umbral 0,02 / 93 % / +0,01); tokens de decode con teacher forcing KL 0,0098, top-1 94,8 %; prefill 8K -2,0 %, 32K -3,2 %; velocidad de decode normal y MTP sin cambios. |
-| `STRIX_GLM_FAST_I4_EXL3_LAYERS=<lista>` | glm | `0-14` | Con `fast_i4`: capas MoE (ordinales, rangos `a-b` o `none`) que conservan los expertos enrutados EXL3. Una capa INT4 temprana cuesta un escalón de calidad que satura, las tardías son baratas; INT4 en todas las capas no pasa el umbral de calidad. |
+| `STRIX_GLM_MODEL_FORMAT=fast_i4` | glm | `exl3` | Formato con pérdida: los expertos enrutados gate/up de las capas MoE tardías se guardan en INT4 (prefill W4A4, decode W4A16) y se libera su copia EXL3. Rechaza las identidades exactas y solo funciona sobre la prefill FAST (`STRIX_GLM_PF_WMMA=1`). No es una palanca FAST cualificada: el gate FAST v2 frente a la referencia exacta (4 ventanas x 255 filas de prompts de 2K tokens, null de un ulp FP16) no cumple los umbrales agregados con ningún brazo, ni siquiera con el null exacto (KL del null 0,141), así que ninguna palanca de prefill de GLM puede pasarlo tal como está escrito. Con el conjunto anterior de 27 capas (ordinales 15-41) fallan dos ventanas por encima de 1,5 x el null y el top-1 agregado baja a 0,898; con el conjunto por defecto de 17 capas (ordinales 25-41) pasan todas las ventanas que pasa FAST solo (KL agregada 0,132, top-1 0,926; FAST solo 0,130 / 0,931). Recibo v1 anterior del conjunto de 27 capas frente a FAST: KL de los logits de prefill 0,0145, top-1 95,4 %, NLL -0,002; tokens de decode con teacher forcing KL 0,0098, top-1 94,8 %; prefill 8K -2,0 %, 32K -3,2 %; velocidad de decode normal y MTP sin cambios. La velocidad de prefill del conjunto de 17 capas no está medida. |
+| `STRIX_GLM_FAST_I4_EXL3_LAYERS=<lista>` | glm | `0-24` | Con `fast_i4`: capas MoE (ordinales, rangos `a-b` o `none`) que conservan los expertos enrutados EXL3. Una capa INT4 temprana cuesta un escalón de calidad que satura, las tardías son baratas. `0-24` (INT4 en los ordinales 25-41) pasa todas las ventanas del gate FAST v2; `0-14` falla dos ventanas; INT4 en todas las capas falla. |
 | `STRIX_GLM_FAST_I4_SCOPE=gate_up\|all` | glm | `gate_up` | Con `fast_i4`: qué matrices enrutadas van en INT4. `all` añade la proyección down (prefill 8K en caliente -3,6 % frente a FAST; menos margen de calidad). |
 | `STRIX_GLM_FAST_I4_SCALE=fast_full\|legacy` | glm | `fast_full` | Con `fast_i4`: regla de escala de los pesos en la conversión de carga. `fast_full` usa todo el rango del nibble [-8, 7] a 0,9 de la escala sin recorte (error de pesos 0,0095 frente a 0,0115 con `legacy`, mismo tiempo de conversión). |
 | `STRIX_GLM_FAST_I4_PAIRED=0` | glm | activado | Con `fast_i4` y ámbito `gate_up`: desactiva el kernel emparejado gate/up (un kernel lee los pesos INT4 de gate y up y su epílogo SwiGLU escribe la entrada de down) y ejecuta las llamadas separadas de gate, up y activación. Mismos bits de salida en ambos casos. |
@@ -162,7 +175,9 @@ llegar el núcleo en mosaico compartido (`src/core`), con los mismos bits.
 | `STRIX_GLM_PF_SCORE_SEQ=1`, `STRIX_GLM_PF_SCORE_BLOCK=<1..8>` | glm | off, `1` | Arnés de calidad (`STRIX_GLM_PF_SCORE_LAST`): un fichero de puntuación por llamada de prefill y filas por llamada de la cabeza. Solo medición. |
 | `STRIX_GLM_PF_STREAMS=1` | glm | off | Un solo stream de cómputo para el prefill seqpar TP2. Mismos bits; no fue más rápido en las primeras muestras. |
 | `STRIX_MMX_MODEL_FORMAT=fast_i4` | minimax | `exl3` | Prefill borrador con pérdida: cada capa MoE se convierte a INT4 durante el prefill en dos buffers reutilizables (+3,6 GiB); el decode sigue en EXL3. Ver [prefill agrupado de MiniMax](minimax-grouped-prefill.md#draft-fast_i4). |
+| `STRIX_MM_IU4_LAYERS` | minimax | sin fijar | Capas MoE absolutas para prefill IU4 temporal, por ejemplo `38-59`. Esta selección prevalece sobre `STRIX_MMX_FAST_I4_EXL3_LAYERS`. `none` desactiva IU4. Un `STRIX_MMX_MODEL_FORMAT=exl3` explícito tiene prioridad. |
 | `STRIX_DS41_PREFILL_LEASE=1`, `STRIX_DS41_ENGRAM_DEVICE_READY=1`, `STRIX_DS41_SEED_EARLY=1` | deepseek | off | Opciones de estructura del prefill (intercambio con lease, Engram listo por capa, semilla temprana del draft). Mismos bits; sin ganancia medida todavía. |
+| `STRIX_DS41_PREFILL_LEASE_PERSIST=1` | deepseek | off | Con `STRIX_DS41_PREFILL_LEASE=1`: el Channel del lease queda residente entre ejecuciones de prefill (drenado e inactivo mientras el comunicador posee el transporte) en lugar de un Channel por ejecución; una ejecución que termina sin drenar lo descarta. Cada ejecución con lease intercambia antes un mensaje de control con el que los rangos emparejan sus Channels (generación, persistencia): el Channel residente solo se reutiliza si ambos ofrecen la misma generación sobre el mismo transporte, stream y rango; si no, ambos crean uno nuevo (un fallo o una liberación en un solo rango nunca deja al otro esperando sobre un Channel obsoleto); `DevicePrefill::release_lease()` lo libera. Mismos intercambios de datos y bits; reglas de propiedad en `strix/deepseek41_prefill_lease.hpp` (`strix-deepseek41-prefill-lease-tests`). Sin cualificar en dispositivo. |
 
 ### Solo depuración
 
@@ -189,7 +204,7 @@ Las variables de entorno cuyo nombre contiene `TRACE`, `DUMP`, `DEBUG`, `LOG`, `
 | `STRIX_FAMILY_GEMMA4` | OFF | Compila la familia Nemotron 3.5 Bolt. | - |
 | `STRIX_FAMILY_H3` | OFF | Compila la familia H3. | - |
 | `STRIX_DS41_TRELLIS`, `STRIX_DS41_TRELLIS_LIBRARY`, `STRIX_DS41_TRELLIS_INCLUDE_DIR` | OFF | Enlaza la biblioteca trellis para los packs densos de DeepSeek. Sin ella los packs se omiten. | Más útil cuando el ancho de banda limita el decode. |
-| `STRIX_DS41_PREFILL_FP16_LT` | OFF | Backend de prefill FP16 denso (con `STRIX_DS41_PREFILL_FP16_DENSE=1`). | GPUs con matrix cores FP16 rápidos. |
+| `STRIX_DS41_PREFILL_FP16_DENSE` | OFF | Prefill FP16 denso si el backend hipBLASLt está disponible. | GPUs con matrix cores FP16 rápidos. |
 | `STRIX_DPP_REDUCE` | OFF | Intercambios DPP exactos en las reducciones protegidas de Qwen. | Prueba ON en GPUs RDNA con DPP; déjalo OFF en otras. |
 | `STRIX_MINIMAX_GU4_SCALAR` | ON | Direccionamiento exacto de expertos MoE gu4 de MiniMax. OFF compila el lector anterior. | - |
 
@@ -199,7 +214,7 @@ Generado desde [optimizations.json](optimizations.json). El área se deduce del 
 Las "rutas de kernel" son elecciones por kernel: cada una tiene un default exacto y un interruptor `=0` para apagarla.
 Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apagado. Los defaults van abreviados; el enlace tiene el texto completo.
 
-### Memoria y KV (12)
+### Memoria y KV (13)
 
 | Toggle | Motor | Por defecto | Detalles |
 |---|---|---|---|
@@ -208,6 +223,10 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_PREFIX_CACHE` | qwen | ON on the qualified single tiled-MTP ... | [certified-mtp-subset](engine/serving/prefix-state-cache.md#certified-mtp-subset) |
 | `STRIX_PREFIX_QUEUE_PROTECT` | qwen | off | Una petición en espera retiene una referencia al estado de prefijo compatible más largo del nivel host; el desalojo lo salta hasta que la petición se admite, se cancela o se rechaza (con tope de bytes). |
 | `STRIX_SERVE_STARTUP_OVERLAP` | servidor compartido (enlazado: minimax) | on | Arranque del servidor: el trabajo de host que no depende de los pesos del modelo (el fichero del drafter de MiniMax) se lee en su propio hilo junto a la carga de pesos y se recoge donde antes se leía. Mismos bytes; `0` mantiene el arranque en serie. |
+| `STRIX_SERVE_WARMUP` | servidor compartido (enlazado: serve por lotes HIP de qwen; DS41 mantiene su `STRIX_DS41_SERVE_WARM`) | on (`0` mantiene el arranque perezoso) | Arranque del servidor: un prompt sintético del tile de prefill T del serve más un token recorre el camino de petición del propio motor antes de escuchar (sin almacén de prefijos ni borradores), de modo que el scratch de dispositivo de primer uso de la clase de T filas se reserva al arrancar y no en la primera petición. Las peticiones siguientes hacen la misma aritmética (mismos ids); cuesta un prompt de T filas al arrancar. No cubre el crecimiento que depende de posiciones de contexto más allá de T ni las filas por token respaldadas por fichero que no caben en memoria. Si la petición de calentamiento falla (el runner la informa como cualquier petición fallida), el servidor arranca igualmente, en modo perezoso, y la línea de arranque dice FAILED; un fallo del motor durante ella sigue deteniendo el arranque. Activado por defecto; `0` conserva el arranque perezoso. |
+| `STRIX_SERVE_COHORT_WARMUP` | servidor compartido | activado (`0` conserva solo el calentamiento del tile) | Tras calentar el tile, completa prompts sintéticos cortos en hasta ocho slots ya construidos antes de iniciar su decode. Las peticiones usan el borrador habitual de cada slot y se ejecutan con la retención de prefijos desactivada. |
+| `STRIX_SERVE_ROUND_CLASS_PRICE` | servidor compartido | activado (`0` = borrador hasta el hueco estructural, filas compradas tras el borrador, presupuesto de un paso) | Una ronda greedy de cohorte con filas compradas tras el borrador solo genera la clase de profundidad tasada con la aceptación de cada carril y los tiempos medidos de ronda, y verifica cada fila generada; el binding HIP MTP pasa en FAST/TURBO al presupuesto conjunto de 32 filas. Solo planificación, mismos ids ([cohorte](engine/scheduling/multi-request-cohort.md#pricing-the-draft-depth-before-drafting)). |
+| `STRIX_SERVE_LAZY_CONTEXT_DRAFT` | cohorte compartida | activado | El borrador de contexto indexa el prompt en su primera ronda. Una petición voraz limitada a un token omite su memoria temporal de borrador. `0` al arrancar restaura la preparación al admitir la petición. |
 | `STRIX_PREFIX_CACHE_DISK` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
 | `STRIX_PREFIX_CACHE_DURABLE` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
 | `STRIX_PREFIX_CACHE_INFLIGHT` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
@@ -220,7 +239,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_HOST_WAIT` | qwen | block | [host-wait-policy](optimizations.md#host-wait-policy) |
 | `STRIX_SESSION_CACHE` | minimax | on (two-node serve route) | [mm-sessions](optimizations.md#mm-sessions) |
 
-### Prefill (97)
+### Prefill (98)
 
 | Toggle | Motor | Por defecto | Detalles |
 |---|---|---|---|
@@ -241,7 +260,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_GLM_PF_AUX_COMBINE` | glm | 1 | [glm-pf-aux-combine](optimizations.md#glm-pf-aux-combine) |
 | `STRIX_GLM_PF_DENSE_FORM` | glm | automático (0) | [glm-pf-dense-rows-v4](optimizations.md#glm-pf-dense-rows-v4) |
 | `STRIX_GLM_PF_DENSE_ROWS` | glm | 4 | [glm-pf-dense-rows-v4](optimizations.md#glm-pf-dense-rows-v4) |
-| `STRIX_GLM_PF_HC_EXPAND_ROWS` | glm | 2 | [glm-pf-hc-expand-rows](optimizations.md#glm-pf-hc-expand-rows) |
+| `STRIX_GLM_PF_HC_EXPAND_BW` | glm | 1 | [glm-pf-hc-expand-bw](optimizations.md#glm-pf-hc-expand-bw) |
 | `STRIX_GLM_PF_HC_FUSE` | glm | 1 | [glm-pf-hc-fuse](optimizations.md#glm-pf-hc-fuse) |
 | `STRIX_GLM_PF_HC_HOIST` | glm | 1, 1 | [glm-pf-sumexp](optimizations.md#glm-pf-sumexp) |
 | `STRIX_GLM_PF_IDX` | glm | 3 / 2 | [glm-pf-indexer-v2](optimizations.md#glm-pf-indexer-v2) |
@@ -249,11 +268,12 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_GLM_PF_KDA_PACK` | glm | 0 | [glm-pf-kda-pack](optimizations.md#glm-pf-kda-pack) |
 | `STRIX_GLM_PF_KDA_WMMA` | glm | on in FAST prefill (STRIX_GLM_PF_WMMA=1); off in exact mode | [glm-pf-kda-wmma](optimizations.md#glm-pf-kda-wmma) |
 | `STRIX_GLM_PF_ROUTER_WMMA=1` | glm | desactivado | FAST opcional `glm-pf-router-wmma-v1`: logits del router de prefill (288 x 4096) en el núcleo denso FP16 WMMA compartido, D::route sin cambios. Pasa la puerta frente al exacto (8K chat/code/json KL 0,0041 / 0,0003 / 0,0002) pero no gana pared en el par TP2: el router corre durante el intercambio del estado oculto (traza: solapado por completo con `copy_publish_kernel` y esperas de stream), así que sigue desactivado. Ambos ranks deben coincidir. |
+| `STRIX_GLM_PF_KV_TILE` | glm | off | [glm-pf-kv-tile](optimizations.md#glm-pf-kv-tile) |
 | `STRIX_GLM_PF_MLA_WMMA` | glm | activo en prefill FAST (STRIX_GLM_PF_WMMA=1); inactivo en modo exacto | [glm-pf-mla-wmma](optimizations.md#glm-pf-mla-wmma) |
 | `STRIX_GLM_PF_MLA_OB16` | glm | activo cuando corre el GEMM out MLA en WMMA (mismos bits); 0 = o-bar FP32 | [glm-pf-mla-wmma](optimizations.md#glm-pf-mla-wmma) |
 | `STRIX_GLM_PF_TOPK_OVERLAP` | glm | apagado; 1 = diagnóstico: en cada llamada flash FAST, tamaños de listas top-k frente a la unión de pares / cuartetos / octetos de filas alineadas (prefijo denso y filas dispersas), sincroniza el stream (no para medir tiempos), mismos bits | [glm-pf-mla-wmma](optimizations.md#glm-pf-mla-wmma) |
 | `STRIX_GLM_PF_MLA_GEMM_HEADS` | glm | activo (exacto y FAST; mismos bits); 0 = orden de CTAs filas-luego-cabeza | [glm-pf-mla-gemm-heads](optimizations.md#glm-pf-mla-gemm-heads) |
-| `STRIX_GLM_PF_KDA_SCAN` | glm | 5 | [glm-pf-kda-scan-v5](optimizations.md#glm-pf-kda-scan-v5) |
+| `STRIX_GLM_PF_KDA_SCAN` | glm | 6 | [glm-pf-kda-scan-v6](optimizations.md#glm-pf-kda-scan-v6) |
 | `STRIX_GLM_PF_MIXNORM` | glm | 1 | [glm-pf-mixnorm](optimizations.md#glm-pf-mixnorm) |
 | `STRIX_GLM_PF_MLA_GEMM` | glm | 3 (v3); 2 selects v2 | [glm-pf-mla-gemm-v2](optimizations.md#glm-pf-mla-gemm-v2) |
 | `STRIX_GLM_PF_OBAR` | glm | 10 | [glm-pf-obar-v5](optimizations.md#glm-pf-obar-v5) |
@@ -264,9 +284,10 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_GLM_PF_SEQPAR` | glm | auto | [glm-pf-seqpar](optimizations.md#glm-pf-seqpar) |
 | `STRIX_GLM_PF_STAGED` | glm | 1 | [glm-pf-staged](optimizations.md#glm-pf-staged) |
 | `STRIX_GLM_PF_SUMEXP` | glm | 1, 1 | [glm-pf-sumexp](optimizations.md#glm-pf-sumexp) |
-| `STRIX_GLM_PF_WMMA` | glm | off (opt-in FAST identity) | [glm-pf-wmma-x](optimizations.md#glm-pf-wmma-x) |
+| `STRIX_GLM_PF_WMMA` | glm | activo en las bandas FAST y TURBO admisibles | [glm-pf-wmma-x](optimizations.md#glm-pf-wmma-x) |
 | `STRIX_GLM_PF_WMMA_LIVE_FRAG` | glm | 1 | [glm-pf-wmma-live-fragments](optimizations.md#glm-pf-wmma-live-fragments) |
 | `STRIX_GLM_PF_WMMA_SHARED128` | glm | 1 | [glm-pf-wmma-shared128](optimizations.md#glm-pf-wmma-shared128) |
+| `STRIX_HY4_PF_STORE_EPILOGUE` | hy4 | on | [hy4-pf-store-epilogue](optimizations.md#hy4-pf-store-epilogue) |
 | `STRIX_INTPREFILL_DENSE_ROWS` | qwen | 512 | [qwen-intprefill-dense-rows](optimizations.md#qwen-intprefill-dense-rows) |
 | `STRIX_MMX_PREFILL_GATHER_TOK` | minimax | 1 | [mm-pf-gather-tok](optimizations.md#mm-pf-gather-tok) |
 | `STRIX_MMX_PREFILL_MTFIT` | minimax | 1 | [mm-pf-mtfit](optimizations.md#mm-pf-mtfit) |
@@ -304,7 +325,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_PREFILL_PIPE` | qwen | 255 | [qwen-prefill-pipe](optimizations.md#qwen-prefill-pipe) |
 | `STRIX_PREFILL_PLE_BATCH` | qwen | 1 | [qwen-ple-batch](optimizations.md#qwen-ple-batch) |
 | `STRIX_PREFILL_ROUTER_SELECT` | qwen | ON | [qwen-router](optimizations.md#qwen-router) |
-| `STRIX_QPF2K_COMPACT_IMAGES` | qwen | ON for eligible full-T score-ring owners | [exact-compact-qsa-attention-output](optimizations.md#exact-compact-qsa-attention-output) |
+| `STRIX_QPF2K_COMPACT_IMAGES` | qwen | ON for eligible full-T score-ring owners | [exact-compact-indexed-key-attention-output](optimizations.md#exact-compact-indexed-key-attention-output) |
 | `STRIX_QPF2K_DEFAULTS` | qwen | ON | [qwen-defaults](optimizations.md#qwen-defaults) |
 | `STRIX_QPF2K_DENSE` | qwen | 1 | [qwen-dense](optimizations.md#qwen-dense) |
 | `STRIX_QPF2K_EARLY_SETUP` | qwen | ON for eligible fresh plain-command f... | [early-tiled-prefill-geometry-setup](optimizations.md#early-tiled-prefill-geometry-setup) |
@@ -340,15 +361,24 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_SERVE_PREFILL` | qwen | ON: admitted T8192; configured prefix... | [default-prompt-prefill](engine/serving/serving.md#default-prompt-prefill) |
 | `STRIX_SERVE_ROUTE` | qwen | ON: server tile and prefill arithmetic from the single-request route rule; `0` restores T8192 with the resolved arithmetic | [default-prompt-prefill](engine/serving/serving.md#default-prompt-prefill) |
 | `STRIX_SERVE_PREFILL_ORG` | qwen | ON: an admitted server owner takes the prefill organization of the single-request route (row-loop, attention stage, table and expert header/merge batching); `0` keeps the startup items only | [default-prompt-prefill](engine/serving/serving.md#default-prompt-prefill) |
-| `STRIX_SERVE_PREFILL_GROUP` | deepseek (par) | auto | varios prompts cortos admitidos a la vez comparten una pasada de prefill en el dispositivo; `0` = una pasada por prompt; `STRIX_SERVE_PREFILL_GROUP_MEMBERS` (2..64) limita un grupo; [página de DeepSeek](models/deepseek-v4.1/README.es.md) |
+| `STRIX_SERVE_PREFILL_GROUP` | deepseek (par), inkling2-mini (servidor HIP) | auto | varios prompts en espera admitidos a la vez comparten una pasada de prefill en el dispositivo (inkling2-mini: prompts enteros de hasta un chunk, filas BF16 EXACT, hasta ocho chunks de filas por grupo, una pasada por chunk mientras ningun carril decodifica); `0` = una pasada por prompt; `STRIX_SERVE_PREFILL_GROUP_MEMBERS` (2..64) limita un grupo; [página de DeepSeek](models/deepseek-v4.1/README.es.md) |
+| `STRIX_RESIDUAL_CONTROLLER_FUSED` | inkling2-mini (HIP) | on | las filas de decode, verify y cohorte de 1..16 ejecutan cada controlador de rango bajo como el controlador fusionado compartido (un lanzamiento down y uno de puertas, mismos bits que los lanzamientos); `0` mantiene los lanzamientos en todo número de filas |
+| `STRIX_INK_PREPARED_ROUND_FOLD` | inkling2-mini (HIP) | on en todos los perfiles | la etapa de atención preparada pliega sus redondeos BF16 simples en sus productores (mismos bits, menos lanzamientos); `0` mantiene los redondeos separados. La ruta CUDA lo declina en ejecución |
+| `STRIX_INKLING_HIP_TIGHT_GROUP` | inkling2-mini (HIP) | on | las proyecciones de atención del decode corren como un grupo ancho (mismos bits que los grupos estrechos, menos lanzamientos por visita); `0` mantiene los grupos estrechos |
+| `STRIX_INKLING_VERIFY16` | inkling2-mini | off | `1` sube el límite de verificación de 8 a 16 filas para un drafter de más de 8; los dos drafters servidos proponen como máximo 8 filas, así que hoy solo reserva memoria (recibo RTX: sin ganancia, ids iguales) |
+| `STRIX_MTP_DEFER_PRIME` | qwen (HIP, MTP) | on | las filas del predictor MTP del último bloque del prompt corren tras el primer token y antes del primer draft (mismos ids); `0` las mantiene dentro del prompt |
 | `STRIX_SERVE_T16K` | qwen | ON: T16384 owner when the context admits a 32,768-token request and every resident slot fits; `0` keeps T8192 | [default-prompt-prefill](engine/serving/serving.md#default-prompt-prefill) |
 | `STRIX_SERVE_FP16_MTP` | qwen | ON: explicit-sidecar MTP servers keep the automatic FP16 prefill arithmetic with the unqualified fast options off; `0` declines it | [default-prompt-prefill](engine/serving/serving.md#default-prompt-prefill) |
+| `STRIX_QRTX_PLE_A8` | qwen-rtx | off (opt-in con `--profile fast`, gate FAST pendiente) | [qwen-rtx-ple-a8](optimizations.md#qwen-rtx-ple-a8) |
 
-### Decode, MTP y DSpark (22)
+### Decode, MTP y DSpark (26)
 
 | Toggle | Motor | Por defecto | Detalles |
 |---|---|---|---|
 | `STRIX_BATCH_TOOL_DRAFT` | qwen | ON (batched decoding) | [qwen-tool-draft](optimizations.md#qwen-tool-draft) |
+| `STRIX_DECODE_ATTN_ROW_SHARE` | qwen (27B HIP) | 1 | [qwen27-hip-decode-attn-row-share](optimizations.md#qwen27-hip-decode-attn-row-share) |
+| `STRIX_DECODE_ATTN_ROW_SHARE` | qwen (27B CUDA) | 1 | [qwen27-cuda-decode-attn-row-share](optimizations.md#qwen27-cuda-decode-attn-row-share) |
+| `STRIX_DECODE_FUSE` | qwen (27B HIP) | 1 | [qwen27-hip-decode-step](optimizations.md#qwen27-hip-decode-step) |
 | `STRIX_DS41_DECODE_PREFETCH` | deepseek | auto | [ds-prefetch](optimizations.md#ds-prefetch) |
 | `STRIX_DS41_DEFER_DECODER` | deepseek | on | [ds-defer-decoder](optimizations.md#ds-defer-decoder) |
 | `STRIX_DS41_DSPARK_CALIB` | deepseek | auto | [ds-warm](optimizations.md#ds-warm) |
@@ -356,12 +386,14 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_GLM_R1B_DENSE` | glm | 7 | [glm-r1b-dense-auto](optimizations.md#glm-r1b-dense-auto) |
 | `STRIX_GLM_R1B_HC` | glm | 4 | [glm-r1b-hc-v4](optimizations.md#glm-r1b-hc-v4) |
 | `STRIX_GLM_SPEC_KDA_TREE` | glm | on (Xfer verify exchange, KDA tree 2,... | [glm-mtp-spec](optimizations.md#glm-mtp-spec) |
+| `STRIX_HY4_ROWS_EXPERT_UNION` | hy4 | on | [hy4-rows-expert-union](optimizations.md#hy4-rows-expert-union) |
 | `STRIX_MM_ATTEND4_DECODE` | minimax | 1 | [mm-attend4-decode](optimizations.md#mm-attend4-decode) |
 | `STRIX_MM_DRAFT_LIN` | minimax | opt | [mm-draft-lin](optimizations.md#mm-draft-lin) |
 | `STRIX_MM_DSPARK_ATTN` | minimax | 2 | [mm-dspark-attn](optimizations.md#mm-dspark-attn) |
 | `STRIX_MM_SERVE_DSPARK` | minimax | auto | [mm-serve-dspark](optimizations.md#mm-serve-dspark) |
 | `STRIX_MM_SERVE_DSPARK_STAGE` | minimax | 1 | [mm-serve-dspark-stage](optimizations.md#mm-serve-dspark-stage) |
 | `STRIX_MOE_R1_GLUE_FUSE` | qwen | 1 (eager plain one-row decode) | [qwen-plain-decode-step](optimizations.md#qwen-plain-decode-step) |
+| `STRIX_MOE_R1_TAIL_FOLD` | qwen | 1 (eager plain one-row decode, con `STRIX_MOE_R1_GLUE_FUSE`) | [qwen-plain-decode-step](optimizations.md#qwen-plain-decode-step) |
 | `STRIX_QSA_DECODE_ATTN_V2` | qwen | 1 (eager plain one-row decode) | [qwen-plain-decode-step](optimizations.md#qwen-plain-decode-step) |
 | `STRIX_QSA_DECODE_FUSED_MAXIMA` | qwen | 1 (eager plain one-row decode) | [qwen-plain-decode-step](optimizations.md#qwen-plain-decode-step) |
 | `STRIX_QSA_DECODE_POOL` | qwen | 1 (plain append-only serial decode) | [qwen-qsa-decode-pool](optimizations.md#qwen-qsa-decode-pool) |
@@ -370,6 +402,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_QWEN_DECODE_FUSE` | qwen | ON (por defecto; STRIX_QWEN_DECODE_FUSE=0 restaura la secuencia de tres lanzamientos) | [qwen-decode-fuse](optimizations.md#qwen-decode-fuse) |
 | `STRIX_QWEN_YARN_MTP` | qwen | table-backed QSA MTP pool and rolling... | [qwen-yarn-mtp](optimizations.md#qwen-yarn-mtp) |
 | `STRIX_TOOL_DRAFT_PREFIX_GATE` | qwen | ON (batched decoding) | [qwen-tool-draft](optimizations.md#qwen-tool-draft) |
+| `STRIX_QRTX_COMMIT_ASYNC` | qwen-rtx | off | [qwen-rtx-commit-async](optimizations.md#qwen-rtx-commit-async) |
 
 ### Transporte del par (25)
 
@@ -392,17 +425,18 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_DS41_WB_STREAM` | deepseek-rtx | ON | [rtx-wb-stream](optimizations.md#rtx-wb-stream) |
 | `STRIX_GLM_MTP_SPEC` | glm | on (Xfer verify exchange, KDA tree 2,... | [glm-mtp-spec](optimizations.md#glm-mtp-spec) |
 | `STRIX_GLM_SPEC_XCH` | glm | on (Xfer verify exchange, KDA tree 2,... | [glm-mtp-spec](optimizations.md#glm-mtp-spec) |
-| `STRIX_HTTP_EAGER_SLOTS` | qwen | AUTO capacity; at most 4 eager slots;... | [batched-decoding](engine/serving/serving.md#batched-decoding) |
+| `STRIX_HTTP_EAGER_SLOTS` | qwen | AUTO capacity; every slot built at start (0);... | [batched-decoding](engine/serving/serving.md#batched-decoding) |
 | `STRIX_MMX_LINEAR_V11` | minimax | 1 | [mm-linear-v11](optimizations.md#mm-linear-v11) |
 | `STRIX_MMX_PREFILL_PIPE_PAIR` | minimax | auto | [mm-pf-pipe-pair](optimizations.md#mm-pf-pipe-pair) |
 | `STRIX_MM_XFER` | minimax | XFER on, PFX loaded, interleave on | [mm-routes](optimizations.md#mm-routes) |
 | `STRIX_MTP_JOINT_PLAN` | qwen | calibrated-c3 when STRIX_MTP_BATCH_JO... | [joint-plan-rule](engine/scheduling/joint-serving-windows.md#joint-plan-rule) |
 | `STRIX_MTP_JOINT_RULE_FILE` | qwen | calibrated-c3 when STRIX_MTP_BATCH_JO... | [joint-plan-rule](engine/scheduling/joint-serving-windows.md#joint-plan-rule) |
 | `STRIX_MTP_PRIME_BATCH` | qwen | 64 filas (limitado a 8..128; 8 restaura los lotes originales) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
+| `STRIX_MTP_PRIME_PROJ_ROWS` | qwen | 4 filas de salida por wave (1: una fila por wave) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
 | `STRIX_MTP_PRIME_ROWS` | qwen | ON (STRIX_MTP_PRIME_ROWS=0: desactivar) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
-| `STRIX_QSA_MTP_POOL` | qwen | 1 (eligible native MTP CLI, the singl... | [qwen-qsa-mtp-pool](optimizations.md#qwen-qsa-mtp-pool) |
+| `STRIX_QSA_MTP_POOL` | qwen | 1 (eligible native MTP CLI, HTTP serv... | [qwen-qsa-mtp-pool](optimizations.md#qwen-qsa-mtp-pool) |
 
-### Exacto frente a FAST (9)
+### Exacto frente a FAST (10)
 
 | Toggle | Motor | Por defecto | Detalles |
 |---|---|---|---|
@@ -413,10 +447,11 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_GLM_PF_EXACTMOE_V` | glm | auto | [glm-pf-exact-moe-auto](optimizations.md#glm-pf-exact-moe-auto) |
 | `STRIX_GLM_PF_EXACT_X` | glm | auto | [glm-pf-exact-x](optimizations.md#glm-pf-exact-x) |
 | `STRIX_QPF2K_MOE_ROUTE_BF16` | qwen | OFF | [qwen-moe-route-bf16](optimizations.md#qwen-moe-route-bf16) |
+| `STRIX_QRTX_EXPERT_TURBO_ROWS` | qwen-rtx | 512 solo con `--profile turbo` (`off` = int8 en cada llamada MoE) | [qwen-rtx-turbo-experts](optimizations.md#qwen-rtx-turbo-experts) |
 | `STRIX_QSA_DECODE_POOL_BF16` | qwen | 1 (plain append-only serial decode un... | [qwen-qsa-decode-pool](optimizations.md#qwen-qsa-decode-pool) |
-| `STRIX_QWEN_ROUTER_BF16` | qwen | OFF (opt-in: STRIX_QWEN_ROUTER_BF16=1) | [qwen-exact-bf16-router-weights](optimizations.md#qwen-exact-bf16-router-weights) |
+| `STRIX_QWEN_ROUTER_BF16` | qwen | ON under the exact defaults, except Flash Next (hidden 2560) and prompts >= 262,143 rows, where =1 opts in (opt-out: STRIX_QWEN_ROUTER_BF16=0) | [qwen-exact-bf16-router-weights](optimizations.md#qwen-exact-bf16-router-weights) |
 
-### Rutas de kernel (121)
+### Rutas de kernel (123)
 
 | Toggle | Motor | Por defecto | Detalles |
 |---|---|---|---|
@@ -487,6 +522,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_GLM_SERVE_PREFILL_UNITS` | glm | 1 | un prompt largo admitido bajo carga se corta en unidades de capa, no en chunks de tokens; `0` = chunks de tokens; [página de GLM](models/glm-5.3/README.es.md) |
 | `STRIX_GLM_STEP_FLAG` | glm | 1 (engine default) | [glm-step-flag](optimizations.md#glm-step-flag) |
 | `STRIX_GLM_TIERB` | glm | fused | [glm-attn-tierb-fused](optimizations.md#glm-attn-tierb-fused) |
+| `STRIX_IU4_ONE_SWEEP` | qwen (27B HIP) | 1 | [qwen27-hip-decode-step](optimizations.md#qwen27-hip-decode-step) |
 | `STRIX_LM_HEAD_COHORT_LEAN` | qwen | 1 | [qwen-lm-head-cohort-lean](optimizations.md#qwen-lm-head-cohort-lean) |
 | `STRIX_LM_HEAD_ROWS_LEAN` | qwen | 2 | [qwen-lm-head-rows-lean](optimizations.md#qwen-lm-head-rows-lean) |
 | `STRIX_MINIMAX_GU4_SCALAR` | minimax | ON (build time) | [mm-gu4](optimizations.md#mm-gu4) |
@@ -518,12 +554,14 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_MM_XB_WAIT` | minimax | 1 | [mm-xb-wait](optimizations.md#mm-xb-wait) |
 | `STRIX_MM_XB_WARM` | minimax | 8 | [mm-xb-warm](optimizations.md#mm-xb-warm) |
 | `STRIX_MM_XB_WARM_O` | minimax | 8 | [mm-xb-warm-o](optimizations.md#mm-xb-warm-o) |
+| `STRIX_MODEL_PREFAULT` | qwen | ON | [registration-prefault](optimizations.md#registration-prefault) |
+| `STRIX_MODEL_COPY_REGISTERED` | qwen | AUTO | [resident-copy-registered-source](optimizations.md#resident-copy-registered-source) |
 | `STRIX_MODEL_REGISTER_MLOCK` | qwen | ON when RLIMIT_MEMLOCK covers the reg... | [registered-page-lock](optimizations.md#registered-page-lock) |
 | `STRIX_PLE_PREISSUE` | qwen | ON | [qwen-ple-preissue](optimizations.md#qwen-ple-preissue) |
 | `STRIX_PLE_RECLAIMABLE` | qwen | auto | [qwen-l1](optimizations.md#qwen-l1) |
 | `STRIX_PLE_REWARM` | qwen | ON (bounded) | [serving-ple-table-re-warm](optimizations.md#serving-ple-table-re-warm) |
 | `STRIX_PLE_ROLLING` | qwen | table-backed QSA MTP pool and rolling... | [qwen-yarn-mtp](optimizations.md#qwen-yarn-mtp) |
-| `STRIX_PLE_STAGE_SERVE` | qwen | ON | [prompt-group-ple-gather-staging](optimizations.md#prompt-group-ple-gather-staging) |
+| `STRIX_PLE_PREPARED_ROWS_SERVE` | qwen | ON | [prompt-group-ple-gather-staging](optimizations.md#prompt-group-ple-gather-staging) |
 | `STRIX_PLE_WARM_PARALLEL` | qwen | ON | [qwen-ple-warm-parallel](optimizations.md#qwen-ple-warm-parallel) |
 | `STRIX_PLE_WINDOW_WARM` | qwen | ON | [qwen-ple-warm](optimizations.md#qwen-ple-warm) |
 | `STRIX_PREFLIGHT` | qwen | ON | [operations/startup-preflight.md](operations/startup-preflight.md) |
@@ -537,15 +575,20 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_QSA_UNION_MERGE` | qwen | 1 (from 49,152 blocks; range form below) | [qwen-qsa-union-merge](optimizations.md#qwen-qsa-union-merge) |
 | `STRIX_QSA_WINDOW_ATTN_V2` | qwen | 1 | [qwen-qsa-window-grouped-score](optimizations.md#qwen-qsa-window-grouped-score) |
 | `STRIX_QWEN_ALLON` | qwen | OFF (opt-in: STRIX_QWEN_ALLON=1 / exa... | [qwen-all-on-composition-profile](optimizations.md#qwen-all-on-composition-profile) |
+| `STRIX_QWEN_LEVER_EXT` | qwen | ON (sin definir = all; STRIX_QWEN_LEVER_EXT=0 restaura los kernels anteriores) | [qwen-lever-ext](optimizations.md#qwen-lever-ext) |
 | `STRIX_QWEN_TAIL_LARGE` | qwen | tail-large | [qwen-rtx-tail-large](optimizations.md#qwen-rtx-tail-large) |
 | `STRIX_RELEASE_EVENTS` | qwen | ON | [operations/startup-preflight.md](operations/startup-preflight.md) |
 | `STRIX_ROUTER_STAGE_ACT` | qwen | ON | [qwen-router](optimizations.md#qwen-router) |
 | `STRIX_SERVE_HEALTH_RECORD` | qwen | ON | [operations/service-health.md](operations/service-health.md) |
 | `STRIX_SERVE_OBSERVE_EXPIRY_S` | deepseek | 60 seconds | [ds-observation](optimizations.md#ds-observation) |
+| `STRIX_QRTX_EXPERT_WIDE_TILE` | qwen-rtx | off (`1` = activo con el umbral integrado, `N` = activo desde N filas por experto) | [qwen-rtx-expert-wide-tile](optimizations.md#qwen-rtx-expert-wide-tile) |
 
-### Solo depuración (2)
+### Solo depuración (5)
 
 | Toggle | Motor | Por defecto | Detalles |
 |---|---|---|---|
 | `STRIX_DS41_OB_READY_EPILOGUE` | deepseek | auto | [ds-ready](optimizations.md#ds-ready) |
 | `STRIX_SERVE_BACKEND_PROBE` | qwen | ON | [operations/service-health.md](operations/service-health.md) |
+| `STRIX_MOE_ROUTES_OUT` | qwen-rtx (tap de rutas MoE compartido) | off | Gate FAST: graba los ids y pesos de expertos de cada llamada al router en FILE; [tap de rutas](../include/strix/moe/route_file.hpp) |
+| `STRIX_MOE_ROUTES_IN` | qwen-rtx (tap de rutas MoE compartido) | off | Gate FAST: reproduce los ids y pesos grabados llamada a llamada (capa, filas y top-k deben coincidir); [tap de rutas](../include/strix/moe/route_file.hpp) |
+| `STRIX_MOE_ROUTE_NULL` | qwen-rtx (tap de rutas MoE compartido) | off | Control nulo del gate FAST `CAPA[:SEMILLA]`: los pesos seleccionados de la capa se mueven un ulp FP32; [tap de rutas](../include/strix/moe/route_file.hpp) |

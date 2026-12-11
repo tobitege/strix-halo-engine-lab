@@ -1,6 +1,6 @@
 #include "../apps/qsa_input_receipt.hpp"
 #include "strix/compiled_execution.hpp"
-#include "strix/compiled_speculative_verify.hpp"
+#include "strix/spec/verify/compiled_speculative_verify.hpp"
 #include "strix/qsa_input_prefetch.hpp"
 #include <algorithm>
 #include <array>

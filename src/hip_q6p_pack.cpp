@@ -75,6 +75,7 @@ std::shared_ptr<const HipQ6pPack> load_hip_q6p_pack(const std::filesystem::path&
 
     auto pack = std::make_shared<HipQ6pPack>();
     pack->mapped = std::make_shared<const MappedModelFile>(MappedModelFile::open_read_only(path, "dense-q6p-pack", generations));
+    pack->content = pack->mapped->file_sha256();
     const auto manifest = build_model_manifest(info);
     HipModelResidencyPolicy policy;
     policy.reservation_limits.retained_bytes = pack->mapped->bytes() + (64ULL << 20U);

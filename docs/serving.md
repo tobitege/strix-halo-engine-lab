@@ -6,6 +6,15 @@ Every engine ships a server. This page is the entry point: which server each eng
 expose it safely. The measured serving results stay on the model pages; the request contracts, options and gates are
 in [docs/engine/serving/serving.md](engine/serving/serving.md).
 
+Use `strix-serve --model MODEL` for a family with a linked service factory.
+The shell reads the model registry and starts the shared HTTP lifecycle around that
+adapter. `--list-models` and `--inspect` show registered entries and factory
+availability. `--family-inspect` delegates validation to the linked family.
+The CLI and server use the same profile resolver. With matching inputs, model,
+backend, tier and effective lever values, both entry points must produce the same output.
+[Shared serve shell](engine/session-layer.md#shell-build-and-inspection) ·
+[Model specifications](model-specification.md)
+
 | Engine | Server | Serving features | Measured results |
 |---|---|---|---|
 | Qwen3.8-Flash-Next | `strix-hip-decode-token --http-serve` | OpenAI/Anthropic-compatible chat, completions and stateless Responses routes; request slots sized from memory (`--http-batch N`); automatic tiled prefill (T8192 first, smaller tiles under memory pressure); decoding keeps streaming inside long prompt blocks and short requests nest into a paused long prompt; certified prefix state cache; constrained JSON, thinking budgets, logprobs, logit transforms, SSE progress; QSA MTP pool on the single runner; two replicas behind the TensorMeld router | [Qwen page](models/qwen3.8/README.md#how-fast) |
@@ -21,6 +30,11 @@ organization (17 flags, including `--virtual-q8-lm-head --prefetch-q8-lm-head`) 
 golden dumped with the tiled command. The server names any missing flag before loading the model.
 The two commands, verified on a 124 GiB Strix Halo node with the 111.3 GB UD-Q4_K_XL target, are in
 [engine/serving/serving.md](engine/serving/serving.md#one-node-explicit-sidecar-mtp-recipe).
+
+The [HTTP execution guide](engine/serving/serving.md#drafter-selection-in-serving)
+covers drafter selection, grouped prompt prefill and replica routing. Use
+[effective configuration inspection](toggles.md#inspect-the-effective-configuration)
+to see which startup levers the route admits.
 
 ## Exposing the servers
 
@@ -73,6 +87,9 @@ prefill MoE table ring (CLI only: qualified with one engine owner); Gemma's stre
 prompt). Scheduling between concurrent requests (slots, per-step prefill limits, peer timeouts) has no CLI
 counterpart.
 
+For a matched Gemma 4 or Nemotron run, pass `--streams 1` to both entry points. HTTP uses the explicit count
+for the scheduler and the engine's session configuration.
+
 GLM uses the shared prefill load callbacks for candidate admission and installation, including the first-forward
 reserve and the engine's two-rank install votes/retries. The synthetic host gate in `tests/pr593_host` checks agreed
 rows and installed layouts under reduced and asymmetric memory, including 4096-row fallback. These host checks
@@ -98,6 +115,110 @@ command, one whitespace/comma-separated generated-ID file per log. Missing IDs f
 DeepSeek CLI logs provide decode timing only: explicitly use `report --decode-only`, which makes no prefill
 parity claim. `--skip-decode` gates prefill only. Cache-reuse throughput requires a separate benchmark with
 matched initial state and a defined reuse metric.
+
+## Resident KV residency
+
+`STRIX_SERVE_KV_LAZY` selects lazy resident KV for the shared resident decoder (today bound by Inkling 2):
+served lanes are allocated when a request needs them instead of all at load, and the budgets that serve them
+read host-clamped free memory. The default follows the serving backend: ON on HIP/Linux with an integrated
+gfx1151 device (the KV lives in host memory), OFF on CUDA (eager KV and its INT8 capacity policy unchanged) and on
+every other HIP device. An explicit `0` or `1` wins on every backend. Startup prints one line with the value and
+its origin, e.g. `[serve] STRIX_SERVE_KV_LAZY=1 origin=default:hip-gfx1151-integrated` (`env` when set,
+`default:eager` otherwise). Generated tokens are the same either way; the switch changes memory residency only.
+
+## Full-depth speculative round
+
+`STRIX_SERVE_FIXED_ROUND=1` (default off) composes the existing wide speculative round into one served path on
+CUDA FAST/TURBO: every lane drafts 7 tokens every round, the cohort verifies lanes x 8 rows padded to the wide
+bucket ladder (up to 512 rows) through replayed programs, and the successor draft runs in the same chained program.
+It makes `STRIX_SERVE_WIDE_VERIFY`, `STRIX_CUDA_FAST_GROUPED_MOE` and `STRIX_SERVE_SPECULATIVE_REPLAY` default to
+`1` (an explicit `0` or `1` of any of them still wins) and grants the full depth instead of pricing each round.
+CUDA admits wide verify with the resident decode step and a fixed tensor head. The switch defaults
+`STRIX_RESIDENT_DECODE_STEP=1`, turns off the step's own W8A8 head by default, and requests the model's tensor head.
+FAST normally selects fixed A16. TURBO's row-banded head declines wide verify. An explicit fixed W8A8 head can
+satisfy the head requirement. The switch binds the grouped MoE image at every configured width. An explicit
+`STRIX_CUDA_FAST_GROUPED_MOE=0` declines fixed round with `moe-regime-packed`. The first padded round of each
+bucket prints `strix-wide-verify-round/v1 ... missing=none engaged=1`.
+EXACT is unaffected, and HIP declines fixed round. The selected service prints `strix-fixed-round/v2 state=... reason=...`
+after wide-verify admission. If the admitted plan cannot hold two fixed-depth lanes, fixed round reports
+`state=off reason=wide-verify-unavailable` and the service uses its ordinary scheduling. The verify
+rows use the same fixed per-row arithmetic as plain decode, so generated ids do not depend on the live width.
+Today only Inkling binds the switch; the bound state is process-wide (one tier per process).
+
+`STRIX_SERVE_FIXED_ROUND=shape` uses the CUDA wide graph when every live lane can verify eight rows in one pass
+with resident drafts. Short tails go through the ordinary depth planner. The graph can pad vacant lanes within the
+live head's row band. The head defaults to `STRIX_INK_TENSOR_HEAD=1` with the INT8 band on the wide programs:
+FAST binds `STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=wide` (W8A8 above 16 rows; narrow passes of 16 rows or fewer keep the
+BF16 head and its screen, so a one-lane request does the work of the unset control). TURBO on CUDA defaults to the
+same `wide` form; `STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=1` restores the INT8 head on every row (W8A16 through 16 rows and
+W8A8 above). A named fixed depth band that covers every configured lane
+(`STRIX_SERVE_FIXED_DEPTH=512`, bound by the CUDA TURBO `STRIX_SERVE_PRESET=wide` program) already runs every lane at
+depth 7 on the mixed cohort program; the shape arm then stays off (`reason=named-depth-band`). The resident decode
+step is controlled separately. CUDA requires admitted
+row-split attention, grouped verification and a replayable DFlash continuation. With one configured slot the
+shape arm declines before binding those defaults. The selected service reports admission and
+`strix-fixed-round-shape/v1 width=... status=captured|narrow reason=...` records shape changes. Match the loaded
+head, expert, attention and KV identities when using a round-off control for arithmetic checks.
+
+## Fixed served depth
+
+`STRIX_SERVE_FIXED_DEPTH=1` (default off) applies the reference speculation rule to the ordinary served cohort
+round: every live lane of a batched round (two or more lanes) is offered 7 drafts every step, capped only by the
+structural limits (verify rows, physical pass rows, each lane's window, positions and remaining tokens). The
+measured lane-cost gate, the startup price table, the round depth chooser and the speculation floor are bypassed.
+Wide rounds keep `STRIX_SERVE_FIXED_ROUND`; EXACT keeps its round shape. Startup prints `strix-fixed-depth/v1 fixed_depth=on depth=7
+cap=structural cost_gate=bypassed served_block=<0|1> round_proposer=<0|1>`; steady rounds report `reason=fixed-depth`
+in `strix-lane-cost/v1`. Scheduling only: the generated tokens are the target's.
+A row count of at least 16 replaces the engine's band (`[drafter.policy.fixed_depth_rows]`) with that band: a serve
+program binds its width limit with one value, e.g. `STRIX_SERVE_FIXED_DEPTH=512` drafts 7 on every lane of every
+batched round of up to 64 live lanes (64 x 8 rows) and keeps the price above it; `strix-fixed-depth-band/v1` then
+reports `band_rows=512 max_width=64 source=env-band`. Fixed rounds never consult the speculation floor guard.
+Model bands: Qwen4 35B-A3B binds `[drafter.policy.fixed_depth_rows] hip = 512` on the HIP HTTP cohort route in FAST
+and TURBO (EXACT, quality and the baseline route keep the price): its incumbent verify window computes every offered
+draft and pads a plain lane to a two-row owner, so a priced-away draft is computed and discarded. `STRIX_SERVE_FIXED_DEPTH=0`
+restores the price.
+
+Tail rounds (`STRIX_SERVE_TAIL_DEPTH`, default on with the fixed depth, `0` keeps 7 everywhere): once the live lanes
+no longer fill the physical round (live x 8 < physical rows), the round drafts one depth for all its lanes, the one
+with the most expected tokens per millisecond. Expected tokens come from each lane's own verified acceptance per
+draft position; the price of a shape is its live round wall in this run, else the width's startup round-work quote
+scaled by live over startup on a shape of that width that has run. A shape without a price is not a candidate and
+7 remains the incumbent. Such rounds report `reason=fixed-depth-tail`. With `STRIX_SERVE_RECEIPT=1` each busy window
+ends with one `serve run` line: `steady_tok_s` (the rounds of the peak cohort), `tail_tok_s` and `tail_share`
+(the smaller rounds after it), `whole_tok_s` over `wall_ms`, `steady_basis=step_wall` (whole scheduler steps), and
+`tail_rounds` / `tail_trimmed`. Never EXACT; scheduling only.
+
+## Chained served round
+
+`STRIX_SERVE_ROUND_CHAIN=1` (default off, FAST/TURBO) lets a settled fixed-depth round of the served cohort run as one
+captured program: target rows, head, device greedy prefix, reply, the device advance of every lane's drafter frontier
+and the successor draft. The next round's proposals are then computed while the host reads the reply, commits and
+plans, instead of after the scheduler grants them. It needs an explicit `STRIX_SERVE_FIXED_DEPTH` band (a fixed-depth
+round has no price to wait for) and engages once the same lanes verified the same rows for three whole rounds in a
+row; a cohort that is admitting or draining lanes keeps the two-submission round, and a successor the next grant
+cannot use falls back to the foreground draft. Startup prints `strix-round-chain/v1 state=<on|off> reason=...
+settle_rounds=3 band_rows=<rows>`; at close the same tag reports `rounds`, `chained`, `prepared`, `launched`, `reused`, `missed`
+and `stretches`. A miss rebuilds the drafter context of that round's lanes, so the chain pays on cohorts whose lanes
+stay together. CUDA only (HIP declines with `reason=backend`). Scheduling only: the verify rows run the same target program.
+
+## Prompt groups beside decoding lanes
+
+`STRIX_SERVE_DECODING_GROUP_ROWS=<rows>` (default 0 = off; the CUDA TURBO wide program binds 8192; EXACT never runs
+it) lets a separate prompt group formed while lanes decode take the executor's group passes (passes x member rows,
+at most `<rows>`) and up to 64 members, as the cold burst does. Without it, such a group holds one prompt slice
+(128 rows by default on CUDA), so a burst of short prompts prefills one or two per decode round. Startup prints
+`strix-decoding-group/v1 rows=<n> reason=<bound|exact|rolling-prefill>`. Scheduling only: every member runs its solo
+route class, as in any prompt group.
+
+## Prefill drain
+
+`STRIX_SERVE_PREFILL_DRAIN=<tokens>` (default 0 = off; opt-in until its CUDA TURBO receipt is retaken beside the prompt groups; EXACT never runs it)
+lets separate prompt passes spend up to that many prompt rows before the next decode round. Without it, a prompt
+that neither rides the decode forward nor joins a prompt group gets one prompt pass per decode round, so a burst of
+64 requests needs about 64 rounds to fill the cohort. With it, the decode round waits while another admitted prompt
+fits the remaining budget, and the burst enters in one iteration. Startup prints
+`strix-prefill-drain/v1 tokens=<n> reason=<bound|exact|rolling-prefill>`. Scheduling only: each prompt runs the same
+pass it would run alone; only the step boundary moves.
 
 ## Further reading
 

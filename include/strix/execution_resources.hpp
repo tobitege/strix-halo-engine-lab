@@ -5,7 +5,7 @@
 #include "strix/execution_tensor_access.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/model_runtime_binding.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/session_state_layout.hpp"
 #include "strix/session_state_memory.hpp"
 
@@ -23,9 +23,9 @@ struct ExecutionRuntimeResources {
     const ExecutionTensorAccessPlan* tensor_access = nullptr;
     const SerialSessionStateLayout* session_state_layout = nullptr;
     const SessionStateMemoryBinding* session_state_memory = nullptr;
-    PleLookupBackend* ple_lookup = nullptr;
-    const PleHashContract* ple_hash_contract = nullptr;
-    PleLookupPrefetchState* ple_prefetch = nullptr;
+    PleEmbeddingLookupBackend* ple_embedding_lookup = nullptr;
+    const PleHistoryHashContract* ple_history_hash_contract = nullptr;
+    PleEmbeddingLookupPrefetchState* ple_prefetch = nullptr;
     // Explicit capacity-only materialization scope; ordinary execution rejects it.
     const DistributedStageResourcePlan* distributed_stage = nullptr;
     // Request-owned derived state; excluded from canonical serialization/identity.

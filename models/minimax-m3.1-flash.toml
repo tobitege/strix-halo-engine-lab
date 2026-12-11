@@ -23,14 +23,131 @@ vocab_rank_pad = 100096
 
 [attention]
 kind = "msa"
+rotary_dim = 64
+rope_theta = 10000000.0
 
 [moe]
+# Qualification candidates. Defaults require a matching sealed FAST promotion.
+prefill_operands = [
+  { id = "minimax-sm120-nvfp4-2048-8192", device = "sm_120", operand = "nvfp4", first = 2048, last = 8192 },
+  { id = "minimax-gfx1151-iu4-2048-8192", device = "gfx1151", operand = "iu4", first = 2048, last = 8192 },
+]
 first_layer = 3
 experts = 128
 top_k = 4
 intermediate = 3072
 
+# W4A4 expert activation recipe (strix/lowprec/a4_policy.hpp, contract moe-a4-policy-v1): [gate_up, down] pairs.
+# A FAST candidate until its gate v2 receipt (wave4 TICKET); EXACT never reads it. a8_layers keep the A8 class.
+# EXL3 weights already sit in the had128 basis: rotation 128 costs the weight side nothing.
+[moe.a4_policy]
+rotation = [128, 128]
+group = [32, 32]
+weight = "mse_clip"
+smooth_gate_up = "off"
+smooth_down = "off"
+smooth_alpha = 0.5
+a8_layers = ["3:all", "59:all"]
+evidence = "tools/a4_quality/README.md"
+
+[moe.route]
+# Router (include/strix/moe/route_policy.hpp RoutePolicy; words = its enumerator names). The engine binds
+# its policy from these keys: score transform, selection bias, selection key, output order, renormalisation.
+score = "sigmoid"
+selection_bias = true
+key = "float_serial"
+order = "selection"
+renormalize = true
+renorm_single = true
+renorm_eps = 1e-20
+scale = 2.0
+
 [math]
 eps = 1e-6
 alpha = 1.702
 limit = 7.0
+
+[weights.role]
+dense = "exl3"
+experts = "exl3"
+
+[drafter]
+kind = "block"
+block = 7
+asset_dir = "dspark"
+inflight = 1
+lookup = true
+lookup_tokens = 65536
+
+# Launchers project these columns into the engine's native, gated registry.
+[presets]
+default = "fast"
+native_kv = "bf16"
+
+[presets.exact]
+levers = "exact"
+
+[presets.fast]
+levers = "fast"
+
+[presets.turbo]
+levers = "turbo"
+
+# Explicit experimental placement exposed for inspection pending the native adapter.
+[multi_device]
+version = 1
+
+[multi_device.forms.hybrid_ep_tp]
+ranks = 2
+components = ["moe"]
+expert_partition = "expert_ids"
+expert_schedule = "route-balanced"
+wire = "reference"
+
+# Engine-read switches of this model that a [multi_device] key is planned to replace (listed in the effective
+# config when set; they still act inside the engine).
+[multi_device.legacy_env]
+STRIX_SPLIT = "forms.layers"
+STRIX_SPLIT_CUT = "forms.layers.cut"
+STRIX_SPLIT_BLOCK = "forms.layers.window_rows"
+STRIX_MM_PF_GROUP = "forms.layers.window_rows"
+STRIX_MM_PF_MOE_GROUP = "forms.layers.window_rows"
+STRIX_TP2_EXCHANGE_FMT = "forms.tensor.wire"
+
+# MiniMax M3.1, TP2 (2 KV heads per rank), 60 layers; the index keys are the same bytes for both ranks (shared).
+# Prompt-state hand-off declaration (include/strix/pair/state_owners.hpp Family / Piece; words = the Owner and Extent
+# enumerator names). Per layer: `bytes` per stored row (rows) or per layer (fixed), per destination slice for per_rank
+# pieces; stored rows = floor((P - rows_less) / row_div). Consumer file:line in `source`.
+[pair]
+family = "minimax-m3.1"
+rows_of = "P = N - 1"
+world = 2
+block_rows = 64
+prefix_rows_invariant = false
+shared_once_default = false
+shared_once_source = "opt-in pending the pair receipt"
+state = [
+    { name = "k", kind = 0, owner = "per_rank", extent = "rows", bytes = 512, layers = 60, layer0 = 0, layer_stride = 1, row_div = 1, rows_less = 0, source = "src/minimax/engine/engine.hip:3193-3207" },
+    { name = "v", kind = 1, owner = "per_rank", extent = "rows", bytes = 512, layers = 60, layer0 = 0, layer_stride = 1, row_div = 1, rows_less = 0, source = "src/minimax/engine/engine.hip:3193-3207" },
+    { name = "ik", kind = 2, owner = "shared", extent = "rows", bytes = 256, layers = 60, layer0 = 0, layer_stride = 1, row_div = 1, rows_less = 0, source = "src/minimax/rtxpf/cuda/mm_rtx_kernels.cu:639" },
+]
+
+# Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
+[catalogue]
+engines = ["minimax", "minimax-m3.1-flash"]
+
+[multi_device.partition]
+# Weight byte counts are derived from the selected tensor table.
+layers = 60
+width = 6144
+mixer_units = 64
+dense_units = 1
+experts = 128
+top_k = 4
+vocab_units = 200064
+join_bytes_per_row = 24576
+seam_bytes_per_row = 12288
+join = "reduce"
+expert_join = "reduce"
+reduce_reference_world = 2
+drafter = true

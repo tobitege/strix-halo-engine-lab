@@ -1,5 +1,6 @@
 #pragma once
 #include "../apps/hip_decode_options.hpp"
+#include "strix/levers.hpp"
 // Frozen organization logic from 9b1d1c3e. Changes require historical evidence.
 namespace strix::decode_cli {
 inline OptimizationProfileResolution resolve_historical_9b1d1c3e(
@@ -29,7 +30,7 @@ inline OptimizationProfileResolution resolve_historical_9b1d1c3e(
         return fallback("a8-runtime-not-built");
     // STRIX_GSQ_Q20_A8=1: the operator admits a GSQ-RCO file (or a GSQ/production composite) to the same
     // bundle; its non-Q8 tensors run the GSQ kernels (own numerical identities and CPU oracles).
-    const char* gsq_admit = std::getenv("STRIX_GSQ_Q20_A8");
+    const char* gsq_admit = ::strix::levers::raw("STRIX_GSQ_Q20_A8");
     if (content_identity != validated_model_content_identity && !(gsq_admit && std::string_view(gsq_admit) == "1"))
         return fallback("checkpoint-content-not-qualified");
     if (options.context_explicit && options.context_tokens != 8192 && !options.unqualified_context)

@@ -1,7 +1,7 @@
 #include "strix/model_input.hpp"
 #include "strix/session/checkpoint_io.hpp"
 #include "strix/ds41_file_reader.hpp"
-#include "strix/ds41_dspark_vocab.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/deepseek41_session_cache.hpp"
 #include "strix/serve/session_api.hpp"
@@ -20,6 +20,7 @@
 #include <chrono>
 #include <iterator>
 #include <thread>
+#include "strix/levers.hpp"
 
 using namespace strix::deepseek41;
 using Sessions = PrefixCache::Sessions;
@@ -343,7 +344,7 @@ void loader_retarget([[maybe_unused]] const std::filesystem::path& dir) {
     require(diagnostic == "model files changed during startup", "automatic startup diagnostic");
     // The identity overload cannot hash the current path for an earlier loader,
     // even when the persistent cache is disabled.
-    const char* setting = std::getenv("STRIX_HASH_CACHE");
+    const char* setting = ::strix::levers::raw("STRIX_HASH_CACHE");
     const bool had_setting = setting != nullptr;
     const std::string saved = setting ? setting : "";
     setenv("STRIX_HASH_CACHE", "0", 1);
@@ -429,7 +430,7 @@ void full_hash(const std::filesystem::path &dir) {
     };
     // The prepared-loader OFF sentinel is not an asset named "0".
     {
-        const char* prior = std::getenv("STRIX_DS41_PREPARED_LOAD");
+        const char* prior = ::strix::levers::raw("STRIX_DS41_PREPARED_LOAD");
         const bool present = prior != nullptr;
         const std::string saved = prior ? prior : "";
         environment("STRIX_DS41_PREPARED_LOAD", "0");
@@ -504,7 +505,7 @@ void full_hash(const std::filesystem::path &dir) {
     const auto before_alias = alias_key(); mutate(dir / "outside.bin");
     require(alias_key() != before_alias, "directory symlink resolved");
 #endif
-    const char* native_prior = std::getenv("STRIX_DS41_NATIVE_FP8");
+    const char* native_prior = ::strix::levers::raw("STRIX_DS41_NATIVE_FP8");
     const bool native_present = native_prior != nullptr;
     const std::string native_saved = native_prior ? native_prior : "";
     environment("STRIX_DS41_NATIVE_FP8", pack.string().c_str());
@@ -659,6 +660,51 @@ void quota_tests(const std::filesystem::path& dir) {
     for (unsigned r = 0; r < 2; ++r)
         require(std::filesystem::exists(dir / ("quota"+std::to_string(r)) / ("bb.generation1.rank"+std::to_string(r)+".state")), "quota refusal preserves committed generation");
     std::cout << "PASS max parked and coordinated disk quota/LRU/refusal\n";
+}
+void quota_equal_mtime(const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    Pair pair;
+    std::array<std::unique_ptr<Sessions>, 2> ranks;
+    const auto n = serialize_session(sample(0)).size();
+    constexpr auto publication = 4U << 20U;
+    const auto path = [&](unsigned rank) { return dir / ("disk-tie-" + std::to_string(rank)); };
+    const auto restart = [&](std::uint64_t cap) {
+        for (unsigned r = 0; r < 2; ++r)
+            ranks[r] = std::make_unique<Sessions>(compat(r), r, 8 * n, path(r), 8, cap);
+    };
+    const auto write = [&](const char* id) {
+        pair.run([&](unsigned r, const auto& exchange) {
+            ranks[r]->capture(sample(r, id), exchange);
+            ranks[r]->checkpoint(id, exchange);
+        });
+    };
+    restart(8U << 20U);
+    write("bb");
+    const auto one = std::max(ranks[0]->disk_bytes(), ranks[1]->disk_bytes());
+    write("aa");
+    const auto same_time = fs::last_write_time(path(0) / "bb.rank0.group");
+    fs::last_write_time(path(0) / "aa.rank0.group", same_time);
+    restart(publication + n + one);
+    write("cc");
+    for (unsigned r = 0; r < 2; ++r) {
+        const auto group = [&](const char* id) {
+            return path(r) / (std::string(id) + ".rank" + std::to_string(r) + ".group");
+        };
+        require(!fs::exists(group("aa")) && fs::exists(group("bb")) && fs::exists(group("cc")),
+                "equal disk LRU times evict the smallest id on each rank");
+    }
+    std::cout << "PASS paired disk LRU equal-time retention trace\n";
+
+    // Both ranks must replay the follower's candidate if only it has a
+    // committed directory entry (the lead still accounts for orphan payloads).
+    fs::remove(path(0) / "bb.rank0.group");
+    fs::remove(path(0) / "cc.rank0.group");
+    write("dd");
+    require(!fs::exists(path(1) / "bb.rank1.group") &&
+            fs::exists(path(1) / "cc.rank1.group") && fs::exists(path(1) / "dd.rank1.group") &&
+            !fs::exists(path(0) / "bb.generation1.rank0.state"),
+            "peer disk victim is replayed on both ranks");
+    std::cout << "PASS paired disk LRU peer fallback\n";
 }
 void incompatible_tests(const std::filesystem::path& dir) {
     Pair pair;
@@ -987,6 +1033,47 @@ void generation_and_temp_pressure(const std::filesystem::path& root) {
     std::cout<<"PASS duplicate-generation conflicts per rank and both temporary spellings under asymmetric quota pressure\n";
 }
 
+// Golden retention trace: replacement, byte bound, entry bound, touch by resume and erase.
+// Expected lists and counters were recorded on the private RAM tier before it moved to the shared core.
+void lru_trace() {
+    const auto n = serialize_session(sample(0)).size();
+    struct Step { std::vector<std::string> list; std::uint64_t bytes, evictions; };
+    for (const auto bound : {0, 1}) {
+        // bound 0: three entries by bytes; bound 1: two entries by max_parked with an ample byte budget.
+        std::array<std::unique_ptr<Sessions>, 2> c;
+        for (unsigned r = 0; r < 2; ++r)
+            c[r] = bound == 0 ? std::make_unique<Sessions>(compat(r), r, 3 * n)
+                              : std::make_unique<Sessions>(compat(r), r, 100 * n, std::filesystem::path{}, 2);
+        Pair pair;
+        const auto capture = [&](const char *id) { pair.run([&](unsigned r, const auto &ex) { c[r]->capture(sample(r, id), ex); }); };
+        const auto resume = [&](const char *id) { pair.run([&](unsigned r, const auto &ex) { (void)c[r]->resume(id, false, ex); }); };
+        const auto check = [&](const Step &s, const char *what) {
+            for (unsigned r = 0; r < 2; ++r) {
+                const auto st = c[r]->stats();
+                require(c[r]->list() == s.list && st.bytes == s.bytes * n && st.evictions == s.evictions &&
+                        st.entries == s.list.size(), what);
+            }
+        };
+        capture("aa"); capture("bb");
+        if (bound == 0) {
+            capture("cc");                       check({{"aa", "bb", "cc"}, 3, 0}, "trace fill");
+            resume("aa"); capture("dd");         check({{"aa", "cc", "dd"}, 3, 1}, "trace evicts bb");
+            capture("cc");                       check({{"aa", "cc", "dd"}, 3, 1}, "trace replacement keeps count");
+            capture("ee");                       check({{"cc", "dd", "ee"}, 3, 2}, "trace evicts aa");
+            pair.run([&](unsigned r, const auto &ex) { c[r]->erase("dd", ex); });
+                                                 check({{"cc", "ee"}, 2, 2}, "trace erase");
+            resume("cc"); capture("ff"); capture("gg");
+                                                 check({{"cc", "ff", "gg"}, 3, 3}, "trace evicts ee after cc touch");
+        } else {
+            resume("aa"); capture("cc");         check({{"aa", "cc"}, 2, 1}, "trace max_parked evicts bb");
+            capture("aa");                       check({{"aa", "cc"}, 2, 1}, "trace max_parked replacement");
+            capture("dd");                       check({{"aa", "dd"}, 2, 2}, "trace max_parked evicts cc");
+        }
+        pair.run([&](unsigned r, const auto &ex) { (void)c[r]->resume(bound == 0 ? "bb" : "cc", false, ex); }, false);
+    }
+    std::cout << "PASS RAM retention golden trace (bytes and max_parked)\n";
+}
+
 void lru() {
     const auto n = serialize_session(sample(0)).size();
     std::array<std::unique_ptr<Sessions>, 2> c;
@@ -1036,9 +1123,24 @@ int main(int argc, char** argv) {
         std::cout << c.key() << '\n';
         return 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--ram-retention") {
+        // RAM tier only: no files, so the retention gate runs on every host.
+        try { lru(); lru_trace(); } catch (const std::exception &e) { std::cerr << "FAIL " << e.what() << "\n"; return 1; }
+        return 0;
+    }
     const auto dir = std::filesystem::temp_directory_path() / ("ds41-session-tests-" + session_generation());
     try {
         std::filesystem::create_directories(dir);
+#ifdef __linux__
+        require(setenv("STRIX_HASH_CACHE", (dir / "file-hashes").c_str(), 1) == 0,
+                "set temporary hash cache directory");
+#endif
+        if (argc == 2 && std::string_view(argv[1]) == "--disk-quota") {
+            quota_tests(dir);
+            quota_equal_mtime(dir);
+            std::filesystem::remove_all(dir);
+            return 0;
+        }
         envelopes();
         startup_failures();
         draft_envelopes();
@@ -1047,7 +1149,9 @@ int main(int argc, char** argv) {
         full_hash(dir);
         group_tests(dir);
         lru();
+        lru_trace();
         quota_tests(dir);
+        quota_equal_mtime(dir);
         incompatible_tests(dir);
         production_faults(dir);
         quota_and_cleanup(dir);

@@ -4,6 +4,7 @@
 // its default, and the segment launches against the per-segment calls. STRIX_DS41_ATTN_BENCH=1 adds timings.
 #include "strix/hip_ds41_attention.hpp"
 #include "strix/hip_ds41_formats.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -1152,7 +1153,7 @@ void prefill_bench(unsigned rows, unsigned heads, unsigned nwin, std::uint64_t p
     hipEvent_t e0, e1;
     check(hipEventCreate(&e0)); check(hipEventCreate(&e1));
     std::vector<int> forms;
-    { const char* e = std::getenv("STRIX_DS41_PF_BENCH_FORMS"); for (const char* c = e ? e : "0123"; *c; ++c) if (*c >= '0' && *c <= '9') forms.push_back(*c - '0'); }
+    { const char* e = ::strix::levers::raw("STRIX_DS41_PF_BENCH_FORMS"); for (const char* c = e ? e : "0123"; *c; ++c) if (*c >= '0' && *c <= '9') forms.push_back(*c - '0'); }
     const unsigned nf = static_cast<unsigned>(forms.size());
     std::vector<std::vector<float>> t(nf);
     for (unsigned k = 0; k < nf * reps + nf; ++k) {
@@ -1174,7 +1175,7 @@ void prefill_bench(unsigned rows, unsigned heads, unsigned nwin, std::uint64_t p
     for (unsigned f = 0; f < nf; ++f)
         std::printf("%s lean %d %.1f (%+.1f %%) [%.1f]", f ? "," : "", forms[f], t[f][reps / 2], 100.0 * (t[f][reps / 2] / t[0][reps / 2] - 1.0), t[f][0]);
     std::printf("\n");
-    if (std::getenv("STRIX_DS41_PF_BENCH_EXTRA") == nullptr) { check(hipEventDestroy(e0)); check(hipEventDestroy(e1)); return; }
+    if (::strix::levers::raw("STRIX_DS41_PF_BENCH_EXTRA") == nullptr) { check(hipEventDestroy(e0)); check(hipEventDestroy(e1)); return; }
     // lean 2 with AttentionView::max_visible (the grid's live chunks) at the default heads-per-wave rule and at Hpw 4 always
     float tl[2] = {0.0F, 0.0F};
     {
@@ -1223,7 +1224,7 @@ void prefill_bench(unsigned rows, unsigned heads, unsigned nwin, std::uint64_t p
 
 int main() {
     try {
-        if (std::getenv("STRIX_DS41_PF_ATTN_BENCH")) {   // prefill-shaped attention: lean equality + bench only
+        if (::strix::levers::raw("STRIX_DS41_PF_ATTN_BENCH")) {   // prefill-shaped attention: lean equality + bench only
             for (const unsigned heads : {32U, 64U}) {
                 lean_equal(0, 8, heads, 8, 5000, 4, true);
                 lean_equal(2, 8, heads, 8, 9000, 4, true);     // NaN payloads and signs in q
@@ -1248,7 +1249,7 @@ int main() {
             std::puts(failures == 0 ? "prefill attention lean checks pass" : "FAILED");
             return failures ? 1 : 0;
         }
-        if (std::getenv("STRIX_DS41_SLAB_TESTS_ONLY")) {
+        if (::strix::levers::raw("STRIX_DS41_SLAB_TESTS_ONLY")) {
             for (unsigned rows : {65U, 128U, 256U})
                 for (unsigned heads : {32U, 64U})
                     for (bool fused : {false, true}) slab_attention(rows,heads,fused);
@@ -1257,7 +1258,7 @@ int main() {
             std::puts(failures==0?"large attention slab checks PASS":"FAILED");
             return failures?1:0;
         }
-        if (std::getenv("STRIX_DS41_DSATTN_BENCH")) {   // attention benchmarks only
+        if (::strix::levers::raw("STRIX_DS41_DSATTN_BENCH")) {   // attention benchmarks only
             for (const std::uint64_t n : {511ULL, 1023ULL, 8191ULL, 32767ULL, 131071ULL}) for (const unsigned rows : {1U, 6U, 8U})
                 index_filter_direct(n, rows, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, true);
             for (const unsigned segs : {1U, 2U, 4U, 8U}) for (const unsigned heads : {32U, 64U}) segment_hpw_bench(segs, 1U, heads);
@@ -1271,7 +1272,7 @@ int main() {
             std::puts(failures == 0 ? "attention benchmarks pass" : "FAILED");
             return failures ? 1 : 0;
         }
-        const bool bench = std::getenv("STRIX_DS41_ATTN_BENCH") != nullptr;
+        const bool bench = ::strix::levers::raw("STRIX_DS41_ATTN_BENCH") != nullptr;
         caches(2, 333);
         caches(1, 300);
         caches(2, 333, 1);
@@ -1378,7 +1379,7 @@ int main() {
         index_and_select(524287, 1, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);
         index_and_select(524287, 2, 2, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);
         attention(1048575, 3, a::kTopK, false);
-        if (std::getenv("STRIX_DS41_ATTN_LONG") != nullptr) {  // minutes of host reference: 1M positions, 8-row windows
+        if (::strix::levers::raw("STRIX_DS41_ATTN_LONG") != nullptr) {  // minutes of host reference: 1M positions, 8-row windows
             index_and_select(1048575, 8, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);
             index_and_select(1048575, 8, 2, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);
             attention(1048575, 8, a::kTopK, false);

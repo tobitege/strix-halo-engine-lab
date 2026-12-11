@@ -1,20 +1,33 @@
 // Native ABI doubles in this translation unit are host control evidence only.
-#include "strix/deepseek41_batch_dspark.hpp"
+#include "strix/deepseek41/dspark/deepseek41_batch_dspark.hpp"
 #include "strix/deepseek41_prefill.hpp"
+#include "strix/deepseek41_prefix_lockstep.hpp"
+#include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/deepseek41_session_cache.hpp"
 #include "strix/deepseek41_serve_sched.hpp"
 #include "strix/deepseek41_serve_observe.hpp"
 #include "strix/deepseek41_serve_cache_policy.hpp"
 #include "strix/deploy/binding.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/pair/failure.hpp"
 #include "strix/pair/lockstep.hpp"
+#include "strix/pair/mode.hpp"
+#if __has_include("strix/deepseek41_serve_control.hpp")
+#include "strix/deepseek41_serve_control.hpp"
+#endif
 #include "strix/pair/embed_frame.hpp"
+#include "strix/pair/state_commit.hpp"
 #include "strix/ds41_attention.hpp"
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/batch_sampling.hpp"
+#include "strix/serve/job_sampling.hpp"
 #include "strix/serve/cycle_receipt.hpp"
+#include "strix/serve/decode_route.hpp"
 #include "strix/serve/deepseek_chat.hpp"
+#include "strix/serve/prefill_admission.hpp"
 #include "strix/serve/prefill_group.hpp"
+#include "strix/serve/step_gap.hpp"
 #include "strix/ds41_dense_plan.hpp"
 #include "strix/serve/session_api.hpp"
 #include "strix/serve/session_reservation.hpp"
@@ -98,6 +111,14 @@ const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> r
     for(auto r:rows){t+=" physical="+std::to_string(101+r.slot*17)+" token="+std::to_string(r.token);++witness::positions[r.slot];tokens_.push_back(r.token+1);}
     witness::record(t);if(witness::after_step)witness::after_step();return tokens_;
 }
+// Greedy fixture: no row samples, so the sampled-row overload is the greedy step.
+const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> rows, std::uint32_t sampled_rows,
+                                                    std::span<TokenSampler* const>) {
+    witness::check(sampled_rows==0U,"greedy fixture received sampled rows");return step(rows);
+}
+std::uint32_t BatchForward::sample_prefill_token(std::span<const float>, std::uint64_t, TokenSampler*) {
+    witness::check(false,"greedy fixture sampled a prefill row");return 0;
+}
 void BatchForward::exchange_host(std::span<const std::byte> out,std::span<std::byte> in) {
     witness::record("exchange "+witness::bytes(out));std::copy(out.begin(),out.end(),in.begin());
     if(witness::peer)witness::peer(out,in);
@@ -106,7 +127,7 @@ void BatchForward::exchange_host(std::span<const std::byte> out,std::span<std::b
 // actual lead still owns grouped planning, commits, flush and publication order.
 struct BatchSpeculator::Slots {};
 struct BatchSpeculator::ParkedPlan {PlannedStep plan;};
-BatchSpeculator::BatchSpeculator(BatchForward& f,ds41::dspark::DeviceDrafter& d,std::uint32_t n,BatchSpecOptions o)
+BatchSpeculator::BatchSpeculator(BatchForward& f,ds41::dspark::DeviceDrafter* d,std::uint32_t n,BatchSpecOptions o)
     :target_(f),drafter_(d),options_(o),controller_(n),slots_(std::make_unique<Slots>()),owners_(n),in_step_(n),coop_pending_(n){}
 BatchSpeculator::~BatchSpeculator() = default;
 void BatchSpeculator::start(std::uint32_t s,std::span<const std::uint32_t>) {witness::record("spec start "+std::to_string(s));}
@@ -155,9 +176,22 @@ struct CommunicatorStats {
 };
 class Communicator {
 public:
+    // The text fixture has no wire: a terminal pair notice (worker failure path) has nothing to send.
+    struct PairTransport {
+        void abort_pair(pair::Failure, std::string_view) noexcept {}
+    };
+    PairTransport& transport() noexcept {return transport_;}
     CommunicatorStats stats() const {return {};}
     void* device_exchange() const {return nullptr;}
+    // Host control vote of the shared import commit: the fixture peer echoes the local vote (both ranks agree).
+    struct HostTag {std::uint32_t kind=0,id=0;std::uint64_t seq=0;};
+    void exchange_host(std::span<const std::byte> out,std::span<std::byte> in,const HostTag&) {
+        std::memcpy(in.data(),out.data(),std::min(in.size(),out.size()));
+    }
+private:
+    PairTransport transport_;
 };
+enum class TagKind : std::uint32_t {control=4};
 // Image frame transfer is outside this text-only fixture (the real header needs HIP); never silently accept it.
 std::uint32_t crc32c(std::span<const std::byte>) noexcept {
     std::fputs("DS41 owner FAIL: text fixture reached image CRC\n",stderr);
@@ -199,6 +233,8 @@ public:
     struct GroupMember {
         std::uint32_t slot = 0;
         const std::vector<std::uint32_t>* prompt = nullptr;
+        bool sample = false;
+        strix::TokenSampler* sampler = nullptr;
     };
     serve::PrefillGroupCapacity group_capacity()const{return {};}
     std::uint32_t route_class(std::uint32_t)const{return 0;}
@@ -218,12 +254,13 @@ public:
         unsigned slot,at=0,units=0;std::vector<unsigned> prompt,ends;
     };
     bool has_cache()const{return false;}
-    strix::deepseek41::PrefixLookup lookup(const std::vector<unsigned>&){return {};}
+    strix::deepseek41::PrefixLookup lookup(const std::vector<unsigned>&,bool=false){return {};}
     bool prepare(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup&){return true;}
     void forget(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup&){}
+    strix::deepseek41::PrefixLookup settle(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup& hit,std::uint32_t,std::uint32_t){return hit;}
     bool admit(unsigned,bool=true){return false;}
-    std::unique_ptr<Task> begin(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,bool,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={}){witness::check(!embeds,"text fixture prefill begin received image");witness::record("prefill begin "+std::to_string(s));return std::make_unique<Task>(s,p);}
-    PrefillOutcome run(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,bool,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={}){witness::check(!embeds,"text fixture prefill run received image");Task t(s,p);return t.finish();}
+    std::unique_ptr<Task> begin(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,bool,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr){witness::check(!embeds,"text fixture prefill begin received image");witness::record("prefill begin "+std::to_string(s));return std::make_unique<Task>(s,p);}
+    PrefillOutcome run(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,bool,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr){witness::check(!embeds,"text fixture prefill run received image");Task t(s,p);return t.finish();}
     std::vector<PrefillOutcome> run_group(const std::vector<GroupMember>& members,const std::vector<bool>& insert){
         witness::check(members.size()>=2 && insert.size()==members.size(),"prefill group members and insert flags");
         std::vector<PrefillOutcome> outcomes;
@@ -270,7 +307,9 @@ void actual_lead(Args a,const Prepare& prepare) {
     witness::queue=&queue;
     witness::peer=[](auto out,auto in){if(out.size()!=512)return;Control c;std::memcpy(&c,out.data(),offsetof(Control,extra_rows));
         if(c.command==static_cast<unsigned>(Command::import_state))witness::import_digest=c.pkey;
-        if(c.command==static_cast<unsigned>(Command::heartbeat)){c.pkey=witness::import_digest?witness::import_digest:1;std::memcpy(in.data(),&c,offsetof(Control,extra_rows));}};
+        if(c.command==static_cast<unsigned>(Command::heartbeat)){c.pkey=witness::import_digest?witness::import_digest:1;std::memcpy(in.data(),&c,offsetof(Control,extra_rows));}
+        // The echoed frame stands for rank 1: the Lockstep control rejects a peer that reports the same rank.
+        Control r;std::memcpy(&r,in.data(),offsetof(Control,extra_rows));r.rank=r.rank==0U?1U:0U;std::memcpy(in.data(),&r,offsetof(Control,extra_rows));};
     serve::ApiConfig config;config.model_id="host-ds41";config.default_max_tokens=3;
     config.sampling_policy="greedy";config.default_thinking=false;
     std::vector<std::string> words{"a","b","c","d","e","f","g","h","i","j","<eos>"};
@@ -285,12 +324,16 @@ void actual_lead(Args a,const Prepare& prepare) {
     Server server;
     config.on_drain=[&]{state.draining.store(true);queue.shutdown();};
     prepare(queue,api,config,imports,session_jobs);
-    std::thread http_thread([]{});
+    const bool pair_import_commit=a.pair_import_commit;
+    const bool engine_samples=stage==nullptr;  // the serve main's capability word (outside the extracted region)
 #include "ownership.inc"
 #ifdef DS41_OWNER_ADOPTED
     bool http_stopped=false;
     native_stop_http=[&]{if(!http_stopped){server.stop();http_stopped=true;}};
 #endif
+    // The actual lead runs the owner through native_run (serve_native_loop in the serve binary); the fixture has no listener.
+    bool native_serving=true;
+    const auto native_run=[&]{runtime.run();};
 #define session_generation fixture_session_generation
 #include "owner.inc"
 #undef session_generation

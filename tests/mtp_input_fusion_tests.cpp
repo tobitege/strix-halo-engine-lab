@@ -1,4 +1,4 @@
-#include "strix/mtp_input_fusion.hpp"
+#include "strix/spec/mtp/mtp_input_fusion.hpp"
 
 #include <iostream>
 #include <cmath>

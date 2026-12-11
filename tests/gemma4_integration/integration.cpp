@@ -3,6 +3,8 @@
 #include "gemma4/prefill/prefill.hpp"
 #include "gemma4/kernels/capture_guard.hpp"
 #include "../gemma4_dflash/fixture.hpp"
+#include "../gemma4_session/sampling_oracle.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -76,7 +78,7 @@ e::Result serial(e::Backend& backend, const e::Request& request) {
         auto tx = state->begin(); const g4::RowPlan row{0,0,p,anchor,tx.get(),0,true};
         const auto result = backend.forward_rows({&row,1}); tx->commit(1);
         if (p+1 < request.prompt.size()) continue;
-        anchor = e::select_token(result.logits,request.sampling,out.rng_draws); out.ids.push_back(anchor);
+        anchor = gemma4_test::reference_token(result.logits,request.sampling,p+1,out.rng_draws); out.ids.push_back(anchor);
         if (std::find(request.stop_ids.begin(),request.stop_ids.end(),anchor) != request.stop_ids.end()) { out.status = e::Status::stopped; break; }
     }
     if (out.status == e::Status::running) out.status = e::Status::length;
@@ -282,14 +284,16 @@ void host_tests(bool off) {
         const auto s = native_draft.submit(req); native_draft.run(); check_equal(native_draft.result(s),reference);
         if (!off) CHECK(native_draft.result(s).acceptance.attempted > 0);
     }
-    // Sampling RNG is per stream and disables speculative selection.
+    // Sampled streams use independent state and the same draws as serial.
     auto sampled = r; sampled.sampling = {0.8F,0.9F,12,123,0};
     const auto sampled_gold = serial(backend,sampled);
-    auto log = std::make_shared<DraftLog>(); sampled.dflash = e::DraftMode::on;
-    e::Coordinator sampling(backend,[=] { return std::make_unique<FakeDraft>(reference.ids,r.prompt.size()-1,0,0,log); });
+    sampled.dflash = e::DraftMode::on;
+    e::Coordinator sampling(backend,[&] { return std::make_unique<FakeDraft>(
+        reference.ids,r.prompt.size()-1,0,0,std::make_shared<DraftLog>()); });
     for (unsigned s = 0; s < 4; ++s) sampling.submit(sampled);
     sampling.run(); for (unsigned s = 0; s < 4; ++s) check_equal(sampling.result(s),sampled_gold);
-    CHECK(log->proposals == 0); CHECK(sampled_gold.rng_draws == sampled.max_tokens);
+    CHECK((sampling.result(0).acceptance.attempted == 0) == off);
+    CHECK(sampled_gold.rng_draws == sampled.max_tokens);
     e::CostModel costs; CHECK(costs.choose(1,7) == 0);
     for (unsigned n = 0; n < 8; ++n) { costs.observe(1,0,10,1); costs.observe(1,3,20,4); costs.observe(1,7,100,8); }
     CHECK(costs.choose(1,7) == 3); CHECK(costs.choose(4,7) == 0);
@@ -312,9 +316,15 @@ void host_tests(bool off) {
     std::uint64_t draws = 0;
     const float tied[] = {2,2,1}; CHECK(e::select_token(tied,{},draws) == 0); CHECK(draws == 0);
     refuses([&] { const float bad[] = {0,std::numeric_limits<float>::quiet_NaN()}; (void)e::select_token(bad,{},draws); });
-    const float uniform[] = {1,1,1,1}; const unsigned known[] = {3,1,0,3,0,1,0,3};
-    e::Sampling policy; policy.temperature = 1;
-    for (const auto expected : known) CHECK(e::select_token(uniform,policy,draws) == expected);
+    const float uniform[] = {1,1,1,1}; const unsigned known[] = {2,2,3,3,1,2,1,2};
+    e::Sampling policy; policy.temperature = 1; policy.request_identity = 1;
+    for (std::size_t position = 0; position < std::size(known); ++position) {
+        std::uint64_t reference_draws = position;
+        const auto expected = gemma4_test::reference_token(uniform,policy,position,reference_draws);
+        CHECK(expected == known[position]);
+        CHECK(e::select_token(uniform,policy,draws,position) == expected);
+        CHECK(draws == reference_draws);
+    }
     // candidate_order == the comparator sort it replaced (descending logit, low id on ties, -0 == +0), full and top-k.
     {
         std::uint64_t z = 7;
@@ -389,20 +399,23 @@ public:
     std::size_t prefill_chunk_rows() const override { return chunk; }
     bool prefill_matches_decode() const override { return matches; }
     bool prefill_batch_supported() const override { return supported; }
-    e::PrefillRows prefill_rows(g4::KvTxn& tx, std::span<const std::uint32_t> tokens, bool hidden, bool taps) override {
+    e::PrefillRows prefill_rows(g4::KvTxn& tx, std::span<const std::uint32_t> tokens, g4::HiddenDemand demand, bool taps) override {
+        const bool hidden = demand != g4::HiddenDemand::none;
         requested.push_back(taps);
         std::vector<g4::RowPlan> rows;
         for (std::size_t i = 0; i < tokens.size(); ++i) rows.push_back({0,0,tx.frontier()+i,tokens[i],&tx,i,true,hidden});
         auto pass = host.forward_rows(rows);
         e::PrefillRows out; out.tap_width = pass.tap_width;
         if (hidden) out.hidden = std::move(pass.hidden);
+        // last_committed: the last row alone, as the device prefill exports it.
+        if (demand == g4::HiddenDemand::last_committed) out.hidden.erase(out.hidden.begin(), out.hidden.end()-std::ptrdiff_t(out.hidden.size()/tokens.size()));
         if (!g4::prefill::lever_enabled(g4::prefill::lever_pinned_taps)) { out.taps = std::move(pass.taps); return out; }
         out.levers = g4::prefill::lever_pinned_taps;
         if (taps) { held = std::move(pass.taps); out.tap_view = held; }
         return out;
     }
     // Batched calls as the device backend makes them: one result per stream, views valid until the next call.
-    std::vector<e::PrefillRows> prefill_rows_batch(std::span<const e::PrefillItem> items, bool hidden, bool taps) override {
+    std::vector<e::PrefillRows> prefill_rows_batch(std::span<const e::PrefillItem> items, g4::HiddenDemand hidden, bool taps) override {
         ++batch_calls; batch_width = std::max(batch_width,items.size());
         std::size_t total = 0;
         for (const auto& item : items) total += item.tokens.size();
@@ -425,12 +438,14 @@ public:
 struct StageLog { std::vector<float> taps, hidden; std::vector<std::uint64_t> positions; std::size_t empty_taps = 0; };
 // Session shapes of the three drafter families: DFlash consumes taps through
 // stage(); EAGLE consumes taps and final hidden rows through stage_rows(); MTP
-// keeps only final hidden rows and declares wants_taps() false.
+// keeps only the last committed final hidden row (HiddenDemand::last_committed) and declares wants_taps() false.
 class ShapeDraft final : public e::DraftSession {
 public:
     ShapeDraft(int family, std::vector<std::uint32_t> gold, std::size_t base, std::shared_ptr<StageLog> log)
         : family_(family), gold_(std::move(gold)), base_(base), log_(std::move(log)) {}
-    bool wants_hidden() const override { return family_ != 0; }
+    g4::HiddenDemand hidden_demand() const override {
+        return family_ == 0 ? g4::HiddenDemand::none : family_ == 1 ? g4::HiddenDemand::all_rows : g4::HiddenDemand::last_committed;
+    }
     bool wants_taps() const override { return family_ != 2; }
     void append(std::span<const float> taps, std::span<const std::uint64_t> positions) override {
         log_->taps.insert(log_->taps.end(),taps.begin(),taps.end());
@@ -439,7 +454,8 @@ public:
     void stage_rows(std::span<const float> taps, std::span<const float> hidden, std::span<const std::uint32_t> next,
                     std::span<const std::uint64_t> positions) override {
         if (family_ == 0) { e::DraftSession::stage_rows(taps,hidden,next,positions); return; }
-        CHECK(hidden.size() == positions.size()*16);
+        if (family_ == 1) CHECK(hidden.size() == positions.size()*16);
+        else CHECK(hidden.empty() || hidden.size() == 16 || hidden.size() == positions.size()*16); // last row / decode rows
         if (family_ == 2 && taps.empty()) ++log_->empty_taps;
         else CHECK(taps.size() == positions.size()*80);
         log_->hidden.insert(log_->hidden.end(),hidden.begin(),hidden.end());
@@ -487,7 +503,7 @@ void prefill_batch_tests() {
         CHECK((backend.batch_calls > 0) == (batched > 0));
         return backend.batch_calls;
     };
-    const auto* off = std::getenv("STRIX_G4_PREFILL_BATCH");
+    const auto* off = ::strix::levers::raw("STRIX_G4_PREFILL_BATCH");
     const bool batching = !off || std::string(off) != "0";  // off: the same outputs, one call per stream
     CHECK((run(8,true,1) > 0) == batching); CHECK(!batching || backend.batch_width >= 2);
     CHECK((run(8,true,0) > 0) == batching);
@@ -605,9 +621,8 @@ void decode_export_tests() {
                 e::Coordinator c(backend,factory); const auto s = c.submit(q); c.run();
                 check_equal(c.result(s),reference);
                 results[trim] = c.result(s);
-                // Greedy drafting: only the MTP shape (no tap consumer) skips taps.
-                // Sampled requests run without a drafter, so every pass may skip them.
-                if (trim && req.sampling.temperature == 0) CHECK((trimmed.taps_skipped > 0) == (family == 2));
+                // The MTP shape skips taps because it has no tap consumer.
+                if (trim) CHECK((trimmed.taps_skipped > 0) == (family == 2));
             }
             CHECK(results[0].ids == results[1].ids && results[0].digest == results[1].digest);
             CHECK(results[0].acceptance.accepted == results[1].acceptance.accepted);
@@ -777,15 +792,14 @@ void chat_tests(const std::filesystem::path& tokenizer_path) {
 #endif
     for (const auto* path : {"/health","/v1/models","/v1/capabilities"}) { req.method = "GET"; req.path = path; Writer w; api.handle(req,w); CHECK(w.status == 200); }
     refuses([&] { auto bad = Json(request_json.as_object()); bad.set("logprobs",true); (void)e::parse_chat_request(bad); });
-    // Sampled requests force serial selection even when DFlash was requested
-    // and no drafter is installed. Keep API admission aligned with Coordinator.
+    // Forced DFlash requires a drafter for both greedy and sampled requests.
     const auto sampled_json = strix::serve::parse_json_unique(R"({"messages":[{"role":"user","content":"OK"}],"temperature":1,"top_k":1,"dflash":"on","max_tokens":4})");
     const auto sampled_request = e::parse_chat_request(sampled_json);
     ScriptBackend sampled; sampled.scripts = {{adapter.prepare(sampled_request.input).ids.size(),tokenizer->encode("OK<eos>")}};
     e::Api sample_api(sampled,tokenizer);
     strix::serve::HttpRequest sample_req; sample_req.method = "POST"; sample_req.path = "/v1/chat/completions"; sample_req.body = sampled_json.dump();
-    Writer sample_writer; sample_api.handle(sample_req,sample_writer); CHECK(sample_writer.status == 200);
-    CHECK(sample_writer.body.find("serial-sampling") != std::string::npos);
+    Writer sample_writer; sample_api.handle(sample_req,sample_writer); CHECK(sample_writer.status == 400);
+    CHECK(sample_writer.body.find("DFlash on requires a drafter") != std::string::npos);
     req.method = "GET"; req.path = "/v1/deployment";
     Writer plan; api.handle(req,plan);
     CHECK(plan.status == 200 && plan.body == R"({"schema":"strix-deployment-v1"})");

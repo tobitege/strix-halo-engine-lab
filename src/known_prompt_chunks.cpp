@@ -2,6 +2,7 @@
 #include "strix/known_prompt_chunks.hpp"
 #include "strix/known_prefill_limits.hpp"
 #include "strix/qpf2k_defaults.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/serial_decode_replay.hpp"
 
@@ -53,7 +54,7 @@ KnownPromptChunkCursor::KnownPromptChunkCursor(KnownPromptChunkRequest request,
 
 void KnownPromptChunkCursor::set_tail_backend(KnownPromptWindowBackend& tail) {
     const auto limit=tails_.empty()?request_.logical_rows:tails_.back()->logical_rows();
-    if(progress_.consumed_prompt_tokens || progress_.failed || !request_.tiled_prefill || request_.all_row_heads ||
+    if(progress_.consumed_prompt_tokens || progress_.failed || !request_.tiled_prefill || (request_.all_row_heads && !request_.score_prompt_schedule) ||
        !tail.supports_tiled_prefill() || tail.logical_rows()<16U || tail.logical_rows()>=limit ||
        tail.output_policy()!=request_.output_policy || request_.output_policy==KnownWindowOutputPolicy::state_only)
         throw std::invalid_argument("known prompt tail backend must be a smaller tiled backend set before the first chunk");
@@ -90,10 +91,13 @@ bool KnownPromptChunkCursor::advance() {
     // blocks of a multiple of 128 rows (at most T), each as the first rows of the T owner's arena, instead of T blocks and
     // the 1024/256 tails; the last remaining mod 128 rows then run as the ladder runs them (64/16 tails, serial rows).
     // Bit 4: the ladder's leading multiple-of-128 tail units merged into one partial block of the T owner.
-    static const bool balanced_raw=[]{const char* v=std::getenv("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&16UL)!=0UL;}();
-    static const bool merged_raw=[]{const char* v=std::getenv("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&4UL)!=0UL;}();
+    static const bool balanced_raw=[]{const char* v=::strix::qpf2k::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&16UL)!=0UL;}();
+    static const bool merged_raw=[]{const char* v=::strix::qpf2k::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&4UL)!=0UL;}();
     const bool defaults_off=qpf2k::suppressed(qpf2k::Item::sched,windows_.gsq_model());
     const bool balanced_env=balanced_raw&&!defaults_off,merged_env=merged_raw&&!defaults_off;
+    // Prompt packet (READY prefill option, admitted per request): every remaining ladder unit in that one partial block
+    // (bit-changing; see known_prefill_limits.hpp).
+    const bool packet_env=request_.prompt_packet&&!defaults_off;
     // Per prompt (decided at its first unit): only where the balanced plan is bitwise equal to the ladder.
     if(balanced_<0) {
         std::vector<std::uint32_t> ladder=request_.ladder_tail_rows;
@@ -101,8 +105,10 @@ bool KnownPromptChunkCursor::advance() {
         balanced_=balanced_env&&known_prefill_balanced_eligible(remaining,request_.logical_rows,ladder)?1:0;
         if(balanced_env && !planning_only_) std::fprintf(stderr,"qpf2k sched balanced %s for %zu rows\n",balanced_?"on":"off (ladder differs)",remaining);
     }
-    const bool balanced=balanced_==1&&request_.schedule_extensions&&request_.tiled_prefill&&!request_.all_row_heads&&!state_only&&
-        windows_.supports_tiled_prefill()&&windows_.output_policy()!=KnownWindowOutputPolicy::all_rows&&
+    const bool partial_blocks = request_.schedule_extensions && request_.tiled_prefill && !state_only &&
+        windows_.supports_tiled_prefill() && (request_.score_prompt_schedule ||
+        (!request_.all_row_heads && windows_.output_policy()!=KnownWindowOutputPolicy::all_rows));
+    const bool balanced=balanced_==1&&partial_blocks&&
         known_prefill_balanced_rows(remaining,request_.logical_rows)!=0U;
     bool partial=false,merged_unit=false;
     if(balanced) {
@@ -110,11 +116,12 @@ bool KnownPromptChunkCursor::advance() {
         window=true;tail=false;backend=&windows_;block=static_cast<std::uint32_t>(size);partial=block!=request_.logical_rows;
     }
     // Bit 4 (not balanced): merge the ladder's leading multiple-of-128 tail units into one partial block of the T owner.
-    if(!window&&merged_env&&balanced_==0&&request_.schedule_extensions&&request_.tiled_prefill&&!request_.all_row_heads&&!state_only&&
-       windows_.supports_tiled_prefill()&&windows_.output_policy()!=KnownWindowOutputPolicy::all_rows) {
+    if(!window&&(merged_env||packet_env)&&balanced_==0&&partial_blocks) {
         std::vector<std::uint32_t> ladder=request_.ladder_tail_rows;
         if(ladder.empty()) for(auto* t:tails_) ladder.push_back(t->logical_rows());
-        if(const auto merged=known_prefill_merged_tail_rows(remaining,request_.logical_rows,ladder)) {
+        if(const auto merged=known_prefill_tail_block_rows(remaining,request_.logical_rows,ladder,merged_env,packet_env)) {
+            if(packet_env && !planning_only_ && merged!=known_prefill_merged_tail_rows(remaining,request_.logical_rows,ladder))
+                std::fprintf(stderr,"qpf2k sched packet %llu of %zu remaining rows on the T%u owner\n",static_cast<unsigned long long>(merged),remaining,static_cast<unsigned>(request_.logical_rows));
             window=true;tail=false;backend=&windows_;block=static_cast<std::uint32_t>(merged);partial=true;merged_unit=true;
         }
     }
@@ -139,7 +146,7 @@ bool KnownPromptChunkCursor::advance() {
         deferred_=false;
         try {windows_.finish_deferred();} catch(...) {progress_.failed=true;has_logits_=false;selection_.reset();throw;}
     }
-    static const bool defer_env=[]{const char* v=std::getenv("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&2UL)!=0UL;}();
+    static const bool defer_env=[]{const char* v=::strix::qpf2k::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&2UL)!=0UL;}();
     const bool defer=headless&&defer_env&&!defaults_off&&request_.schedule_extensions&&request_.schedule_defer&&!tail&&backend==&windows_&&remaining-block>=(balanced?16U:request_.logical_rows);
     const auto rows=window?block:1U;
     const KnownPromptChunkUnit unit{progress_.next_position,progress_.next_position+rows,

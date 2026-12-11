@@ -1,5 +1,6 @@
 #include "strix/ds41_formats.hpp"
 #include "strix/ds41_native_fp8.hpp"
+#include "strix/levers.hpp"
 
 #include <bit>
 #include <cmath>
@@ -219,7 +220,7 @@ int main() try {
     }
 
     // The original checkpoint, when given: every dense tensor of layer 0 reads and passes the check.
-    if (const char* dir = std::getenv("STRIX_DS41_NATIVE_FP8"); dir != nullptr && *dir != 0) {
+    if (const char* dir = ::strix::levers::raw("STRIX_DS41_NATIVE_FP8"); dir != nullptr && *dir != 0) {
         SafetensorsCheckpoint ck(dir);
         struct Site { const char* model; std::size_t rows, width; };
         for (const Site s : {Site{"blk.0.attn_q_a.weight", 1280, 5120}, Site{"blk.0.attn_q_b.weight", 32768, 1280}, Site{"blk.0.attn_kv.weight", 512, 5120},

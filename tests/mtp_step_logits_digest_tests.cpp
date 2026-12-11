@@ -1,4 +1,4 @@
-#include "strix/mtp_step_logits_digest.hpp"
+#include "strix/spec/mtp/mtp_step_logits_digest.hpp"
 #include "strix/qwen_target_state_digest.hpp"
 #include <cstdio>
 #include <stdexcept>

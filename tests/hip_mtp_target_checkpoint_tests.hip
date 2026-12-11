@@ -1,4 +1,4 @@
-#include "strix/hip_mtp_target_checkpoint.hpp"
+#include "strix/spec/mtp/hip_mtp_target_checkpoint.hpp"
 #include "rotary_mock.hpp"
 #include "strix/indexed_attention_state.hpp"
 #include <algorithm>

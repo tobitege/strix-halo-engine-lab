@@ -1,8 +1,12 @@
 #include "strix/deepseek41_model.hpp"
+#include "strix/ds41_prepared_load.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/levers.hpp"
 
 #include <bit>
+#include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <sstream>
@@ -233,6 +237,90 @@ Fixture small_draft() {
     return f;
 }
 
+void test_prepared_pack() {
+    namespace fs = std::filesystem;
+    namespace prepared = strix::ds41::prepared;
+    const auto root = fs::temp_directory_path() / ("strix-ds41-prepare-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directory(root);
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code error; fs::remove_all(path, error); }
+    } cleanup{root};
+    const auto file = root / "target.gguf";
+    const auto fixture = small_target();
+    const auto target = strix::deepseek41::validate_target(fixture.info());
+    auto bytes = fixture.bytes();
+    prepared::Inventory inventory;
+    for (const auto& t : target.manifest.tensors) {
+        if (!t.name.ends_with("_exps.weight")) continue;
+        inventory.emplace(t.name, t.byte_size / 2);
+        // Each rank reads a distinct prefix byte on every expert tensor.
+        bytes.at(static_cast<std::size_t>(t.absolute_offset)) = 11;
+        bytes.at(static_cast<std::size_t>(t.absolute_offset + t.byte_size / 2)) = 23;
+    }
+    { std::ofstream out(file, std::ios::binary); out << bytes; }
+    const auto parent = root / "cache";
+#if defined(_WIN32)
+    if (_putenv_s("STRIX_DS41_PREPARED_ROOT", parent.string().c_str()) != 0) throw std::runtime_error("could not set test cache root");
+#else
+    if (setenv("STRIX_DS41_PREPARED_ROOT", parent.c_str(), 1) != 0) throw std::runtime_error("could not set test cache root");
+#endif
+    prepared::prepare(file, {}, {}, 1, 2, false, true, 4, true);
+    expect(!fs::exists(parent), "dry-run leaves an absent pack root untouched");
+    const auto rejects_pack = [&](const auto& action, std::string_view reason) {
+        try { action(); expect(false, "expected preparation to reject " + std::string(reason)); }
+        catch (const std::runtime_error& e) {
+            expect(std::string_view(e.what()).find(reason) != std::string_view::npos, "wrong preparation failure: " + std::string(e.what()));
+        }
+    };
+#if defined(__linux__)
+    // sysfs has zero allocatable bytes. Both paths must refuse before any mkdir.
+    const auto low = fs::path("/sys") / root.filename() / "pack";
+    for (const bool dry_run : {true, false}) {
+        rejects_pack([&] { prepared::prepare(file, {}, low, 1, 2, false, true, 4, dry_run); }, "insufficient disk space");
+        expect(!fs::exists(low.parent_path()), "low disk leaves an absent pack root untouched");
+    }
+#endif
+    rejects_pack([&] { prepared::prepare(file, {}, {}, 1, 2, false, true, 1); }, "partial layer packs");
+    rejects_pack([&] { prepared::prepare(file, {}, parent / "partial", 1, 2, false, true, 1); }, "partial layer packs");
+    prepared::prepare(file, {}, {}, 1, 2, false, true, 4);
+    const auto ns = prepared::name_space(file, {}, target, 1, 2, false, true);
+    const auto dir = parent / prepared::directory_name(ns, 1, false, true);
+    expect(prepared::select_directory(parent, nullptr, ns) == dir, "discovery accepts the provisioned pack");
+    const prepared::Reader reader(dir, ns);
+    reader.verify(inventory);
+    for (const auto& [name, size] : inventory)
+        reader.load(name, size, [&](prepared::Bytes part, std::uint64_t offset) {
+            expect(offset == 0 && part.front() == 23, "rank-local expert bytes match the original GGUF");
+        });
+    const auto manifest_stamp = prepared::source_stamp(dir / "manifest");
+    prepared::prepare(file, {}, {}, 1, 2, false, true, 4);
+    expect(prepared::source_stamp(dir / "manifest") == manifest_stamp, "rerun verifies without writing a new manifest");
+    rejects_pack([&] { prepared::prepare(file, {}, dir, 0, 2, false, true, 4); }, "namespace mismatch");
+
+    const auto partial = root / "partial";
+    prepared::prepare(file, {}, partial, 1, 2, false, true, 1);
+    rejects_pack([&] { prepared::prepare(file, {}, partial, 1, 2, false, true, 4); }, "tensor inventory mismatch");
+
+    const auto unexpected = dir / "unexpected.bin";
+    { std::ofstream out(unexpected); out << 'x'; }
+    rejects_pack([&] { prepared::prepare(file, {}, {}, 1, 2, false, true, 4); }, "unexpected tensor shard");
+    fs::remove(unexpected);
+    const auto& [last_name, last_bytes] = *inventory.rbegin();
+    const auto shard = dir / (last_name + ".bin");
+    expect(fs::file_size(shard) > last_bytes, "last shard has alignment padding");
+    { std::fstream out(shard, std::ios::binary | std::ios::in | std::ios::out);
+      out.seekp(static_cast<std::streamoff>(last_bytes)); out.put('!'); }
+    rejects_pack([&] { prepared::prepare(file, {}, {}, 1, 2, false, true, 4); }, "nonzero tensor padding");
+    { std::fstream out(shard, std::ios::binary | std::ios::in | std::ios::out);
+      out.seekp(static_cast<std::streamoff>(last_bytes)); out.put('\0'); }
+    { std::fstream out(shard, std::ios::binary | std::ios::in | std::ios::out); out.put('!'); }
+    rejects_pack([&] { prepared::prepare(file, {}, {}, 1, 2, false, true, 4); }, "payload checksum mismatch");
+    expect(prepared::source_stamp(dir / "manifest") == manifest_stamp && !fs::exists(dir.string() + ".incomplete"),
+           "verification failure leaves the committed pack in place");
+}
+
 #include "deepseek41_real_config.inc"
 
 strix::ModelContentIdentity identity_from_hex(std::string_view hex) {
@@ -246,6 +334,7 @@ strix::ModelContentIdentity identity_from_hex(std::string_view hex) {
 
 int main() try {
     using namespace strix::deepseek41;
+    test_prepared_pack();
 
     // GGUF reader: numeric arrays are retained only on request (the default reader keeps summaries).
     {
@@ -369,10 +458,10 @@ int main() try {
     }
 
     // Optional: the real files' headers (set the paths on a node).
-    if (const char* path = std::getenv("STRIX_DEEPSEEK41_GGUF")) {
+    if (const char* path = ::strix::levers::raw("STRIX_DEEPSEEK41_GGUF")) {
         const auto model = validate_target(read_file(path));
         expect(model.manifest.tensors.size() == 1046, "real file: 1,046 tensors validate");
-        if (const char* draft = std::getenv("STRIX_DEEPSEEK41_DRAFT_GGUF"))
+        if (const char* draft = ::strix::levers::raw("STRIX_DEEPSEEK41_DRAFT_GGUF"))
             expect(validate_draft(read_file(draft), model.config).manifest.tensors.size() == 81, "real draft file: 81 tensors validate");
         std::cout << "real file headers validated\n";
     }

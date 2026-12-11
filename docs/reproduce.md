@@ -1,5 +1,7 @@
 # Reproduce engine measurements
 
+See [benchmark campaigns](benchmark-campaigns.md) for the product-default matrix and the public DeepSeek fixed-prompt protocol.
+
 The kit records token-identified workloads and produces issue-ready JSON and Markdown.
 This guide describes the current kit, rather than asserting reproduction of every README campaign.
 
@@ -66,7 +68,7 @@ example filename.
 
 ```bash
 cmake -S . -B build \
-  -DSTRIX_FAMILY_DEEPSEEK41=ON -DSTRIX_DS41_TRELLIS=ON \
+  -DSTRIX_FAMILY_DEEPSEEK41=ON \
   -DSTRIX_DS41_TRELLIS_API=dense_r1 \
   -DSTRIX_DS41_TRELLIS_LIBRARY=TRELLIS/build-qualification-v03/libstrix_trellis.a \
   -DSTRIX_DS41_TRELLIS_INCLUDE_DIR=TRELLIS/include
@@ -127,7 +129,7 @@ and manifests. Unpinned sizes must be read from actual manifests/files; bpw is n
 | DeepSeek pair packs | [DeepSeek-V4.1-Flash-1017-strix-trellis-EXL3](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-trellis-EXL3) | Project packs in same repository; immutable revision not recorded by fetcher | `ours-K4/*`, `ours-K5/*`, `mixB.txt`, `aux/vocab/*.bin`, `aux/draft-keep-stats.jsonl`; copy vocabulary to `vocab/` for pairs | Unpinned | DeepSeek MIT; preserve adopted pack/code notices separately. |
 | GLM | [GLM-5.3-Flash-exl3-mirror](https://huggingface.co/hyukudan/GLM-5.3-Flash-exl3-mirror) | `turboderp/GLM-5.3-Flash-exl3@2a30229e`, 4.05 bpw | Under `glm/`: `*.safetensors`, `*.json`, optional `*.txt`, `*.jinja`, `*.model`, including tokenizer | Exact bytes unpinned (4.05 bpw) | MIT; retain model/conversion notices. |
 | MiniMax | [MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.06-bpw-mirror](https://huggingface.co/hyukudan/MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.06-bpw-mirror) | `Mia-AiLab/MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.06-bpw@c33e7a66` | Under `minimax/`: same EXL3 patterns plus `dspark/*` | Exact bytes unpinned (3.06 bpw) | MiniMax Community License, non-commercial by default; attribution **Built with MiniMax M3.1-Flash**. Review commercial/distribution permission. |
-| MiniMax EXL3 draft | same MiniMax mirror | Project packs: the `dspark/` draft re-quantized to EXL3 4-bit (fc included) with `src/minimax/dspark/ref/quant_draft.py --K 4 --fc` | Under `minimax-drafts/`: `dspark-exl3-K4fc-sh/` (production, scaled-Hessian metric) and `dspark-exl3-K4fc/` (previous pack); each `config.json`, `model-dspark-exl3.safetensors`, `model.safetensors.index.json` | 1,134,088,202 bytes per weight file; sha256 `341142bb9d2b9cbe35ccdd5c32f9b21ca374cdc268f988e5ac843becc03f941d` (K4fc-sh) and `29b86c0e9df79eefce92146f498ca720a7e0703301cb44a720a07ab1566872d2` (K4fc), all files in the mirror's `SHA256SUMS` | Same MiniMax Community License and attribution as the MiniMax row. |
+| MiniMax EXL3 draft | same MiniMax mirror | Project packs: the `dspark/` draft re-quantized to EXL3 4-bit (fc included) with `tools/minimax/dspark/ref/quant_draft.py --K 4 --fc` | Under `minimax-drafts/`: `dspark-exl3-K4fc-sh/` (production, scaled-Hessian metric) and `dspark-exl3-K4fc/` (previous pack); each `config.json`, `model-dspark-exl3.safetensors`, `model.safetensors.index.json` | 1,134,088,202 bytes per weight file; sha256 `341142bb9d2b9cbe35ccdd5c32f9b21ca374cdc268f988e5ac843becc03f941d` (K4fc-sh) and `29b86c0e9df79eefce92146f498ca720a7e0703301cb44a720a07ab1566872d2` (K4fc), all files in the mirror's `SHA256SUMS` | Same MiniMax Community License and attribution as the MiniMax row. |
 | MiniMax draft provenance | [MiniMax-M3.1-Flash-DFlash2-mirror](https://huggingface.co/hyukudan/MiniMax-M3.1-Flash-DFlash2-mirror) | `incoai/MiniMax-M3.1-Flash-DFlash2@ac07a7c1` | Draft source; fetcher selects `dspark/*` from main MiniMax mirror rather than this separate mirror | Unpinned | Retain MiniMax and draft conversion terms. |
 | MiniMax H3 | Upstream only | [`Comfy-Org/MiniMax-H3@54472221`](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/54472221d27c695fca9621b0c3ed52f06c4af707), base `MiniMaxAI/MiniMax-H3@0919fb68` | `diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors`, `vae/minimax_h3_video_vae_fp16.safetensors`, `vae/minimax_h3_audio_vae_fp32.safetensors`; 6-step LoRA and fast video VAE have no pinned public source; `te-pack/` built locally | 20,970,379,616 + 5,207,808,496 + 605,254,808 bytes | MiniMax H3 Community License: use and redistribution only outside the EU, UK, Republic of Korea and USA; NOTICE text required. |
 | MiniMax H3-Image | Upstream only | [`Comfy-Org/MiniMax-H3-Image@0bb149f5`](https://huggingface.co/Comfy-Org/MiniMax-H3-Image/tree/0bb149f51e3156ed4b90dd45d5620346bfe1df8f), base `MiniMaxAI/MiniMax-H3-Image@5f904730` | `diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors` or `..._w4a8.safetensors`, `vae/minimax_h3_image_vae_fp16.safetensors` (the runner's `--model` layout) | 20,979,314,802 or 12,549,794,530 + 1,168,505,312 bytes | MiniMax-H3-Image Community License, same territory clause. |
@@ -618,21 +620,25 @@ prefill (`glm_score.sh PEER BIN MODEL PROMPT OUT [ENV...]`, last 256 rows) and i
 
 ### MiniMax pair: chunk-invariant linear order
 
-`STRIX_MMX_PF_ORDER=invariant` is the default (table item `pf_order`; `adaptive` is the off switch and the
-`STRIX_MM_BASELINE=1` value; a defaulted value that cannot run on a load, e.g. `STRIX_MM_MOE=off`, declines to
-`adaptive` with a printed reason, an explicit `invariant` stays a hard error). Quality evidence: 6 x 32K units of
-different content against 3 one-ulp L0 nulls each (`scripts/bench/chunkinv/gate32b_chain.sh`, `gate32b_stats.py`):
-pooled signed dNLL -0.053, 95 % CI [-0.148, +0.041], inside the null spread [-0.263, +0.240]; KL q50/q90 above every
-null in 0 of 6 units; needle/two-hop/QA task 40/42 in both orders. It binds the shared `moe_core::kGroupedSingleChainContract` (S = 1 for routed and shared
-gate/up/down, MoE part `mmx-pf-moe-s1-v1`) and `core::fixed_linear_contract` for the dense q/k/v/o (S = 1; the v4 core
-runs every call whose `strix_gemm` split would differ): together the identity `mmx-pf-linear-s1-v1`, cache field
-`prefill_order=mmx-pf-linear-s1-v1`, receipt lever `minimax.linear_order`. `adaptive` keeps the former rows-dependent
-splits. Invariant order applies only to prefill; decode and verification retain their existing routes, including
-`STRIX_MM_LINEARS=load`. Startup rejects `STRIX_MM_LINEARS=off`, `STRIX_MM_MOE=off`, unsupported or missing dense
-weights, and insufficient dense workspace. Mandatory dense dispatch fails explicitly instead of falling back.
+`STRIX_MMX_PF_ORDER=invariant` is the default for rank and serve (table item `pf_order`; `adaptive` is the off
+switch and the `--baseline` / `STRIX_MM_BASELINE=1` value on both). A defaulted value that cannot run on a load, e.g.
+`STRIX_MM_MOE=off`, declines to `adaptive` with a printed reason (the route receipt and the cache identity name the
+effective order); an explicit `invariant` stays a hard error.
+
+The invariant EXL3 prefill contract binds the shared `moe_core::kGroupedSingleChainContract` for routed and
+shared gate/up/down and `core::fixed_linear_contract` for q/k/v/o. The v4 core runs when the library would
+use a different chain. The cache field is `prefill_order=mmx-pf-linear-s1-v1`. The dense MLP of layers 0-2
+keeps the library chain except for the `STRIX_MM_PF_DENSE_MLP` preference on 4096-row pieces.
+`STRIX_MM_PF_DENSE_TAIL_FIXED=1` (opt-in profile row, the same value on rank and serve, part of the rank agreement;
+refused with the adaptive order or baseline and with `STRIX_MM_PREFILL_IDENTITY=fp32`) also binds dense MLP gate/up/down
+to `core::fixed_linear_contract` at every cut; its cache field is `prefill_order=mmx-pf-linear-s1-v2`. The
+receipt lever is `minimax.linear_order`. Decode and verification retain their existing routes, including
+`STRIX_MM_LINEARS=load`. Startup requires resident supported weights and workspace for the required dense
+projections. Effective config reports the scope of the K-order contract. Complete-workload invariance and
+quality of the opt-in identity require native qualification.
 Host engine-route regressions: configure `tests/minimax_route_host`, build Release, then run `ctest --output-on-failure -C Release`.
-Dense device gate: `strix-hip-mmx-moe-bench --test --tests test_prefill_dense` (chunks 256/1024/4096/whole,
-4096 + 1..17 tails, 1..17-row calls, library cross-check, adaptive control). Quality: the FAST logit gate floor rule with
+Dense device gate: `strix-hip-mmx-moe-bench --tests test_prefill_dense_chunk_invariance` (including the composed
+dense MLP at 4096/9/1-row cuts, library cross-check and adaptive control). Quality: the FAST logit gate floor rule with
 layer-0 nulls (`tools/strix-gate/README.md`, onset-matched floor). Gates:
 `strix-chunk-order-contract-tests` (host order reference, chunks 256/1024/4096/whole and 1..17-row tails) and
 `strix-hip-mmx-moe-bench --test --tests test_prefill_chunk_invariance` (device bytes). One pair run (TTFT, state FNV,

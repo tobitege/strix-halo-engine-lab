@@ -8,6 +8,13 @@ The loader MUST separate logical model interpretation from physical storage, exe
 
 ## Stages
 
+The shared readers index GGUF, safetensors and Strix packs under
+`src/weight/readers/`. The format definitions under `include/strix/weight/formats/`
+describe stored bytes. Tensor-role admission validates each use of a format in the
+model. Backend execution additionally requires an admitted operand and operation
+for the device and numerical identity.
+[Weight formats](../engine/weight-formats.md) · [Español](../engine/shared-cores.es.md#ejecución-y-admisión-de-pesos)
+
 A model load SHOULD proceed through:
 
 1. parse metadata;

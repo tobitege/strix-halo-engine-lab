@@ -27,6 +27,10 @@ void initialize_hip_fresh_runtime_memory(
     const ExecutionMemoryBinding& scratch,
     const SessionStateMemoryBinding& state);
 
+// An already initialized serial arena belongs to the primary stack. Only
+// reset the borrowing slot's persistent allocation on reuse.
+void initialize_hip_fresh_runtime_memory(const RuntimeExecutionMemoryOwner&);
+
 class HipRuntimeAllocator final
     : public RuntimeMemoryAllocator, public std::enable_shared_from_this<HipRuntimeAllocator> {
 public:

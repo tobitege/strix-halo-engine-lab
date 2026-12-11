@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
+#include "strix/levers.hpp"
 
 // Whole-chunk schedule of the canonical g4-v1 attention (gpu::attention).
 // Every value is produced by the same separately rounded FP32 operations in
@@ -114,8 +115,8 @@ __global__ __launch_bounds__(threads) G4_CANON_OCCUPANCY void canonical_scores(c
                                                              unsigned* failure, bool rows_major = false, unsigned row_group = 0) {
     constexpr unsigned J = Dim / 32U, Leaves = 32U / J, Stages = 32U / Leaves, S = 68U;
     static_assert(Leaves * J == 32U && Leaves >= 2U);
-    __shared__ alignas(16) float qs[32U * S]; // [leaf * J + j][position * 4 + head], padded rows
-    __shared__ alignas(16) float ks[32U * S]; // [leaf * J + j][key], padded rows
+    alignas(16) __shared__ float qs[32U * S]; // [leaf * J + j][position * 4 + head], padded rows
+    alignas(16) __shared__ float ks[32U * S]; // [leaf * J + j][key], padded rows
     __shared__ const float* keys[key_tile];
     __shared__ unsigned present[key_tile];
     const unsigned tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U;
@@ -332,8 +333,8 @@ __global__ __launch_bounds__(threads * Parts) G4_CANON_OCCUPANCY void canonical_
                                                              unsigned* failure, bool rows_major = false, unsigned row_group = 0) {
     constexpr unsigned Cols = 128, Keys = 32, EStride = 68;
     constexpr unsigned RowParts = Tall ? Parts : 1U, ColParts = Tall ? 1U : Parts, Staged = 16U / RowParts;
-    __shared__ alignas(16) float es[RowParts][Keys * EStride]; // [row part][key][position * 4 + head], padded rows
-    __shared__ alignas(16) float vs[ColParts][Keys * Cols];   // [column part][key][column]
+    alignas(16) __shared__ float es[RowParts][Keys * EStride]; // [row part][key][position * 4 + head], padded rows
+    alignas(16) __shared__ float vs[ColParts][Keys * Cols];   // [column part][key][column]
     __shared__ const float* values[2][Keys];
     __shared__ float merged[RowParts][64];
     const unsigned part = threadIdx.x / threads, tid = threadIdx.x % threads, lane = tid % 32U, wave = tid / 32U;
@@ -479,7 +480,7 @@ bool same_descriptor(const gpu::KvRead& a, const gpu::KvRead& b) {
 
 bool canonical_kernel_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_CANON_KERNEL");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_CANON_KERNEL");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -488,7 +489,7 @@ bool canonical_kernel_enabled() {
 // 19.26 -> 16.51 s (1,037 -> 1,138 tok/s, profiled), 8K unchanged (1,400 ms). OFF: STRIX_G4_PREFILL_CANON_ROWS_MAJOR=0.
 bool canonical_rows_major_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_CANON_ROWS_MAJOR");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_CANON_ROWS_MAJOR");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -497,7 +498,7 @@ bool canonical_rows_major_enabled() {
 // the wide values), 0 = off.
 unsigned canonical_group_rows() {
     static const unsigned g = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_CANON_GROUP");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_CANON_GROUP");
         const long v = p ? std::strtol(p, nullptr, 10) : 8;
         return v > 0 && v <= 64 ? unsigned(v) : 0U;
     }();
@@ -506,7 +507,7 @@ unsigned canonical_group_rows() {
 // STRIX_G4_PREFILL_CANON_VGROUP=G (1..64): grouped value grid, G row tiles x all column slices (0 = off).
 unsigned canonical_value_group_rows() {
     static const unsigned g = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_CANON_VGROUP");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_CANON_VGROUP");
         const long v = p ? std::strtol(p, nullptr, 10) : 0;
         return v > 0 && v <= 64 ? unsigned(v) : 0U;
     }();
@@ -516,7 +517,7 @@ unsigned canonical_value_group_rows() {
 // (same bytes; default off).
 bool canonical_tall_values_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_CANON_TALL");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_CANON_TALL");
         return p && std::string_view(p) == "1";
     }();
     return enabled;
@@ -525,21 +526,21 @@ bool canonical_tall_values_enabled() {
 // sharing one probability tile (same bytes).
 bool canonical_wide_values_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_CANON_WIDE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_CANON_WIDE");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool canonical_pack_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_CANON_PACK");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_CANON_PACK");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool canonical_fuse_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_CANON_FUSE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_CANON_FUSE");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;

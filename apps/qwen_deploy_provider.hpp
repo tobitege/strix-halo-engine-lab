@@ -20,8 +20,8 @@ public:
         if (s.profile != "auto" && s.profile != profile_) throw std::invalid_argument("profile pin differs from active profile");
         if (c.context != context_ || !c.slots || c.slots > slots_)
             throw std::invalid_argument("Qwen candidate differs from resolved owner inventory");
-        if ((c.topology == "replica" || c.topology == "pipeline") && c.ranks != 2)
-            throw std::invalid_argument("Qwen replica/pipeline binding requires two measured nodes");
+        if ((c.topology == "replica" || deploy::staged_topology(c.topology)) && c.ranks != 2)
+            throw std::invalid_argument("Qwen pair binding requires two measured nodes");
         auto f = owners_;
         // The primary stack is in owners_. Extra stacks retain independent
         // state/scratch/metadata; bridge peaks are paid for every runnable slot.
@@ -32,7 +32,7 @@ public:
             deploy::checked_mul(c.slots-1U, slot_retained_-slot_state_));
         f.extra.emplace_back("http_bridge_slots", deploy::checked_mul(c.slots, slot_peak_));
         // Every pipeline rank retains the full model for rank-0 continuation.
-        if (c.topology == "pipeline") f.staging = deploy::checked_add(f.staging, 32ULL << 20);
+        if (deploy::staged_topology(c.topology)) f.staging = deploy::checked_add(f.staging, 32ULL << 20);
         return f;
     }
 private:

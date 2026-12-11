@@ -6,6 +6,7 @@ import http.server
 import io
 import json
 import os
+from pathlib import Path
 import sys
 import tempfile
 import threading
@@ -15,6 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
 import serve_bench as sb  # noqa: E402
+import serve_host_health as health  # noqa: E402
 
 # A recorded-form server log: the older cycle line exactly as the greedy runtime prints it (with the optional
 # witness suffix), between unrelated lines. Four lanes at 4 rows each, then the tail of the burst.
@@ -43,6 +45,38 @@ batch cycle sessions=4 groups=1 rows=16 solo=0 emitted=99 ms=1.000000 begin_ns=1
 def cycle(lanes, rows, ms, emitted=None, prompt=False):
     return dict(form="serve", lanes=lanes, rows=rows, useful=rows, pad=0, emitted=rows if emitted is None else emitted,
                 ms=ms, prompt=prompt, draft_ms=0.0, verify_ms=ms, host_ms=0.0, draft_rows=None, begin_ns=0, end_ns=0)
+
+
+class HostHealth(unittest.TestCase):
+    def test_session_rejects_slow_load_and_pressure(self):
+        memory = "some avg10=0 avg60=0 avg300=0 total=4\nfull avg10=0 avg60=0 avg300=0 total=1\n"
+        clean = {"mem_available_kib": 1000, "pressure": {"memory": memory, "io": memory}}
+        io_only = {"mem_available_kib": 1000, "pressure": {"memory": memory, "io": memory.replace("total=4", "total=5")}}
+        pressured = {"mem_available_kib": 999, "pressure": {"memory": memory.replace("total=4", "total=9"), "io": None}}
+        arms = [health.arm_record(clean, io_only, load, 0) for load in (40000, 38000, 42000)]
+        arms.append(health.arm_record(clean, pressured, 90000, 0))
+        median_ms, verdicts = health.check_session(arms)
+        self.assertEqual(median_ms, 41000)
+        self.assertEqual([arm["valid"] for arm in verdicts], [True, True, True, False])
+        self.assertEqual(arms[0]["pressure_delta_us"]["io"]["some"], 1)
+        self.assertEqual(arms[-1]["pressure_delta_us"]["memory"]["some"], 5)
+        self.assertEqual(len(verdicts[-1]["reasons"]), 3)
+
+    def test_missing_and_duplicate_load_receipts(self):
+        absent = {"mem_available_kib": None, "pressure": {"memory": None, "io": None}}
+        log_line = "[engine] serve startup stage=model_load begin_ns=100 end_ns=30000100 elapsed_ms=30.000000\n"
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
+            log = Path(temp) / "server.log"
+            self.assertIsNone(health.model_load_ms(log))
+            log.write_text(log_line, encoding="utf-8")
+            self.assertEqual(health.model_load_ms(log), 30.0)
+            self.assertIsNone(health.model_load_ms(log, not_before_ns=101))
+            log.write_text(log_line * 2, encoding="utf-8")
+            self.assertIsNone(health.model_load_ms(log))
+        median_ms, verdicts = health.check_session([health.arm_record(absent, absent, None, 1)])
+        self.assertIsNone(median_ms)
+        self.assertFalse(verdicts[0]["valid"])
+        self.assertEqual(len(verdicts[0]["reasons"]), 6)
 
 
 class CycleParsing(unittest.TestCase):
@@ -77,6 +111,38 @@ class CycleParsing(unittest.TestCase):
         self.assertAlmostEqual(steady["padding_rows_per_cycle"], 3.0)
         self.assertAlmostEqual(steady["physical_rows_per_cycle"], 16.0)
 
+    def test_replay_arrival_mix_excludes_ttft_and_uses_only_counted_passes(self):
+        log = """[engine] serve startup stage=model_load begin_ns=100 end_ns=30000100 elapsed_ms=30.000000
+serve startup ready_ns=100
+serve startup ready_ns=100 first_token_ns=100000100 ready_to_first_token_ms=100
+serve cycle seq=1 lanes=2 rows=6 useful=6 pad=0 emitted=6 ms=99 prompt=1 forwards=1
+serve cycle seq=2 lanes=2 rows=6 useful=6 pad=0 emitted=6 ms=8 prompt=0 forwards=2 slot_digest=0000000000000021 rng_digest=0000000000000045
+serve cycle seq=3 lanes=2 rows=6 useful=6 pad=0 emitted=6 ms=8 prompt=0 forwards=0
+"""
+        first = dict(arrival=0.0, token_times=[10.0, 10.5, 11.0], tokens=6,
+                     prompt_index=0, planned_offset_ms=0.0, emission_trace_present=True,
+                     emission_trace_valid=True, emission_times_ns=[1_000_000_000, 1_250_000_000, 2_000_000_000],
+                     emission_counts=[3, 1, 2], rng_digest="000000000000002b")
+        second = dict(first, arrival=0.5, token_times=[2.0, 2.5, 3.0], prompt_index=1, planned_offset_ms=500.0)
+        report = sb.burst_report(2, 6, [first, second], sb.parse_cycles(log), 2, startup=sb.parse_startup(log))
+        client = report["client"]
+        self.assertEqual(client["per_request_decode_tok_s_p50"], 3.0)
+        self.assertEqual([r["decode_tok_s"] for r in client["requests_detail"]], [3.0, 3.0])
+        self.assertAlmostEqual(client["ttft_p99_s"], 9.915)
+        self.assertAlmostEqual(client["itl_p99_s"], 0.75)
+        self.assertEqual((client["ttft_samples"], client["itl_samples"]), (2, 10))
+        self.assertEqual(report["arrival_mix"], [{"offset_ms": 0.0, "requests": 1}, {"offset_ms": 500.0, "requests": 1}])
+        self.assertEqual((report["steady"]["tokens_per_pass"], report["steady"]["pass_cycles"]), (3.0, 1))
+        self.assertEqual((report["observed_peak_lanes"], report["cycle_digests"][0]["slot_digest"]), (2, "0000000000000021"))
+        self.assertEqual(report["startup"]["ready_to_first_token_ms"], 100.0)
+        self.assertEqual(report["startup"]["model_load_ms"], 30.0)
+        self.assertEqual(sb.parse_startup(log.splitlines()[0]), {"model_load_ms": 30.0})
+        self.assertIsNone(sb.parse_startup("serve startup ready_ns=100"))
+        self.assertIsNone(sb.request_metrics(dict(first, emission_trace_valid=False))["decode_tok_s"])
+        self.assertIsNone(sb.request_metrics(dict(first, emission_times_ns=[1], emission_counts=[6]))["decode_tok_s"])
+        table = sb.format_table([report]).splitlines()
+        self.assertEqual(len({row.count("|") for row in table}), 1)
+
     def test_format_matches_the_header(self):
         # The line strix/serve/cycle_receipt.hpp prints (its own test pins the same text).
         line = ("serve cycle seq=7 lanes=4 rows=16 useful=13 pad=3 emitted=14 draft_rows=0/4/0/0/0/0/0/0 "
@@ -85,6 +151,26 @@ class CycleParsing(unittest.TestCase):
         self.assertEqual((c["lanes"], c["rows"], c["useful"], c["pad"], c["emitted"], c["prompt"]), (4, 16, 13, 3, 14, True))
         self.assertEqual((c["ms"], c["draft_ms"], c["verify_ms"], c["host_ms"]), (161.25, 20.5, 138.0, 2.75))
         self.assertEqual((c["begin_ns"], c["end_ns"], c["draft_rows"][1]), (123, 456, 4))
+
+
+    def test_cohort_work_and_full_response_latency(self):
+        first = SERVE_LOG.splitlines()[0]
+        suffix = (" admission_ms=2.5 prompt_rows=4 queue_depth=7 physical_cap=32 graph_replays=1 d2h_bytes=16"
+                  " unaccounted_ms=-0.25 majflt=0 minflt=2 nivcsw=1 process_page_faults=-1 thread_context_switches=-1")
+        cycles = sb.parse_cycles(first + suffix + "\n" + first + suffix + "\n")
+        event = dict(arrival=0.0, token_times=[1.0, 1.5], finished=2.0, tokens=2)
+        report = sb.burst_report(1, 2, [event], cycles, 1)
+        self.assertEqual(report["client"]["end_to_end_tok_s"], 1.0)
+        self.assertEqual(report["client"]["latency_p99_s"], 2.0)
+        self.assertEqual(report["client"]["stream_gap_p95_s"], 0.5)
+        self.assertEqual(report["cohort_work"]["admission_ms"], 5.0)
+        self.assertEqual(report["cohort_work"]["queue_depth"], 7)
+        self.assertEqual(report["cohort_work"]["d2h_bytes"], 32)
+        self.assertEqual(report["cohort_work"]["unaccounted_ms"], -0.5)
+        self.assertEqual(report["cohort_work"]["minflt"], 4)
+        self.assertNotIn("process_page_faults", report["cohort_work"])
+        cycles = sb.parse_cycles(first + suffix + "\n" + first)
+        self.assertNotIn("minflt", sb.burst_report(1, 2, [event], cycles, 1)["cohort_work"])
 
 
 class Fit(unittest.TestCase):
@@ -159,6 +245,10 @@ class Requests(unittest.TestCase):
         self.assertAlmostEqual(m["per_request_tok_s_p50"], 5.0)  # rates 10, 5, 1
         self.assertAlmostEqual(m["ttft_p50_s"], (2.5 + 4.0) / 2)  # 2.0, 2.5, 4.0, 5.3
         self.assertAlmostEqual(m["ttft_p95_s"], 4.0 + 1.3 * 0.85)
+        self.assertAlmostEqual(m["ttft_p99_s"], 4.0 + 1.3 * 0.97)
+        self.assertAlmostEqual(m["latency_p99_s"], 5.3 + 0.7 * 0.97)
+        self.assertEqual(m["ttft_samples_s"], [2.0, 2.5, 4.0, 15.5 - 10.2])
+        self.assertEqual(m["latency_samples_s"], [3.0, 4.5, 6.0, 15.5 - 10.2])
         self.assertEqual(m["prompt_tokens_restored"], 2048)
         self.assertEqual(m["ids_sha256"], ["a", "b", "c", "d"])
 
@@ -167,6 +257,7 @@ class Requests(unittest.TestCase):
         m = sb.burst_metrics(events)
         self.assertEqual((m["failed"], m["output_tokens"]), (1, 11))
         self.assertEqual(m["errors"], ["URLError: refused"])
+        self.assertEqual(m["latency_samples_s"], [3.0])
         self.assertIsNone(sb.burst_metrics([events[1]])["end_to_end_tok_s"])
 
     def test_percentile(self):
@@ -180,7 +271,7 @@ class Requests(unittest.TestCase):
         notes = sb.format_notes([report])
         self.assertTrue(any("8 active + 8 queued (8 slots, limited by memory)" in n for n in notes))
         self.assertTrue(any("no cycle receipt in the steady window" in n for n in notes))
-        self.assertIn("| 16 | 128 | 8+8 | n/a |", sb.format_table([report]))
+        self.assertIn("| 16 | 128 | 8+8 | 4 | n/a | n/a |", sb.format_table([report]))
         self.assertEqual(report["draft_rows_by_depth"], [14, 14, 12, 7, 0, 0, 0, 0])
         self.assertEqual(report["prompt_cycles"], 1)
 
@@ -360,6 +451,42 @@ class StreamHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b"data: " + json.dumps(final).encode() + b"\n\ndata: [DONE]\n\n")
 
 
+class TokenIdPrompts(unittest.TestCase):
+    def test_completion_preserves_exact_prompt_lengths_and_ids(self):
+        prompts = [[7, 4, 9, 2] * 512, [8, 3, 6, 1] * 2048]
+        with tempfile.TemporaryDirectory() as folder:
+            argv = ["--url", "http://benchmark.invalid", "--concurrency", "2",
+                    "--max-tokens", "1", "--settle", "0"]
+            for index, ids in enumerate(prompts):
+                path = os.path.join(folder, f"prompt{index}.json")
+                with open(path, "w", encoding="utf-8") as stream:
+                    json.dump(ids, stream)
+                argv += ["--prompt-ids-file", path]
+            with mock.patch.object(sb, "stream_request", return_value=dict(
+                    arrival=0.0, token_times=[0.5], tokens=1, error=None)) as request:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(sb.main(argv), 0)
+            self.assertEqual(request.call_count, 2)
+            self.assertTrue(all(call.args[0] == "http://benchmark.invalid/v1/completions"
+                                for call in request.call_args_list))
+            sent = [call.args[1]["prompt"] for call in request.call_args_list]
+            self.assertEqual(sorted(sent, key=len), prompts)
+            with self.assertRaisesRegex(SystemExit, "requires completions"):
+                sb.main(argv + ["--chat"])
+            with self.assertRaisesRegex(SystemExit, "cannot be combined"):
+                sb.main(argv + ["--body-extra", '{"prompt":"substitute"}'])
+
+    def test_invalid_token_does_not_make_a_request(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "bad.json")
+            with open(path, "w", encoding="utf-8") as stream:
+                json.dump([9, True], stream)
+            with mock.patch.object(sb, "stream_request") as request:
+                with self.assertRaisesRegex(SystemExit, "unsigned 32-bit integers"):
+                    sb.main(["--url", "http://benchmark.invalid", "--prompt-ids-file", path])
+                request.assert_not_called()
+
+
 class LiveLoopback(unittest.TestCase):
     def test_burst_against_a_loopback_server(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -399,7 +526,7 @@ class LiveLoopback(unittest.TestCase):
                 self.assertGreater(three["client"]["end_to_end_tok_s"], 0.0)
                 self.assertGreaterEqual(three["client"]["ttft_p95_s"], three["client"]["ttft_p50_s"])
                 self.assertTrue(any("2 active + 1 queued" in note for note in result["notes"]))
-                self.assertIn("| 3 | 6 | 2+1 | 250.0 |", stdout.getvalue())
+                self.assertIn("| 3 | 6 | 2+1 | 2 | 0 × 3 | 250.0 |", stdout.getvalue())  # peak lanes, arrival offsets
                 # The same load again, compared with the first run: identical ids, same aggregate.
                 compared = io.StringIO()
                 with contextlib.redirect_stdout(compared):

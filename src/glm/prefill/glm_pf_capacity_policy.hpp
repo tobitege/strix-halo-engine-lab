@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 
 namespace strix::glm::pf {
 
@@ -41,8 +42,8 @@ inline int parse_query_window_policy(const char* value) {
     return !value || std::string(value) == "auto" ? -1 : static_cast<int>(parse_attention_query_window(value));
 }
 inline const CapacityPolicy& capacity_policy() {
-    static const CapacityPolicy policy{parse_scratch_policy(std::getenv("STRIX_GLM_PF_SCRATCH")),
-                                       parse_query_window_policy(std::getenv("STRIX_GLM_PF_ATTN_QWIN"))};
+    static const CapacityPolicy policy{parse_scratch_policy(::strix::levers::raw("STRIX_GLM_PF_SCRATCH")),
+                                       parse_query_window_policy(::strix::levers::raw("STRIX_GLM_PF_ATTN_QWIN"))};
     return policy;
 }
 

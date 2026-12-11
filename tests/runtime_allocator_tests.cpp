@@ -224,10 +224,44 @@ void retained_allocator_contract() {
         std::shared_ptr<RuntimeMemoryAllocator>{},generations);}),"null retained allocator rejects before allocation");
 }
 
+void shared_serial_scratch_contract() {
+    using namespace strix;
+    const auto compiled = fake_compiled();
+    const auto layout = fake_state_layout();
+    auto counts = std::make_shared<LeaseCounters>();
+    auto allocator = std::make_shared<LeaseAllocator>(counts);
+    AllocationGenerationSource generations;
+    auto primary = std::make_shared<RuntimeExecutionMemoryOwner>(
+        RuntimeExecutionMemoryOwner::allocate(compiled, layout, allocator, generations));
+    auto borrower = RuntimeExecutionMemoryOwner::allocate_with_serial_scratch(compiled, layout, primary, generations);
+    borrower.validate_inventory_ownership();
+    expect(borrower.borrows_serial_scratch() &&
+        borrower.scratch().arena_base == primary->scratch().arena_base &&
+        borrower.scratch().allocation_generation == primary->scratch().allocation_generation,
+        "borrower uses the primary's physical scratch lease");
+    expect(borrower.state().device_base != primary->state().device_base &&
+        borrower.state().host_base != primary->state().host_base &&
+        borrower.state().device_allocation_generation != primary->state().device_allocation_generation,
+        "serial scratch sharing keeps persistent state private");
+    auto foreign = compiled;
+    ++foreign.execution_identity;
+    expect(inventory_rejects([&] {
+        (void)RuntimeExecutionMemoryOwner::allocate_with_serial_scratch(foreign, layout, primary, generations);
+    }), "foreign compiled scratch binding is refused");
+    primary.reset();
+    allocator.reset();
+    borrower.validate_inventory_ownership();
+    expect(counts->device_frees == 0 && counts->host_frees == 0, "borrower pins the arena and allocator");
+    borrower = {};
+    expect(counts->device_frees == 3 && counts->host_frees == 2 && counts->destroyed == 1,
+        "shared scratch frees once along with the two sets of private state");
+}
+
 }  // namespace
 
 int main() {
     retained_allocator_contract();
+    shared_serial_scratch_contract();
     auto compiled = fake_compiled();
     auto layout = fake_state_layout();
 

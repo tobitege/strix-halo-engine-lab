@@ -2,8 +2,12 @@
 // design notes). The CTA body is MoE gate_up_body / wide_core (src/glm/moe/glm_moe.hip, qualified
 // bitwise against strix_gemv in S7), generalized to the attention shapes: compile-time geometry per member, any SG,
 // optional weight-ring prime before the input transform, outputs at a row stride.
+#include "strix/pair/producer_publish_hip.hpp"
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include <atomic>
 #include "glm/attn/glm_attn_tierb.hpp"
+#include "strix/levers.hpp"
 
 #include "glm/moe/glm_trellis_device.hpp"
 
@@ -332,7 +336,7 @@ __device__ __forceinline__ unsigned part_local(unsigned i) {
 }
 template <class G0, unsigned M0, class G1, unsigned M1, int R, unsigned SG, bool Prime, unsigned TPW, unsigned Part = 0>
 __global__ __launch_bounds__(128) void group_kernel(Args a) {
-    __shared__ alignas(16) unsigned char smem[kGroupSmem<G0, G1, R, SG, TPW>];
+    alignas(16) __shared__ unsigned char smem[kGroupSmem<G0, G1, R, SG, TPW>];
     static_assert(Part == 0 || (M0 == 1 && M1 == 0), "column-part launches are single-member o_proj launches");
     constexpr unsigned n0 = G0::template ctas<SG, TPW>() / (Part == 0 ? 1U : 2U), n1 = G1::template ctas<SG, TPW>();
     const unsigned b = blockIdx.x;
@@ -369,7 +373,7 @@ void launch4(const Args& a, hipStream_t s, std::size_t* query) {
     }
     const unsigned grid = Part == 0 ? M0 * G0::template ctas<SG, TPW>() + M1 * G1::template ctas<SG, TPW>()
                                     : G0::template ctas<SG, TPW>() / 2U;
-    group_kernel<G0, M0, G1, M1, R, SG, Prime, TPW, Part><<<grid, 128, 0, s>>>(a);
+    STRIX_HIP_LAUNCH(Rdna3Layout, group_kernel<G0, M0, G1, M1, R, SG, Prime, TPW, Part><<<grid, 128, 0, s>>>(a));
     check_launch("group");
 }
 template <class G0, unsigned M0, class G1, unsigned M1, int R, unsigned SG, unsigned Part = 0>
@@ -442,7 +446,7 @@ std::atomic<int> g_table{-1};  // -1 not read yet; 0 legacy defaults; 1 table (s
 bool table_enabled() {
     int v = g_table.load(std::memory_order_relaxed);
     if (v < 0) {
-        const char* s = std::getenv("STRIX_GLM_TIERB_TABLE");
+        const char* s = ::strix::levers::raw("STRIX_GLM_TIERB_TABLE");
         const int want = (s == nullptr || *s == '\0' || std::stoi(s) != 0) ? 1 : 0;
         g_table.compare_exchange_strong(v, want);
         v = g_table.load(std::memory_order_relaxed);
@@ -497,9 +501,9 @@ unsigned workspace_counters() { return kSlots * kCntPerSlot; }
 Knobs env_knobs() {
     static const Knobs k = [] {
         Knobs r;
-        if (const char* s = std::getenv("STRIX_GLM_TIERB_SG"); s != nullptr && *s != '\0') r.sg = static_cast<unsigned>(std::stoul(s));
-        if (const char* s = std::getenv("STRIX_GLM_TIERB_PRIME"); s != nullptr && *s != '\0') r.prime = std::stoi(s) != 0 ? 1 : 0;
-        if (const char* s = std::getenv("STRIX_GLM_TIERB_TPW"); s != nullptr && *s != '\0') r.tpw = static_cast<unsigned>(std::stoul(s));
+        if (const char* s = ::strix::levers::raw("STRIX_GLM_TIERB_SG"); s != nullptr && *s != '\0') r.sg = static_cast<unsigned>(std::stoul(s));
+        if (const char* s = ::strix::levers::raw("STRIX_GLM_TIERB_PRIME"); s != nullptr && *s != '\0') r.prime = std::stoi(s) != 0 ? 1 : 0;
+        if (const char* s = ::strix::levers::raw("STRIX_GLM_TIERB_TPW"); s != nullptr && *s != '\0') r.tpw = static_cast<unsigned>(std::stoul(s));
         return r;
     }();
     return k;
@@ -552,13 +556,16 @@ void dsa_b(const Mat& q_b, const Mat& wq_b, const float* qr, unsigned qr_stride,
     if (!supported(Group::DsaB, m, 2)) throw std::invalid_argument("glm attn tierb: dsa_b shapes");
     check_rows(rows, qr, qr_stride, GQb::In, ws);
     check_out(q, q_stride, GQb::Out, rows);
-    check_out(qI, qI_stride, GWqb::Out, rows);
+    if (qI != nullptr) check_out(qI, qI_stride, GWqb::Out, rows);
     Args a{};
     a.m0 = margs(q_b, qr, qr_stride, q, q_stride, ws, 0);
-    a.m1 = margs(wq_b, qr, qr_stride, qI, qI_stride, ws, 1);
+    a.m1 = qI != nullptr ? margs(wq_b, qr, qr_stride, qI, qI_stride, ws, 1) : a.m0;
     a.m2 = a.m1;
     a.rows = rows;
-    launch<GQb, 1, GWqb, 1>(a, resolve(k, Group::DsaB, rows), s);
+    // Same knobs (the DsaB row of the table) either way: the q_b member runs the same member_cta chains, so q is
+    // bit-identical whether the wq_b member is launched beside it or not.
+    if (qI != nullptr) launch<GQb, 1, GWqb, 1>(a, resolve(k, Group::DsaB, rows), s);
+    else launch<GQb, 1, GWqb, 0>(a, resolve(k, Group::DsaB, rows), s);
 }
 void dsa_o(const Mat& m, const float* x, unsigned x_stride, unsigned rows, float* y, unsigned y_stride, void* ws, hipStream_t s, Knobs k,
            const strix::pair::ProducerPublish* pub) {

@@ -1,0 +1,23 @@
+# floor_us = bytes/(228 GB/s); override with BW_GBPS via run.sh floors. Model qwen4-35b-a3b, hidden 2048. Shapes marked 'confirm' need the GGUF census.
+family	format	out_rows	in_cols	bytes_per_call	calls_per_token	floor_us_at_228GBps	bytes_per_token	note
+lm_head	q8_0	248320	2048	540300000	1	2369.74	540300000	measured 540.3 MB
+hc_down_inject	fp32 splitk			2230000	81	9.78	180630000	measured 2.23 MB/call; 80 inject + 1
+hc_up	u16			TBD	81	TBD	TBD	bytes from trace, unconfirmed
+shared_down	q8_0	2048	512	1110000	40	4.87	44400000	measured 1.11 MB
+shared_gate_up_q8	q8_0	1024	2048	2228224	40	9.77	89128960	gate+up fused, 2x512 rows
+shared_gate_up_iu4	iu4	1024	2048	TBD	40	TBD	TBD	IU4 bytes/weight to confirm from decoder table
+gdn_qkv	q8_0	8192	2048	17825792	30	78.18	534773760	key 2*16*128 + value 32*128
+gdn_z	q8_0	4096	2048	8912896	30	39.09	267386880	-
+gdn_out	q8_0	2048	4096	8912896	30	39.09	267386880	-
+gdn_beta	bf16	32	2048	131072	30	0.57	3932160	tiny; latency bound
+gdn_alpha	bf16	32	2048	131072	30	0.57	3932160	tiny; latency bound
+qsa_q	q8_0	4096	2048	8912896	10	39.09	89128960	16 heads x 256
+qsa_gate	q8_0	4096	2048	8912896	10	39.09	89128960	if gated; confirm
+qsa_k	q8_0	512	2048	1114112	10	4.89	11141120	2 kv heads x 256
+qsa_v	q8_0	512	2048	1114112	10	4.89	11141120	-
+qsa_out	q8_0	2048	4096	8912896	10	39.09	89128960	-
+index_q	bf16	512	2048	2097152	10	9.20	20971520	4 heads x 128
+index_k	bf16	128	2048	524288	10	2.30	5242880	-
+moe_router	bf16	256	2048	1048576	40	4.60	41943040	-
+moe_routed_gate_up	q8_0	8192	2048	17825792	40	78.18	713031680	top_k 8 x (2x512) rows; scattered, per-expert 1.1 MB contiguous
+moe_routed_down	q8_0	16384	512	8912896	40	39.09	356515840	top_k 8 x 2048 rows

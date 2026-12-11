@@ -1,4 +1,5 @@
 #include "strix/hip_model_residency.hpp"
+#include "strix/core/pack_residency.hpp"
 #include <hip/hip_runtime.h>
 
 #include <cerrno>
@@ -52,12 +53,25 @@ void child(const std::filesystem::path& path, bool fail) {
     // This observer outlives residency and detects normal stack unwinding.
     struct Cleanup { ~Cleanup() { event('W'); } } cleanup;
     residency_mock::event = event;
+    using ImageTable = strix::core::ResidentPackTable<std::uintptr_t>;
+    ImageTable images;
+    strix::core::PackWeightRetirement retirement{&images, [](void* cache, strix::core::PackWeightRange range) noexcept {
+        static_cast<ImageTable*>(cache)->retire_if([&](std::uintptr_t key) noexcept {
+            return range.contains(reinterpret_cast<const void*>(key));
+        });
+    }};
+    int image = 0;
+    std::uintptr_t address = 0;
     {
         auto residency = strix::HipModelResidency::create(mapped, manifest, generations);
         require(residency.registered_bytes() != 0, "borrowed residency acquired registration");
+        address = residency.binding().tensors.front().address;
+        require(residency.covers_device_range(address, 1U), "cached image uses a registered device alias");
+        images.add(address, &image, sizeof(image), 0U);
         residency_mock::fail_unregister = fail;
         event('B');
     } // Exercise the production destructor and HipModelResidency::release.
+    require(images.find(address, 0U) == nullptr, "residency release invalidates the device alias of the packed image");
     event('R');
 }
 

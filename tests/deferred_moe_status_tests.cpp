@@ -137,7 +137,7 @@ int main()try{
     expect(!ran&&untouched.calls==0&&preflight.health==strix::SerialSessionHealth::ready&&preflight.committed_tokens==0,"preflight failure stays ready without dispatch or publication");
     strix::check_deferred_moe_status({});
     strix::DeferredMoeFirstError qsa_error{};
-    strix::merge_deferred_moe_first_error(qsa_error, 1, strix::DeferredMoeDomain::qsa_selection);
+    strix::merge_deferred_moe_first_error(qsa_error, 1, strix::DeferredMoeDomain::sparse_key_selection);
     expect(qsa_error.domain == 3 && qsa_error.bits == 1, "QSA uses its own domain, not a MoE domain alias");
     strix::merge_deferred_moe_first_error(qsa_error, 15, strix::DeferredMoeDomain::q4k_a8);
     expect(qsa_error.domain == 3 && qsa_error.bits == 1, "later MoE errors cannot overwrite first QSA error");

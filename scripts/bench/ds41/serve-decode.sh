@@ -8,6 +8,8 @@
 # One server start per call fits one GPU ticket; strict ABAB = queue tickets A0 B0 A1 B1 A2 B2 with the SAME OUT:
 # every ticket's summary covers all receipts in OUT (abab.py pairs arms by --round).
 # Example arms: 'ctl||'  'plain|--no-dspark|'  'rows8||STRIX_DS41_COPY_ROWS=8'.
+# Every request returns its token ids (return_token_ids), so the receipts carry ids_sha256 per request and EXACT per
+# lane == lone (C1) == the other arm is checked from the same tickets; DS41_BODY_EXTRA replaces the request extras.
 set -u
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=scripts/bench/common/runlib.sh
@@ -34,5 +36,5 @@ common=(--transport usb4auto --peer-timeout 120 --prefill-path device --slots "$
     --http-port "$port" --http-bind 127.0.0.1)
 peer=$(printf '%q ' env "${B[@]}" "${E[@]}" "$pbin" "$pmodel" --rank 1 "${common[@]}" "${A[@]}")
 bash "$here/../common/serve-decode.sh" --tag "$name-$round" --arm "$name" --round "$round" --port "$port" --chat \
-    --body-extra '{"enable_thinking":false}' --ready-log '"READY"' --classes "$classes" --concurrency "$conc" \
+    --body-extra "${DS41_BODY_EXTRA:-{\"enable_thinking\":false,\"return_token_ids\":true}}" --ready-log '"READY"' --classes "$classes" --concurrency "$conc" \
     --max-tokens "$maxt" --peer-cmd "$peer" -- env "${B[@]}" "${E[@]}" "$bin" "$model" --rank 0 "${common[@]}" "${A[@]}"

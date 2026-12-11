@@ -6,19 +6,20 @@
 #if defined(__HIPCC__)
 #include "glm/moe/glm_trellis_device.hpp"
 #endif
+#include "strix/levers.hpp"
 
 namespace strix::glm::pf::aux {
 // Draft organization policies. Native qualification is required before changing
 // the production default. Read per call so a gate can compare arms in one process.
 // Default-on form for qualified aux levers: unset or "1" = on, exactly "0" = off.
 inline bool enabled_default_on(const char* name) {
-    const char* value = std::getenv(name);
+    const char* value = levers::raw(name);
     if (!value || std::string(value) == "1") return true;
     if (std::string(value) == "0") return false;
     throw std::invalid_argument(std::string(name) + " must be 0 or 1");
 }
 inline bool enabled(const char* name) {
-    const char* value = std::getenv(name);
+    const char* value = levers::raw(name);
     if (!value || std::string(value) == "0") return false;
     if (std::string(value) == "1") return true;
     throw std::invalid_argument(std::string(name) + " must be 0 or 1");

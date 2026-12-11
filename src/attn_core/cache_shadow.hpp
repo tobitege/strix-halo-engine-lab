@@ -1,0 +1,287 @@
+#pragma once
+// Shared HIP KV shadow writer (contract include/strix/attn/cache_shadow.hpp). Converts committed FP32 master rows
+// [from, from + rows) of K and V into the shadow form at the master's index. Bits and failure word ==
+// cache_shadow::mirror_f16_ref / mirror_i8g16_ref (the failure word may gather the same bits from several threads).
+// Readers that convert newer rows on the fly call the same cache_shadow::F16 / Int8G16 / encode steps.
+//   mirror_f16_kernel    one thread per 4 elements of [rows][width] (K and V); block 256, grid ceil(rows*width/4/256).
+//                        width % 4 == 0, master rows 16-byte aligned.
+//   mirror_i8g16_kernel  one thread per 16-feature group; blockIdx.y: 0 = K, 1 = V; block 256,
+//                        grid (ceil(rows*width/16/256), 2). width % 16 == 0. Tagged: the K plane checks each row once.
+#include <hip/hip_runtime.h>
+
+#include "strix/attn/cache_shadow.hpp"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace strix::attn_core::cache_shadow {
+namespace cs = strix::attn::cache_shadow;
+
+// Flag steps of the failure word, shared by the writer and by readers that convert rows the shadow does not hold yet.
+__device__ inline void note_nonfinite(float x, unsigned* failure) {
+    if (!cs::finite(x))
+        atomicOr(failure, cs::flag_nonfinite);
+}
+// Int8G16 scale bits of a group maximum; an infinite or NaN scale raises flag_overflow.
+__device__ inline std::uint16_t scale_flagged(float amax, unsigned* failure) {
+    const auto bits = cs::Int8G16::scale_bits(amax);
+    if (cs::half_special(bits))
+        atomicOr(failure, cs::flag_overflow);
+    return bits;
+}
+// F16 encode + decode of one value (a reader's conversion of a master value); an infinite or NaN half raises
+// flag_overflow.
+__device__ inline float f16_rounded(float x, unsigned* failure) {
+    const auto h = cs::F16::encode(x);
+    if (cs::half_special(h))
+        atomicOr(failure, cs::flag_overflow);
+    return cs::F16::decode(h);
+}
+
+template <class Tags = cs::Untagged>
+__global__ void mirror_f16_kernel(const float* k, const float* v, const std::uint64_t* tags, std::uint64_t from,
+                                  unsigned rows, unsigned width, std::uint16_t* hk, std::uint16_t* hv,
+                                  unsigned* failure) {
+    const auto index = (std::size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 4U;
+    if (index >= std::size_t(rows) * width)
+        return;
+    const auto p = from + index / width;
+    if constexpr (Tags::checked)
+        if (index % width == 0 && tags[p] != p)
+            atomicOr(failure, cs::flag_tag);
+    const auto at = std::size_t(p) * width + index % width;
+    const float4 a = *reinterpret_cast<const float4*>(k + at), b = *reinterpret_cast<const float4*>(v + at);
+    const float ka[4] = {a.x, a.y, a.z, a.w}, va[4] = {b.x, b.y, b.z, b.w};
+    bool overflow = false;
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        const auto x = cs::F16::encode(ka[j]), y = cs::F16::encode(va[j]);
+        overflow |= cs::half_special(x) || cs::half_special(y);
+        hk[at + j] = x;
+        hv[at + j] = y;
+    }
+    if (overflow)
+        atomicOr(failure, cs::flag_overflow);
+}
+
+template <class Tags = cs::Untagged>
+__global__ void mirror_i8g16_kernel(const float* k, const float* v, const std::uint64_t* tags, std::uint64_t from,
+                                    unsigned rows, unsigned width, std::int8_t* ck, std::int8_t* cv, std::uint16_t* sk,
+                                    std::uint16_t* sv, unsigned* failure) {
+    constexpr unsigned G = cs::group;
+    const auto group_index = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned groups = width / G;
+    if (group_index >= std::size_t(rows) * groups)
+        return;
+    const bool value = blockIdx.y != 0;
+    const auto p = from + group_index / groups;
+    if constexpr (Tags::checked)
+        if (!value && group_index % groups == 0 && tags[p] != p)
+            atomicOr(failure, cs::flag_tag);
+    const auto at = std::size_t(p) * width + (group_index % groups) * G;
+    const float* src = (value ? v : k) + at;
+    float x[G];
+    float amax = 0.0F;
+#pragma unroll
+    for (unsigned j = 0; j < G; j += 4) {
+        const float4 f = *reinterpret_cast<const float4*>(src + j);
+        x[j] = f.x; x[j + 1] = f.y; x[j + 2] = f.z; x[j + 3] = f.w;
+    }
+#pragma unroll
+    for (unsigned j = 0; j < G; ++j) {
+        note_nonfinite(x[j], failure);
+        amax = cs::Int8G16::max_step(amax, cs::Int8G16::magnitude(x[j]));
+    }
+    const auto bits = scale_flagged(amax, failure);
+    const float d = cs::Int8G16::scale_value(bits);
+    std::int8_t* codes = (value ? cv : ck) + at;
+#pragma unroll
+    for (unsigned j = 0; j < G; ++j)
+        codes[j] = std::int8_t(cs::Int8G16::code(x[j], d));
+    (value ? sv : sk)[std::size_t(p) * groups + group_index % groups] = bits;
+}
+// The Int8G16 shadow of a BF16 master (a cache whose rows are BF16, e.g. dense_decode's [position][kv_head][Dim] with
+// width = kv_heads * Dim): rows [from, from + rows) of K and V. A BF16 value widens to FP32 exactly, so the steps are
+// mirror_i8g16_kernel's on the widened values and the bits equal mirror_i8g16_ref over them (failure word included).
+// One thread per 16-feature group; blockIdx.y: 0 = K, 1 = V; block 256, grid (ceil(rows*width/16/256), 2).
+// width % 16 == 0, master rows 32-byte aligned. A template (header kernel, one instantiation per Tags).
+template <class Tags = cs::Untagged>
+__global__ void mirror_i8g16_bf16_kernel(const std::uint16_t* k, const std::uint16_t* v, const std::uint64_t* tags,
+                                         std::uint64_t from, unsigned rows,
+                                         unsigned width, std::int8_t* ck, std::int8_t* cv, std::uint16_t* sk,
+                                         std::uint16_t* sv, unsigned* failure) {
+    constexpr unsigned G = cs::group;
+    const auto group_index = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned groups = width / G;
+    if (group_index >= std::size_t(rows) * groups)
+        return;
+    const bool value = blockIdx.y != 0;
+    const auto p = from + group_index / groups;
+    if constexpr (Tags::checked)
+        if (!value && group_index % groups == 0 && tags[p] != p)
+            atomicOr(failure, cs::flag_tag);
+    const auto at = std::size_t(p) * width + (group_index % groups) * G;
+    const std::uint16_t* src = (value ? v : k) + at;
+    float x[G];
+    float amax = 0.0F;
+#pragma unroll
+    for (unsigned c = 0; c < 2U; ++c) {
+        const uint4 u = *reinterpret_cast<const uint4*>(src + 8U * c);
+        const unsigned w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+        for (unsigned i = 0; i < 4U; ++i) {
+            x[8U * c + 2U * i] = __builtin_bit_cast(float, w[i] << 16U);
+            x[8U * c + 2U * i + 1U] = __builtin_bit_cast(float, w[i] & 0xffff0000U);
+        }
+    }
+#pragma unroll
+    for (unsigned j = 0; j < G; ++j) {
+        note_nonfinite(x[j], failure);
+        amax = cs::Int8G16::max_step(amax, cs::Int8G16::magnitude(x[j]));
+    }
+    const auto bits = scale_flagged(amax, failure);
+    const float d = cs::Int8G16::scale_value(bits);
+    std::int8_t* codes = (value ? cv : ck) + at;
+#pragma unroll
+    for (unsigned j = 0; j < G; ++j)
+        codes[j] = std::int8_t(cs::Int8G16::code(x[j], d));
+    (value ? sv : sk)[std::size_t(p) * groups + group_index % groups] = bits;
+}
+inline void mirror_i8g16_bf16(const std::uint16_t* k, const std::uint16_t* v, std::uint64_t from, unsigned rows,
+                              unsigned width, std::int8_t* ck, std::int8_t* cv, std::uint16_t* sk, std::uint16_t* sv,
+                              unsigned* failure, hipStream_t stream) {
+    if (rows == 0U)
+        return;
+    const auto groups = std::size_t(rows) * (width / cs::group);
+    mirror_i8g16_bf16_kernel<<<dim3(unsigned((groups + 255U) / 256U), 2U), 256U, 0, stream>>>(k, v, nullptr, from, rows, width,
+                                                                                               ck, cv, sk, sv, failure);
+}
+
+// The 4-bit shadows of a BF16 master (Form::i4 = Int4G16, Form::fp4 = Fp4G16; contract strix/attn/cache_shadow.hpp): rows
+// [from, from + rows) of K and V, the same writer after prefill and decode. In Form::k8v4 only V is Int4G16; K is Int8G16.
+// One thread per 16-feature group, one block plane per K or V, and 256 threads per block. Fp4G16's head maximum is
+// the integer maximum of the BF16 magnitudes over the HeadDim / 16 consecutive lanes of one head (xor shuffles; order free),
+// so every lane takes part in the shuffle before an out-of-range lane leaves. Bits equal mirror_q4_bf16_ref<F>.
+// width % HeadDim == 0, HeadDim / 16 a power of two <= 32, master rows 32-byte aligned.
+template <cs::Form F, unsigned HeadDim, class Tags = cs::Untagged>
+__global__ void __launch_bounds__(256) mirror_q4_bf16_kernel(const std::uint16_t* k, const std::uint16_t* v,
+                                                             const std::uint64_t* tags, std::uint64_t from, unsigned rows,
+                                                             unsigned width, std::uint8_t* ck, std::uint8_t* cv,
+                                                             std::uint16_t* sk, std::uint16_t* sv, unsigned* failure) {
+    static_assert(cs::four_bit(F) || F == cs::Form::k8v4);
+    constexpr unsigned G = cs::group, lanes = HeadDim / G;
+    static_assert(HeadDim % G == 0U && lanes >= 1U && lanes <= 32U && (lanes & (lanes - 1U)) == 0U);
+    const auto group_index = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned groups = width / G;
+    const bool live = group_index < std::size_t(rows) * groups;
+    const bool value = blockIdx.y != 0;
+    const auto p = from + (live ? group_index / groups : 0U);
+    const auto at = std::size_t(p) * width + (group_index % groups) * G;
+    std::uint16_t x[G];
+    if (live) {
+        if constexpr (Tags::checked)
+            if (!value && group_index % groups == 0 && tags[p] != p)
+                atomicOr(failure, cs::flag_tag);
+        const std::uint16_t* src = (value ? v : k) + at;
+#pragma unroll
+        for (unsigned c = 0; c < 2U; ++c) {
+            const uint4 u = *reinterpret_cast<const uint4*>(src + 8U * c);
+            const unsigned w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+            for (unsigned i = 0; i < 4U; ++i) {
+                x[8U * c + 2U * i] = std::uint16_t(w[i] & 0xffffU);
+                x[8U * c + 2U * i + 1U] = std::uint16_t(w[i] >> 16U);
+            }
+        }
+    } else {
+#pragma unroll
+        for (unsigned j = 0; j < G; ++j)
+            x[j] = 0U;
+    }
+    unsigned word[2] = {0U, 0U};
+    std::uint16_t scale = 0U;
+    if constexpr (cs::fp4(F)) {
+        namespace rc = strix::kv::row_codec;
+        namespace kn = strix::attn::kv_nvfp4;
+        constexpr auto K = strix::kv::Form::nvfp4_g16_row;
+        unsigned gmax = 0U;
+#pragma unroll
+        for (unsigned j = 0; j < G; ++j) {
+            const unsigned m = rc::magnitude(x[j]);
+            gmax = m > gmax ? m : gmax;
+        }
+        unsigned hmax = gmax;
+#pragma unroll
+        for (unsigned o = 1U; o < lanes; o <<= 1U) {
+            const unsigned other = unsigned(__shfl_xor(int(hmax), int(o), 32));
+            hmax = other > hmax ? other : hmax;
+        }
+        if (!live)
+            return;
+        if (!rc::finite(hmax)) {
+            if (group_index % lanes == 0U)
+                atomicOr(failure, cs::flag_nonfinite);
+            if constexpr (F == cs::Form::fp4_rne) return;
+        }
+        if constexpr (F == cs::Form::fp4_rne) {
+            const int outer = kn::rne_outer_exponent(hmax);
+            const auto sc = kn::rne_scale_code(gmax, outer);
+            const float inner = kn::sf::e4m3(sc);
+            scale = kn::rne_hip_scale(sc, outer);
+#pragma unroll
+            for (unsigned j = 0; j < G; ++j)
+                word[j / 8U] |= unsigned(kn::rne_code(x[j], outer, inner)) << (4U * (j % 8U));
+        } else {
+            const int outer = rc::outer_exponent<K>(hmax);
+            const int e = rc::group_exponent<K>(gmax, outer) + outer;
+            scale = cs::pow2_bf16(e - 1);
+#pragma unroll
+            for (unsigned j = 0; j < G; ++j)
+                word[j / 8U] |= unsigned(rc::code<K>(x[j], e, gmax == 0U)) << (4U * (j % 8U));
+        }
+    } else {
+        if (!live)
+            return;
+        float f[G];
+        float amax = 0.0F;
+#pragma unroll
+        for (unsigned j = 0; j < G; ++j) {
+            f[j] = cs::bf16_value(x[j]);
+            note_nonfinite(f[j], failure);
+            amax = cs::Int8G16::max_step(amax, cs::Int8G16::magnitude(f[j]));
+        }
+        if constexpr (F == cs::Form::k8v4) {
+            if (!value) {
+                scale = scale_flagged(amax, failure);
+                const float d = cs::Int8G16::scale_value(scale);
+                auto* codes = reinterpret_cast<std::int8_t*>(ck) + at;
+#pragma unroll
+                for (unsigned j = 0; j < G; ++j)
+                    codes[j] = std::int8_t(cs::Int8G16::code(f[j], d));
+                sk[std::size_t(p) * groups + group_index % groups] = scale;
+                return;
+            }
+        }
+        scale = cs::Int4G16::scale_bits(amax);
+        if (cs::half_special(scale))
+            atomicOr(failure, cs::flag_overflow);
+        const float d = cs::F16::decode(scale);
+#pragma unroll
+        for (unsigned j = 0; j < G; ++j)
+            word[j / 8U] |= (unsigned(cs::Int4G16::code(f[j], d)) & 15U) << (4U * (j % 8U));
+    }
+    *reinterpret_cast<uint2*>((value ? cv : ck) + at / 2U) = make_uint2(word[0], word[1]);
+    (value ? sv : sk)[std::size_t(p) * groups + group_index % groups] = scale;
+}
+template <cs::Form F, unsigned HeadDim>
+inline void mirror_q4_bf16(const std::uint16_t* k, const std::uint16_t* v, std::uint64_t from, unsigned rows, unsigned width,
+                           std::uint8_t* ck, std::uint8_t* cv, std::uint16_t* sk, std::uint16_t* sv, unsigned* failure,
+                           hipStream_t stream) {
+    if (rows == 0U)
+        return;
+    const auto groups = std::size_t(rows) * (width / cs::group);
+    mirror_q4_bf16_kernel<F, HeadDim><<<dim3(unsigned((groups + 255U) / 256U), 2U), 256U, 0, stream>>>(
+        k, v, nullptr, from, rows, width, ck, cv, sk, sv, failure);
+}
+
+}  // namespace strix::attn_core::cache_shadow

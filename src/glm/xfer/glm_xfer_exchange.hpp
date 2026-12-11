@@ -11,10 +11,14 @@
 // bracket in the wire window) need the boundary hook proposed in design notes section 2; this class is the seam-compatible form.
 #include "glm_xfer.hpp"
 #include "strix/glm/engine.hpp"
+#include "strix/serve/pair_forward_exchange.hpp"
+#include "strix/serve/pair_forward_graph.hpp"
+#include "xport/pair_exchange_adapter_hip.hpp"
 
 #include <array>
 #include <atomic>
 #include <memory>
+#include <optional>
 
 namespace strix::glm::xfer {
 
@@ -50,6 +54,7 @@ private:
         hipEvent_t column = nullptr;
         float* normalized_host = nullptr;
         float* normalized_dev = nullptr;
+        bool retired = true;
         Side(unsigned max_rows, unsigned compute_streams);
         ~Side();
     } side_;  // destroyed after Channel has stopped its progress owner
@@ -74,8 +79,71 @@ public:
     XferExchange(std::unique_ptr<dist::Transport> transport, std::uint32_t rank, unsigned max_rows);
     ~XferExchange() override;
     void reduce(float* p, unsigned rows, hipStream_t s) override;
-    void argmax(float* value, std::uint32_t* id, unsigned rows, hipStream_t s) override;
+    void argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s) override;
+    bool prepare_run_ahead(hipStream_t s);
+    void enqueue_argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s);
+    void retire_forward();
+
+    // ---- Decode-join wire format and late round retirement (xport/pair_exchange_adapter.hpp) ----
+    // Both are fixed before the first exchange (bind_wire / bind_run_ahead throw afterwards). The defaults, f32 and
+    // off, are the paths above with nothing added.
+    //
+    // A packed wire (STRIX_GLM_XPORT_FMT, FAST / TURBO): reduce() packs the partial into the TX slot and the shared
+    // peer-sum kernel writes widen(rank 0) + widen(rank 1) back; the fused boundary and the producer slots answer
+    // "not provided", so the engine runs reduce + hc_expand on its own partial buffer. complete() reads the
+    // invalid-value counter of the step's pack kernels and throws when a value could not be carried.
+    void bind_wire(const strix::xport::PairWire& wire);
+    [[nodiscard]] strix::xport::ExchangeFormat wire_format() const noexcept { return join_.format(); }
+    // Late retirement (STRIX_GLM_PAIR_RUN_AHEAD=1, an EXACT schedule): a recorded round is launched with
+    // serve::run_pair_forward_ahead; its exchanges are verified (identity, size, CRC seal) while the next round
+    // runs, by settle_forward(), instead of before its own result is read. launch_forward() advances the step of a
+    // round launched that way; check_forward() is the cheap verdict available with the round's own readback (a failed
+    // exchange so far, the invalid counter). complete() verifies every round in flight.
+    using ForwardEpochs = ::strix::serve::PairForwardEpochs<std::uint64_t>;  // token: the round's step number
+    void bind_run_ahead(bool on);
+    [[nodiscard]] bool pair_run_ahead() const noexcept { return run_ahead_; }
+    [[nodiscard]] ForwardEpochs& forward_epochs() noexcept { return epochs_; }
+    [[nodiscard]] std::uint64_t forward_step() const noexcept { return step_; }
+    void harvest_forward(const ForwardEpochs::Epoch& epoch);
+    void launch_forward();
+    void settle_forward();
+    void check_forward();
+    struct VerifyFrame {
+        std::byte* local;
+        ProducerTarget publish;
+    };
+    [[nodiscard]] VerifyFrame verify_frame(hipStream_t stream);
+    [[nodiscard]] const std::byte* exchange_verify(std::size_t bytes, hipStream_t stream);
+    [[nodiscard]] unsigned reduction_messages(unsigned rows) const { return chunks(rows).count(); }
+    using ForwardReplay = Exchanger::Replay;
+    [[nodiscard]] std::optional<unsigned> forward_replay_phase(hipStream_t s);
+    template <class Work>
+    void record_forward(ForwardReplay& replay, std::size_t messages, Work&& work) {
+        struct Restore {
+            XferExchange& exchange;
+            std::uint64_t layer;
+            ~Restore() {
+                exchange.layer_ = layer;
+                exchange.produced_ = nullptr;
+                exchange.split_cols_ = 0;
+                exchange.recording_forward_ = false;
+            }
+        } restore{*this, layer_};
+        recording_forward_ = true;
+        xf_->record_replay(replay, messages, work);
+    }
+    [[nodiscard]] bool prepare_forward(const ForwardReplay& replay, std::size_t messages) {
+        return xf_->prepare_replay(replay, messages);
+    }
+    void submit_forward(const ForwardReplay& replay, unsigned reductions) {
+        xf_->submit_replay(replay, step_);
+        layer_ += reductions;
+    }
+    [[noreturn]] void fail_forward() { xf_->fail_replay(); }
+
     void merge(MergeRow* rows, unsigned n, MergeCtl& ctl, hipStream_t s) override;
+    void merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> controls,
+                     std::span<const unsigned> ends, hipStream_t s) override;
     // The fused boundary (design notes section 3), for an engine hook in place of `reduce(part)` + `dev::hc_expand(X, mix, part,
     // Xout, flag)`: send_copy(part), [the C X bracket while the message travels], then R17 + R7 expand in one kernel that
     // waits for the peer in-kernel (or after a stream wait). Same bits as reduce + hc_expand (bench gates). Form from
@@ -84,6 +152,7 @@ public:
     // The engine seam's hook (Exchange::fused_boundary, added by the integrator): always the fused form here.
     bool fused_boundary(const float* part, const float* X, const float* mix, float* Xout, unsigned* flag, unsigned rows,
                         hipStream_t s) override {
+        if (join_.packed()) return false;  // a packed wire: the engine runs reduce (packed join) + hc_expand
         boundary(part, X, mix, Xout, flag, rows, s);
         return true;
     }
@@ -114,22 +183,33 @@ public:
     // Exchange row fold (xport/row_fold.hpp; STRIX_GLMX_FOLD=rows gives the module its fold slots): process-wide
     // switch for in-process A/B runs. Same bits either way.
     static void set_fold_enabled(bool on) { fold_enabled_.store(on, std::memory_order_relaxed); }
+    [[nodiscard]] static bool fold_enabled() { return fold_enabled_.load(std::memory_order_relaxed); }
 private:
+    [[nodiscard]] ::strix::serve::PairForwardChunks chunks(unsigned rows) const { return {rows, frame_rows_}; }
+    void boundary_chunk(const float* part, const float* X, const float* mix, float* Xout, unsigned* flags,
+                        unsigned rows, unsigned flag_stride, hipStream_t stream, const Tag& tag);
     void boundary_rows(const float* part, const float* X, const float* mix, float* Xout, unsigned* flags,
                        unsigned rows, unsigned flag_stride, hipStream_t s);
-    std::array<std::uint8_t, spec::kMergeBytes> merge_tx_{}, merge_rx_{};
     Exchanger& ensure(hipStream_t s);
+    Exchanger& raw_channel(hipStream_t s);
+    void drain_checked();
+    void reduce_packed(Exchanger& x, float* p, unsigned rows, const Tag& tag);
     std::unique_ptr<dist::Transport> owned_;
     dist::Transport* transport_ = nullptr;
     std::uint32_t rank_ = 0;
     unsigned max_rows_ = 0;
+    unsigned frame_rows_ = 0;
     std::size_t attention_bytes_ = 0;
     std::unique_ptr<Exchanger> xf_;
     std::uint64_t step_ = 0, layer_ = 0;
     unsigned split_cols_ = 0;  // head columns of the split slot handed out by producer_slot_split() for the next boundary
     const float* produced_ = nullptr;  // the TX slot handed out by producer_slot() for the next boundary
-    float* bracket_ = nullptr;  // [max_rows][4][4096], allocated on first boundary()
+    float* bracket_ = nullptr;  // [frame_rows][4][4096], allocated on first boundary()
     bool kwait_ = true, use_bracket_ = false;
+    strix::xport::hip::PackedPairJoin join_;  // f32: unused (no counter, no kernel)
+    bool run_ahead_ = false;
+    bool recording_forward_ = false;  // inside record_forward(): the round's own calls never settle older rounds
+    ForwardEpochs epochs_;
     static inline std::atomic<bool> fold_enabled_{true};
 };
 

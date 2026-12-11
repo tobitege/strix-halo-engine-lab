@@ -1,4 +1,4 @@
-#include "strix/speculation_controller.hpp"
+#include "strix/spec/verify/speculation_controller.hpp"
 
 #include <iostream>
 #include <limits>

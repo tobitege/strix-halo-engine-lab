@@ -1,30 +1,30 @@
-// Included after the Qwen host compiler and HTTP bindings.
+// Included after the Qwen host compiler and HTTP bindings, strix/device/process_topology.hpp,
+// strix/pair/link_flags.hpp and qwen_pair_control.hpp (host only: no device route is needed here).
 struct QwenDeployment {
     std::shared_ptr<const strix::deploy::Plan> plan;
     std::string effective_json;
     std::unique_ptr<strix::dist::Transport> pair_link;
+    std::string execution_identity;  // published on the HTTP status for replica admission
     static unsigned rank() {
-        const char* r = std::getenv("STRIX_QWEN_PF_PIPE_RANK");
+        const char* r = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK");
         return r && std::string_view(r) == "1" ? 1U : 0U;
     }
-    void resolve(strix::decode_cli::EffectiveConfig& effective, const strix::ModelContract& model,
-                 const strix::ModelManifest& manifest, std::uint64_t model_bytes,
-                 const strix::decode_cli::PrefillMemory& memory) {
+    struct WholeOwners {
+        strix::deploy::Footprint footprint;
+        std::uint64_t slot_retained = 0, slot_peak = 0, slot_state = 0;
+        std::string refusal;
+    };
+    static WholeOwners whole_owners(const strix::decode_cli::EffectiveConfig& effective,
+        const strix::ModelContract& model, const strix::ModelManifest& manifest,
+        const strix::decode_cli::PrefillMemory& memory, const auto& compile_owners, bool pipeline,
+        bool invalid_single = false) {
         namespace dp = strix::deploy;
         namespace dc = strix::decode_cli;
-        auto& o = effective.options;
-        auto spec = *o.deployment_spec;
-        if (!strix::deploy::pinned(spec, "context")) {
-            if (o.context_tokens > UINT32_MAX) throw std::invalid_argument("deployment context exceeds u32");
-            spec.context = static_cast<std::uint32_t>(o.context_tokens);
-        }
-        const bool pipeline = strix::qwen_pp::pipe_enabled();
-        const auto topology = pipeline ? std::string("pipeline") :
-            (spec.topology == "single" ? "single" :
-             ((spec.nodes == 2 || spec.devices.size() == 2 || spec.topology == "replica" || spec.topology == "replicas") ? "replica" : "single"));
-        if (!spec.nodes) spec.nodes = spec.devices.empty() ? (topology == "single" ? 1 : 2) : static_cast<std::uint32_t>(spec.devices.size());
-        std::string refusal = dc::deployment_startup_refusal(effective);
-        if (topology == "single" && (spec.nodes != 1 || spec.devices.size() > 1))
+        const auto& o = effective.options;
+        WholeOwners result;
+        auto& [f, slot_retained, slot_peak, slot_state, refusal] = result;
+        refusal = dc::deployment_startup_refusal(effective);
+        if (invalid_single)
             refusal = "Qwen single binding requires one local measured node; supply that node's inventory";
         if (o.rotary.mode() != strix::RotaryMode::native || o.residency != strix::HipModelResidencyMode::registered_file_mapping ||
             o.execution.mode != strix::DecodeExecutionMode::eager)
@@ -33,14 +33,13 @@ struct QwenDeployment {
         if (!dc::one_memory_pool(memory))
             refusal = "Qwen deployment prices one shared memory pool; this node has a separate host pool";
         if (pipeline && o.http_serve) refusal = "Qwen pipeline is a CLI prefill/handoff route; HTTP pipeline is unavailable";
-        if (refusal.empty() && !o.known_prefix_prefill_rows) refusal = "Qwen deployment requires the existing tiled prefill owner calculator";
-        dp::Footprint f;
-        std::uint64_t slot_retained = 0, slot_peak = 0, slot_state = 0;
+        if (refusal.empty() && !o.known_prefix_prefill_rows)
+            refusal = "Qwen deployment requires tiled prefill; route declined: " + effective.reason;
         if (refusal.empty()) try {
             // Reuse the compiler's owner registry (also used by effective-config
             // admission), including the closed retained/staging census. This is
             // an upper bound across phases, not another parameter-size estimate.
-            const auto req = dc::compile_prompt_requirements(o, model, manifest, model_bytes, nullptr, true);
+            const auto req = compile_owners(o);
             if (!req.owner_error.empty()) refusal = req.owner_error;
             for (const auto& [name, bytes] : req.owners) {
                 // HTTP owns a different bridge envelope, already sized by its
@@ -89,11 +88,97 @@ struct QwenDeployment {
             if (o.supplied_options.contains("--session-ram-bytes")) f.extra.emplace_back("session_ram", o.session_ram_bytes);
             else f.elastic_extra.emplace_back("session_ram", o.session_ram_bytes);
             if (pipeline) f.staging = dp::checked_add(f.staging,
-                dp::checked_mul(2ULL*o.known_prefix_prefill_rows, strix::qwen_pp::Seam::row_bytes));
+                dp::checked_mul(2ULL*o.known_prefix_prefill_rows, strix::qwen_pp::SeamGeometry::of(model.hidden_size, model.hc_count).row_bytes()));
             for (const char* identity : {"serial_execution_identity", "serial_kernel_plan_identity",
                                        "prefill_execution_identity", "prefill_kernel_plan_identity"})
                 f.extra.emplace_back(std::string(identity) + ":" + std::to_string(req.organization.at(identity)), 0);
         } catch (const std::exception& e) { refusal = e.what(); }
+        return result;
+    }
+    static strix::pair::ModeDecision resolve_pair_mode(const strix::decode_cli::EffectiveConfig& effective,
+        const strix::ModelContract& model, const strix::ModelManifest& manifest,
+        const strix::decode_cli::PrefillMemory& memory, const auto& compile_owners,
+        std::string_view execution, const std::optional<strix::pair::PlanGeometry>& planned = std::nullopt,
+        const strix::deploy::Plan* refused_plan = nullptr) {
+        namespace dp = strix::deploy;
+        namespace pair = strix::pair;
+        // A refused deployment plan refuses every mode (cx-pairrev3 HIGH 2). Inspection reports it; a live rank opens
+        // the control link and aborts it with the plan's reason, so the peer fails with that cause instead of waiting.
+        if (refused_plan && refused_plan->refused) {
+            auto refused = pair::plan_refused_mode(*effective.options.pair_mode, *refused_plan);
+            if (effective.options.print_effective_config) return refused;
+            const auto local_rank = pair::env_rank("STRIX_QWEN_PF_PIPE");
+            auto link = strix::qwen_pp::open_pair_control(local_rank);
+            try { link->abort_pair({local_rank, pair::FailureReason::protocol}, refused.reason); } catch (...) {}
+            throw std::invalid_argument("--pair-mode: " + refused.reason);
+        }
+        const auto& o = effective.options;
+        if (o.context_tokens > UINT32_MAX) throw std::invalid_argument("pair mode context exceeds u32");
+        // Without a deployment plan the geometry is the command line's: an HTTP worker pins its slot count.
+        if (!planned && o.http_serve && !o.http_batch_explicit)
+            throw std::invalid_argument("--pair-mode HTTP requires --http-batch N (0 for a serial worker) or --deploy");
+        const auto context = planned ? planned->context : static_cast<std::uint32_t>(o.context_tokens);
+        const auto slots = planned ? planned->slots : (o.http_serve ? std::max(o.http_batch_cap, 1U) : 1U);
+        const auto spec = o.deployment_spec ? *o.deployment_spec : dp::Spec{};
+        const auto local = dp::probe_device();
+        const auto [f, slot_retained, slot_peak, slot_state, refusal] =
+            whole_owners(effective, model, manifest, memory, compile_owners, false);
+        const strix::qwen::deployment::Provider provider(f, context, slots, "replica",
+            std::string(strix::profile::name(o.product_profile.profile)), refusal, slot_retained, slot_peak, slot_state);
+        pair::ModeInventory inventory{
+            [&](unsigned node) { return provider.footprint(spec, {"replica", {"native", "native"}, context, slots, 2}, node); },
+            {}, true, {}, false};
+        const auto decide = [&](const auto& devices) {
+            return pair::resolve_mode(*o.pair_mode, devices, context, slots, pair::mode_margin(spec), inventory);
+        };
+        const auto* topology = strix::device::resolved_process_topology();
+        if (topology && topology->size() != 2U && strix::device::topology_declared())
+            throw std::invalid_argument("--pair-mode requires a two-rank topology");
+        if (o.print_effective_config) return decide(pair::mode_inspection_devices(spec, rank(), local));
+        const auto local_rank = pair::env_rank("STRIX_QWEN_PF_PIPE");
+        auto link = strix::qwen_pp::open_pair_control(local_rank);
+        // Abort scope from link ownership: a rank that fails in any of the three exchanges (or in its own census or
+        // decision) tells the peer instead of leaving it blocked in the next exchange.
+        try {
+            const dp::Exchange exchange = [&](auto out, auto in) { link->exchange(out, in); };
+            const auto devices = dp::exchange_pair_facts(local_rank, local, exchange);
+            inventory.whole = pair::exchange_mode_owners(local_rank, inventory.whole, exchange);
+            auto decision = decide(devices);
+            pair::agree_mode(decision, execution, exchange);
+            return decision;
+        } catch (const std::exception& e) {
+            try { link->abort_pair({local_rank, pair::FailureReason::protocol}, e.what()); } catch (...) {}
+            throw;
+        }
+    }
+    void resolve(strix::decode_cli::EffectiveConfig& effective, const strix::ModelContract& model,
+                 const strix::ModelManifest& manifest, const strix::decode_cli::PrefillMemory& memory,
+                 const auto& compile_owners) {
+        namespace dp = strix::deploy;
+        namespace dc = strix::decode_cli;
+        auto& o = effective.options;
+        auto spec = *o.deployment_spec;
+        if (!strix::deploy::pinned(spec, "context")) {
+            if (o.context_tokens > UINT32_MAX) throw std::invalid_argument("deployment context exceeds u32");
+            spec.context = static_cast<std::uint32_t>(o.context_tokens);
+        }
+        if (spec.topology == "tp2") {
+            dp::Plan refused;
+            refused.devices = spec.devices;
+            refused.requested = std::move(spec);
+            refused.refusal = "Qwen Flash has no TP2 executor";
+            plan = std::make_shared<const dp::Plan>(std::move(refused));
+            effective_json = dc::effective_config_json(effective);
+            return;
+        }
+        const bool pipeline = strix::qwen_pp::pipe_enabled();
+        const std::string topology = pipeline ? (spec.topology == "disaggregated" ? "disaggregated" : "pipeline") :
+            (spec.topology == "single" ? "single" :
+             ((spec.nodes == 2 || spec.devices.size() == 2 || spec.topology == "replica" || spec.topology == "replicas") ? "replica" : "single"));
+        if (!spec.nodes) spec.nodes = spec.devices.empty() ? (topology == "single" ? 1 : 2) : static_cast<std::uint32_t>(spec.devices.size());
+        auto [f, slot_retained, slot_peak, slot_state, refusal] =
+            whole_owners(effective, model, manifest, memory, compile_owners, pipeline,
+                         topology == "single" && (spec.nodes != 1 || spec.devices.size() > 1));
         const auto local = dp::probe_device();
         std::uint32_t max_slots = 1;
         if (dc::ordinary_http_batch_slots(o) && slot_retained) {
@@ -105,7 +190,7 @@ struct QwenDeployment {
         }
         strix::qwen::deployment::Provider provider(std::move(f), static_cast<std::uint32_t>(o.context_tokens), max_slots, topology,
             std::string(strix::profile::name(o.product_profile.profile)), refusal, slot_retained, slot_peak, slot_state);
-        const auto* transport_env = std::getenv("STRIX_QWEN_PF_PIPE_TRANSPORT");
+        const auto* transport_env = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_TRANSPORT");
         const std::string transport = transport_env ? transport_env : "usb4auto";
         if (spec.link == "auto") spec.link = pipeline ? transport : "none";
         else if (pipeline && spec.link != transport && !(spec.link == "usb4-auto" && transport == "usb4auto"))
@@ -131,9 +216,12 @@ struct QwenDeployment {
         auto out = plan->to_json(); out.pop_back();
         return out + ",\"effective_config\":" + effective_json + "}";
     }
-    strix::serve::DeploymentCallbacks callbacks() const {
-        if (!plan) return {};
+    // request_contract: http_request_contract() of the serving options (final after HTTP admission).
+    strix::serve::DeploymentCallbacks callbacks(const std::string& request_contract = {}) const {
         strix::serve::DeploymentCallbacks out;
+        if (!execution_identity.empty())
+            out.execution_identity = [id = request_contract.empty() ? execution_identity : execution_identity + "|" + request_contract] { return id; };
+        if (!plan) return out;
         out.deployment_json = [body = json()] { return body; };
         out.deployment_id = [p = plan] { return p->hash(); };
         return out;

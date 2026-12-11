@@ -124,10 +124,10 @@ __device__ __forceinline__ void attend_share_body(const Views<Rows>& v, const st
     float score_scale;
     f16x16 qf[8];
     {
-        const float* q = v.q_gate[r] + static_cast<std::uint64_t>(head) * 2U * kDim;
+        const auto q = v.query(r) + static_cast<std::uint64_t>(head) * 2U * kDim;
         float peak = 0.0F;
         for (unsigned i = half * (kDim / 2U); i < (half + 1U) * (kDim / 2U); i += 4U) {
-            const float4 x = *reinterpret_cast<const float4*>(q + i);
+            const float4 x = query4(q, i);
             peak = fmaxf(peak, fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
         }
         peak = fmaxf(peak, swap16(peak));
@@ -138,7 +138,7 @@ __device__ __forceinline__ void attend_share_body(const Views<Rows>& v, const st
         for (unsigned k = 0; k < 8U; ++k)
 #pragma unroll
             for (unsigned i = 0; i < 16U; i += 4U) {
-                const float4 x = *reinterpret_cast<const float4*>(q + fh * (kDim / 2U) + 16U * k + i);
+                const float4 x = query4(q, fh * (kDim / 2U) + 16U * k + i);
                 qf[k][i] = static_cast<_Float16>(x.x * scale); qf[k][i + 1U] = static_cast<_Float16>(x.y * scale);
                 qf[k][i + 2U] = static_cast<_Float16>(x.z * scale); qf[k][i + 3U] = static_cast<_Float16>(x.w * scale);
             }
@@ -167,7 +167,7 @@ __device__ __forceinline__ void attend_share_body(const Views<Rows>& v, const st
 #pragma unroll
         for (unsigned k = 0; k < 8U; ++k) {
             const f16x16 a = *reinterpret_cast<const f16x16*>(&k_lds[buf][col][fh * (kDim / 2U) + 16U * k]);
-            part[k % 2U] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, qf[k], part[k % 2U]);
+            part[k % 2U] = STRIX_HIP_WMMA_F16(a, qf[k], part[k % 2U]);
         }
         const f32x8 mine = part[0] + part[1];
         *reinterpret_cast<f32x8*>(&xch[grp][fh][lane][0]) = mine;
@@ -220,13 +220,13 @@ __device__ __forceinline__ void attend_share_body(const Views<Rows>& v, const st
             pb = *reinterpret_cast<const f16x16*>(&p_lds[grp][lane][0]);
             alpha = alpha_lds[grp][lane];
         }
-        if (__builtin_amdgcn_ballot_w32(alpha != 1.0F))
+        if (STRIX_HIP_BALLOT32(alpha != 1.0F))
 #pragma unroll
             for (unsigned n = 0; n < 8U; ++n) acc[n] *= alpha;
 #pragma unroll
         for (unsigned n = 0; n < 8U; ++n) {
             const f16x16 a = *reinterpret_cast<const f16x16*>(&v_lds[buf][v_row(fh * (kDim / 2U) + 16U * n + col)][0]);
-            acc[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, pb, acc[n]);
+            acc[n] = STRIX_HIP_WMMA_F16(a, pb, acc[n]);
         }
         lds_barrier(); // the partner read p_lds / alpha_lds before the next chunk's write
     }
@@ -234,7 +234,7 @@ __device__ __forceinline__ void attend_share_body(const Views<Rows>& v, const st
         if (fh == 0U) { l_lds[grp][lane] = l_run; publish(c1 - c0 + 1U); }
         else { await(c1 - c0 + 1U); l_run = l_lds[grp][lane]; }
     }
-    const float* gate_in = v.q_gate[r] + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
+    const auto gate_in = v.query(r) + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
     auto out = v.image(r) + static_cast<std::uint64_t>(head) * kDim;
 #pragma unroll
     for (unsigned n = 0; n < 8U; ++n)

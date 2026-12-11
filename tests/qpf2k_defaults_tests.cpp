@@ -1,9 +1,11 @@
 #include "strix/qpf2k_defaults.hpp"
+#include "strix/qsa_prefill_stage_plan.hpp"
 #include "strix/dispatch_fuse.hpp"
 #include "strix/known_prompt_chunks.hpp"
 #include "strix/q51_known_rows.hpp"
 #include "hip_decode_options.hpp"
 #include "qwen_prefill_options.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -123,6 +125,59 @@ void policy_tests() {
     qpf2k::defaulted_items = all;
 }
 
+// The exact 32K tiled-prefill configuration is common to fresh CLI and
+// resident server owners. Exercise the startup and admission phases in order.
+void record_tiled_prefill_switches() {
+    struct Control { const char* key; const char* value; };
+    static constexpr Control controls[] = {
+        {"STRIX_QPF2K_QSA", "1"},
+        {"STRIX_QPF2K_QSA_MASK", "0x2257"},
+        {"STRIX_QPF2K_HC", "1"},
+        {"STRIX_QPF2K_HC_MASK", "14"},
+        {"STRIX_QPF2K_HC_OUTPUT3", "1"},
+        {"STRIX_QPF2K_HC_OUTPUT3_BAND", "16"},
+        {"STRIX_QPF2K_SCORE_ROWS", "auto"},
+        {"STRIX_PREFILL_PLE_BATCH", "1"},
+        {"STRIX_QPF2K_SHARED_PRE", "1"},
+        {"STRIX_QPF2K_MOE_MC", "1"},
+        {"STRIX_QPF2K_MOE_HDR", "1"},
+    };
+    for (const auto owner : {qpf2k::PrefillOwner::single_request, qpf2k::PrefillOwner::resident_server}) {
+        for (const auto& control : controls) {
+            for (const auto* override_value : {static_cast<const char*>(nullptr), "0"}) {
+                Environment env;
+                if (override_value) env.emplace(control.key, override_value);
+                const auto get = [&](const char* name) -> const char* {
+                    const auto it = env.find(name);
+                    return it == env.end() ? nullptr : it->second.c_str();
+                };
+                const auto put = [&](const char* name, const char* value) { return env.emplace(name, value).second; };
+                qpf2k::initialize(get, put, qpf2k::startup_items);
+                qpf2k::apply_organization(qpf2k::admitted_organization(owner), get, put);
+                const auto* value = get(control.key);
+                if (std::string_view(control.key) == "STRIX_QPF2K_SCORE_ROWS") {
+                    const unsigned mode = qsa_score_rows_mode(value);
+                    for (const unsigned blocks : {4096U, 4097U}) {
+                        const auto effective = mode == qsa_score_rows_auto ? qsa_auto_score_rows(blocks, false) : mode;
+                        expect(effective == (!override_value && blocks > 4096U ? 32U : 16U),
+                               "record QSA score row width follows its block-count band and off switch");
+                    }
+                }
+                const std::string message = std::string("tiled prefill ") + control.key +
+                    (override_value ? " override" : " record default");
+                expect(value && std::string_view(value) == (override_value ? override_value : control.value),
+                       message.c_str());
+            }
+        }
+    }
+    Environment decode;
+    initialize(decode);
+    expect(decode.at("STRIX_DISPATCH_FUSE") == "1", "Qwen decode dispatch fuse record default");
+    decode = {{"STRIX_DISPATCH_FUSE", "0"}};
+    initialize(decode);
+    expect(decode.at("STRIX_DISPATCH_FUSE") == "0", "Qwen decode dispatch fuse explicit off");
+}
+
 class Rows final : public KnownPromptWindowBackend, public SerialGreedyStepBackend {
 public:
     explicit Rows(std::uint32_t width, bool gsq) : width_(width), gsq_(gsq) {}
@@ -175,7 +230,7 @@ public:
     }
 };
 void schedule_tests() {
-    expect(known_prefill_max_rows == 16384U, "known prefill caps stop at T16384");
+    expect(known_prefill_max_rows == 32768U, "known prefill caps stop at T32768");
     for (const auto rows : {16U,1024U,8192U,8193U,16384U}) {
         expect(known_prefill_pool_rows(rows) == (rows <= 8192U ? 8192U : (rows + 511U) / 512U * 512U) &&
             known_prefill_stage_groups(rows) == (known_prefill_pool_rows(rows) / 64U),
@@ -185,9 +240,9 @@ void schedule_tests() {
     expect(csr.slots - csr.rows == UINT64_C(16384) * 10U * 4U && csr.bytes > csr.batch_begins,
         "T16384 CSR reserves all 163840 row/slot assignments");
     bool rejected = false;
-    try { (void)q51_known_rows::scratch_layout(32768U,512U,10U,true); }
+    try { (void)q51_known_rows::scratch_layout(32776U,512U,10U,true); }
     catch (const std::invalid_argument&) { rejected = true; }
-    expect(rejected, "T32768 remains outside the capacity contract");
+    expect(rejected, "T32776 (beyond T32768) remains outside the capacity contract");
 #ifdef _WIN32
     expect(_putenv_s("STRIX_QPF2K_SCHED", "12") == 0, "set schedule fixture");
 #else
@@ -263,147 +318,33 @@ void sched_defer_tests() {
     qpf2k::defaulted_items = saved;
 }
 
-// Eager code loading restarts the image (execv) after the static initializer injected its startup defaults into
-// the real environment and before undo_pre_injected: the new image must still see those values as defaulted.
-void reexec_handoff_tests() {
-    const auto saved_injected = qpf2k::pre_injected, saved_defaulted = qpf2k::defaulted_items;
-    const auto saved_marker = qpf2k::pre_injected_moe_marker;
-    const auto fresh_image = [] {
-        qpf2k::pre_injected = qpf2k::defaulted_items = 0U; qpf2k::pre_injected_moe_marker = false; qpf2k::baseline = false;
-    };
-    const auto start = [](Environment& env) {
-        qpf2k::initialize_before_main([&](const char* name) -> const char* {
-            const auto it = env.find(name);
-            return it == env.end() ? nullptr : it->second.c_str();
-        }, [&](const char* name, const char* value) { return env.emplace(name, value).second; });
-    };
-    // Explicit values, one of them equal to its default: neither may become defaulted in either image.
+// A resumed image resolves from the same user values. An explicit value equal
+// to the default keeps its provenance, and a nested route restores its owner.
+void resolved_policy_tests() {
     const Environment user{{"STRIX_QPF2K_DENSE", "0"}, {"STRIX_QPF2K_GDN", "1"}};
-    auto parent = user;
-    fresh_image(); start(parent);
-    const auto injected = qpf2k::pre_injected;
-    expect((injected & qpf2k::bit(qpf2k::Item::sched)) && !(injected & qpf2k::bit(qpf2k::Item::dense)) &&
-        !(injected & qpf2k::bit(qpf2k::Item::gdn)) && injected == (qpf2k::startup_items &
-        ~qpf2k::bit(qpf2k::Item::dense) & ~qpf2k::bit(qpf2k::Item::gdn)) && qpf2k::pre_injected_moe_marker,
-        "parent image injects every startup item the user left unset");
-    expect(parent.at(qpf2k::pre_injected_env) == std::to_string(injected | qpf2k::pre_injected_marker_moe),
-        "parent image records the injected set for a restart");
-    // execv: the new image starts from the parent's environment, its own globals fresh.
-    auto child = parent;
-    fresh_image(); start(child);
-    expect(child == parent, "restarted image injects nothing new");
-    expect(qpf2k::pre_injected == injected && qpf2k::defaulted_items == injected && qpf2k::pre_injected_moe_marker,
-        "restarted image restores every injected item and the MoE marker as defaulted");
-    for (const auto& entry : qpf2k::defaults)
-        if (injected & qpf2k::bit(entry.item))
-            expect(child.at(entry.name) == entry.on, "restarted image runs the default values");
-    expect(child.at("STRIX_QPF2K_SCHED") == "14" && child.at("STRIX_QPF2K_DENSE") == "0" && child.at("STRIX_QPF2K_GDN") == "1",
-        "effective values are unchanged by the restart");
-    expect(!qpf2k::cli_sched_defers(true) && qpf2k::cli_sched_defers(false),
-        "restarted CLI prefix-state cache run still drops the defaulted bit 2");
+    const auto get = [&](const char* name) -> const char* {
+        const auto it = user.find(name);
+        return it == user.end() ? nullptr : it->second.c_str();
+    };
+    const auto parent = qpf2k::resolve_startup(get);
+    const auto child = qpf2k::resolve_startup(get);
+    const auto expected = qpf2k::startup_items & ~qpf2k::bit(qpf2k::Item::dense) & ~qpf2k::bit(qpf2k::Item::gdn);
+    expect(child.defaulted == expected && parent.defaulted == expected && child.values.same_values(parent.values),
+        "restarting with the same input resolves the same data and default provenance");
+    expect(user.size() == 2 && !user.contains("STRIX_QPF2K_SCHED"), "resolution leaves its inputs unchanged");
+    const qpf2k::ResolvedLeversScope startup(child);
+    expect(std::string_view(qpf2k::raw("STRIX_QPF2K_SCHED")) == "14" &&
+        std::string_view(qpf2k::raw("STRIX_QPF2K_DENSE")) == "0", "runtime readers use the selected values");
+    expect(qpf2k::suppressed(qpf2k::Item::sched, true) && !qpf2k::suppressed(qpf2k::Item::gdn, true),
+        "GSQ suppresses the defaulted schedule and keeps explicit GDN");
+    auto served = child;
+    served.values.set("STRIX_QPF2K_SCHED", "12");
     {
-        const qpf2k::ModelScope gsq(true);
-        expect(qpf2k::suppressed(qpf2k::Item::sched) && qpf2k::suppressed(qpf2k::Item::hc) &&
-            !qpf2k::suppressed(qpf2k::Item::dense) && !qpf2k::suppressed(qpf2k::Item::gdn),
-            "restarted GSQ owner excludes exactly the injected items");
+        const qpf2k::ResolvedLeversScope route(served);
+        expect(std::string_view(qpf2k::raw("STRIX_QPF2K_SCHED")) == "12", "served route binds its schedule");
     }
-    // Without the marker the restarted image would treat every injected value as a user value (the bug).
-    {
-        auto lost = parent; lost.erase(qpf2k::pre_injected_env);
-        fresh_image(); start(lost);
-        expect(qpf2k::pre_injected == 0U && !qpf2k::pre_injected_moe_marker, "the marker is what carries provenance");
-    }
-    // A value changed after injection is no longer the default: it is not carried.
-    {
-        auto changed = parent; changed["STRIX_QPF2K_SCHED"] = "12";
-        fresh_image(); start(changed);
-        expect(qpf2k::pre_injected == (injected & ~qpf2k::bit(qpf2k::Item::sched)),
-            "only items still at their default value are carried");
-    }
-    // Defaults off or baseline in the restarted image: nothing is carried.
-    for (const auto& [name, value] : {std::pair{"STRIX_QPF2K_DEFAULTS", "0"}, std::pair{"STRIX_BASELINE", "1"}}) {
-        auto off = parent; off[name] = value;
-        fresh_image(); start(off);
-        expect(qpf2k::pre_injected == 0U && qpf2k::defaulted_items == 0U && !qpf2k::pre_injected_moe_marker,
-            "defaults-off and baseline restarts carry nothing");
-    }
-    // Malformed markers carry nothing.
-    for (const auto* bad : {"", "x", "12x", "-1", "99999999999999999999"}) {
-        auto forged = parent; forged[qpf2k::pre_injected_env] = bad;
-        fresh_image(); start(forged);
-        expect(qpf2k::pre_injected == 0U, "a malformed marker carries nothing");
-    }
-    // The restarted image undoes its injections exactly like the parent would, marker included.
-    fresh_image(); start(child);
-    qpf2k::undo_pre_injected([&](const char* name) { child.erase(name); });
-    expect(child == user && qpf2k::pre_injected == 0U && qpf2k::defaulted_items == 0U,
-        "restarted image unsets exactly the startup injections and the marker");
-    qpf2k::baseline = false;
-    qpf2k::pre_injected = saved_injected; qpf2k::defaulted_items = saved_defaulted;
-    qpf2k::pre_injected_moe_marker = saved_marker;
+    expect(std::string_view(qpf2k::raw("STRIX_QPF2K_SCHED")) == "14", "route exit restores the startup binding");
 }
-
-#if defined(__linux__)
-// The real restart, in the real process environment: the startup callbacks of src/hip_known_prefix_window.hip, then
-// the eager-code-load policy and the execv of apps/hip_decode_token_main.cpp (run_decode_entry), which hands the new
-// image this process's environ. The new image (--reexec-child) repeats both and reports its provenance.
-const char* const reexec_child_flag = "--reexec-child";
-int reexec_child() {
-    qpf2k::initialize_before_main([](const char* name) { return std::getenv(name); },
-        [](const char* name, const char* value) { return ::setenv(name, value, 0) == 0; });
-    const bool restarts_again = decode_cli::apply_eager_code_loading(true, [](const char* name) { return std::getenv(name); },
-        [](const char* name, const char* value) { return ::setenv(name, value, 0) == 0; });
-    const char* sched = std::getenv("STRIX_QPF2K_SCHED");
-    std::cout << qpf2k::pre_injected << ' ' << qpf2k::defaulted_items << ' ' << qpf2k::pre_injected_moe_marker << ' '
-              << restarts_again << ' ' << (sched ? sched : "-") << '\n';
-    return 0;
-}
-// Returns the new image's report; `drop_marker` reproduces the restart without the handoff.
-std::string real_restart(const char* self, bool drop_marker) {
-    int out[2];
-    expect(::pipe(out) == 0, "restart pipe");
-    const pid_t pid = ::fork();
-    expect(pid >= 0, "restart fork");
-    if (pid == 0) {
-        // A clean startup environment except two explicit values (one equal to its default).
-        for (const auto& entry : qpf2k::defaults) ::unsetenv(entry.name);
-        for (const char* name : {"STRIX_QPF2K_MOE_DEFAULTED", qpf2k::pre_injected_env, "STRIX_QPF2K_DEFAULTS", "STRIX_BASELINE",
-                "STRIX_EAGER_CODE_LOAD", "HIP_ENABLE_DEFERRED_LOADING"}) ::unsetenv(name);
-        ::setenv("STRIX_QPF2K_DENSE", "0", 1); ::setenv("STRIX_QPF2K_GDN", "1", 1);
-        qpf2k::pre_injected = qpf2k::defaulted_items = 0U; qpf2k::pre_injected_moe_marker = false; qpf2k::baseline = false;
-        qpf2k::initialize_before_main([](const char* name) { return std::getenv(name); },
-            [](const char* name, const char* value) { return ::setenv(name, value, 0) == 0; });
-        const bool restart = decode_cli::apply_eager_code_loading(true, [](const char* name) { return std::getenv(name); },
-            [](const char* name, const char* value) { return ::setenv(name, value, 0) == 0; });
-        const char* marker = std::getenv(qpf2k::pre_injected_env);
-        const bool carried = restart && marker && std::string_view(marker) ==
-            std::to_string(qpf2k::pre_injected | qpf2k::pre_injected_marker_moe);
-        if (!carried) ::_exit(3);
-        if (drop_marker) ::unsetenv(qpf2k::pre_injected_env);
-        ::dup2(out[1], 1); ::close(out[0]); ::close(out[1]);
-        char* const arguments[] = {const_cast<char*>(self), const_cast<char*>(reexec_child_flag), nullptr};
-        ::execv("/proc/self/exe", arguments);
-        ::_exit(4);
-    }
-    ::close(out[1]);
-    std::string report;
-    char buffer[256];
-    for (ssize_t n; (n = ::read(out[0], buffer, sizeof buffer)) > 0;) report.append(buffer, static_cast<std::size_t>(n));
-    ::close(out[0]);
-    int status = 0;
-    expect(::waitpid(pid, &status, 0) == pid && WIFEXITED(status), "restart child exits");
-    expect(WEXITSTATUS(status) != 3, "the parent environment execv passes carries STRIX_QPF2K_PRE_INJECTED");
-    expect(WEXITSTATUS(status) == 0, "restarted image ran");
-    return report;
-}
-void real_restart_tests(const char* self) {
-    const unsigned injected = qpf2k::startup_items & ~qpf2k::bit(qpf2k::Item::dense) & ~qpf2k::bit(qpf2k::Item::gdn);
-    const auto expected = std::to_string(injected) + ' ' + std::to_string(injected) + " 1 0 14\n";
-    expect(real_restart(self, false) == expected,
-        "after the real execv the new image keeps every startup injection and the MoE marker defaulted, and does not restart again");
-    expect(real_restart(self, true) == "0 0 0 0 14\n", "without the marker the new image would see user values");
-}
-#endif
 
 class EnvSetting {
 public:
@@ -422,6 +363,37 @@ private:
     const char* name_;
     std::optional<std::string> previous_;
 };
+
+void record_launch_switches() {
+    expect(qpf2k::window_attn_v2_switch(nullptr, nullptr, false), "verify window grouped score is the default");
+    for (const auto* value : {"0", "off", "false"})
+        expect(!qpf2k::window_attn_v2_switch(value, nullptr, false), "verify window grouped score switches off");
+    expect(!qpf2k::window_attn_v2_switch(nullptr, "0", false) &&
+           !qpf2k::window_attn_v2_switch(nullptr, nullptr, true), "master switches turn off grouped scoring");
+    expect(qpf2k::ple_window_warm_switch(nullptr, nullptr, nullptr), "MTP PLE warming is the default");
+    expect(!qpf2k::ple_window_warm_switch("0", nullptr, nullptr) &&
+           !qpf2k::ple_window_warm_switch(nullptr, "0", nullptr) &&
+           !qpf2k::ple_window_warm_switch(nullptr, nullptr, "1"), "PLE warming off switches");
+    for (const bool wmma_output : {false, true}) {
+        const auto recompute = [&](const char* value) {
+            return qpf2k::hc_recompute_norm_enabled(qpf2k::hc_recompute_norm_mode(value), wmma_output);
+        };
+        expect(recompute(nullptr) == wmma_output && !recompute("0") && recompute("1"),
+               "HC norm storage defaults to recompute with WMMA output and respects both overrides");
+    }
+    const EnvSetting master("STRIX_QPF2K_DEFAULTS");
+    master.set(nullptr);
+    for (const auto* key : {"STRIX_PREFILL_MOE_MERGE_VEC", "STRIX_PREFILL_FINAL_CONE",
+                            "STRIX_QSA_DECODE_ATTN_V2", "STRIX_QSA_DECODE_VALUE_V2",
+                            "STRIX_QSA_DECODE_FUSED_MAXIMA", "STRIX_MOE_R1_GLUE_FUSE",
+                            "STRIX_MOE_R1_TAIL_FOLD", "STRIX_MOE_WAVE_AHEAD"}) {
+        const EnvSetting control(key);
+        control.set(nullptr);
+        expect(qpf2k::long_context_item_enabled(key, false), key);
+        control.set("0");
+        expect(!qpf2k::long_context_item_enabled(key, false), key);
+    }
+}
 
 void ple_reclaim_tests() {
     using ple_reclaim::Mode;
@@ -581,9 +553,6 @@ void ple_reclaim_tests() {
 }
 } // namespace
 int main(int argc, char** argv) {
-#if defined(__linux__)
-    if (argc == 2 && std::string_view(argv[1]) == reexec_child_flag) return reexec_child();
-#endif
     if (argc == 2) {
         const bool first_gsq = std::string(argv[1]) == "--gsq-first";
         const EnvSetting parent("STRIX_DISPATCH_FUSE"), inject("STRIX_WINDOW_INJECT_NORM"),
@@ -609,10 +578,9 @@ int main(int argc, char** argv) {
     for (const auto& entry : qpf2k::defaults)
         expect(qpf2k::suppressed(entry.item, false), "baseline suppresses cached controlled settings for ordinary owners too");
     qpf2k::baseline = false;
-    try { policy_tests(); schedule_tests(); sched_defer_tests(); reexec_handoff_tests();
-#if defined(__linux__)
-          real_restart_tests(argv[0]);
-#endif
+    try { policy_tests();
+          record_tiled_prefill_switches(); schedule_tests(); sched_defer_tests(); resolved_policy_tests();
+          record_launch_switches();
           ple_reclaim_tests(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     std::cout << "qpf2k default qualification tests passed\n";

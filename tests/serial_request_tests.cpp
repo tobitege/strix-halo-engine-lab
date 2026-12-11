@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include <limits>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -24,6 +26,241 @@ void expect(bool condition, const char* message) {
         std::cerr << "FAIL: " << message << '\n';
         ++failures;
     }
+}
+
+// Row for (input, position): ties on purpose so first-max matters.
+std::vector<float> scalar_seam_row(std::uint32_t input, std::uint64_t position) {
+    std::vector<float> row(6, -1.0F);
+    const auto best = static_cast<std::size_t>((input + position) % 5U);
+    row[best] = 2.0F;
+    row[best + 1U] = 2.0F;
+    return row;
+}
+
+class ScalarSeamBackend final : public strix::SerialGreedyStepBackend {
+public:
+    std::vector<float> execute(std::uint32_t input, std::uint64_t position) override {
+        ++full_rows;
+        return scalar_seam_row(input, position);
+    }
+    std::uint32_t execute_greedy(std::uint32_t input, std::uint64_t position, std::uint64_t vocab) override {
+        ++scalar_rows;
+        expect(vocab == 6U, "scalar seam receives the request vocabulary");
+        const auto row = scalar_seam_row(input, position);
+        // Device-side stand-in: first index of the maximum.
+        return static_cast<std::uint32_t>(std::max_element(row.begin(), row.end()) - row.begin());
+    }
+    int full_rows = 0;
+    int scalar_rows = 0;
+};
+
+void continuation_scalar_seam_tests() {
+    const std::vector<float> initial{0.0F, 3.0F, 3.0F, 1.0F, 0.0F, 0.0F};
+    strix::SerialGreedyContinuationRequest continuation;
+    continuation.initial_logits = initial;
+    continuation.start_position = 4;
+    continuation.vocab_size = 6;
+    continuation.context_capacity = 64;
+    continuation.max_new_tokens = 9;
+    continuation.eos_token_id = 5;
+
+    ScalarSeamBackend scalar;
+    const auto device = strix::execute_serial_greedy_continuation(continuation, scalar);
+    expect(scalar.full_rows == 0 && scalar.scalar_rows == static_cast<int>(device.steps_executed) &&
+        device.steps_executed == 8U, "hookless continuation selects through the scalar seam, no full rows");
+
+    // Reference: an identity hook forces the full-logits host first-max path.
+    ScalarSeamBackend host;
+    auto hooked = continuation;
+    hooked.emission_hook = [](std::uint64_t, std::uint64_t, std::uint32_t argmax, std::span<const float>) {
+        return argmax;
+    };
+    const auto reference = strix::execute_serial_greedy_continuation(hooked, host);
+    expect(host.scalar_rows == 0 && host.full_rows == static_cast<int>(reference.steps_executed),
+        "hooked continuation keeps the full-logits path");
+    expect(device.generated_tokens == reference.generated_tokens && device.generated_tokens.front() == 1U &&
+        device.final_position == reference.final_position && device.stop_reason == reference.stop_reason,
+        "scalar seam continuation emits the same ids as the host first-max path");
+
+    // Zero budget: the terminal prefix row is not selected (no finiteness check, no step).
+    auto zero_budget = continuation;
+    std::vector<float> poisoned(6, std::numeric_limits<float>::quiet_NaN());
+    zero_budget.initial_logits = poisoned;
+    zero_budget.max_new_tokens = 0;
+    ScalarSeamBackend idle;
+    const auto none = strix::execute_serial_greedy_continuation(zero_budget, idle);
+    expect(none.generated_tokens.empty() && idle.scalar_rows == 0 && idle.full_rows == 0,
+        "zero-budget continuation selects nothing");
+
+    // EOS from the scalar seam stops without a further step.
+    auto eos = continuation;
+    eos.eos_token_id = 3;  // ids 1,0,0,1,3: stops after four scalar steps
+    ScalarSeamBackend eos_backend;
+    auto eos_host = eos;
+    eos_host.emission_hook = hooked.emission_hook;
+    ScalarSeamBackend eos_ref_backend;
+    const auto eos_device = strix::execute_serial_greedy_continuation(eos, eos_backend);
+    const auto eos_reference = strix::execute_serial_greedy_continuation(eos_host, eos_ref_backend);
+    expect(eos_device.generated_tokens == eos_reference.generated_tokens &&
+        eos_device.stop_reason == eos_reference.stop_reason &&
+        eos_backend.scalar_rows == eos_ref_backend.full_rows && eos_backend.scalar_rows == 4 &&
+        eos_device.generated_tokens == std::vector<std::uint32_t>({1, 0, 0, 1, 3}) &&
+        eos_device.stop_reason == strix::SerialRequestStopReason::eos,
+        "scalar seam EOS stop matches the host path step for step");
+}
+
+std::uint32_t synthetic_pick(std::uint32_t input, std::uint64_t position) {
+    return ((input ^ static_cast<std::uint32_t>(position)) * 1664525U + 1013904223U) & 0xffffU;
+}
+
+class FakeResidentQueue final : public strix::ResidentDecodeQueue {
+public:
+    std::uint64_t position = 0, stop_at = UINT64_MAX;
+    std::uint32_t begins = 0, submissions = 0, waits = 0, queued_at_first_wait = 0;
+    bool aborted = false, fail_second_submit = false, fail_first_wait = false, corrupt_reply = false;
+
+    std::uint32_t window_size() const noexcept override { return width; }
+    void begin(const strix::SerialTokenContinuationRequest& request) override {
+        ++begins;
+        position = request.start_position;
+        pending_ = request.initial_token;
+        eos_ = request.eos_token_id;
+        stop_on_eos_ = request.stop_on_eos;
+        active_ = true;
+    }
+    void enqueue(std::uint32_t slot, std::uint32_t steps) override {
+        if (++submissions == 2U && fail_second_submit) throw std::runtime_error("fake submit failure");
+        if (outstanding_[slot]) throw std::logic_error("reply slot reused before its fence");
+        outstanding_[slot] = true;
+        auto& count = counts_[slot];
+        count = 0;
+        while (count < steps && active_) {
+            pending_ = position == stop_at ? eos_ : synthetic_pick(pending_, position);
+            ++position;
+            replies_[slot][count++] = pending_;
+            active_ = !stop_on_eos_ || pending_ != eos_;
+        }
+    }
+    std::span<const std::uint32_t> wait(std::uint32_t slot) override {
+        if (++waits == 1U) {
+            queued_at_first_wait = submissions;
+            if (fail_first_wait) throw std::runtime_error("fake wait failure");
+        }
+        if (!outstanding_[slot]) throw std::logic_error("wait without a submission");
+        outstanding_[slot] = false;
+        if (corrupt_reply) replies_[slot][0] = UINT32_MAX;
+        return std::span(replies_[slot]).first(counts_[slot]);
+    }
+    void abort() noexcept override {
+        aborted = true;
+        outstanding_.fill(false);
+    }
+
+private:
+    static constexpr std::uint32_t width = 8;
+    std::array<bool, slots> outstanding_{};
+    std::array<std::uint32_t, slots> counts_{};
+    std::array<std::array<std::uint32_t, width>, slots> replies_{};
+    std::uint32_t pending_ = 0, eos_ = 0;
+    bool active_ = false, stop_on_eos_ = true;
+};
+
+void resident_decode_tests() {
+    constexpr std::uint32_t eos = 65536U;
+    using Reason = strix::SerialRequestStopReason;
+    for (std::uint64_t budget = 0; budget < 30U; ++budget) {
+        for (std::uint64_t room = 0; room < 25U; ++room) {
+            for (std::uint64_t stop = 2U; stop < 27U; ++stop) {
+                const strix::SerialTokenContinuationRequest request{
+                    stop == 2U ? eos : 1U, 3U, eos + 1U, 3U + room, budget, eos};
+                FakeResidentQueue fake;
+                fake.stop_at = stop;
+                const auto scalar = strix::execute_serial_token_continuation(request, [&](auto token, auto position) {
+                    return position == stop ? eos : synthetic_pick(token, position);
+                });
+                const auto window = strix::execute_window_token_continuation(request, 8U,
+                    [&](std::uint32_t token, std::uint64_t position, std::uint32_t count,
+                        std::vector<std::uint32_t>& ready) {
+                        for (std::uint32_t i = 0U; i < count; ++i) {
+                            token = position + i == stop ? eos : synthetic_pick(token, position + i);
+                            ready.push_back(token);
+                            if (token == eos) break;
+                        }
+                    });
+                expect(window.generated_tokens == scalar.generated_tokens && window.final_position == scalar.final_position &&
+                       window.stop_reason == scalar.stop_reason && window.steps_executed == scalar.steps_executed,
+                       "verified window continuation preserves serial budget, EOS and frontier");
+                std::vector<std::uint32_t> emitted;
+                const auto resident = strix::execute_resident_decode(request, fake, [&](auto ids) {
+                    emitted.insert(emitted.end(), ids.begin(), ids.end());
+                });
+                expect(emitted == resident.generated_tokens && emitted == scalar.generated_tokens &&
+                    resident.steps_executed == scalar.steps_executed && resident.final_position == scalar.final_position &&
+                    resident.stop_reason == scalar.stop_reason, "resident and scalar continuation parity");
+                expect(!fake.aborted && fake.waits == fake.submissions, "resident decode retires both slots");
+                expect(fake.begins == (scalar.steps_executed != 0U ? 1U : 0U), "skip admission without a target step");
+                expect(fake.begins == 0U || fake.position == scalar.final_position, "leave the final ID pending");
+                expect(fake.begins == 0U || std::min(budget - 1U, room) <= 8U || fake.queued_at_first_wait == 2U,
+                    "enqueue the next window before the first read");
+            }
+        }
+    }
+
+    const strix::SerialTokenContinuationRequest request{1U, 3U, eos + 1U, 100U, 40U, eos};
+    for (auto failure : {&FakeResidentQueue::fail_second_submit, &FakeResidentQueue::fail_first_wait,
+                         &FakeResidentQueue::corrupt_reply}) {
+        FakeResidentQueue fake;
+        fake.*failure = true;
+        try {
+            static_cast<void>(strix::execute_resident_decode(request, fake));
+            expect(false, "resident decode must propagate queue failures");
+        } catch (const std::runtime_error&) {
+            expect(fake.aborted, "resident decode aborts on a queue or reply failure");
+        }
+    }
+    FakeResidentQueue fake;
+    try {
+        static_cast<void>(strix::execute_resident_decode(request, fake, [](auto ids) {
+            if (ids.size() > 1U) throw std::runtime_error("fake sink closed");
+        }));
+        expect(false, "resident decode must propagate sink failures");
+    } catch (const std::runtime_error&) {
+        expect(fake.aborted, "resident decode drains in-flight work on a sink failure");
+    }
+    constexpr std::uint32_t seed = 1U;
+    FakeResidentQueue fixed;
+    const auto result = strix::execute_resident_decode({seed, 3U, eos, 100U, 2U, seed, false}, fixed);
+    expect(result.stop_reason == Reason::max_new_tokens && result.steps_executed == 1U,
+        "fixed-budget continuation ignores the EOS word");
+}
+
+int benchmark_resident_decode() {
+    constexpr std::uint64_t requests = 20000U, steps = 255U;
+    const strix::SerialTokenContinuationRequest request{1U, 2048U, 65536U, 4096U, steps + 1U, UINT32_MAX, false};
+    const auto measure = [&](const auto& run) {
+        std::uint64_t checksum = 0;
+        const auto start = std::chrono::steady_clock::now();
+        for (std::uint64_t i = 0; i < requests; ++i)
+            checksum += run().generated_tokens.back();
+        const auto elapsed = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count();
+        return std::pair{elapsed / static_cast<double>(requests * steps), checksum};
+    };
+    const auto scalar = [&] { return measure([&] {
+        return strix::execute_serial_token_continuation(request, synthetic_pick);
+    }); };
+    const auto resident = [&] { return measure([&] {
+        FakeResidentQueue fake;
+        return strix::execute_resident_decode(request, fake);
+    }); };
+    for (unsigned pair = 0; pair < 6U; ++pair) {
+        const auto a = pair % 2U == 0U ? scalar() : resident();
+        const auto b = pair % 2U == 0U ? resident() : scalar();
+        if (a.second != b.second) return 1;
+        std::cout << "scalar_ns/token " << (pair % 2U == 0U ? a.first : b.first)
+                  << " resident_ns/token " << (pair % 2U == 0U ? b.first : a.first)
+                  << " checksum " << a.second << '\n';
+    }
+    return 0;
 }
 
 class ScriptedBackend final
@@ -279,11 +516,8 @@ public:
         script_.calls.push_back({'X', token, 0, position});
         throw std::logic_error("known prompt must retain full heads");
     }
-    std::uint32_t execute_greedy(std::uint32_t token, std::uint64_t position,
-        std::uint64_t) override {
-        script_.calls.push_back({'G', token, 0, position});
-        throw std::logic_error("known prompt continuation must retain full logits");
-    }
+    // The continuation uses the scalar seam; the base default (full row + host
+    // first-max) keeps this script's 'S' trace for every generated step.
 private:
     PromptScript& script_;
 };
@@ -572,7 +806,9 @@ void prepared_target_cursor_tests() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--bench-resident-decode") return benchmark_resident_decode();
+    resident_decode_tests();
     {
         const auto set_environment=[](const char* name,const char* value) {
 #if defined(_WIN32)
@@ -593,7 +829,7 @@ int main() {
         expect(!disabled.enabled() && !disabled.hook(),"no environment leaves measurement disabled");
         const char* capture="bitcalc-measurement-test.bin";
         const char* tokens="bitcalc-measurement-test.tokens";
-        {std::ofstream file(tokens);file<<"2, 0\n";}
+        {std::ofstream file(tokens,std::ios::binary);file<<"2, 0\n";}
         set_environment("STRIX_BITCALC_LOGITS_OUT",capture);
         set_environment("STRIX_BITCALC_FORCE_TOKENS",tokens);
         {
@@ -839,6 +1075,7 @@ int main() {
 
     known_prompt_tests();
     chunk_cursor_tests();
+    continuation_scalar_seam_tests();
 
     if (failures == 0) {
         std::cout

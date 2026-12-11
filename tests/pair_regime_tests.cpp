@@ -3,6 +3,7 @@
 #include "strix/pair/producer_publish.hpp"
 #include "strix/pair/regime.hpp"
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
@@ -34,6 +35,37 @@ int main() try {
     bool threw = false;
     try { (void)strix::pair::balance_split(layers, 0.0, [](std::uint32_t) { return false; }); } catch (const std::invalid_argument&) { threw = true; }
     require(threw, "no legal cut throws");
+    {
+        using namespace strix::pair;
+        PipelineCost cost{168.0, 0.5474, 35.0, 28.0, 0.0028, 0.536};
+        const auto flat = cost;
+        cost.causal_ms_per_pair = 0.0001;
+        require(causal_pairs(3U, 2U) == 9.0 && causal_pairs(0U, 5U) == 15.0, "causal pair count");
+        for (const std::uint64_t rows : {512U, 8192U, 32768U, 43008U}) {
+            for (const std::uint32_t chunk : {1024U, 4096U, 8192U, 16384U}) {
+                double first = 0.0, second = 0.0;
+                for (std::uint64_t at = 0U; at < rows; at += chunk) {
+                    const auto count = std::min<std::uint64_t>(chunk, rows - at);
+                    const auto n = static_cast<double>(count);
+                    const auto pairs = n * static_cast<double>(at) + n * (n + 1.0) / 2.0;
+                    const auto stage = (cost.fixed_ms + cost.ms_per_row * n + cost.causal_ms_per_pair * pairs) / 2.0;
+                    first += stage;
+                    second = std::max(first, second) + stage;
+                }
+                second += cost.seam_ms + cost.handoff_fixed_ms + cost.handoff_ms_per_row * static_cast<double>(rows);
+                require(std::abs(pipeline_wall_ms(rows, chunk, cost) - second) < 1e-8,
+                        "causal estimate matches two-stage flow shop with the real tail");
+            }
+        }
+        const std::array<std::uint32_t, 3> candidates{1024U, 2048U, 4096U};
+        const auto legal = [](std::uint32_t) { return true; };
+        const auto incumbent = choose_pipeline(43008U, flat, candidates, legal);
+        const auto long_context = choose_pipeline(43008U, cost, candidates, legal);
+        require(long_context.chunk < incumbent.chunk && long_context.mode == Mode::pipeline,
+                "late attention work can favor a narrower supported chunk");
+        require(long_context.single_ms > incumbent.single_ms,
+                "single rank also does the causal work");
+    }
     {  // interleaved virtual stages + layout gate (MMPIPE-PLAN section 6, PR-1)
         using strix::pair::PipelineCost;
         using strix::pair::interleaved_wall_ms;
@@ -79,6 +111,26 @@ int main() try {
         require(interleaved_wall_ms(8000U, 1000U, 2U, flat, 6U) == std::numeric_limits<double>::infinity(), "group 6 stalls");
         require(interleaved_wall_ms(8000U, 1000U, 2U, flat, 5U) < 1e9, "group 5 completes");
         require(near(interleaved_wall_ms(8000U, 1000U, 2U, flat), interleaved_wall_ms(8000U, 1000U, 2U, flat, 4U), 1e-12), "default group 4");
+        // (6) one link for both directions. Hand case C = 2, v = 2, t = 100 ms, hop 150 ms: one link per direction
+        // 1,000 ms; one shared link 1,100 ms (chunk 0's reverse frame, ready at 350, waits for chunk 1's forward frame
+        // [250, 400]; every later frame slips 50 ms and the last stage begins at 1,000).
+        PipelineCost link{};
+        link.ms_per_row = 0.4;  // P(1000) = 400 ms, t = 100 ms at v = 2
+        link.hop_latency_ms = 150.0;
+        require(near(interleaved_wall_ms(2000U, 1000U, 2U, link), 1000.0, 1e-9), "hand case, a link per direction = 1,000 ms");
+        link.one_link = true;
+        require(near(interleaved_wall_ms(2000U, 1000U, 2U, link), 1100.0, 1e-9), "hand case, one shared link = 1,100 ms");
+        // v = 1 sends forward frames only (no change); otherwise sharing the link is never faster.
+        for (const std::uint32_t v : {1U, 2U, 3U, 5U})
+            for (const double hop : {0.0, 20.0, 150.0, 400.0}) {
+                PipelineCost apart = flat;
+                apart.fixed_ms = 50.0;
+                apart.hop_latency_ms = hop;
+                PipelineCost shared = apart;
+                shared.one_link = true;
+                const double wa = interleaved_wall_ms(8000U, 1000U, v, apart), wb = interleaved_wall_ms(8000U, 1000U, v, shared);
+                require(v == 1U ? near(wa, wb, 1e-9) : wb >= wa - 1e-9, "one link: equal at v = 1, never faster");
+            }
         require(strix::pair::stage_sequence(5U, 2U, 8U, 2U) == 13U && strix::pair::stage_sequence(5U, 1U, 8U, 2U) == 5U &&
             strix::pair::stage_sequence(1U, 2U, 2U, 3U) == 3U, "stage sequence: group base x rounds + round x size + offset");
         // (3) MiniMax 8K (FAST stack): P(u) = 580 + 1.9946 u ms per chunk, FP32 seam 22 ms per 4,096 rows,
@@ -103,9 +155,13 @@ int main() try {
             rejected_line.find(" candidate_pipeline_ms=") != std::string::npos &&
             rejected_line.find(" alt_ms=9810 ") != std::string::npos &&
             rejected_line.find(" predicted_ms=") == std::string::npos, "rejected candidate cost is labelled");
-        tp2.node_free_bytes = 150.0e9;  // layout passed: the best pipeline is still inside run noise of TP2
+        tp2.node_free_bytes = 150.0e9;  // layout passed: no gain bar, the ~2 % faster pipeline is chosen
         const auto mm8b = strix::pair::choose_pipeline(8192U, mm, mm_chunks, any, mm_v, fits60, tp2);
-        require(mm8b.mode == Mode::tensor && mm8b.reason.rfind("min_gain:", 0) == 0, "MiniMax 8K under min_gain stays tensor");
+        require(mm8b.mode == Mode::pipeline && mm8b.pipeline_ms < mm8b.alt_ms, "MiniMax 8K: any predicted win pipelines");
+        auto mm_margin = mm;
+        mm_margin.min_gain = 0.03;  // a declared measured margin is honoured
+        const auto mm8c = strix::pair::choose_pipeline(8192U, mm_margin, mm_chunks, any, mm_v, fits60, tp2);
+        require(mm8c.mode == Mode::tensor && mm8c.reason.rfind("min_gain:", 0) == 0, "MiniMax 8K under a declared margin stays tensor");
         // (4) 32K with the layout passed: interleaved pipeline with v >= 5
         mm.tp_ms_per_row = 40360.0 / 32768.0;
         const std::array<std::uint32_t, 4> mm32_chunks{2048U, 4096U, 8192U, 16384U};

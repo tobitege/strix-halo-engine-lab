@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/serial_request.hpp"
+#include "strix/pair/prefill_frame_plan.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -30,19 +31,11 @@ inline bool known_prompt_full_t_prefix(std::span<const KnownPromptChunkUnit> tra
 // A two-stage pipeline carries one seam frame per tiled unit (full, partial, merged or tail block, owner_rows >= 16).
 // A serial row (owner_rows 1) has no seam: each rank would run its own whole model for it. The frame count, the rows
 // of each frame and the identity both ranks exchange come from the cursor's own cold plan, never from ceil(P / T).
-struct KnownPromptPipelinePlan {
-    std::uint64_t units=0,rows=0,serial_rows=0,identity=1469598103934665603ULL;
-    std::vector<std::uint64_t> unit_rows;
-};
+using KnownPromptPipelinePlan = pair::PrefillFramePlan;
 inline KnownPromptPipelinePlan known_prompt_pipeline_plan(std::span<const KnownPromptChunkUnit> trace) {
     KnownPromptPipelinePlan plan;
-    for(const auto& u:trace) {
-        const auto rows=u.end-u.begin;
-        if(u.owner_rows<=1U) {plan.serial_rows+=rows;continue;}
-        ++plan.units;plan.rows+=rows;plan.unit_rows.push_back(rows);
-        for(const auto v:{u.begin,u.end,std::uint64_t{u.owner_rows},std::uint64_t{u.merged}})
-            plan.identity=(plan.identity^v)*1099511628211ULL;
-    }
+    for (const auto& unit : trace)
+        plan.append(unit.begin, unit.end, unit.owner_rows, unit.merged);
     return plan;
 }
 struct KnownPromptChunkRequest {
@@ -68,9 +61,13 @@ struct KnownPromptChunkRequest {
     bool schedule_extensions = false;
     // STRIX_QPF2K_SCHED bit 2 (deferred block completion) for this request; false drops it (qpf2k::cli_sched_defers).
     bool schedule_defer = true;
+    // The READY prompt packet admitted for this request (prompt_packet_admitted: FAST prompt arithmetic, option on):
+    // the off-grid remainder after the T blocks runs as one partial T-owner block. False keeps the ladder.
+    bool prompt_packet = false;
     // The configured tail ladder (descending) for the S3 eligibility check; empty: the set tail backends' sizes.
     std::vector<std::uint32_t> ladder_tail_rows{};
     GreedyEmissionHook emission_hook{};
+    bool score_prompt_schedule = false; // Observe every head without changing the served block boundaries.
     // Set by the cursor at the first unit: S3 balanced blocks apply to this prompt (bitwise equal to the ladder).
 };
 struct KnownPromptChunkProgress {

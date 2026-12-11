@@ -9,6 +9,7 @@
 #include "strix/hip_ds41_prefill.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -194,7 +195,7 @@ std::vector<std::uint32_t> routing(std::uint32_t rows, std::uint32_t top_k, std:
 
 struct RouteBuffers {
     Device<std::uint32_t> ids, counts, begins, entry_rows, entry_slots, batch_expert, batch_begin, batch_count, batch_total, order, low;
-    strix::ds41::PrefillRoutesBuffers b;
+    strix::ds41::PrefillExpertAssignmentsBuffers b;
     RouteBuffers(std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts, std::uint32_t batch_rows)
         : ids(static_cast<std::size_t>(rows) * top_k), counts(experts), begins(experts + 1U),
           entry_rows(static_cast<std::size_t>(rows) * top_k), entry_slots(static_cast<std::size_t>(rows) * top_k),
@@ -247,7 +248,7 @@ struct Inputs {
     }
 };
 
-void enqueue_prefill(const DeviceExperts& x, const Inputs& in, const strix::ds41::PrefillRoutesView& routes, PrefillRun& run,
+void enqueue_prefill(const DeviceExperts& x, const Inputs& in, const strix::ds41::PrefillExpertAssignmentsView& routes, PrefillRun& run,
                      bool keep, hipEvent_t* events = nullptr) {
     using namespace strix::ds41;
     const auto& e = x.e;
@@ -317,10 +318,10 @@ void run_case(const DeviceExperts& x, std::uint32_t rows, std::uint32_t top_k, d
     const auto ids = routing(rows, top_k, e.experts, skew, 900U + rows);
     RouteBuffers rb(rows, top_k, e.experts, batch_rows);
     rb.ids.upload(ids);
-    enqueue_build_prefill_routes(rb.ids.data, rows, top_k, e.experts, e.experts, batch_rows, rb.b, nullptr);
+    enqueue_build_prefill_expert_assignments(rb.ids.data, rows, top_k, e.experts, e.experts, batch_rows, rb.b, nullptr);
     Inputs in(rows, top_k, e.hidden, 700U + rows);
     const std::size_t slots = static_cast<std::size_t>(rows) * top_k;
-    const auto view = prefill_routes_view(rb.b, rows, top_k, e.experts, batch_rows);
+    const auto view = prefill_expert_assignments_view(rb.b, rows, top_k, e.experts, batch_rows);
     Device<int> flush(64U * 1024U * 1024U), sink(1);
     check(hipMemset(flush.data, 0, flush.count * sizeof(int)), "flush");
     hipEvent_t ev[3];
@@ -406,8 +407,8 @@ void row_scaling_case(const DeviceExperts& x) {
     using namespace strix::ds41;
     const auto& e=x.e; constexpr unsigned rows=77,top_k=6;
     RouteBuffers rb(rows,top_k,e.experts,16U);rb.ids.upload(routing(rows,top_k,e.experts,0.0,172U));
-    enqueue_build_prefill_routes(rb.ids.data,rows,top_k,e.experts,e.experts,16U,rb.b,nullptr);
-    const auto view=prefill_routes_view(rb.b,rows,top_k,e.experts,16U);
+    enqueue_build_prefill_expert_assignments(rb.ids.data,rows,top_k,e.experts,e.experts,16U,rb.b,nullptr);
+    const auto view=prefill_expert_assignments_view(rb.b,rows,top_k,e.experts,16U);
     Inputs in(rows,top_k,e.hidden,781U);
     PrefillRun base(rows*top_k,rows,e.hidden,e.inter,true),scaled(rows*top_k,rows,e.hidden,e.inter,true);
     f16_mode(true);set_fast_moe(1);set_fast_i4(0);
@@ -436,7 +437,7 @@ void custom_batches_case(const DeviceExperts& x, std::uint32_t rows, std::uint32
     const auto ids = routing(rows, top_k, e.experts, 0.0, 333U + rows);
     RouteBuffers rb(rows, top_k, e.experts, 16U);
     rb.ids.upload(ids);
-    enqueue_build_prefill_routes(rb.ids.data, rows, top_k, e.experts, e.experts, 16U, rb.b, nullptr);
+    enqueue_build_prefill_expert_assignments(rb.ids.data, rows, top_k, e.experts, e.experts, 16U, rb.b, nullptr);
     check(hipDeviceSynchronize(), "routes");
     const auto total = rb.batch_total.download()[0];
     const auto be = rb.batch_expert.download(), bb = rb.batch_begin.download(), bc = rb.batch_count.download();
@@ -454,7 +455,7 @@ void custom_batches_case(const DeviceExperts& x, std::uint32_t rows, std::uint32
     de.upload(ne); db.upload(nb); dc.upload(nc);
     const std::vector<std::uint32_t> t1{static_cast<std::uint32_t>(ne.size())};
     dt.upload(t1);
-    auto view = prefill_routes_view(rb.b, rows, top_k, e.experts, 16U);
+    auto view = prefill_expert_assignments_view(rb.b, rows, top_k, e.experts, 16U);
     view.batch_expert = de.data; view.batch_begin = db.data; view.batch_count = dc.data; view.batch_total = dt.data;
     view.max_batches = static_cast<std::uint32_t>(ne.size());
     Inputs in(rows, top_k, e.hidden, 444U + rows);
@@ -522,8 +523,8 @@ int main(int argc, char** argv) try {
         }
         for(unsigned rows:{2048U,4096U,8192U}) if(!checks_only && (!only_rows || only_rows==rows)) run_case(x,rows,6U,0.0,"synthetic");
     }
-    if (const char* path = std::getenv("STRIX_DS41_Q2_GGUF"); path && *path) {
-        const char* l = std::getenv("STRIX_DS41_FAST_MOE_LAYER");
+    if (const char* path = ::strix::levers::raw("STRIX_DS41_Q2_GGUF"); path && *path) {
+        const char* l = ::strix::levers::raw("STRIX_DS41_FAST_MOE_LAYER");
         const std::string p = "blk." + std::string(l && *l ? l : "20") + ".";
         const auto f = file_experts(path, p + "ffn_gate_exps.weight", p + "ffn_up_exps.weight", p + "ffn_down_exps.weight");
         const DeviceExperts x(f);

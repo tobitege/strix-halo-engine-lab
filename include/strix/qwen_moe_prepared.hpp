@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/weight/decoder_format.hpp"
 #include "strix/model_runtime_binding.hpp"
 
 #include <cstddef>
@@ -15,7 +16,7 @@ namespace strix::qwen_moe_prepared {
 inline constexpr std::uint32_t layout_version = 1;
 inline constexpr std::uint32_t staging_units = 64;
 inline constexpr std::string_view control = "STRIX_QPF2K_MOE_DIRECT_B";
-enum class Format : std::uint32_t { q4_k = 12, q5_k = 13, q5_1 = 7 };
+using Format = ::strix::weight::DecoderFormat;
 enum class Role : std::uint32_t { gate = 1, up = 2, down = 3 };
 struct Spec {
     Format format = Format::q4_k;

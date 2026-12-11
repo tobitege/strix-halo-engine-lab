@@ -1,9 +1,13 @@
 #pragma once
 
+#include "strix/host_memory.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/session/engine.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/prefix_cache.hpp"
+
+#include <functional>
+#include <optional>
 
 namespace strix::serve {
 
@@ -55,6 +59,9 @@ struct SessionCacheStats {
     // count records certified at completion, claim_refused the reply claims the runtime declined to certify.
     std::uint64_t resident_hits = 0, resident_misses = 0, resident_hit_rows = 0, resident_reply_hits = 0;
     std::uint64_t resident_kept = 0, resident_reply_kept = 0, resident_claim_refused = 0;
+    // Retentions declined at critical host memory pressure; lanes reported with non-finite logits and the cached
+    // snapshots purged for them.
+    std::uint64_t pressure_refused = 0, nonfinite_lanes = 0, nonfinite_purged = 0;
 };
 // A family's explicit claim that a lane ended on a committed frontier whose first `rows` rows are canonical model
 // state for tokens prompt + reply: rows == prompt.size() + reply_tokens == the store's consumed frontier. Only the
@@ -158,6 +165,10 @@ struct SessionHooks {
     // before capture_prompt. False refuses caching; throw fails caching only.
     // Absent preserves producers that prepare their candidate during commit.
     std::function<bool(const SessionView&)> turn_snapshot;
+    // Host memory pressure, read right before each NEW prefix / turn retention. Absent: the shared governor
+    // (strix/host_memory.hpp PressureGovernor) on /proc/pressure/memory. At critical no new state is retained; the
+    // reply itself is unaffected. Resident records are not gated (they keep only the free slot's own KV).
+    std::function<host_memory::Pressure()> memory_pressure;
 };
 
 // Fixture policy: whole-suffix prefill, then ordered native decode batches.
@@ -200,8 +211,14 @@ public:
     // wait=true preserves the legacy blocking FIFO take, including its repeated
     // cancellation sweep and control wake. step(false) remains nonblocking.
     bool reserve_fifo(bool wait = false, bool short_first = false);
+    bool reserve_ordered(bool wait, QueueSelection selection, double max_wait_ms = 0.0);
     bool reserve_serial(bool wait = false);
+    // True while the current control turn was entered by a blocking step(true); false for step(false).
+    bool blocking_turn() const noexcept;
     void refuse(GenerationStats = {}, std::string error = {});
+    // Ends the reserved request as a failure without allocating (a failure text reserved with the runtime): the
+    // refusal of an admission that ran out of memory before its lane was live. The owner and its live lanes continue.
+    void refuse_unavailable();
     SessionLease activate(std::uint64_t resident_alignment = 0, bool preserve_take_time = false);
     // Request-only native protocols may hold multiple taken candidates while
     // their native planner defers admission. No queue/accounting operation or
@@ -223,6 +240,24 @@ public:
     // already-published peer commits. Family supplies stop/commit semantics.
     bool publish(session::KvHandle, std::span<const std::uint32_t>, bool deliver = true,
                  bool propagate_callback_error = false);
+    // A native request may borrow this handle for its owner-thread callbacks
+    // until completion. Admission validates the lease and the raw ticket route.
+    class RawOutput {
+    public:
+        [[nodiscard]] explicit operator bool() const noexcept { return ticket_ != nullptr; }
+        [[nodiscard]] bool cancelled() const noexcept { return ticket_->cancelled(); }
+        bool publish(std::uint64_t prompt_tokens, std::span<const std::uint32_t>) const;
+
+    private:
+        friend class SessionRuntime;
+        RawOutput(GenerationTicket* ticket, GenerationStats* stats, std::string* error, std::string* reserve)
+            : ticket_(ticket), stats_(stats), error_(error), reserve_(reserve) {}
+        GenerationTicket* ticket_;
+        GenerationStats* stats_;
+        std::string* error_;
+        std::string* reserve_;  // the request's failure reserve (record_failure)
+    };
+    [[nodiscard]] RawOutput bind_raw_output(session::KvHandle);
     // Owner-thread native callback. Retired/foreign generations are cancelled;
     // never borrow a raw ticket beyond the activation call or observe its reuse.
     [[nodiscard]] bool ticket_cancelled(session::KvHandle) const noexcept;
@@ -238,8 +273,18 @@ public:
     // Native protocol already formed its complete terminal receipt. Replace,
     // never merge/add its output accounting; completion still owns the lease.
     void complete_native(session::KvHandle, GenerationStats, std::string error = {});
+    // Owner-thread native callback, before complete(): the lane's logits were not finite. Every cached snapshot of
+    // this identity whose tokens are a prefix of the lane's prompt (the state it restored from and any checkpoint it
+    // stored on the way) and its resident record are purged; nothing more is retained for the lane. Generic engines
+    // report the same through AdvanceResult::nonfinite.
+    void purge_nonfinite(session::KvHandle);
     void wait_for(std::chrono::milliseconds, bool generation_ready = false);
     bool stopping() const;
+    // Open client connections of the front end serving this runtime: serve_session binds its HttpServer's count while
+    // it listens and clears it before the server goes away. nullopt = no front end reports connections (library use,
+    // the token CLI, an external shell), so a scheduler keeps its incumbent behaviour.
+    void bind_open_connections(std::function<unsigned()> count);
+    [[nodiscard]] std::optional<unsigned> open_connections() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

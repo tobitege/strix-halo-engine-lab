@@ -5,12 +5,14 @@
 #include "strix/prepared_serial_session.hpp"
 #include "strix/dispatch_resources.hpp"
 #include "strix/model_tensor_index.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
+#include "strix/step_fold.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -37,7 +39,7 @@ strix::PersistentState all_state() {
 }
 // Observes the existing protocol without adding a production admission hook.
 // Metadata and implementation identity stay immutable while a call is active.
-struct CountingPle final : strix::PleLookupBackend {
+struct CountingPle final : strix::PleEmbeddingLookupBackend {
     enum class StartFailure { none, throws, zero };
     mutable std::uint64_t identity_calls = 0;
     std::uint64_t start_calls = 0, finish_calls = 0, cancel_calls = 0;
@@ -49,7 +51,7 @@ struct CountingPle final : strix::PleLookupBackend {
         ++identity_calls;
         return 0x505245504c454331ULL;
     }
-    strix::PleLookupHandle start(const strix::PleLookupRequest& request) override {
+    strix::PleEmbeddingLookupHandle start(const strix::PleEmbeddingLookupRequest& request) override {
         ++start_calls;
         require(!active && request.table_manifest && request.table_runtime &&
                 request.table_manifest->ggml_type == 30U && request.row_ids.size() == 1U &&
@@ -62,7 +64,7 @@ struct CountingPle final : strix::PleLookupBackend {
         active = true;
         return 17;
     }
-    void finish(strix::PleLookupHandle handle, std::span<std::byte> destination) override {
+    void finish(strix::PleEmbeddingLookupHandle handle, std::span<std::byte> destination) override {
         ++finish_calls;
         require(active && handle == 17U && destination.size() == pending_bytes,
                 "counting PLE finish lost its active request");
@@ -70,7 +72,7 @@ struct CountingPle final : strix::PleLookupBackend {
         std::fill(destination.begin(), destination.end(), std::byte{0x2a});
         active = false;
     }
-    void cancel(strix::PleLookupHandle handle) noexcept override {
+    void cancel(strix::PleEmbeddingLookupHandle handle) noexcept override {
         ++cancel_calls;
         if (handle == 17U) active = false;
     }
@@ -89,8 +91,8 @@ struct Storage {
     strix::SerialSessionStateLayout layout;
     strix::SessionStateMemoryBinding state;
     CountingPle ple_backend;
-    strix::PleHashContract ple_contract;
-    strix::PleLookupPrefetchState ple_prefetch;
+    strix::PleHistoryHashContract ple_contract;
+    strix::PleEmbeddingLookupPrefetchState ple_prefetch;
     strix::ExecutionRuntimeResources resources;
 };
 std::uintptr_t allocate_aligned(std::vector<std::byte>& storage, std::uint64_t bytes, std::uint64_t alignment) {
@@ -220,8 +222,8 @@ struct PleFixture : Fixture {
             strix::build_model_tensor_index(data.manifest),
             strix::build_serial_execution_tensor_requirements(compiled.execution));
         data.layout.context_tokens = 128; // Repeated accepted tokens and between-call mutation cases.
-        data.resources.ple_lookup = &data.ple_backend;
-        data.resources.ple_hash_contract = &data.ple_contract;
+        data.resources.ple_embedding_lookup = &data.ple_backend;
+        data.resources.ple_history_hash_contract = &data.ple_contract;
         data.resources.ple_prefetch = &data.ple_prefetch;
         request.position = 0;
     }
@@ -274,7 +276,7 @@ struct PleTrace final : strix::EagerExecutionDispatcher {
             std::array<std::byte, 16> bytes{};
             require(context.resources->ple_prefetch->lookup_bytes == 4U,
                     "counting PLE expected exactly one full row");
-            const auto hash = strix::finish_ple_lookup_prefetch(context.input_token_id, context.position,
+            const auto hash = strix::finish_ple_embedding_lookup_prefetch(context.input_token_id, context.position,
                 backend, *context.resources->ple_prefetch, bytes);
             require(hash.row_count == 1U && hash.context_count == 1U &&
                     bytes.front() == std::byte{0x2a}, "counting PLE finish did not consume its row");
@@ -570,14 +572,14 @@ AdmissionCounts admission_counts(const strix::PreparedEagerExecution& prepared,
     const auto validation = backend.identity_calls;
     require(validation != 0U && backend.start_calls == 0U, "dynamic admission did not query PLE identity");
     backend.clear_counts();
-    strix::PleLookupPrefetchState scratch;
+    strix::PleEmbeddingLookupPrefetchState scratch;
     require(prepared.ple_step_id().has_value(), "counting PLE calibration lost its prepared step");
-    strix::start_ple_lookup_prefetch(*resources.ple_hash_contract, *prepared.ple_step_id(),
+    strix::start_ple_embedding_lookup_prefetch(*resources.ple_history_hash_contract, *prepared.ple_step_id(),
         request.input_token_id, request.position, *resources.model_manifest, *resources.model_weights,
         *resources.tensor_access, *resources.session_state_layout, *resources.session_state_memory,
         backend, scratch);
     const auto start = backend.identity_calls;
-    strix::cancel_ple_lookup_prefetch(backend, scratch);
+    strix::cancel_ple_embedding_lookup_prefetch(backend, scratch);
     require(start != 0U && !scratch.active && !backend.active,
             "counting PLE calibration leaked its independent prefetch");
     backend.clear_counts();
@@ -1153,7 +1155,74 @@ void arena_state_only_and_lifetime() {
 
 } // namespace
 
+// STRIX_HC_C1_INJECT_NORM (main sets it): each one-row inject + HC mix pair is offered to the dispatcher once,
+// in plan order, by both eager loops. A taken pair completes both steps with the contexts the single dispatches
+// would carry; a declined pair runs both steps one by one. Results, order and contexts equal the reference.
+struct PairTrace final : strix::EagerExecutionDispatcher {
+    Trace inner;
+    bool accept = true;
+    std::size_t offered = 0, taken = 0;
+    void dispatch_kernel(const strix::ExecutionDispatchContext& context) override { inner.dispatch_kernel(context); }
+    void dispatch_runtime_step(const strix::ExecutionDispatchContext& context) override { inner.dispatch_runtime_step(context); }
+    bool dispatch_kernel_pair(const strix::ExecutionDispatchContext& a, const strix::ExecutionDispatchContext& b) override {
+        require(strix::step_fold::inject_op(a.op) && strix::step_fold::mix_op(b.op) && a.logical_rows == 1U &&
+            b.logical_rows == 1U && a.kernel_id && b.kernel_id && a.position == b.position,
+            "offered pair is not a one-row inject + HC mix");
+        ++offered;
+        if (!accept) return false;
+        inner.dispatch_kernel(a);
+        inner.dispatch_kernel(b);
+        ++taken;
+        return true;
+    }
+};
+void inject_mix_pairs() {
+    Fixture fixture;
+    strix::PreparedEagerExecution prepared(fixture.compiled, fixture.owner->resources, fixture.request, fixture.owner);
+    Trace baseline;
+    const auto reference = strix::execute_compiled_serial_eager(fixture.compiled, fixture.owner->resources, fixture.request, baseline);
+    const auto& steps = fixture.compiled.execution.steps;
+    std::size_t expected = 0;
+    for (std::size_t i = 0; i + 1U < steps.size(); ++i)
+        if (strix::step_fold::inject_op(steps[i].op) && strix::step_fold::mix_op(steps[i + 1U].op) &&
+            std::ranges::find(steps[i + 1U].dependencies, steps[i].id) != steps[i + 1U].dependencies.end()) ++expected;
+    require(expected >= 2U, "fixture plan has no adjacent inject + HC mix pairs");
+    // Same loop as the reference: every dispatch field equal, the arena included.
+    const auto same_loop_calls = [&](const Trace& trace) {
+        require(trace.calls.size() == baseline.calls.size(), "pair dispatch changed the call count");
+        for (std::size_t k = 0; k < trace.calls.size(); ++k) {
+            const auto& a = baseline.calls[k]; const auto& b = trace.calls[k];
+            require(a.step_id == b.step_id && a.op == b.op && a.layer == b.layer && a.kernel_id == b.kernel_id &&
+                same_span(a.reads, b.reads) && same_span(a.writes, b.writes) && same_span(a.temporaries, b.temporaries) &&
+                a.arena == b.arena && a.memory == b.memory && a.resources == b.resources && a.reads_state == b.reads_state &&
+                a.writes_state == b.writes_state && a.logical_rows == b.logical_rows && a.position == b.position &&
+                a.input_token_id == b.input_token_id, "pair dispatch changed a dispatch field");
+        }
+    };
+    const auto check = [&](const auto& result, const PairTrace& trace, bool accept, bool same_loop) {
+        require(trace.offered == expected && trace.taken == (accept ? expected : 0U), "pair offers differ from the plan");
+        require(result.completed_steps == reference.completed_steps && result.kernel_steps == reference.kernel_steps &&
+            result.runtime_steps == reference.runtime_steps && std::ranges::equal(result.completion_order, reference.completion_order) &&
+            result.state.generations == reference.state.generations && result.state.valid == reference.state.valid,
+            "pair dispatch changed the execution result");
+        if (same_loop) same_loop_calls(trace.inner); else same_calls(baseline, trace.inner);
+    };
+    for (const bool accept : {true, false}) {
+        PairTrace eager, prepared_trace;
+        eager.accept = prepared_trace.accept = accept;
+        check(strix::execute_compiled_serial_eager(fixture.compiled, fixture.owner->resources, fixture.request, eager), eager, accept, true);
+        check(prepared.run(fixture.owner->resources, fixture.request, prepared_trace), prepared_trace, accept, false);
+    }
+    // Two rows never pair.
+    require(!strix::step_fold::inject_mix_pair(std::span<const strix::ExecutionStep>(steps), 0U, 2U,
+        [](std::size_t) { return true; }), "a multi-row request offered a one-row pair");
+}
 int main() try {
+#ifdef _WIN32
+    _putenv_s("STRIX_HC_C1_INJECT_NORM", "1");
+#else
+    setenv("STRIX_HC_C1_INJECT_NORM", "1", 1);
+#endif
     static_assert(!std::is_copy_constructible_v<strix::PreparedEagerExecution> &&
                   !std::is_move_constructible_v<strix::PreparedEagerExecution>);
     static_assert(std::is_same_v<decltype(std::declval<const strix::PreparedEagerExecution&>().compiled()),
@@ -1168,6 +1237,7 @@ int main() try {
     arena_parity_sweeps(); arena_fork_join(); arena_context_rejections();
     arena_current_memory_and_fault_order(); arena_admission_before_ple();
     arena_preparation_rejections(); arena_state_only_and_lifetime();
+    inject_mix_pairs();
     std::cout << "prepared eager host contract fixtures passed; no native work\n";
     return 0;
 } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

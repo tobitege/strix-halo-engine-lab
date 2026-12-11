@@ -48,6 +48,11 @@ public:
     void dispatch_runtime_step(const ExecutionDispatchContext& context) override {
         delegate_.dispatch_runtime_step(context);
     }
+    // A pair never contains the head this dispatcher may omit.
+    bool dispatch_kernel_pair(const ExecutionDispatchContext& first, const ExecutionDispatchContext& second) override {
+        if (first.op == SerialOp::lm_head || second.op == SerialOp::lm_head) return false;
+        return delegate_.dispatch_kernel_pair(first, second);
+    }
     [[nodiscard]] bool state_only_active() const noexcept { return state_only_; }
     [[nodiscard]] std::uint64_t omitted_heads() const noexcept { return omitted_heads_; }
 private:
@@ -58,4 +63,11 @@ private:
     bool state_only_ = false;
     std::uint64_t omitted_heads_ = 0;
 };
+
+// Receipt count of omitted prefix LM heads. A route that binds no state-only
+// dispatcher (the known-prefix greedy continuation keeps its prefix heads)
+// omitted none; receipts must not assume the dispatcher exists.
+[[nodiscard]] inline std::uint64_t omitted_heads_or_zero(const GenerationOutputDispatcher* dispatcher) noexcept {
+    return dispatcher ? dispatcher->omitted_heads() : 0U;
+}
 } // namespace strix

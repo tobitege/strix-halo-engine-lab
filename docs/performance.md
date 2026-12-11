@@ -2,14 +2,9 @@
 
 For current benchmark commands, model requirements, reference verdicts and machine interfaces, see [Reproduce engine measurements](reproduce.md).
 
-Every speed number quoted in the [README](../README.md) is listed here with its date, configuration and
-exactness check. All numbers are measured in the lab; values are medians of 3 or more runs unless a row
-says otherwise. The snapshots state counts where recorded; unspecified counts must not be assumed to be medians.
-Estimates and calculations are not listed as results.
-
-The README shows, per mode, the **best** measured result and a **typical** one. Additional measured builds
-are collected [below](#additional-measured-builds), with build IDs. The current snapshot and README
-supersede older rows only for the named build and workload.
+The [README results](../README.md#results) and model guides carry the latest measurements by workload.
+The [performance ledger](records/best_on_record.md) tracks records for individual regimes.
+The measurements below retain their original build, settings and workload.
 
 Hardware names used below:
 
@@ -21,12 +16,66 @@ Hardware names used below:
 
 ## Current snapshot
 
-The latest measured result per engine and workload, each on a build that is on public main (the build column names
-the merged commit or pull request). Rows are exact unless they name a FAST profile; every FAST profile is opt-in
-(default off) and changes logits. Rows that were not re-measured keep their value in the
-sections below; GLM on one RTX PRO 6000 is on the [GLM page](models/glm-5.3/README.md#glm-rtx-results).
+See the [2026-11-30 results](../README.md#results) for single-request decode, prefill, and served cohorts.
 
-| Engine | Hardware and workload | Latest measured result | Build | Exactness / conditions |
+### HIP results from 2026-11-30
+
+The HIP measurements use Ryzen AI Max+ 395 with Radeon 8060S graphics, 128 GB per node and
+factory power limits. Pair measurements use two nodes connected by USB4.
+
+#### Pair prefill
+
+| Model and profile | Prompt tokens | Chunk rows | One node (ms) | Pair (ms) | Pair / one-node throughput | Measured revision |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Nemotron 3.5 Bolt E4B (Gemma 4 engine), FAST | 2,048 | 512 | 404.9 | 304.1 | 1.33× | `32002058e6` |
+| Nemotron 3.5 Bolt E4B (Gemma 4 engine), FAST | 8,192 | 512 | 1,682.7 | 1,025.6 | 1.64× | `32002058e6` |
+| Nemotron 3.5 Bolt E4B (Gemma 4 engine), FAST | 32,500 | 512 | 7,460.9 | 4,380.3 | 1.70× | `32002058e6` |
+| Inkling 2 Mini, EXACT | 9,116 | 2,048 | 5,359.4 | 3,503.6 | 1.53× | `50bac8809f` |
+| Inkling 2 Mini, EXACT | 35,170 | 8,192 | 18,502.5 | 11,980.5 | 1.54× | `50bac8809f` |
+
+The cold Nemotron CLI run used the Q4_K_M checkpoint, a 12-layer cut and 64 greedy output tokens.
+The pair emitted the same IDs at all three lengths. The 8,192-token one-node arm ran in the
+same turn as the pair. The other two one-node measurements reuse the original baseline.
+
+The warm Inkling CLI runs matched token IDs and logit hashes. Pair prefill timing stops before
+the state relay. At 9,116 prompt tokens a one-node run with 8,192-row chunks took
+4,148.1 ms, giving 1.18× pair throughput against that baseline.
+
+#### CLI decode
+
+| Model and workload | Baseline | Candidate | Measured revision |
+| --- | --- | --- | --- |
+| GLM-5.3 Flash, FAST pair, 2,048 prompt tokens, 128 output tokens, MTP | 24.84 / 24.86 ms/token (40.24 tok/s) | 24.05 / 24.04 ms/token (41.59 tok/s, +3.3%) | `a069b7a8ec` |
+| ERNIE 5.5 Flash Preview, EXACT pair, 2K prompt, plain greedy | Layer split, 72.1 ms/token (13.87 tok/s) | Opt-in `--tp`, 65.4 ms/token (15.29 tok/s) | `d05c49dba7` |
+
+GLM used fresh processes in A/B/A/B order. All four token hashes matched and the device
+KDA checks passed. Both arms ran on the same pair.
+
+ERNIE matched all 128 output IDs across the short and 2K prompts. Layer-split prefill reached
+the first token in 29.8 s at 2K, versus 46.3 s with `--tp`. Both arms ran on the same pair.
+
+#### Identity checks
+
+| Schedule | Device check | Verdict | Measured revision |
+| --- | --- | --- | --- |
+| Paged KV and decode split widths, HIP kernel bench | Positions 255, 8,191, 32,767 and 131,071 | PASS, bitwise equality for paged reads and tested split widths | `c53a627c10` |
+| Qwen3.8-27B HIP K/V-only prefill | 2,048-token prompt with the tested wide, narrow, flash attention (FAST INT8 KV) and MTP paths | PASS, token IDs equal in all arms and logits and state equal in the wide check | `2995761a3b` |
+
+#### GPU-direct routing
+
+The `usb4gpu` default routes up to 64 KiB through host staging and then through two GPU-direct
+rings up to 1 MiB. Above 1 MiB, messages use host staging up to its configured capacity and
+a mixed route beyond it. These defaults apply when host streams are available and their
+capacity exceeds 1 MiB. The default comes from `ce629ec233`. An EXACT DeepSeek V4.1 Flash
+8K pair test on `42fd3c3f7e` used the equivalent explicit size table and matched the
+host-only logit hash. [Communicator size routing](engine/transport/communicator.md).
+
+### Earlier workload measurements
+
+The build column identifies the tested revision or pull request. Profiles describe the settings of
+each run. Measurements for GLM on one RTX PRO 6000 are on the [GLM page](models/glm-5.3/README.md#glm-rtx-results).
+
+| Engine | Hardware and workload | Measured result | Build | Exactness / conditions |
 |---|---|---|---|---|
 | Qwen3.8-Flash-Next, prefill | One node, engine command, real chat-template prompts, warm page cache, prefill without model load | exact 8K **1,885 / 1,878 tok/s** (4.35 s), 1.23-1.25 M GPU clocks/token; 32K **1,845-1,856** (17.7 s), 1.36 M; 128K **1,755-1,762** (74.4-74.7 s), 1.47 M. FAST (`--profile fast`, opt-in; quality qualification in progress) 8K **2,008 / 2,006** (4.08 s), 1.16-1.17 M; 32K **1,975** (one run) | main `ae06f9466` (8K), `e5886cb79` (32K / 128K) | exact logits identical across runs; FAST logits stable across runs |
 | Qwen3.8-Flash-Next, pair prefill | Two nodes, pipelined prompt (rank 0 layers 0-22, rank 1 23-47 + head), 4,096-row chunks + state hand-off, host USB4 path, warm | 32K exact **2,968 tok/s** (11.04 s, 1.60x one node), FAST (opt-in; quality qualification in progress) **3,191** (one run each). 8K with the pipeline forced: exact **2,224-2,233**, FAST **2,381-2,389**; by default an 8K prompt (below 28,672 rows) runs on one node | main `e5886cb79` | logits and the first token after the hand-off equal one node; two nodes use 13-23 % more GPU clocks per token |

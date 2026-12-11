@@ -3,29 +3,68 @@
 // line reports executed arithmetic, not only the requested switch (STRIX_GLM_PF_WMMA=1 still leaves the dense calls
 // below the X3 threshold and the MoE calls below V11 on the exact cores).
 #include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 
 namespace strix::glm::pf::wmma_x {
+// Profile-owned arithmetic is scoped to a whole prompt on its engine's submission thread.
+// Explicit switches keep their existing process-wide behavior.
+[[nodiscard]] inline const levers::LeverSet& request_levers(bool on) {
+    static const levers::LeverSet selected{{{"STRIX_GLM_PF_WMMA", "1"}}};
+    static const levers::LeverSet incumbent{{{"STRIX_GLM_PF_WMMA", "0"}}};
+    return on ? selected : incumbent;
+}
+
+[[nodiscard]] inline bool profile_enabled() noexcept {
+    const char* value = levers::request_raw("STRIX_GLM_PF_WMMA");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+// An explicit STRIX_GLM_PF_WMMA (process value, "0" included) wins over the per-prompt selection: the scope then
+// sets no request value, so it cannot shadow the switch on the submission thread while worker threads read the
+// process value (the served route installs its per-prompt policy only when the switch is unset, the same rule).
+[[nodiscard]] inline bool explicit_switch() noexcept {
+    const char* value = levers::process_raw("STRIX_GLM_PF_WMMA");
+    return value != nullptr && *value != '\0';
+}
+
+class ProfileScope {
+public:
+    explicit ProfileScope(bool on) {
+        if (!explicit_switch()) scope_.emplace(request_levers(on));
+    }
+private:
+    std::optional<levers::RequestScope> scope_;
+};
+
 // STRIX_GLM_PF_WMMA=1 selects this identity for the exact prefill X3 calls (dense and MoE); unset or 0 = exact.
 // Part of the TP2 startup agreement (rank_defaults::kPfWmmaConfig): both ranks must resolve the same value.
-inline bool enabled() {
-    const char* p = std::getenv("STRIX_GLM_PF_WMMA");
+inline bool configured() {
+    const char* p = ::strix::levers::raw("STRIX_GLM_PF_WMMA");
     return p && std::strcmp(p, "1") == 0;
 }
+inline bool enabled() { return profile_enabled() || configured(); }
 inline std::atomic<std::uint64_t> dense_calls{0}, moe_calls{0}, iu4_moe_calls{0};
 }  // namespace strix::glm::pf::wmma_x
+
+namespace strix::glm::pf::hc_wmma {
+inline std::atomic<std::uint64_t> calls{0};
+inline std::atomic<std::uint64_t> bank_calls{0};  // of calls: read the resident FP16 coefficient image
+}  // namespace strix::glm::pf::hc_wmma
 
 namespace strix::glm::pf::kda_wmma {
 // FAST identity glm-pf-kda-wmma-v1 (glm_pf_kda_wmma.hpp): on by default when the FAST prefill route is selected
 // (STRIX_GLM_PF_WMMA=1); STRIX_GLM_PF_KDA_WMMA=0 opts out, =1 forces it. The exact route (FAST not selected,
 // switch unset) never takes it. Part of the TP2 startup agreement (rank_defaults::kPfKdaWmmaConfig).
 inline bool enabled() {
-    const char* p = std::getenv("STRIX_GLM_PF_KDA_WMMA");
+    if (wmma_x::profile_enabled()) return true;
+    const char* p = ::strix::levers::raw("STRIX_GLM_PF_KDA_WMMA");
     if (p == nullptr || *p == '\0') return wmma_x::enabled();
     if (std::strcmp(p, "0") == 0) return false;
     if (std::strcmp(p, "1") == 0) return true;
@@ -49,6 +88,7 @@ namespace strix::glm::pf::mla_wmma {
 // never takes it. Part of the TP2 startup agreement (rank_defaults::kPfMlaWmmaConfig).
 inline bool enabled() {
     static env_arms::Resolved<bool> value;  // once per process (or per in-process arm, env_arms.hpp)
+    if (wmma_x::profile_enabled()) return true;
     return value.get([] { return envcfg::flag("STRIX_GLM_PF_MLA_WMMA", wmma_x::enabled()); });
 }
 // With it: the fused flash core stores o-bar as the FP16 image the out GEMM's staging would make (half the o-bar bytes

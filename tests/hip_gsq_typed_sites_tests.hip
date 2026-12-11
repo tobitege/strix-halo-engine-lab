@@ -1,6 +1,6 @@
 // GSQ-RCO dense A8 typed sites as the engine compiles and launches them (strix_hip_runtime, its own flags; the
 // launchers' diagnostic probes build the real QsaInputRowsSite / QsaOutputRowsSite / GdnInputRowsSite /
-// GdnOutputRowsSite / SharedGateUpRowsSite / SharedDownRowsSite (+ the R8/M640 narrow form) and launch them with a8):
+// GdnOutputRowsSite / SharedExpertGateAndUpRowsSite / SharedDownRowsSite (+ the R8/M640 narrow form) and launch them with a8):
 // (1) the group decode (gsq_a8::dense_group) of every type == llama.cpp's dequantization, bit for bit;
 // (2) every row of an 8-row set, alone (T = 1) and in every T-row window that contains it (T = 2..8 for GDN,
 //     2/4/8 for QSA, every start position), gives the same bits, and those bits == the host contract: reference
@@ -14,6 +14,8 @@
 // every composition of a site (QSA: the R1 five-segment launch and the windows' launches grouped by type).
 // usage: strix-hip-gsq-typed-sites-tests [--report]   (--report: run every case and print every count)
 // exit: 0 PASS, 1 a word differs (alone vs batched or vs the host contract), 3 an error (exception)
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "strix/hip_gdn_launcher.hpp"
 #include "strix/hip_gsq_a8_groups.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
@@ -115,7 +117,7 @@ std::vector<Exported> decode_checked(std::uint32_t type, const std::vector<std::
     const std::uint32_t groups = width / 32U;
     DeviceBuffer<Exported> out(static_cast<std::size_t>(rows) * groups);
     dispatch(type, [&]<std::uint32_t T>() {
-        hipLaunchKernelGGL(decode_groups<T>, dim3((rows * groups + 255U) / 256U), dim3(256), 0, nullptr, dw.p, width, rows, out.p);
+        STRIX_HIP_LAUNCH_GGL(Wave32, decode_groups<T>, dim3((rows * groups + 255U) / 256U), dim3(256), 0, nullptr, dw.p, width, rows, out.p);
     });
     check(hipGetLastError(), "decode launch");
     const auto ex = out.download();
@@ -191,20 +193,20 @@ float reference_output(gsq_a8::DenseKind kind, const Exported* row_groups, const
     return std::isnan(acc) ? std::bit_cast<float>(kNan) : acc;
 }
 
-enum class SiteKind { qsa_input, qsa_output, gdn_input, gdn_output, shared_gate_up, shared_down };
+enum class SiteKind { qsa_input, qsa_output, gdn_input, gdn_output, shared_expert_gate_and_up, shared_down };
 const char* site_name(SiteKind k) {
     switch (k) {
     case SiteKind::qsa_input: return "QSA input";
     case SiteKind::qsa_output: return "QSA output";
     case SiteKind::gdn_input: return "GDN input";
     case SiteKind::gdn_output: return "GDN output";
-    case SiteKind::shared_gate_up: return "shared gate/up";
+    case SiteKind::shared_expert_gate_and_up: return "shared gate/up";
     default: return "shared down";
     }
 }
 // BF16 activations in (QSA/GDN inputs: BF16-rounded FP32 out; shared gate/up: FP32 out); otherwise FP32 in, BF16 out.
-bool input_side(SiteKind k) { return k == SiteKind::qsa_input || k == SiteKind::gdn_input || k == SiteKind::shared_gate_up; }
-bool shared(SiteKind k) { return k == SiteKind::shared_gate_up || k == SiteKind::shared_down; }
+bool input_side(SiteKind k) { return k == SiteKind::qsa_input || k == SiteKind::gdn_input || k == SiteKind::shared_expert_gate_and_up; }
+bool shared(SiteKind k) { return k == SiteKind::shared_expert_gate_and_up || k == SiteKind::shared_down; }
 
 struct Totals { std::size_t words = 0, row_vs_alone = 0, vs_reference = 0; };
 struct Mismatch : std::runtime_error { using std::runtime_error::runtime_error; };
@@ -263,7 +265,7 @@ Totals run_case(SiteKind kind, const std::vector<std::uint32_t>& types, const st
         for (std::uint32_t r = 0; r < total; ++r)
             for (std::uint32_t o = 0; o < counts[m]; ++o) {
                 const float v = reference_output(k, &ex[m][static_cast<std::size_t>(o) * (width / 32U)], q, width, r);
-                expected[static_cast<std::size_t>(r) * outputs + first[m] + o] = kind == SiteKind::shared_gate_up ? std::bit_cast<std::uint32_t>(v) :
+                expected[static_cast<std::size_t>(r) * outputs + first[m] + o] = kind == SiteKind::shared_expert_gate_and_up ? std::bit_cast<std::uint32_t>(v) :
                     input_side(kind) ? std::bit_cast<std::uint32_t>(bf16_value(to_bf16(v))) : shared(kind) ? to_bf16(gates[r] * v) : to_bf16(v);
             }
     }
@@ -283,14 +285,14 @@ Totals run_case(SiteKind kind, const std::vector<std::uint32_t>& types, const st
             const auto elem = input_side(kind) ? sizeof(float) : sizeof(std::uint16_t);
             const auto in_bytes = static_cast<std::uint64_t>(width) * (input_side(kind) ? 2U : 4U);
             if (shared(kind)) {
-                std::vector<HipSharedQ8ProjectionView> w, in, gate, out;
+                std::vector<HipSharedQ8WeightProjectionView> w, in, gate, out;
                 for (const auto m : g) w.push_back({weights[m]->address(), weights[m]->n});
                 for (unsigned r = 0; r < rows_t; ++r) {
                     in.push_back({input_side(kind) ? in_b.address(static_cast<std::size_t>(base + r) * width) : in_f.address(static_cast<std::size_t>(base + r) * width), in_bytes});
                     if (!input_side(kind)) gate.push_back({gate_d.address(64U * (base + r)), 4U});
                     out.push_back({input_side(kind) ? out_f.address(static_cast<std::size_t>(r) * g_out) : out_b.address(static_cast<std::size_t>(r) * g_out), g_out * elem});
                 }
-                launch_hip_shared_gsq_rows_probe(input_side(kind) ? HipSharedQ8ProjectionRole::gate_up : HipSharedQ8ProjectionRole::down,
+                launch_hip_shared_gsq_rows_probe(input_side(kind) ? HipSharedQ8WeightProjectionRole::gate_up : HipSharedQ8WeightProjectionRole::down,
                     narrow_t, gt, w, gc, in, gate, out, width, stream);
             } else if (kind == SiteKind::qsa_input || kind == SiteKind::qsa_output) {
                 std::vector<HipQsaInputProjectionView> w, in, out;
@@ -419,7 +421,7 @@ int main(int argc, char** argv) try {
         add(run_case(SiteKind::gdn_output, {t}, {389U}, {{{0U}}}, 6144U, rng, stream, report, name));
         // Shared expert: gate + up (intermediate 640) in one launch, down 640 -> hidden (+ the R8/M640 narrow organization).
         // 256-weight block types cannot have 640-wide rows: their down runs 1280 wide (no narrow form).
-        add(run_case(SiteKind::shared_gate_up, {t, t}, {640U, 640U}, {{{0U, 1U}}}, 2560U, rng, stream, report, name));
+        add(run_case(SiteKind::shared_expert_gate_and_up, {t, t}, {640U, 640U}, {{{0U, 1U}}}, 2560U, rng, stream, report, name));
         if (640U % be == 0U) add(run_case(SiteKind::shared_down, {t}, {389U}, {{{0U}}}, 640U, rng, stream, report, name + " M640", true));
         else add(run_case(SiteKind::shared_down, {t}, {389U}, {{{0U}}}, 1280U, rng, stream, report, name + " M1280"));
     }

@@ -1,13 +1,21 @@
 #include "coordinator.hpp"
+#include "strix/serve/cohort_decode.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/serve/cycle_receipt.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/serve/engine.hpp"
+#include "strix/serve/prefill_group.hpp"
+#include "strix/spec/selector/arm_selector.hpp"
+#include "strix/serve/greedy_row_selection.hpp"
+#include "strix/serve/host_draft_round.hpp"
+#include "strix/spec/verify/row_rule.hpp"
 #include "gemma4/prefill/prefill.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
-#include <numeric>
+#include <limits>
+#include <span>
 #include <stdexcept>
 #ifdef __linux__
 #include <fstream>
@@ -19,6 +27,8 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using Json = strix::serve::Json;
 double elapsed(Clock::time_point start) { return std::chrono::duration<double, std::milli>(Clock::now()-start).count(); }
+// The hidden rows a stream's drafter reads from the target (none without a drafter).
+template <class S> HiddenDemand demand(const S& s) { return s.draft ? s.draft->hidden_demand() : HiddenDemand::none; }
 // PREFILL_BATCH (STRIX_G4_PREFILL_BATCH=0 off): streams with prompt chunks pending share one prefill call per step.
 bool prefill_batch_enabled() { static const bool on = strix::env_flag_default_on("STRIX_G4_PREFILL_BATCH"); return on; }
 void require(bool ok, const char* message) { if (!ok) throw std::invalid_argument(message); }
@@ -43,11 +53,29 @@ std::string measurement_key(const Backend& backend, const Request& request) {
     return strix::model_content_identity_hex(hash.finalize());
 }
 void Sampling::validate() const {
-    require(std::isfinite(temperature) && temperature >= 0 && std::isfinite(top_p) && top_p > 0 && top_p <= 1,
-            "invalid temperature/top_p");
+    validate_token_sampling_policy(policy());
+}
+std::optional<TokenSampler> Sampling::make_sampler() const {
+    const auto parameters = policy();
+    if (!token_sampling_enabled(parameters)) return std::nullopt;
+    TokenSamplerOptions options;
+    options.request_identity = request_identity ? request_identity : next_token_sampling_request_identity();
+    return TokenSampler(parameters,options);
+}
+Sampling sampling_from_request(const strix::serve::SamplingParameters& parameters, std::uint64_t draws) {
+    // Validate the request precision before rounding to the shared sampler's policy.
+    require(parameters.temperature >= 0 && parameters.temperature <= 100, "invalid sampling temperature");
+    require(parameters.top_p > 0 && parameters.top_p <= 1, "invalid sampling top_p");
+    require(parameters.min_p >= 0 && parameters.min_p < 1, "invalid sampling min_p");
+    const auto temperature = float(parameters.temperature);
+    require(parameters.temperature == 0 || temperature > 0, "sampling temperature is too small");
+    return {temperature,float(parameters.top_p),parameters.top_k,parameters.seed,draws,float(parameters.min_p)};
 }
 bool logits_digest_enabled() {
-    static const bool enabled = [] { const auto* v = std::getenv("STRIX_G4_LOGITS_DIGEST"); return v && std::string_view(v) == "1"; }();
+    static const bool enabled = [] {
+        const auto* v = strix::envcfg::lookup_unrecorded("STRIX_G4_LOGITS_DIGEST");
+        return v && std::string_view(v) == "1";
+    }();
     return enabled;
 }
 std::vector<std::uint32_t> candidate_order(std::span<const float> logits, std::uint32_t top_k) {
@@ -59,7 +87,8 @@ std::vector<std::uint32_t> candidate_order(std::span<const float> logits, std::u
         auto bits = bit_cast<std::uint32_t>(logits[i]);
         if ((bits & 0x7fffffffU) == 0) bits = 0;
         const auto ascending = bits & 0x80000000U ? ~bits : bits | 0x80000000U;
-        keys[i] = std::uint64_t(~ascending) << 32U | i;
+        const std::uint32_t descending = ~ascending;
+        keys[i] = std::uint64_t(descending) << 32U | i;
     }
     if (top_k && top_k < n) {
         std::nth_element(keys.begin(),keys.begin()+top_k,keys.end());
@@ -81,43 +110,17 @@ std::vector<std::uint32_t> candidate_order(std::span<const float> logits, std::u
     for (std::size_t i = 0; i < keys.size(); ++i) order[i] = std::uint32_t(keys[i]);
     return order;
 }
-std::uint32_t select_token(std::span<const float> logits, const Sampling& sampling, std::uint64_t& draws) {
+std::uint32_t select_token(std::span<const float> logits, const Sampling& sampling, std::uint64_t& draws,
+                           std::optional<std::uint64_t> position) {
     sampling.validate();
+    if (sampling.temperature > 0) {
+        require(position.has_value(), "sampled selection requires an absolute token position");
+        const auto token = sampling.make_sampler()->decide(logits,*position,nullptr).token;
+        ++draws;
+        return token;
+    }
     require(!logits.empty() && logits.size() <= UINT32_MAX, "empty/oversized logits");
-    for (const auto x : logits) require(std::isfinite(x), "nonfinite target logits");
-    std::uint32_t best = 0;
-    for (std::uint32_t i = 1; i < logits.size(); ++i) if (better(logits[i],i,logits[best],best)) best = i;
-    if (sampling.temperature == 0) return best;
-    // STRIX_G4_SAMPLE_ORDER=legacy restores the comparator sort; both give the same order.
-    const auto* order_env = std::getenv("STRIX_G4_SAMPLE_ORDER");
-    std::vector<std::uint32_t> order;
-    if (order_env && std::string(order_env) == "legacy") {
-        order.resize(logits.size());
-        std::iota(order.begin(),order.end(),0U);
-        std::sort(order.begin(),order.end(),[&](auto a, auto b) { return better(logits[a],a,logits[b],b); });
-        if (sampling.top_k && order.size() > sampling.top_k) order.resize(sampling.top_k);
-    } else {
-        order = candidate_order(logits,sampling.top_k);
-    }
-    std::vector<double> weights;
-    double sum = 0;
-    for (const auto id : order) {
-        const float delta = (logits[id]-logits[best])/sampling.temperature;
-        // Negative overflow is the zero-mass tail, never a nonfinite model value.
-        const double w = declared_exp(delta);
-        sum += w; weights.push_back(w);
-    }
-    std::size_t count = 0;
-    double retained = 0;
-    do { retained += weights[count++]; } while (count < weights.size() && retained < double(sampling.top_p)*sum);
-    std::uint64_t z = sampling.seed + (++draws)*UINT64_C(0x9e3779b97f4a7c15);
-    z = (z^(z>>30U))*UINT64_C(0xbf58476d1ce4e5b9);
-    z = (z^(z>>27U))*UINT64_C(0x94d049bb133111eb);
-    z ^= z>>31U;
-    const double threshold = double(z>>11U)*0x1p-53*retained;
-    double cdf = 0;
-    for (std::size_t i = 0; i < count; ++i) { cdf += weights[i]; if (threshold < cdf) return order[i]; }
-    return order[count-1];
+    return strix::serve::select_greedy_row(static_cast<std::uint32_t>(logits.size()), logits);
 }
 const char* status_name(Status s) {
     switch (s) {
@@ -129,34 +132,49 @@ const char* status_name(Status s) {
     }
     return "error";
 }
+strix::serve::DeploymentCallbacks router_deployment(strix::serve::DeploymentCallbacks deployment, const Backend& backend,
+    const Request& request, bool drafter_available, std::string_view tier) {
+    const auto identity = backend.identity();
+    const auto* model = identity.find("model_hash");
+    if (!model || !model->is_string() || model->as_string().empty()) return deployment;
+    const auto text = identity.dump() + '\n' + effective_config(backend, request, drafter_available).dump();
+    const auto levers = "cfg=" + strix::model_content_identity_hex(strix::sha256_bytes_fast(std::as_bytes(std::span(text))));
+    strix::serve::bind_worker_execution_identity(deployment, "gemma4", model->as_string(), tier, levers);
+    return deployment;
+}
 Json effective_config(const Backend& backend, const Request& request, bool drafter_available, std::size_t streams) {
     auto j = backend.identity();
     const auto* identity = j.find("identity");
     j.set("decode_identity",identity ? *identity : Json(arithmetic_id));
     if (!j.find("prefill_identity")) j.set("prefill_identity","prefill-exact");
     j.set("row_cap",8);
-    j.set("sampling_identity","splitmix64-cdf-v1"); j.set("temperature",double(request.sampling.temperature));
+    j.set("sampling_identity","sampling-v1"); j.set("temperature",double(request.sampling.temperature));
     j.set("top_p",double(request.sampling.top_p)); j.set("top_k",std::uint64_t(request.sampling.top_k)); j.set("seed",request.sampling.seed);
+    j.set("min_p",double(request.sampling.min_p));
     j.set("max_tokens",std::uint64_t(request.max_tokens)); j.set("draft_k_max",std::uint64_t(request.draft_k)); j.set("streams",std::uint64_t(streams));
     auto stops = Json::array(); for (const auto id : request.stop_ids) stops.push(std::uint64_t(id));
     j.set("stop_ids",stops);
     j.set("dflash_requested",request.dflash == DraftMode::on ? "on" : request.dflash == DraftMode::off ? "off" : "auto");
     const bool enabled = dflash::enabled_from_environment();
-    const auto* environment = std::getenv("STRIX_G4_DFLASH");
+    const auto* environment = strix::envcfg::lookup_unrecorded("STRIX_G4_DFLASH");
     const bool forced = environment && std::string(environment) == "on" && request.dflash == DraftMode::automatic;
-    j.set("dflash_admission",!enabled ? "environment-off" : request.sampling.temperature != 0 ? "serial-sampling" :
+    j.set("dflash_admission",!enabled ? "environment-off" :
         request.dflash == DraftMode::off ? "request-off" : !drafter_available ? "no-drafter" :
         request.dflash == DraftMode::on || forced ? "explicit-bounded-window" : "measured-conservative-auto");
+    j.set("verify_selection", request.sampling.temperature > 0 ? "coupled-sampling" : "greedy");
     auto switches = j.find("off_switches") ? Json(j.find("off_switches")->as_object()) : Json::object();
     switches.set("STRIX_G4_DFLASH",enabled);
     const auto multi = MultiStreamConfig::from_environment();
     switches.set("STRIX_G4_DRAFT_MULTI",multi.enabled);
     if (!switches.find("STRIX_G4_TOKENIZER_HEAP")) switches.set("STRIX_G4_TOKENIZER_HEAP",strix::env_flag_default_on("STRIX_G4_TOKENIZER_HEAP"));
     j.set("off_switches",switches);
-    j.set("auto_policy",multi.enabled ?
-        "stream-survival-cost-v1; C1 length bins; Beta(1,2) minus one posterior SD; decay 0.98; measured cycle upper/plain lower; >=5% gain; bounded calibration probes; "
-        "C2..C8 multi-stream-batch-v1: window <= max_k for per-depth-cost drafters (MTP; DFlash C1-only) under max_draft_share, measured batch step upper/plain lower per (C, draft rows), >= min_gain" :
-        "stream-survival-cost-v1; C1 length bins; Beta(1,2) minus one posterior SD; decay 0.98; measured cycle upper/plain lower; >=5% gain; bounded calibration probes; C2..C8 plain");
+    const std::string serial_policy = "stream-survival-cost-v1; C1 length bins; Beta(1,2) minus one posterior SD; "
+        "decay 0.98; measured cycle upper/plain lower; >=5% gain; bounded calibration probes; ";
+    const char* batch_policy = !multi.enabled ? "C2..C8 plain" : multi.shared_rows
+        ? "MTP shared row planner: measured cost and accepted depth per physical pass"
+        : "C2..C8 multi-stream-batch-v1: window <= max_k for per-depth-cost drafters (MTP; DFlash C1-only) under "
+          "max_draft_share, measured batch step upper/plain lower per (C, draft rows), >= min_gain";
+    j.set("auto_policy", serial_policy + batch_policy);
     if (multi.enabled) j.set("multi_stream_policy",multi.json());
     // Only when enabled: OFF receipts stay byte-identical.
     const auto confidence = ConfidenceConfig::from_environment();
@@ -165,7 +183,9 @@ Json effective_config(const Backend& backend, const Request& request, bool draft
         j.set("mtp_confidence",confidence.json());
     }
     j.set("dflash_environment",environment ? environment : "unset");
-    j.set("qualification","per profile: see profile.levers (ready rows applied, pending rows listed)");
+    const auto* qualification = j.find("qualification");
+    if (!qualification || qualification->as_string() != "PENDING-HARDWARE")
+        j.set("qualification","per profile: see profile.levers (ready rows applied, pending rows listed)");
 #ifdef __linux__
     utsname system{};
     j.set("kernel",uname(&system) == 0 ? system.release : "unavailable");
@@ -207,7 +227,8 @@ std::uint32_t CostModel::choose(std::size_t streams, std::uint32_t max_k, std::u
     return chosen;
 }
 struct Coordinator::Slot {
-    [[nodiscard]] std::optional<std::uint64_t> retained_bytes() const;
+    // without_draft: the size the slot has once its drafter is retired (retire_draft), for a finished turn.
+    [[nodiscard]] std::optional<std::uint64_t> retained_bytes(bool without_draft = false) const;
     Request request;
     Result out;
     bool input_mode = false, retained = false, sealed = false;
@@ -215,10 +236,13 @@ struct Coordinator::Slot {
     std::size_t input_offset = 0;
     std::optional<std::uint32_t> pending;
     std::vector<float> final_logits, final_taps;
+    std::optional<TokenSampler> sampler;
     bool sampler_initialized = false;
     std::uint32_t input_capacity = 0;
     std::unique_ptr<StreamState> state;
     std::unique_ptr<DraftSession> draft;
+    // The receipt keys of a retired drafter (retire_draft): the finished request still reports them.
+    std::optional<Json> draft_report;
     std::size_t prompt_processed = 0;
     std::uint64_t generation = 0;
     bool dflash_enabled = false;
@@ -234,8 +258,8 @@ struct Coordinator::Slot {
         auto copy = std::make_unique<Slot>();
         copy->request=request; copy->out=this->out; copy->prompt_processed=prompt_processed;
         copy->input_mode=input_mode; copy->retained=retained; copy->consumed=consumed;
-        copy->sealed=sealed;
-        copy->sampler_initialized=sampler_initialized; copy->input_capacity=input_capacity;
+        copy->sealed=sealed; copy->draft_report=draft_report;
+        copy->sampler=sampler; copy->sampler_initialized=sampler_initialized; copy->input_capacity=input_capacity;
         copy->input=input; copy->input_offset=input_offset; copy->pending=pending;
         copy->final_logits=final_logits; copy->final_taps=final_taps;
         if (input_mode) {
@@ -271,14 +295,20 @@ void retained_string(std::uint64_t& total,const std::string& text) {
     }
 }
 }
-std::optional<std::uint64_t> Coordinator::Slot::retained_bytes() const {
-    if(draft || !out.prefill_levers.empty() || !state) return {};
+std::optional<std::uint64_t> Coordinator::Slot::retained_bytes(bool without_draft) const {
+    if((draft && !without_draft) || !out.prefill_levers.empty() || !state) return {};
     const auto physical=state->retained_bytes();if(!physical) return {};
     std::uint64_t total=sizeof(Slot);retained_add(total,*physical);
     for(const auto* v:{&request.prompt,&request.stop_ids,&out.ids,&consumed,&input})
         retained_add(total,v->capacity(),sizeof(std::uint32_t));
     for(const auto* v:{&final_logits,&final_taps,&last_hidden})retained_add(total,v->capacity(),sizeof(float));
     for(const auto* str:{&out.error,&out.digest,&out.prefill_taps,&workload})retained_string(total,*str);
+    if(draft_report || (draft && without_draft)) {
+        // The retired drafter's receipt keys stay with the slot.
+        Json report=Json::object();
+        if(draft_report) report=*draft_report; else draft->report(report);
+        retained_add(total,report.dump().size(),4);
+    }
     return total;
 }
 std::optional<std::uint64_t> PrefixSnapshot::retained_bytes() const {
@@ -301,18 +331,24 @@ std::size_t Coordinator::submit_at(std::size_t slot, Request r, std::shared_ptr<
     const auto setup_start = Clock::now();
     const auto& c = backend_.config();
     r.sampling.validate();
-    const auto* environment = std::getenv("STRIX_G4_DFLASH");
+    const auto* environment = strix::envcfg::lookup_unrecorded("STRIX_G4_DFLASH");
     if (environment && std::string(environment) == "on" && r.dflash == DraftMode::automatic) r.dflash = DraftMode::on;
     require(!r.prompt.empty() && r.max_tokens > 0 && r.draft_k <= 7, "invalid prompt/max_tokens/draft_k");
+    require(!r.emission_hook || (r.sampling.temperature == 0 && r.dflash == DraftMode::off && !prefix),
+            "emission hook (quality capture) needs greedy plain decode: temperature 0, dflash off, no restored prefix");
     require(r.prompt.size() <= c.max_positions && r.max_tokens <= c.max_positions-r.prompt.size(), "request exceeds context capacity");
     for (const auto id : r.prompt) require(id < c.vocab, "prompt token outside vocabulary");
+    // A complete turn restores under a bound drafter too: the request gets a fresh drafter seeded at the restored
+    // frontier below (DraftSession::seed), exactly as for a prompt prefix. Only "DFlash on" with no drafter to seed
+    // stays refused.
     if(prefix && prefix->purpose==PrefixSnapshot::Purpose::complete_turn)
-        require(backend_.input_continuation_supported() && !drafts_ && r.dflash!=DraftMode::on &&
+        require(backend_.input_continuation_supported() && (drafts_ || r.dflash!=DraftMode::on) &&
             prefix->identity==backend_.identity().dump(),"unsupported complete-turn restore identity/drafter");
-    require(slot < 8 && slot <= slots_.size(), "invalid explicit stream slot");
+    require(slot < coordinator_slots() && slot <= slots_.size(), "invalid explicit stream slot");
     require(slot == slots_.size() || slots_[slot]->out.status != Status::running, "cannot replace a live stream lease");
     auto s = std::make_unique<Slot>();
     s->request = std::move(r);
+    if (s->request.sampling.temperature > 0) s->sampler = s->request.sampling.make_sampler();
     s->out.ids.reserve(s->request.max_tokens); // reserve output metadata before any model work
     // Return a completed/cancelled lease before acquiring the replacement.
     // Receipts retain their values; no live transaction crosses this boundary.
@@ -326,30 +362,43 @@ std::size_t Coordinator::submit_at(std::size_t slot, Request r, std::shared_ptr<
         prefix.reset();
     if (prefix) s->state = prefix->state->fork(admitted);
     if (!s->state) { prefix.reset(); s->state = backend_.create_stream(admitted); }
+    // Requests live besides this one: the lane count the request regime (decode attention band rows) resolves with.
+    const auto lanes = std::uint32_t(1 + std::count_if(slots_.begin(), slots_.end(), [&](const auto& other) {
+        return other.get() != (slot < slots_.size() ? slots_[slot].get() : nullptr) && other->out.status == Status::running;
+    }));
+    s->state->bind_request(std::uint32_t(prompt.size()), lanes);
+    s->out.decode_attention = s->state->decode_attention();
     s->generation = ++generation_;
     require(bool(s->state) && s->state->frontier() == (prefix ? prefix->tokens.size() : 0), "backend must provide a fresh stream");
     if (!prefix) s->out.digest = s->state->digest();
     s->workload = measurement_key(backend_,s->request);
     s->out.rng_draws = s->request.sampling.draws;
     s->dflash_enabled = dflash::enabled_from_environment();
-    if (s->dflash_enabled && s->request.dflash != DraftMode::off && drafts_ && s->request.sampling.temperature == 0)
+    if (s->dflash_enabled && s->request.dflash != DraftMode::off && drafts_)
         s->draft = drafts_();
     if (s->draft) s->draft->attach(*s->state);
     if (s->draft && confidence_.enabled()) s->confidence = s->draft->resolve_confidence(confidence_);
-    if (s->request.dflash == DraftMode::on && s->dflash_enabled && s->request.sampling.temperature == 0)
+    if (s->request.dflash == DraftMode::on && s->dflash_enabled)
         require(bool(s->draft), "DFlash on requires a drafter");
     if (prefix) {
         const auto F = prefix->tokens.size();
         // The drafter must hold exactly the context of the restored rows; one that cannot be seeded gets a fresh stream.
-        if (s->draft && (s->draft->wants_hidden() != !prefix->hidden.empty() ||
-                !s->draft->seed({prompt.data(),F+1},prefix->hidden))) {
+        // A complete turn always carries the final hidden row: a drafter that reads none is seeded without it.
+        const bool wants_hidden = s->draft && s->draft->hidden_demand() != HiddenDemand::none;
+        const bool turn = prefix->purpose==PrefixSnapshot::Purpose::complete_turn;
+        if (s->draft && ((turn ? wants_hidden && prefix->hidden.empty() : wants_hidden != !prefix->hidden.empty()) ||
+                !s->draft->seed({prompt.data(),F+1},
+                    wants_hidden ? std::span<const float>(prefix->hidden) : std::span<const float>{}))) {
             s->draft.reset();
             s->state = backend_.create_stream(admitted);
-            if (s->dflash_enabled && s->request.dflash != DraftMode::off && drafts_ && s->request.sampling.temperature == 0)
+            s->state->bind_request(std::uint32_t(prompt.size()), lanes);
+            s->out.decode_attention = s->state->decode_attention();
+            if (s->dflash_enabled && s->request.dflash != DraftMode::off && drafts_)
                 s->draft = drafts_();
             if (s->draft) s->draft->attach(*s->state);
             if (s->draft && confidence_.enabled()) s->confidence = s->draft->resolve_confidence(confidence_);
             s->out.digest = s->state->digest();
+            s->out.prefix_decline = "the drafter cannot be seeded at the restored frontier";
         } else {
             s->prompt_processed = F;
             s->out.cached_tokens = F;
@@ -367,7 +416,7 @@ std::size_t Coordinator::submit_at(std::size_t slot, Request r, std::shared_ptr<
 }
 void Coordinator::submit_input_at(std::size_t slot) {
     require(backend_.input_continuation_supported() && !drafts_, "input continuation requires qualified backend without drafter assets");
-    require(slot < 8, "invalid input stream slot");
+    require(slot < kDecodePassRows, "invalid input stream slot");
     while (slots_.size() <= slot) {
         auto empty=std::make_unique<Slot>(); empty->out.status=Status::cancelled;
         slots_.push_back(std::move(empty));
@@ -406,7 +455,10 @@ void Coordinator::configure_decode(std::size_t slot, Sampling sampling, std::spa
     sampling.validate();
     s.out.ids.reserve(s.out.ids.size()+std::min<std::size_t>(allowance,backend_.config().max_positions));
     s.request.stop_ids.assign(stops.begin(),stops.end()); s.request.sampling=sampling;
-    if (!s.sampler_initialized) { s.out.rng_draws=sampling.draws; s.sampler_initialized=true; }
+    if (!s.sampler_initialized) {
+        s.sampler = sampling.make_sampler();
+        s.out.rng_draws=sampling.draws; s.sampler_initialized=true;
+    }
     s.request.max_tokens=s.out.ids.size()+allowance;
 }
 void Coordinator::resume(std::size_t slot) {
@@ -415,14 +467,30 @@ void Coordinator::resume(std::size_t slot) {
     s.out.status=Status::running; s.out.digest.clear();s.sealed=false;
 }
 bool Coordinator::sealed_turn(std::size_t slot) const { return slots_.at(slot)->sealed; }
+// The drafter of a finished request holds the context of the rows it staged. It never sees the terminal row the commit
+// writes, it cannot be copied into a rollback checkpoint, and its lane never decodes again (only input lanes resume,
+// and they have no drafter). So the turn's end releases it: staged work is dropped, its receipt keys are kept, and a
+// follow-up restored from this turn starts a fresh drafter seeded at the restored frontier (submit_at).
+void Coordinator::retire_draft(std::size_t slot) {
+    auto& s=*slots_.at(slot);
+    if(!s.draft) return;
+    require(!s.input_mode && (s.out.status==Status::stopped || s.out.status==Status::length) && s.out.error.empty(),
+        "only a finished request releases its drafter");
+    Json report=Json::object();
+    s.draft->report(report);
+    s.draft->discard();
+    s.draft_report=std::move(report);
+    s.draft.reset();
+}
 void Coordinator::commit_pending(std::size_t slot) {
     auto& s=*slots_.at(slot);
-    require(backend_.input_continuation_supported() && !drafts_ && !s.draft,
-        "terminal commit requires supported backend without configured drafter");
+    require(backend_.input_continuation_supported() && (!s.input_mode || (!drafts_ && !s.draft)),
+        "terminal commit requires supported backend; an input lane takes no drafter");
     require(s.state && (s.out.status==Status::stopped || s.out.status==Status::length) && s.out.error.empty() &&
         (!s.input_mode || !input_remaining(slot)),"terminal commit requires successful quiescent turn");
     require(s.out.frontier==s.state->frontier(),"terminal physical frontier mismatch");
     if(s.sealed) return;
+    retire_draft(slot);
     const auto anchor=pending(slot);
     if(!anchor) {s.sealed=true;return;}
     require(s.out.frontier<backend_.config().max_positions,"pending anchor exceeds admitted context");
@@ -493,10 +561,11 @@ std::optional<std::uint64_t> Coordinator::captured_lane_bytes(const std::shared_
 }
 std::optional<std::uint64_t> Coordinator::turn_retained_bound(std::size_t slot) const {
     const auto& s=*slots_.at(slot);
-    if(!backend_.input_continuation_supported() || drafts_ || s.draft || !s.state ||
+    if(!backend_.input_continuation_supported() || (s.input_mode && (drafts_ || s.draft)) || !s.state ||
         !s.out.prefill_levers.empty() || !s.out.error.empty() ||
         (s.out.status!=Status::stopped && s.out.status!=Status::length)) return {};
-    const auto complete=s.retained_bytes();if(!complete) return {};
+    // A finished request's drafter is released by the commit (retire_draft): size the slot as it is kept.
+    const auto complete=s.retained_bytes(true);if(!complete) return {};
     if(!turn_work_bound()) return {};
     // The same complete query sizes live state and rollback copies. This
     // deliberately overbounds the smaller prompt-purpose payload as well.
@@ -524,7 +593,8 @@ std::optional<std::uint64_t> Coordinator::turn_work_bound() const {
     // No proven eager-vector growth bound for other standard libraries.
     return {};
 #else
-    if(!backend_.input_continuation_supported() || drafts_) return {};
+    // One final target row: the bound is the target's, whether or not a drafter is configured.
+    if(!backend_.input_continuation_supported()) return {};
     // HostTarget's worker geometry stays host-only. Native implementations
     // supply their own resolved allocation/capacity bound below.
     const auto identity=backend_.identity();
@@ -561,6 +631,8 @@ std::shared_ptr<PrefixSnapshot> Coordinator::snapshot(std::size_t slot) const {
     const auto& s = *slots_.at(slot);
     const auto F = s.state->frontier();
     if (!F || s.out.status == Status::failed) return nullptr;
+    const bool needs_hidden = demand(s) != HiddenDemand::none;
+    if (needs_hidden && s.last_hidden.empty()) return nullptr;
     auto state = s.state->fork(std::uint32_t(F));
     if (!state) return nullptr;
     auto out = std::make_shared<PrefixSnapshot>();
@@ -570,12 +642,12 @@ std::shared_ptr<PrefixSnapshot> Coordinator::snapshot(std::size_t slot) const {
     for (std::size_t i = 0; out->tokens.size() < F; ++i) out->tokens.push_back(s.out.ids.at(i));
     out->state = std::move(state);
     out->prefill_written = s.out.prefill_frontier == F;
-    if (s.draft && s.draft->wants_hidden()) out->hidden = s.last_hidden;
+    if (needs_hidden) out->hidden = s.last_hidden;
     return out;
 }
 std::shared_ptr<PrefixSnapshot> Coordinator::turn_snapshot(std::size_t slot) const {
     const auto& s=*slots_.at(slot);
-    require(backend_.input_continuation_supported() && !drafts_ && s.sealed &&
+    require(backend_.input_continuation_supported() && !s.draft && s.sealed &&
         (s.out.status==Status::stopped || s.out.status==Status::length) && s.out.error.empty() && !pending(slot),
         "complete-turn candidate requires supported sealed turn");
     // Unknown device payload accounting must decline before making a copy.
@@ -601,6 +673,50 @@ bool Coordinator::step() {
     return advance(lanes);
 }
 bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
+    return advance_bounded(lanes, subset, nullptr);
+}
+
+StreamCandidate Coordinator::stream_candidate(const Slot& s) const {
+    StreamCandidate c;
+    c.position = s.state->frontier();
+    const auto budget = s.request.max_tokens - s.out.ids.size();
+    if (budget != 0U && s.draft && s.draft->multi_stream_candidate() && s.request.dflash == DraftMode::automatic &&
+        s.dflash_enabled && c.position + 7U < backend_.config().max_positions) {
+        c.policy = &s.policy;
+        c.limit = std::min({s.request.draft_k, 7U, static_cast<std::uint32_t>(std::min<std::size_t>(7U, budget - 1U))});
+    }
+    return c;
+}
+
+bool Coordinator::advance_with_depth(std::span<const LaneAdvance> lanes, spec::RoundDepth& policy,
+                                     const spec::RoundDepth::Choice& depth) {
+    const auto width = kDecodePassRows / (depth.depth + 1U);
+    const auto passes = (lanes.size() + width - 1U) / width;
+    std::size_t before = 0;
+    for (const auto& lane : lanes) before += slots_[lane.slot]->out.ids.size();
+    const auto start = Clock::now();
+    std::size_t begin = 0;
+    bool progressed = false;
+    for (std::size_t pass = 0; pass < passes; ++pass) {
+        const auto count = lanes.size() / passes + (pass < lanes.size() % passes ? 1U : 0U);
+        progressed = advance_bounded(lanes.subspan(begin, count), true, &depth) || progressed;
+        begin += count;
+    }
+    const double ms = elapsed(start);
+    std::size_t after = 0;
+    bool complete = true;
+    for (const auto& lane : lanes) {
+        auto& out = slots_[lane.slot]->out;
+        out.peak_streams = std::max(out.peak_streams, lanes.size());
+        after += out.ids.size();
+        complete = complete && out.status != Status::failed && out.status != Status::cancelled;
+    }
+    if (complete && after >= before && after - before >= lanes.size())
+        policy.observe(depth.depth, static_cast<double>(after - before - lanes.size()) / static_cast<double>(lanes.size()), ms);
+    return progressed;
+}
+
+bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subset, const spec::RoundDepth::Choice* depth) {
     std::vector<std::function<bool()>> probes(slots_.size());
     std::vector<bool> seen(slots_.size());
     for(const auto& lane:lanes) {
@@ -609,6 +725,44 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
     }
     for(std::size_t i=0;i<slots_.size();++i)
         require(subset || slots_[i]->out.status!=Status::running || seen[i],"group omits live lane");
+    if (!depth && adaptive_draft_depth_ && multi_.config().enabled && multi_.config().shared_rows &&
+        lanes.size() >= spec::kAdaptiveDraftMinLanes && std::ranges::all_of(lanes, [&](const auto& lane) {
+            const auto& s = *slots_[lane.slot];
+            return s.out.status == Status::running && !s.input_mode &&
+                s.prompt_processed + 1U >= s.request.prompt.size() && s.request.dflash != DraftMode::on &&
+                s.request.sampling.temperature == 0 && !s.request.emission_hook;
+        })) {
+        std::uint32_t cap = 0U;
+        std::uint64_t context = 0U;
+        for (const auto& lane : lanes) {
+            const auto c = stream_candidate(*slots_[lane.slot]);
+            cap = std::max(cap, c.limit);
+            context = std::max(context, c.position);
+        }
+        cap = std::min(cap, multi_.config().max_k);
+        const auto key = std::tuple{lanes.size(), spec::context_bin(context), cap};
+        auto& policy = draft_depths_.try_emplace(key, cap, 0U).first->second;
+        return advance_with_depth(lanes, policy, policy.choose(true, multi_.config().min_gain));
+    }
+    if (!depth && multi_.config().shared_rows && lanes.size() >= kDecodePassRows &&
+        std::ranges::none_of(lanes, [&](const auto& lane) { return slots_[lane.slot]->input_mode; })) {
+        // Balance bounded passes so every live stream keeps an anchor and a
+        // drafting pass has spare rows even at a multiple of the native width.
+        const std::size_t width = kDecodePassRows - (multi_.config().enabled ? 1U : 0U);
+        const std::size_t passes = (lanes.size() + width - 1U) / width;
+        if (passes > 1U) {
+            std::size_t begin = 0;
+            bool progressed = false;
+            for (std::size_t pass = 0; pass < passes; ++pass) {
+                const auto count = lanes.size() / passes + (pass < lanes.size() % passes ? 1U : 0U);
+                progressed = advance_bounded(lanes.subspan(begin, count), true, nullptr) || progressed;
+                begin += count;
+            }
+            for (const auto& lane : lanes)
+                slots_[lane.slot]->out.peak_streams = std::max(slots_[lane.slot]->out.peak_streams, lanes.size());
+            return progressed;
+        }
+    }
     // Complete copies are rollback protection, never shared-prefix capability.
     // Reserve/copy every attempted continuation lane before cancellation or writes.
     std::vector<std::unique_ptr<Slot>> rollback;
@@ -646,7 +800,7 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
     // prefill/forced steps stay plain for auto (as before) and are not batch evidence.
     bool batch = false;
     BatchPlan plan;
-    if (live > 1 && multi_.config().enabled &&
+    if ((live > 1 || depth) && multi_.config().enabled &&
         std::none_of(lanes.begin(),lanes.end(),[&](const auto& l){return slots_[l.slot]->input_mode;})) {
         batch = true;
         std::vector<StreamCandidate> candidates;
@@ -654,17 +808,19 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
             const auto& s = *slots_[i];
             if (s.out.status != Status::running || !seen[i]) continue;
             if (s.prompt_processed+1 < s.request.prompt.size() || s.request.dflash == DraftMode::on) { batch = false; break; }
-            StreamCandidate c;
-            c.position = s.state->frontier();
-            const auto budget = s.request.max_tokens-s.out.ids.size();
-            if (s.draft && s.draft->multi_stream_candidate() && s.request.dflash == DraftMode::automatic && s.dflash_enabled &&
-                s.request.sampling.temperature == 0 && c.position+7 < backend_.config().max_positions) {
-                c.policy = &s.policy;
-                c.limit = std::min({s.request.draft_k,std::uint32_t(7),std::uint32_t(std::min<std::size_t>(7,budget-1))});
-            }
-            candidates.push_back(c);
+            candidates.push_back(stream_candidate(s));
         }
-        if (batch) plan = multi_.choose(candidates);
+        if (batch && depth) {
+            plan.probe = depth->probe;
+            plan.cost_ms = depth->ms;
+            plan.gain = depth->gain;
+            for (std::size_t i = 0; i < candidates.size(); ++i) {
+                plan.k[i] = std::min(candidates[i].limit, depth->depth);
+                plan.extra += plan.k[i];
+            }
+        } else if (batch) {
+            plan = multi_.choose(candidates);
+        }
     }
     try {
         // Exact many-row prefill: a stream with more than one pass of prompt
@@ -673,23 +829,39 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
         // the same rows in groups of at most eight.
         std::vector<bool> prefilled(slots_.size(), false);
         std::size_t rowed = live; // streams left for this step's forward_rows pass
+        bool prefill_call_ran = false; // a prefill_rows call executed in this step (execution receipt)
         // Continuation mixes all ready rows in the bounded forward below,
         // including a legacy request's long prompt. Legacy-only calls retain
         // their existing many-row prefill scheduling and arithmetic.
-        if (const auto chunk = continuation ? 0 : backend_.prefill_chunk_rows()) {
+        const auto chunk = continuation ? 0U : backend_.prefill_chunk_rows();
+        const bool group_requested = strix::serve::prefill_group_auto_requested();
+        const char* group_refusal = !group_requested ? nullptr :
+            !prefill_batch_enabled() ? "family-prefill-batching-off" :
+            continuation ? "native-input-continuation" :
+            prompt_prefill_hook.begin ? "pair-single-prompt" :
+            chunk == 0U ? "no-many-row-prefill" : nullptr;
+        if (group_refusal != nullptr)
+            strix::serve::report_prefill_group_opt_in_refusal(group_refusal, strix::profile::DeclineOrigin::backend);
+        if (chunk != 0U) {
             // With a prefill limit, at most that many prefill calls run this step, round-robin from the cursor; the
             // other prompt streams sit this step out (scheduling only: rows and their order per stream are unchanged).
             // PREFILL_BATCH: streams whose chunks fit join one call (one weight pass for all of them); without it each
             // stream's chunk is its own call.
-            struct Chunk { std::size_t slot = 0; std::unique_ptr<KvTxn> tx; std::uint64_t position = 0; std::size_t rows = 0; };
+            struct Chunk {
+                std::size_t slot;
+                std::unique_ptr<KvTxn> tx;
+                std::uint64_t position;
+                std::size_t rows;
+                HiddenDemand hidden;
+            };
             std::vector<std::vector<Chunk>> calls;
             std::size_t cursor = prefill_cursor_, decoding = 0;
             for (const auto& p : slots_)
                 if (p->out.status == Status::running && p->prompt_processed+1 >= p->request.prompt.size()) ++decoding;
-            const bool batching = prefill_batch_enabled() && backend_.prefill_batch_supported();
-            // A pass's rows share the linears; where prefill and decode arithmetic differ, a segment of <= 8 rows
-            // would take another kernel than alone, so only longer segments share a call there.
-            const auto joinable = [&](std::size_t n) { return backend_.prefill_matches_decode() || n > 8; };
+            const bool defer_hidden = backend_.defer_prefill_draft_hidden();
+            constexpr std::uint32_t solo_class = 1U;
+            const serve::PrefillGroupCapacity capacity{.rows = chunk, .member_rows = chunk, .rejected_class_mask = solo_class};
+            serve::PrefillGroupBudget group;
             for (std::size_t j = 0; j < slots_.size(); ++j) {
                 const auto i = (prefill_cursor_+j)%slots_.size();
                 auto& s = *slots_[i];
@@ -702,14 +874,25 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                 // rows: otherwise where a chunk ends decides which prompt rows a decode pass writes (a short tail goes
                 // through forward_rows), so chunk ends stay those of the stream alone.
                 if (prefill_budget_ && decoding && backend_.prefill_matches_decode()) n = std::min(n,prefill_budget_);
-                std::size_t used = 0;
-                if (!calls.empty()) for (const auto& c : calls.back()) used += c.rows;
-                const bool join = batching && !calls.empty() && joinable(n) && joinable(calls.back().front().rows) && used+n <= chunk;
+                const auto route = group_refusal == nullptr && prefill_batch_enabled()
+                    ? backend_.prefill_batch_class(n, demand(s)) : 0U;
+                const serve::GroupCandidate candidate{i, static_cast<std::uint32_t>(n), j,
+                    route == 0U ? solo_class : route << 1U};
+                const char* refusal = nullptr;
+                const bool join = group.try_join(candidate, capacity, {}, std::numeric_limits<double>::infinity(),
+                                                 group_requested && group_refusal == nullptr ? &refusal : nullptr);
+                if (refusal != nullptr)
+                    strix::serve::report_prefill_group_opt_in_refusal(refusal, strix::profile::DeclineOrigin::request);
                 if (!join && prefill_limit_ && calls.size() == prefill_limit_) { prefilled[i] = true; --rowed; continue; }
-                if (!join) calls.emplace_back();
+                if (!join) {
+                    calls.emplace_back();
+                    group = serve::PrefillGroupBudget(candidate, capacity);
+                }
                 auto tx = s.state->begin();
                 require(tx->frontier() == position, "prefill transaction frontier");
-                calls.back().push_back({i,std::move(tx),position,n});
+                const auto hidden = prefill_liveness::prompt_chunk_hidden_demand(
+                    demand(s),s.request.prompt.size()-s.prompt_processed-n,defer_hidden);
+                calls.back().push_back({i,std::move(tx),position,n,hidden});
                 cursor = i+1;
             }
             for (auto& call : calls) {
@@ -721,32 +904,47 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                     prefilled[c.slot]=true; --rowed; return true;
                 });
                 if(call.empty()) continue;
+                // A shared call narrows its layers only when no member reads its last row: grouped members defer
+                // the final last-committed hidden to the anchor's decode row (prefill_row_liveness.hpp). Such a lane
+                // has no prompt-frontier hidden, so snapshot() declines its prefix candidate (needs_hidden).
+                // Opt-in until a device receipt measures it: STRIX_G4_PREFILL_DEFER_GROUPED_HIDDEN=1. Unset or 0,
+                // grouped members keep the full stack (the incumbent schedule).
+                static const bool defer_grouped = strix::env_flag_default_off("STRIX_G4_PREFILL_DEFER_GROUPED_HIDDEN");
+                if (defer_grouped && call.size() > 1)
+                    for (auto& c : call)
+                        c.hidden = prefill_liveness::grouped_prompt_chunk_hidden_demand(c.hidden,1,defer_hidden,call.size());
                 const auto begin = Clock::now();
                 std::vector<PrefillRows> results;
-                bool any_hidden = false, any_taps = false;
+                // One pass serves every segment: the merged demand (all_rows > last_committed > none). A backend whose
+                // plan keeps only the pass's last row keeps every row for a multi-segment last_committed pass itself.
+                HiddenDemand any_hidden = HiddenDemand::none;
+                bool any_taps = false;
+                std::size_t group_rows = 0U;
                 for (const auto& c : call) {
+                    group_rows += c.rows;
                     const auto& s = *slots_[c.slot];
-                    any_hidden |= s.draft && s.draft->wants_hidden(); any_taps |= s.draft && s.draft->wants_taps();
+                    any_hidden = merge(any_hidden,c.hidden); any_taps |= s.draft && s.draft->wants_taps();
                 }
                 const auto call_start = Clock::now();
                 if (call.size() > 1) {
+                    require(!prompt_prefill_hook.engaged || !prompt_prefill_hook.engaged(),
+                            "two-node prompt prefill serves one stream at a time");
                     std::vector<PrefillItem> items;
                     for (const auto& c : call) {
                         const auto& s = *slots_[c.slot];
                         items.push_back({c.tx.get(),{s.request.prompt.data()+s.prompt_processed,c.rows}});
                     }
                     results = backend_.prefill_rows_batch(items,any_hidden,any_taps);
-                    if (results.empty())  // unsupported: the same chunks, one call each
-                        for (const auto& c : call) {
-                            const auto& s = *slots_[c.slot];
-                            results.push_back(backend_.prefill_rows(*c.tx,{s.request.prompt.data()+s.prompt_processed,c.rows},
-                                s.draft && s.draft->wants_hidden(),s.draft && s.draft->wants_taps()));
-                        }
                     require(results.size() == call.size(), "backend batched prefill returned another segment count");
+                    if (group_requested)
+                        strix::serve::report_prefill_group_dispatch(call.size(), group_rows);
                 } else {
                     const auto& s = *slots_[call.front().slot];
+                    if (prompt_prefill_hook.begin && call.front().position == 0 && s.prompt_processed == 0)
+                        (void)prompt_prefill_hook.begin(s.request.prompt);
                     results.push_back(backend_.prefill_rows(*call.front().tx,{s.request.prompt.data()+s.prompt_processed,call.front().rows},
-                        s.draft && s.draft->wants_hidden(),s.draft && s.draft->wants_taps()));
+                        call.front().hidden,s.draft && s.draft->wants_taps()));
+                    if (prompt_prefill_hook.chunk) prompt_prefill_hook.chunk();
                 }
                 const auto call_ms = elapsed(call_start);
                 for (std::size_t k = 0; k < call.size(); ++k) {
@@ -756,17 +954,24 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                 auto tx = std::move(c.tx);
                 const auto position = c.position;
                 const auto n = c.rows;
-                const bool hidden = s.draft && s.draft->wants_hidden(), taps = s.draft && s.draft->wants_taps();
+                const auto wanted = c.hidden;
+                const bool hidden = wanted != HiddenDemand::none, taps = s.draft && s.draft->wants_taps();
+                const bool deferred = defer_hidden && !hidden && demand(s) == HiddenDemand::last_committed;
                 const auto& rows = results[k];
                 const auto width = std::size_t(backend_.config().hidden);
-                const auto tap_rows = rows.tap_rows(), hidden_rows = rows.hidden_rows();
+                const auto tap_rows = rows.tap_rows();
+                // last_committed: the backend returns the last row alone, or every row (a pass it did not narrow).
+                const auto returned = rows.hidden_rows();
+                const auto hidden_rows = wanted == HiddenDemand::last_committed && returned.size() == n*width ? returned.last(width) : returned;
                 // Taps nobody consumes may be omitted. Returned taps are scanned
                 // here unless the backend checked them on the device before its failure fence.
                 require(rows.tap_width == 5*width && (tap_rows.size() == n*rows.tap_width || (!taps && tap_rows.empty())) &&
-                    (!hidden || hidden_rows.size() == n*width), "invalid backend prefill layout");
+                    (!hidden || hidden_rows.size() == (wanted == HiddenDemand::last_committed ? width : n*width)),
+                    "invalid backend prefill layout");
                 if (!(rows.levers & prefill::lever_device_finite))
                     for (const auto x : tap_rows) require(std::isfinite(x), "nonfinite backend taps");
                 for (const auto& lever : prefill::lever_names) if (rows.levers & lever.bit) ++s.out.prefill_levers[lever.name];
+                if (deferred) ++s.out.prefill_levers["defer_draft_hidden"];
                 if (rows.levers & prefill::lever_pinned_taps) s.out.prefill_taps = tap_rows.empty() ? "skipped (no consumer)" : "pinned-async";
                 if (call.size() > 1) { ++s.out.prefill_batched_calls; s.out.prefill_batch_streams = std::max<std::uint64_t>(s.out.prefill_batch_streams,call.size()); }
                 std::size_t staged = 0;
@@ -778,9 +983,12 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                         positions.push_back(position+r);
                         next.push_back(s.request.prompt[s.prompt_processed+r+1]);
                     }
+                    // last_committed: only the group holding the last row carries hidden (that row alone).
+                    const auto group_hidden = !hidden ? std::span<const float>{} :
+                        wanted == HiddenDemand::all_rows ? hidden_rows.subspan(first*width,count*width) :
+                        first+count == n ? hidden_rows : std::span<const float>{};
                     s.draft->stage_rows(tap_rows.empty() ? std::span<const float>{} : tap_rows.subspan(first*rows.tap_width,count*rows.tap_width),
-                        hidden ? hidden_rows.subspan(first*width,count*width) : std::span<const float>{},
-                        next,positions);
+                        group_hidden,next,positions);
                     staged += count;
                 };
                 double context_ms = 0;
@@ -794,6 +1002,8 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                     s.draft->publish();
                     while (staged < n) { stage(); s.draft->publish(); }
                     if (hidden) s.last_hidden.assign(hidden_rows.end()-std::ptrdiff_t(width),hidden_rows.end());
+                    // A cached frontier must carry the hidden row of its own last position.
+                    else if (deferred) s.last_hidden.clear();
                     context_ms += elapsed(t);
                 }
                 s.out.context_ms += context_ms;
@@ -803,6 +1013,7 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                 s.prompt_processed += n;
                 s.out.prefill_ms += elapsed(begin);
                 ++s.out.prefill_calls; s.out.prefill_host_ms += elapsed(begin)-call_ms+rows.host_ms;
+                prefill_call_ran = true;
                 prefilled[i] = true;
                 --rowed;
                 }
@@ -822,7 +1033,31 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
             if(seen[i] && s.out.status==Status::running && !prefilled[i]) ++rowed;
         }
         if(!rowed) return true;
-        std::size_t remaining = 8, pending = rowed, index = 0;
+        const auto anchor_of = [](const Slot& s) {
+            return s.out.ids.empty() ? s.request.prompt.back() : s.out.ids.back();
+        };
+        std::array<std::optional<DraftSession::RoundProposal>, kDecodePassRows> round_proposals;
+        if (batch && multi_.config().shared_rows && plan.extra != 0U && rowed == live && rowed <= kDecodePassRows) {
+            std::array<DraftRoundOffer, kDecodePassRows> offers{};
+            std::array<std::size_t, kDecodePassRows> proposal_index{};
+            std::size_t candidate = 0, count = 0;
+            for (std::size_t slot = 0; slot < slots_.size(); ++slot) {
+                auto& s = *slots_[slot];
+                if (!seen[slot] || s.out.status != Status::running) continue;
+                const auto offer_depth = plan.k[candidate];
+                if (offer_depth != 0U && s.draft && s.state->frontier() + 7U < backend_.config().max_positions) {
+                    offers[count] = {s.draft.get(), {static_cast<std::uint32_t>(slot), offer_depth, s.generation,
+                        s.state->frontier(), anchor_of(s), strix::serve::CohortOutput::greedy}};
+                    proposal_index[count++] = candidate;
+                }
+                ++candidate;
+            }
+            std::array<std::optional<DraftSession::RoundProposal>, kDecodePassRows> replies{};
+            strix::serve::collect_host_draft_round(std::span(offers).first(count), std::span(replies).first(count));
+            for (std::size_t offer = 0; offer < count; ++offer)
+                round_proposals[proposal_index[offer]] = std::move(replies[offer]);
+        }
+        std::size_t remaining = kDecodePassRows, pending = rowed, index = 0;
         for (std::size_t i = 0; i < slots_.size(); ++i) {
             auto& s = *slots_[i];
             if (!seen[i] || s.out.status != Status::running || prefilled[i]) continue;
@@ -844,7 +1079,10 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                         std::uint32_t(std::min<std::size_t>(7,budget-1))});
                     // Multi-stream auto remains plain until a whole-batch estimator is
                     // available; independent per-stream rates cannot qualify batch gains.
-                    if (s.request.dflash == DraftMode::on) k = limit;
+                    if (depth && batch) {
+                        k = std::min(plan.k[index], limit);
+                        w.decision = {k, plan.probe, k ? s.policy.expected_tokens(position, k) : 1, plan.cost_ms, plan.gain};
+                    } else if (s.request.dflash == DraftMode::on) k = limit;
                     // Drafter-confidence-gated C1 window: k is only the cap; the session picks the window below.
                     else if (live == 1 && s.confidence.enabled() && s.request.dflash == DraftMode::automatic &&
                              s.draft->confidence_capable()) { w.confident = true; k = std::min(limit,s.confidence.max_k); }
@@ -855,15 +1093,21 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                         w.decision = {k,plan.probe,k ? s.policy.expected_tokens(position,k) : 1,plan.cost_ms,plan.gain};
                     }
                 }
-                k = dflash::admit_window(k,position,budget,s.dflash_enabled,
-                    s.request.sampling.temperature != 0);
+                k = dflash::admit_window(k,position,budget,s.dflash_enabled,false);
                 if (position+7 >= backend_.config().max_positions) k = 0;
                 w.k = k; w.rows = k+1;
                 if (k) {
                     const auto begin = Clock::now();
-                    const auto anchor = s.out.ids.empty() ? s.request.prompt.back() : s.out.ids.back();
+                    const auto anchor = anchor_of(s);
                     try {
-                        if (w.confident) {
+                        if (const auto& queued = round_proposals[index]) {
+                            const auto& draft = queued->draft;
+                            require(draft.window <= draft.drafted && draft.drafted <= k, "invalid round proposal window");
+                            w.proposals = draft.tokens;
+                            w.k = draft.window;
+                            w.rows = w.k + 1U;
+                            w.draft_ms = queued->draft_ms;
+                        } else if (w.confident) {
                             // Exactness: the window only selects how many drafted tokens are verified; the greedy
                             // verdict decides every emitted token. No probes, no plain refresh on this path.
                             // Cost-aware long-context rule: this stream's measured draft cost per depth against its
@@ -880,17 +1124,27 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                             ++s.out.confidence_cycles; s.out.confidence_drafted += c.drafted;
                             s.out.confidence_unverified += c.drafted-c.window;
                         }
-                        else w.proposals = s.draft->propose_window(anchor,position,k);
+                        else {
+                            const auto draft = s.draft->propose_admitted(anchor, position, k,
+                                s.request.dflash == DraftMode::on);
+                            require(draft.window <= draft.drafted && draft.drafted <= k, "invalid proposal window");
+                            w.proposals = draft.tokens;
+                            w.k = draft.window;
+                            w.rows = w.k + 1;
+                        }
                     }
                     catch (...) { s.out.draft_ms += elapsed(begin); throw; }
-                    w.draft_ms = elapsed(begin); s.out.draft_ms += w.draft_ms;
-                    for (const auto id : w.proposals) require(id < backend_.config().vocab, "draft token outside vocabulary");
+                    if (!round_proposals[index]) w.draft_ms = elapsed(begin);
+                    s.out.draft_ms += w.draft_ms;
+                    for (const auto id : std::span(w.proposals).first(w.k))
+                        require(id < backend_.config().vocab, "draft token outside vocabulary");
                 }
             }
-            const bool hidden = s.input_mode || (s.draft && s.draft->wants_hidden());
+            const bool hidden = s.input_mode || demand(s) != HiddenDemand::none;
             // Logits leave the device only for sampled decode rows (greedy rows use
             // the backend's device winners), taps only for a drafter that reads them.
-            const bool logits = s.input_mode || (!w.prefill && (s.request.sampling.temperature != 0 || logits_digest_enabled())),
+            const bool logits = s.input_mode || (!w.prefill && (s.request.sampling.temperature != 0 || logits_digest_enabled() ||
+                                                                 s.request.emission_hook)),
                 taps = s.input_mode || (s.draft && s.draft->wants_taps());
             for (std::size_t r = 0; r < w.rows; ++r) {
                 const auto token = s.input_mode ? (w.prefill ? s.input[s.input_offset+r] : s.pending.value()) :
@@ -926,17 +1180,34 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
             std::size_t processed = w.rows;
             dflash::Verdict verdict;
             if (!w.prefill) {
-                std::vector<std::uint32_t> selected;
-                for (std::size_t r = 0; r < (w.retained ? 1 : w.rows); ++r) {
+                const auto proposals = std::span(w.proposals).first(w.k);
+                std::vector<std::uint32_t> selected(w.retained ? 1 : w.rows);
+                const auto row_logits = [&](std::size_t r) {
+                    if (w.retained) return std::span<const float>(s.final_logits);
+                    return std::span<const float>(out.logits.data()+(w.start+r)*out.vocab,out.vocab);
+                };
+                if (s.sampler) {
+                    spec::select_linear_rows(proposals,selected,[&](std::uint32_t r) {
+                        const auto position = w.retained ? s.out.frontier : plans[w.start+r].position+1;
+                        return s.sampler->decide(row_logits(r),position,nullptr).token;
+                    },s.request.stop_ids);
+                } else for (std::size_t r = 0; r < selected.size(); ++r) {
                     const auto row = w.start+r;
-                    if (!w.retained && s.request.sampling.temperature == 0 && out.device_checked) {
-                        require(out.selected[row] < out.vocab, "device winner outside vocabulary");
-                        selected.push_back(out.selected[row]);
+                    if (!w.retained && out.device_checked) {
+                        selected[r] = strix::serve::select_greedy_row(out.vocab, {}, out.selected[row]);
+                    } else selected[r] = select_token(row_logits(r),s.request.sampling,s.out.rng_draws);
+                    if (s.request.emission_hook) {
+                        // Quality capture: the hook sees this row's FP32 logits and its greedy winner and returns the
+                        // token to emit (the forced label, or the winner past the forced list).
+                        const auto logits = row_logits(r);
+                        require(logits.size() == out.vocab, "emission hook needs the row's exported logits");
+                        const auto position = w.retained ? s.out.frontier-1 : plans[row].position;
+                        const auto emitted = s.request.emission_hook(s.out.ids.size()+r,position,selected[r],logits);
+                        require(emitted < out.vocab, "emission hook token outside vocabulary");
+                        selected[r] = emitted;
                     }
-                    else selected.push_back(select_token(w.retained ? std::span<const float>(s.final_logits) :
-                        std::span<const float>(out.logits.data()+row*out.vocab,out.vocab),s.request.sampling,s.out.rng_draws));
                 }
-                verdict = dflash::verify_greedy({w.proposals.data(),w.k},selected,
+                verdict = dflash::verify_greedy(proposals,selected,
                     s.request.max_tokens-s.out.ids.size(),s.request.stop_ids,&w.delta);
                 processed = w.retained ? 0 : verdict.processed;
                 if (logits_digest_enabled() && !out.logits.empty())
@@ -960,7 +1231,7 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                 }
                 else next.assign(verdict.emitted.begin(),verdict.emitted.begin()+std::ptrdiff_t(processed));
                 const auto width = std::size_t(backend_.config().hidden);
-                const std::span<const float> hidden = s.draft->wants_hidden() ?
+                const std::span<const float> hidden = demand(s) != HiddenDemand::none ?
                     std::span<const float>(out.hidden.data()+w.start*width,processed*width) : std::span<const float>{};
                 s.draft->stage_rows(out.taps.empty() ? std::span<const float>{} :
                     std::span<const float>(out.taps.data()+w.start*out.tap_width,processed*out.tap_width),hidden,next,positions);
@@ -993,7 +1264,10 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
             }
             // As in the device cycle helper, statistics/output become visible
             // only after both target and draft publications have succeeded.
-            if (!w.prefill) add(s.out.acceptance,w.delta);
+            if (!w.prefill) {
+                add(s.out.acceptance,w.delta);
+                if (s.sampler) s.out.rng_draws += verdict.emitted.size();
+            }
             if (!w.retained) ++s.out.target_calls;
             s.out.target_rows += w.rows;
             s.out.frontier = s.state->frontier();
@@ -1001,7 +1275,7 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
             else {
                 s.out.ids.insert(s.out.ids.end(),verdict.emitted.begin(),verdict.emitted.end());
                 ++s.out.windows[w.k];
-                if (live > 1 && s.request.dflash == DraftMode::automatic) {
+                if ((live > 1 || depth) && s.request.dflash == DraftMode::automatic) {
                     ++s.out.multistream_auto_cycles;
                     s.out.multistream_auto_proposals += w.k;
                     s.out.multistream_auto_max_window = std::max(s.out.multistream_auto_max_window,w.k);
@@ -1017,13 +1291,17 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
             }
         }
         const double ms = elapsed(start);
+        const auto decoders = std::uint64_t(std::count_if(work.begin(),work.end(),[](const Work& w) { return !w.prefill && !w.retained; }));
         for (const auto& w : work) {
             auto& s = *slots_[w.slot];
             if (w.prefill) s.out.prefill_ms += ms; else s.out.decode_ms += ms;
+            if (w.prefill || w.retained) continue;
+            s.out.decode_pass_streams_max = std::max(s.out.decode_pass_streams_max,decoders);
+            if (prefill_call_ran) ++s.out.decode_beside_prefill_calls;
         }
         // Only complete C1 cycles qualify auto. Diagnostic state hashing is
         // outside decode timing and runs once at completion/cancellation.
-        if (work.size() == 1 && !work[0].prefill && !work[0].retained && !slots_[work[0].slot]->input_mode) {
+        if (!depth && work.size() == 1 && !work[0].prefill && !work[0].retained && !slots_[work[0].slot]->input_mode) {
             const auto& w = work[0]; auto& s = *slots_[w.slot];
             costs_->observe(1,w.k,ms,std::size_t(s.out.frontier-plans[w.start].position),plans[w.start].position,s.workload);
             if (s.draft) s.policy.observe(plans[w.start].position,w.k,ms,w.draft_ms,verify_ms,w.context_ms,w.delta,w.k && w.decision.probe);
@@ -1039,7 +1317,7 @@ bool Coordinator::advance(std::span<const LaneAdvance> lanes, bool subset) {
                 extra += w.k;
                 if (w.k) slots_[w.slot]->policy.observe_multi(plans[w.start].position,w.k,w.draft_ms,w.delta);
             }
-            multi_.observe(live,extra,ms,plan.probe);
+            if (!depth) multi_.observe(live,extra,ms,plan.probe);
         }
         for (const auto& w : work) {
             auto& s = *slots_[w.slot];
@@ -1072,11 +1350,18 @@ Json Coordinator::receipt(std::size_t slot) const {
     const auto& s = *slots_.at(slot); const auto& r = s.out;
     Json j = effective_config(backend_,s.request,bool(drafts_),r.peak_streams), acceptance = Json::object(), timings = Json::object();
     j.set("rng_draws",r.rng_draws);
+    // A per-request decode attention form (TURBO band rows) is named in the receipt of each request.
+    if (!r.decode_attention.empty()) j.set("decode_attention",r.decode_attention);
     auto switches = Json(j.find("off_switches")->as_object());
     switches.set("STRIX_G4_DFLASH",s.dflash_enabled);
     j.set("off_switches",switches); j.set("finish_reason",status_name(r.status)); j.set("frontier",r.frontier);
     j.set("state_digest",r.status == Status::running ? s.state->digest() : r.digest);
-    if (logits_digest_enabled()) { j.set("logits_fnv64",std::to_string(r.logits_fnv64)); j.set("logits_rows",r.logits_rows); }
+    if (logits_digest_enabled()) {
+        j.set("logits_fnv64",std::to_string(r.logits_fnv64)); j.set("logits_rows",r.logits_rows);
+    }
+    if (logits_digest_enabled() || strix::serve::cycle_receipt_enabled()) {
+        j.set("executed_max_streams",r.decode_pass_streams_max); j.set("executed_beside_prefill_calls",r.decode_beside_prefill_calls);
+    }
     j.set("target_calls",r.target_calls); j.set("target_rows",r.target_rows);
     const auto& a = r.acceptance;
     acceptance.set("cycles",a.cycles); acceptance.set("attempted",a.attempted); acceptance.set("eligible",a.eligible);
@@ -1100,6 +1385,7 @@ Json Coordinator::receipt(std::size_t slot) const {
     if (multi_.config().enabled) j.set("multistream_evidence",multi_.receipt());
     j.set("acceptance",acceptance);
     if (s.draft) s.draft->report(j);
+    else if (s.draft_report) for (const auto& [key,value] : s.draft_report->as_object()) j.set(key,value);
     if (!r.prefill_levers.empty()) {
         auto levers = Json::object();
         for (const auto& [name,chunks] : r.prefill_levers) levers.set(name,chunks);
@@ -1107,6 +1393,7 @@ Json Coordinator::receipt(std::size_t slot) const {
     }
     if (!r.prefill_taps.empty()) j.set("prefill_taps",r.prefill_taps);
     if (r.cached_tokens) j.set("cached_tokens",r.cached_tokens);
+    if (r.prefix_decline) j.set("prefix_decline",std::string(r.prefix_decline));
     timings.set("prefill_ms",r.prefill_ms); timings.set("decode_ms",r.decode_ms); timings.set("draft_ms",r.draft_ms); timings.set("context_ms",r.context_ms);
     timings.set("verify_ms",r.verify_ms); timings.set("commit_ms",r.commit_ms);
     if (r.prefill_calls) timings.set("prefill_host_ms",r.prefill_host_ms);

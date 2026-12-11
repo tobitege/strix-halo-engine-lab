@@ -1,14 +1,14 @@
 // GSQ Q2_0 routed experts in the A8 profile: iu8 WMMA forms of the dot4 prefill kernels, bit-identical. Included
 // by hip_moe_q4k_a8_known_rows.hip after hip_moe_gsq_f16_prefill.inc, inside its anonymous namespace.
 //
-// project_prefill_q20 / down_prefill_q20 (and the window and R1 forms) give each (row, slot, output) eight (gate/up)
+// project_quantized_prefill_q20 / down_prefill_q20 (and the window and R1 forms) give each (row, slot, output) eight (gate/up)
 // or four (down) chains: chain c adds, in ascending groups g = c mod 8 (or 4), delta_g * (d * float(I_g - S_g)), with
 // I_g the int dot of the group's 32 activation codes with its codes q (0..3) and S_g the sum of the activation codes;
 // the lanes' xor tree folds them as ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7)) (down: (p0 + p1) + (p2 + p3)).
 // Here two v_wmma_i32_16x16x16_iu8 form I_g exactly (magic-offset accumulator, |I_g| <= 12192), the stage holds
 // 0x1.8p23 + float(S_g) (exact), so __int_as_float(r) minus it is float(I_g - S_g) exactly, and the FP32 steps and
-// the fold are the dot4 ones. Layouts and batches as project_prefill_wmma / down_prefill_wmma (16 assignments per
-// batch, rows 2e + h of D element e in half h); the gate/up epilogue is project_prefill_q20's.
+// the fold are the dot4 ones. Layouts and batches as project_quantized_prefill_wmma / down_prefill_wmma (16 assignments per
+// batch, rows 2e + h of D element e in half h); the gate/up epilogue is project_quantized_prefill_q20's.
 template<unsigned Groups> struct GsqWmmaStage {
     wmma_v4i a[2U*Groups][wmma_batch]; // 16-value plane k of every row: codes [16k, 16k+16)
     float delta[Groups][wmma_batch];
@@ -110,7 +110,7 @@ __device__ __forceinline__ void gsq_q20_chains(const unsigned char* row,const Gs
 // Gate/up of one CSR batch (<= 16 assignments) for Waves/2 16-output tiles: wave w runs matrix w%2 of tile w/2.
 // Grid x = batch, y = output tile.
 template<unsigned Waves>
-__global__ __launch_bounds__(32U*Waves) void project_prefill_wmma_q20(const unsigned char* gate,const unsigned char* up,PrefillRows view,
+__global__ __launch_bounds__(32U*Waves) void project_quantized_prefill_wmma_q20(const unsigned char* gate,const unsigned char* up,PrefillRows view,
     unsigned hidden,unsigned outputs) {
     constexpr unsigned Outs=8U*Waves,Groups=max_hidden/32U;
     const auto& csr=view.csr;
@@ -134,7 +134,7 @@ __global__ __launch_bounds__(32U*Waves) void project_prefill_wmma_q20(const unsi
 #pragma unroll
     for(unsigned e=0;e<8U;++e)if(2U*e+h<count)lds.tile[m][2U*e+h][16U*t+i]=result[e];
     __syncthreads();
-    // project_prefill_q20's epilogue for each staged (row, slot) and 32-output group of the CTA, one wave per pair.
+    // project_quantized_prefill_q20's epilogue for each staged (row, slot) and 32-output group of the CTA, one wave per pair.
     constexpr unsigned Quads=Outs/32U;
     for(unsigned job=wave;job<count*Quads;job+=Waves) {
         const unsigned a=job/Quads,quad=job%Quads,tile_index=tile_base/32U+quad;

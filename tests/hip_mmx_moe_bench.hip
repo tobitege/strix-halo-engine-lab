@@ -17,6 +17,8 @@
 //   --diverse-fallback --test: separate wide/K5/W8/Depth8+12 negative-reader gate (not singleton qualification).
 //           --singletons min|max|COUNT controls singleton expert count. Stage probes follow total timing.
 //           --ab-down adds, per cell, one-process DOWN_SPLIT=0 (A) vs 1 (B) brackets A B B A (x reps, iters each).
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "minimax/engine/route_identity.hpp"
 #include "minimax/moe/mmx_moe.hpp"
 #include "minimax/moe/mmx_prefill.hpp"
@@ -27,6 +29,7 @@
 #include "minimax_gate_common.hpp"
 #include "strix/hip_minimax_moe.hpp"
 #include "strix/minimax_moe.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -184,7 +187,7 @@ public:
         p.suh = {h.suh.data(), h.suh.size() * 2};
         p.svh = {h.svh.data(), h.svh.size() * 2};
         strix_weights w = nullptr;
-        lib_ok(strix_weights_prepare_parts(ctx_, &p, &st_, &w), "prepare");
+        lib_ok(strix_stage_resident_weights_parts(ctx_, &p, &st_, &w), "prepare");
         owned_.push_back(w);
         return w;
     }
@@ -267,7 +270,7 @@ __global__ __launch_bounds__(128) void wmma_f16_ceiling_kernel(int iters, float 
     }
     for (int i = 0; i < iters; ++i)
 #pragma unroll
-        for (int j = 0; j < NACC; ++j) acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[j], b, acc[j]);
+        for (int j = 0; j < NACC; ++j) acc[j] = STRIX_HIP_WMMA_F16(a[j], b, acc[j]);
     float s = 0.0F;
 #pragma unroll
     for (int j = 0; j < NACC; ++j)
@@ -291,7 +294,7 @@ __global__ __launch_bounds__(128) void wmma_iu8_ceiling_kernel(int iters, int se
     }
     for (int i = 0; i < iters; ++i)
 #pragma unroll
-        for (int j = 0; j < NACC; ++j) acc[j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[j], true, b, acc[j], false);
+        for (int j = 0; j < NACC; ++j) acc[j] = STRIX_HIP_WMMA_IU8(true, a[j], true, b, acc[j], false);
     int s = 0;
 #pragma unroll
     for (int j = 0; j < NACC; ++j)
@@ -319,7 +322,7 @@ __global__ __launch_bounds__(128) void decode_ceiling_kernel(const std::uint32_t
             pk::decode_fragment<Bits>(wv, h, mine);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                const std::uint32_t other = __builtin_amdgcn_permlanex16(mine[j], mine[j], 0x76543210U, 0xfedcba98U, false, false);
+                const std::uint32_t other = STRIX_HIP_EXCHANGE16(mine[j], mine[j], false, false);
                 x ^= (upper ? other : mine[j]) + 3U * (upper ? mine[j] : other);
             }
         }
@@ -594,7 +597,7 @@ struct WorkspaceCheck {
     }
     bool equal(const void* ws) const {
         hip_ok(hipMemset(bad, 0, sizeof(unsigned)), "workspace compare reset");
-        hipLaunchKernelGGL(workspace_equal_kernel, dim3(256), dim3(256), 0, nullptr,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, workspace_equal_kernel, dim3(256), dim3(256), 0, nullptr,
                            static_cast<const std::uint32_t*>(ws), reference, compared / sizeof(std::uint32_t), bad);
         hip_ok(hipGetLastError(), "workspace compare");
         unsigned mismatch = 0, ticket = 0;
@@ -690,19 +693,19 @@ void moe_chain_A(Lib& lib, Layer& L, const Routes& rt, const float* y, unsigned 
     for (unsigned e = 0; e < opt::kExperts; ++e) {
         const std::size_t k = rt.rows[e].size();
         if (k == 0) continue;
-        hipLaunchKernelGGL(gather_kernel, dim3(static_cast<unsigned>(k)), dim3(256), 0, nullptr, y, rt.rows_d + rt.offset[e], s.xe, H);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gather_kernel, dim3(static_cast<unsigned>(k)), dim3(256), 0, nullptr, y, rt.rows_d + rt.offset[e], s.xe, H);
         lib.gemm(L.gate[e].lib, H, IR, s.xe, s.g, k);
         lib.gemm(L.up[e].lib, H, IR, s.xe, s.u, k);
-        hipLaunchKernelGGL(swiglu_kernel, dim3(grid(k * IR)), dim3(256), 0, nullptr, s.g, s.u, s.g, k * IR);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, swiglu_kernel, dim3(grid(k * IR)), dim3(256), 0, nullptr, s.g, s.u, s.g, k * IR);
         lib.gemm(L.down[e].lib, IR, H, s.g, s.ye, k);
-        hipLaunchKernelGGL(scatter_add_kernel, dim3(static_cast<unsigned>(k)), dim3(256), 0, nullptr, s.ye,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, scatter_add_kernel, dim3(static_cast<unsigned>(k)), dim3(256), 0, nullptr, s.ye,
                            rt.rows_d + rt.offset[e], rt.wts_d + rt.offset[e], out, H);
     }
     lib.gemm(L.sg.lib, H, IR, y, s.g, n);
     lib.gemm(L.su.lib, H, IR, y, s.u, n);
-    hipLaunchKernelGGL(swiglu_kernel, dim3(grid(std::size_t{n} * IR)), dim3(256), 0, nullptr, s.g, s.u, s.g, std::size_t{n} * IR);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, swiglu_kernel, dim3(grid(std::size_t{n} * IR)), dim3(256), 0, nullptr, s.g, s.u, s.g, std::size_t{n} * IR);
     lib.gemm(L.sd.lib, IR, H, s.g, s.xe, n);
-    hipLaunchKernelGGL(add_kernel, dim3(grid(std::size_t{n} * H)), dim3(256), 0, nullptr, out, s.xe, std::size_t{n} * H);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, add_kernel, dim3(grid(std::size_t{n} * H)), dim3(256), 0, nullptr, out, s.xe, std::size_t{n} * H);
 }
 
 // One decode batch of the MoE: residual inputs and the post-exchange outputs.
@@ -928,7 +931,7 @@ struct Bench {
         opt::enqueue_moe(v, nullptr);
     }
     static bool fused_post() {
-        static const bool f = std::getenv("STRIX_MMX_POST_ROUTER") != nullptr && std::atoi(std::getenv("STRIX_MMX_POST_ROUTER")) == 1;
+        static const bool f = ::strix::levers::raw("STRIX_MMX_POST_ROUTER") != nullptr && std::atoi(::strix::levers::raw("STRIX_MMX_POST_ROUTER")) == 1;
         return f;
     }
     void run_B(const Batch& bt) { run_B_rows(bt.h0, bt.p0, bt.p1, bt.nw, bt.n); }
@@ -1156,9 +1159,9 @@ struct Bench {
                 throw std::invalid_argument("diverse byte floor requires K3 routed weights");
         if (L.shared.gate.bits != 5 || L.shared.up.bits != 5 || L.shared.down.bits != 5)
             throw std::invalid_argument("diverse byte floor requires K5 shared weights");
-        const char* single = std::getenv("STRIX_MMX_MOE_SINGLE");
-        const char* interleave = std::getenv("STRIX_MMX_MOE_GU_INTERLEAVE");
-        const char* down = std::getenv("STRIX_MMX_MOE_DOWN_SPLIT");
+        const char* single = ::strix::levers::raw("STRIX_MMX_MOE_SINGLE");
+        const char* interleave = ::strix::levers::raw("STRIX_MMX_MOE_GU_INTERLEAVE");
+        const char* down = ::strix::levers::raw("STRIX_MMX_MOE_DOWN_SPLIT");
         const unsigned down_mode = down != nullptr ? static_cast<unsigned>(std::atoi(down)) : 0U;
         std::printf("diverse overlap SINGLE=%s GU_INTERLEAVE=%s DOWN=%u, routed=10.616832 MB/expert shared=17.694720 MB floor=220 GB/s\n",
                     single != nullptr ? single : "0", interleave != nullptr ? interleave : "0", down_mode);
@@ -1167,7 +1170,7 @@ struct Bench {
             const std::size_t mid = values.size() / 2;
             return values.size() % 2 != 0 ? values[mid] : (values[mid - 1] + values[mid]) * 0.5;
         };
-        const char* wide_env = std::getenv("STRIX_MMX_MOE_WIDE");
+        const char* wide_env = ::strix::levers::raw("STRIX_MMX_MOE_WIDE");
         const int wide_mode = wide_env != nullptr ? std::atoi(wide_env) : 2;
         const auto input = randn(8ULL * H, 0.5F);
         hip_ok(hipMemcpy(y, input.data(), input.size() * sizeof(float), hipMemcpyHostToDevice), "diverse input");
@@ -1474,19 +1477,19 @@ struct Bench {
         for (unsigned e = 0; e < opt::kExperts; ++e) {
             const std::size_t k = q.routes.rows[e].size();
             if (k == 0) continue;
-            hipLaunchKernelGGL(gather_kernel, dim3(static_cast<unsigned>(k)), dim3(256), 0, nullptr, q.yy, q.routes.rows_d + q.routes.offset[e], q.xe, H);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gather_kernel, dim3(static_cast<unsigned>(k)), dim3(256), 0, nullptr, q.yy, q.routes.rows_d + q.routes.offset[e], q.xe, H);
             lib.gemm_wmma(L.gate[e].lib, H, IR, q.xe, q.g, k);
             lib.gemm_wmma(L.up[e].lib, H, IR, q.xe, q.u, k);
-            hipLaunchKernelGGL(swiglu_kernel, dim3(grid(k * IR)), dim3(256), 0, nullptr, q.g, q.u, q.g, k * IR);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, swiglu_kernel, dim3(grid(k * IR)), dim3(256), 0, nullptr, q.g, q.u, q.g, k * IR);
             lib.gemm_wmma(L.down[e].lib, IR, H, q.g, q.ye, k);
-            hipLaunchKernelGGL(scatter_add_kernel, dim3(static_cast<unsigned>(k)), dim3(256), 0, nullptr, q.ye,
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, scatter_add_kernel, dim3(static_cast<unsigned>(k)), dim3(256), 0, nullptr, q.ye,
                                q.routes.rows_d + q.routes.offset[e], q.routes.wts_d + q.routes.offset[e], q.outA, H);
         }
         lib.gemm_wmma(L.sg.lib, H, IR, q.yy, q.g, T);
         lib.gemm_wmma(L.su.lib, H, IR, q.yy, q.u, T);
-        hipLaunchKernelGGL(swiglu_kernel, dim3(grid(std::size_t{T} * IR)), dim3(256), 0, nullptr, q.g, q.u, q.g, std::size_t{T} * IR);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, swiglu_kernel, dim3(grid(std::size_t{T} * IR)), dim3(256), 0, nullptr, q.g, q.u, q.g, std::size_t{T} * IR);
         lib.gemm_wmma(L.sd.lib, IR, H, q.g, q.xe, T);
-        hipLaunchKernelGGL(add_kernel, dim3(grid(std::size_t{T} * H)), dim3(256), 0, nullptr, q.outA, q.xe, std::size_t{T} * H);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, add_kernel, dim3(grid(std::size_t{T} * H)), dim3(256), 0, nullptr, q.outA, q.xe, std::size_t{T} * H);
     }
     void prefill_B(Prefill& q) { opt::enqueue_prefill_moe(view_prefill(q), q.ws, q.ws_bytes, nullptr); }
     void test_prefill() {
@@ -1583,19 +1586,30 @@ struct Bench {
     // Group-wide call (enqueue_prefill_moe_group) == one enqueue_prefill_moe_device call per chunk, bitwise.
     struct GroupFix {
         unsigned T = 0, S = 0, seg = 0;
+        std::vector<unsigned> row0;  // chunk c = rows [row0[c], row0[c + 1])
         Prefill q{};
         opt::ExpertSlices* ex_d = nullptr;
         std::uint32_t* routes_d[opt::kPrefillMoeSegments] = {};
         float *out_ref = nullptr, *out_grp = nullptr;
         void *ws_chunk = nullptr, *ws_group = nullptr;
         std::size_t chunk_bytes = 0, group_bytes = 0;
-        unsigned rows(unsigned c) const { return std::min(seg, T - c * seg); }
+        unsigned rows(unsigned c) const { return row0[c + 1U] - row0[c]; }
     };
+    // Chunks of `sizes` rows (seg = the largest: the per-chunk workspace); uniform groups pass seg x (S - 1) + last.
     GroupFix make_group(unsigned seg, unsigned S, unsigned last, bool real_routes) {
+        std::vector<unsigned> sizes(S, seg);
+        sizes.back() = last;
+        return make_group(sizes, real_routes);
+    }
+    GroupFix make_group(const std::vector<unsigned>& sizes, bool real_routes) {
         GroupFix f;
-        f.seg = seg;
-        f.S = S;
-        f.T = (S - 1U) * seg + last;
+        f.S = static_cast<unsigned>(sizes.size());
+        f.row0.assign(1, 0U);
+        for (const unsigned n : sizes) {
+            f.row0.push_back(f.row0.back() + n);
+            f.seg = std::max(f.seg, n);
+        }
+        f.T = f.row0.back();
         f.q = make_prefill(f.T);
         if (real_routes && !o.routes.empty()) {
             if (route_file.empty()) {
@@ -1610,12 +1624,12 @@ struct Bench {
         }
         f.ex_d = dalloc<opt::ExpertSlices>(opt::kExperts);
         hip_ok(hipMemcpy(f.ex_d, f.q.ex.data(), opt::kExperts * sizeof(opt::ExpertSlices), hipMemcpyHostToDevice), "experts");
-        for (unsigned c = 0; c < S; ++c) {
+        for (unsigned c = 0; c < f.S; ++c) {
             const unsigned n = f.rows(c);
             std::vector<std::uint32_t> routes(std::size_t{n} * 8);
             for (unsigned t = 0; t < n; ++t)
                 for (unsigned k = 0; k < 4; ++k) {
-                    const std::size_t g = std::size_t{c} * seg + t;
+                    const std::size_t g = std::size_t{f.row0[c]} + t;
                     const unsigned src = (k + t) % 4U;  // rotated slots
                     routes[std::size_t{t} * 4 + k] = f.q.ids[g * 4 + src];
                     std::memcpy(&routes[std::size_t{n} * 4 + std::size_t{t} * 4 + k], &f.q.w4[g * 4 + src], 4);
@@ -1625,7 +1639,7 @@ struct Bench {
         }
         f.out_ref = dalloc<float>(std::size_t{f.T} * H);
         f.out_grp = dalloc<float>(std::size_t{f.T} * H);
-        f.chunk_bytes = opt::prefill_moe_workspace_bound(seg);
+        f.chunk_bytes = opt::prefill_moe_workspace_bound(f.seg);
         f.group_bytes = opt::prefill_moe_group_workspace_bound(f.T);
         hip_ok(hipMalloc(&f.ws_chunk, f.chunk_bytes), "chunk ws");
         hip_ok(hipMalloc(&f.ws_group, f.group_bytes), "group ws");
@@ -1644,11 +1658,11 @@ struct Bench {
         for (unsigned c = 0; c < f.S; ++c) {
             opt::PrefillMoeDeviceView dv;
             dv.rows = f.rows(c);
-            dv.y = f.q.yy + std::size_t{c} * f.seg * H;
+            dv.y = f.q.yy + std::size_t{f.row0[c]} * H;
             dv.routes = f.routes_d[c];
             dv.experts = f.ex_d;
             dv.shared = L.shared;
-            dv.out = f.out_ref + std::size_t{c} * f.seg * H;
+            dv.out = f.out_ref + std::size_t{f.row0[c]} * H;
             opt::enqueue_prefill_moe_device(dv, f.ws_chunk, f.chunk_bytes, nullptr);
         }
     }
@@ -1656,11 +1670,11 @@ struct Bench {
         opt::PrefillMoeGroupView gv;
         gv.rows = f.T;
         gv.segments = f.S;
-        gv.seg_rows = f.seg;
+        for (unsigned c = 0; c <= f.S; ++c) gv.row0[c] = f.row0[c];
         for (unsigned c = 0; c < f.S; ++c) {
-            gv.y[c] = f.q.yy + std::size_t{c} * f.seg * H;
+            gv.y[c] = f.q.yy + std::size_t{f.row0[c]} * H;
             gv.routes[c] = f.routes_d[c];
-            gv.out[c] = f.out_grp + std::size_t{c} * f.seg * H;
+            gv.out[c] = f.out_grp + std::size_t{f.row0[c]} * H;
         }
         gv.experts = f.ex_d;
         gv.shared = L.shared;
@@ -1684,6 +1698,27 @@ struct Bench {
             std::printf("prefill group test seg=%u chunks=%u last=%u %s: %s (ws %.1f MB vs chunk %.1f MB)\n", k.seg, k.S, k.last,
                         k.real ? "routes" : "router", same ? "bitwise" : "DIFF", static_cast<double>(f.group_bytes) / 1e6,
                         static_cast<double>(f.chunk_bytes) / 1e6);
+            std::fflush(stdout);
+            free_group(f);
+        }
+        // Ragged chunks (whole prompts of several slots in one unit, serve multi-slot prefill): every chunk any length
+        // >= prefill_moe_group_min_rows(), bitwise its own call.
+        const std::vector<unsigned> ragged[] = {{198, 198, 198, 198}, {198, 197, 120, 230, 198, 198, 199, 97},
+                                                {97, 4096, 300}, {1500, 198}};
+        for (const auto& sizes : ragged) {
+            GroupFix f = make_group(sizes, true);
+            group_chunks(f);
+            hip_ok(hipMemsetAsync(f.out_grp, 0xff, std::size_t{f.T} * H * 4, nullptr), "poison");
+            group_call(f);
+            hip_ok(hipDeviceSynchronize(), "group");
+            opt::prefill_moe_device_check();
+            std::size_t at = 0;
+            const auto a = d2h(f.out_ref, std::size_t{f.T} * H), b = d2h(f.out_grp, std::size_t{f.T} * H);
+            const bool same = same_bits(a, b, &at);
+            std::string label;
+            for (const unsigned n : sizes) label += (label.empty() ? "" : ",") + std::to_string(n);
+            check(same, "prefill group ragged " + label + " differs at " + std::to_string(at));
+            std::printf("prefill group test ragged=%s: %s\n", label.c_str(), same ? "bitwise" : "DIFF");
             std::fflush(stdout);
             free_group(f);
         }
@@ -1813,7 +1848,7 @@ struct Bench {
         q.ws_bytes = opt::prefill_moe_workspace_bytes(view_prefill(q));
         hip_ok(hipMalloc(&q.ws, q.ws_bytes), "prefill ws");
     }
-    Prefill make_prefill_routes(unsigned T) {
+    Prefill make_prefill_expert_assignments(unsigned T) {
         Prefill q = make_prefill(T);
         if (o.routes.empty()) return q;
         if (route_file.empty()) {
@@ -2323,7 +2358,7 @@ struct Bench {
             reference[state * 2U + 1U] = product;
         }
         auto* result = dalloc<std::uint32_t>(reference.size());
-        hipLaunchKernelGGL(pipe_codebook_check_kernel, dim3(512), dim3(128), 0, nullptr, result);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, pipe_codebook_check_kernel, dim3(512), dim3(128), 0, nullptr, result);
         hip_ok(hipGetLastError(), "PIPE codebook launch");
         const auto actual = d2h(result, reference.size());
         hip_ok(hipFree(result), "PIPE codebook free");
@@ -2418,7 +2453,7 @@ struct Bench {
         for (unsigned T : ts) {
             const std::string cell = std::string(prefix) + " T" + std::to_string(T);
             if (!wanted(cell)) continue;
-            Prefill q = make_prefill_routes(T);
+            Prefill q = make_prefill_expert_assignments(T);
             hipEvent_t e0, e1;
             hip_ok(hipEventCreate(&e0), "abba event");
             hip_ok(hipEventCreate(&e1), "abba event");
@@ -2471,13 +2506,20 @@ struct Bench {
     // Token-major v4 gather (STRIX_MMX_PREFILL_GATHER_TOK) == per-pair gather: raw tile-major xt / at (padded rows
     // included: both start from the 0xff-poisoned workspace), split partials and output bitwise, gufuse off and on.
     void test_prefill_gather() {
-        struct Restore { ~Restore() { opt::set_prefill_gather_tok(-1); } } restore;
+        struct Restore { ~Restore() { opt::set_prefill_gather_tok(-1); opt::set_prefill_gather_prefetch(-1); } } restore;
         auto run = [&](Prefill& q, const std::string& name) {
             for (int gufuse : {0, 1}) {
                 opt::set_prefill_gather_tok(0);
                 const PfDump off = run_dump(q, -1, true, 0, gufuse);
                 opt::set_prefill_gather_tok(1);
+                opt::set_prefill_gather_prefetch(0);
+                const PfDump serial = run_dump(q, -1, true, 0, gufuse);
+                opt::set_prefill_gather_prefetch(1);
                 const PfDump on = run_dump(q, -1, true, 0, gufuse);
+                opt::set_prefill_gather_prefetch(-1);
+                const bool pre = serial.part == on.part && serial.xt == on.xt && serial.at == on.at && same_bits(serial.out, on.out);
+                check(pre, "gather_tok " + name + " gufuse=" + std::to_string(gufuse) + " prefetch differs from the serial loop");
+                std::printf("gather_tok %s gufuse=%d: prefetch vs serial %s\n", name.c_str(), gufuse, pre ? "bitwise" : "DIFF");
                 const bool part = off.part == on.part, xt = off.xt == on.xt, at = off.at == on.at, out = same_bits(off.out, on.out);
                 const std::string cell = "gather_tok " + name + " gufuse=" + std::to_string(gufuse);
                 check(part && xt && at && out, cell + " differs (part " + std::to_string(part) + " xt " + std::to_string(xt) +
@@ -2488,7 +2530,7 @@ struct Bench {
             }
         };
         for (unsigned T : {1U, 17U, 100U, 1024U, 4096U}) {
-            Prefill q = make_prefill_routes(T);
+            Prefill q = make_prefill_expert_assignments(T);
             run(q, "T" + std::to_string(T));
             free_prefill(q);
         }
@@ -2500,12 +2542,21 @@ struct Bench {
         for (unsigned T : {1024U, 4096U}) {
             const std::string cell = "pfg T" + std::to_string(T);
             if (!wanted(cell)) continue;
-            Prefill q = make_prefill_routes(T);
+            Prefill q = make_prefill_expert_assignments(T);
             const int saved = o.iters;
             o.iters = std::max(2, o.iters / 8);
             // Whole calls, A = per-pair gather, B = token-major gather (production v4 otherwise).
             aba(cell + " pair/tok", 0, [&](int) { opt::set_prefill_gather_tok(0); prefill_B(q); },
                 [&](int) { opt::set_prefill_gather_tok(1); prefill_B(q); });
+            // Token-major gather, A = serial per-pair loop, B = prefetched pairs (production default).
+            opt::set_prefill_gather_tok(1);
+            aba(cell + " serial/prefetch", 0, [&](int) { opt::set_prefill_gather_prefetch(0); prefill_B(q); },
+                [&](int) { opt::set_prefill_gather_prefetch(1); prefill_B(q); });
+            for (int pre : {0, 1, 0, 1, 0, 1}) {
+                opt::set_prefill_gather_prefetch(pre);
+                stage_split(q, cell + (pre ? " prefetch" : " serial"), 1);
+            }
+            opt::set_prefill_gather_prefetch(-1);
             o.iters = saved;
             for (int tok : {0, 1, 0, 1}) {
                 opt::set_prefill_gather_tok(tok);
@@ -2553,7 +2604,7 @@ struct Bench {
                            mk(IR, H, bits, 9002 + bits * 3)});
         const auto saved_shared = L.shared;
         if (core8) {
-            Prefill real = make_prefill_routes(4096);
+            Prefill real = make_prefill_expert_assignments(4096);
             struct Free { Bench& b; Prefill& q; ~Free() { b.free_prefill(q); } } release{*this, real};
             const std::string name = o.routes.empty() ? "loaded weights/router routes T4096" : "loaded weights/file routes T4096";
             check_prefill_core8(real, name);
@@ -2603,7 +2654,7 @@ struct Bench {
     void bench_prefill_gufuse() {
         const std::string cell = "pfgufuse paired GEMM";
         if (!wanted(cell)) return;
-        Prefill q = make_prefill_routes(4096);
+        Prefill q = make_prefill_expert_assignments(4096);
         struct Restore {
             Bench& bench;
             Prefill& prefill;
@@ -2705,8 +2756,8 @@ struct Bench {
         std::vector<float*> got{dalloc<float>(output)};
         hip_ok(hipMemset(ref, 0xff, output * sizeof(float)), "poison MLP reference");
         hip_ok(hipMemset(got[0], 0xff, output * sizeof(float)), "poison MLP candidate");
-        hipLaunchKernelGGL(swiglu_kernel, dim3(grid(hidden)), dim3(256), 0, nullptr, libOut[0], libOut[1], libOut[0], hidden);
-        hipLaunchKernelGGL(swiglu_kernel, dim3(grid(hidden)), dim3(256), 0, nullptr, v4Out[0], v4Out[1], v4Out[0], hidden);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, swiglu_kernel, dim3(grid(hidden)), dim3(256), 0, nullptr, libOut[0], libOut[1], libOut[0], hidden);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, swiglu_kernel, dim3(grid(hidden)), dim3(256), 0, nullptr, v4Out[0], v4Out[1], v4Out[0], hidden);
         lib.gemm_wmma(down->copies[0].lib, down->input, down->output, libOut[0], ref, T);
         // Reuse the gate/up workspace on the same stream, exactly as the engine does.
         run_dense_v4({down}, v4Out[0], got, T, ws, bytes, 0);
@@ -2741,8 +2792,10 @@ struct Bench {
         // band 0 = MT8 PIPE CTAs; 4 / 8 = tall bands (full bands + PIPE tiles + tail at 1700 rows).
         struct RestoreBand { ~RestoreBand() { opt::set_prefill_dense_band(-1); } } restore_band;
         for (int band : {0, 4, 8})
-        // 1023: 7 full tiles in the PIPE epilogue + a 127-row MT8-class remainder on partials and dense_finish_kernel
-        for (unsigned T : {9U, 17U, 100U, 129U, 1023U, 1024U, 1700U, 4096U}) {
+        // 1023: 7 full tiles in the PIPE epilogue + a 127-row MT8-class remainder on partials and dense_finish_kernel.
+        // Under the PIPE tail (STRIX_MMX_PREFILL_PIPE_TAIL=1, K split 1) the MT 1..7 remainders take the fused epilogue
+        // too: 9 / 17 / 100 alone (no full tile), 129 (MT1), 1135 (8 tiles + 111 rows, MT7), 1700 (MT3).
+        for (unsigned T : {9U, 17U, 100U, 129U, 1023U, 1024U, 1135U, 1700U, 4096U}) {
             if (band != 0 && T < 1024U) continue;
             opt::set_prefill_dense_band(band);
             for (const auto& g : dense_v4_groups()) {
@@ -2802,7 +2855,7 @@ struct Bench {
                     jobs[0].image = img, jobs[0].image_lo = img + qn, jobs[0].image_w = dw, jobs[0].image_rope = drope;
                     opt::enqueue_prefill_dense(jobs.data(), static_cast<unsigned>(jobs.size()), in, T, ws, bytes, nullptr);
                     const unsigned waves = T * (g[0]->output / 128U);
-                    hipLaunchKernelGGL(msa_q_image_ref, dim3((waves + 7U) / 8U), dim3(256), 0, nullptr, v4Out[0], dw,
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, msa_q_image_ref, dim3((waves + 7U) / 8U), dim3(256), 0, nullptr, v4Out[0], dw,
                                        reinterpret_cast<const strix::minimax::msa::RopeRow*>(drope), T, g[0]->output, ref, ref + qn);
                     hip_ok(hipDeviceSynchronize(), "image sync");
                     std::vector<std::uint16_t> a(2 * qn), b(2 * qn);
@@ -2843,8 +2896,48 @@ struct Bench {
         }
         hip_ok(hipDeviceSynchronize(), "dense segments");
     }
+    void test_dense_mlp_cuts() {
+        std::vector<DenseSite*> gu, dn;
+        for (auto& ds : dense) {
+            if (ds.name == "dense_gate" || ds.name == "dense_up") gu.push_back(&ds);
+            if (ds.name == "dense_down") dn.push_back(&ds);
+        }
+        if (gu.size() != 2 || dn.size() != 1) throw std::logic_error("dense MLP cut gate requires gate/up/down weights");
+        constexpr unsigned T = 4096 + 9 + 1;
+        const unsigned K = gu[0]->input, I = gu[0]->output, O = dn[0]->output;
+        opt::set_prefill_moe_order(1);
+        std::vector<float> input(std::size_t{T} * K);
+        std::normal_distribution<float> nd(0.0F, 1.0F);
+        for (auto& x : input) x = nd(rng);
+        float* in = dupload(input);
+        float* g = dalloc<float>(std::size_t{T} * I);
+        float* u = dalloc<float>(std::size_t{T} * I);
+        float* out = dalloc<float>(std::size_t{T} * O);
+        void* ws = nullptr;
+        hip_ok(hipMalloc(&ws, std::max(dense_v4_bytes(gu, T), dense_v4_bytes(dn, T))), "dense MLP cut workspace");
+        auto run = [&](std::initializer_list<unsigned> cuts) {
+            hip_ok(hipMemset(out, 0xff, std::size_t{T} * O * sizeof(float)), "poison dense MLP output");
+            unsigned first = 0;
+            for (const unsigned n : cuts) {
+                run_dense_segments(gu, in + std::size_t{first} * K, {g, u}, n, n, ws);
+                const auto count = std::size_t{n} * I;
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, swiglu_kernel, dim3(grid(count)), dim3(256), 0, nullptr, g, u, g, count);
+                run_dense_segments(dn, g, {out + std::size_t{first} * O}, n, n, ws);
+                first += n;
+            }
+            return d2h(out, std::size_t{T} * O);
+        };
+        const auto whole = run({T}), pieces = run({4096, 9, 1});
+        const bool same = std::all_of(whole.begin(), whole.end(), [](float x) { return std::isfinite(x); }) &&
+                          same_bits(whole, pieces);
+        check(same, "dense MLP composed fixed order differs across 4096/9/1-row cuts");
+        std::printf("dense MLP cuts rank %u T4106 vs 4096+9+1: %s\n", o.rank, same ? "bitwise" : "DIFF");
+        for (auto* ptr : {in, g, u, out}) hip_ok(hipFree(ptr), "free");
+        hip_ok(hipFree(ws), "free");
+    }
     void test_prefill_dense_chunk_invariance() {
         struct Restore { ~Restore() { opt::set_prefill_moe_order(-1); } } restore;
+        test_dense_mlp_cuts();
         struct Case { unsigned T; std::vector<unsigned> segs; };
         std::vector<Case> cases = {{8192, {256, 1024, 4096}}};
         for (unsigned t = 1; t <= 17; ++t) cases.push_back({4096 + t, {4096}});
@@ -3030,19 +3123,19 @@ struct Bench {
             }
         };
         const float fs = 1.0e-3F;
-        sweep("f16 nacc1", 8192.0, [&](unsigned g, int it) { hipLaunchKernelGGL(wmma_f16_ceiling_kernel<1>, dim3(g), dim3(128), 0, nullptr, it, fs, sink); });
-        sweep("f16 nacc4", 4 * 8192.0, [&](unsigned g, int it) { hipLaunchKernelGGL(wmma_f16_ceiling_kernel<4>, dim3(g), dim3(128), 0, nullptr, it, fs, sink); });
-        sweep("f16 nacc8", 8 * 8192.0, [&](unsigned g, int it) { hipLaunchKernelGGL(wmma_f16_ceiling_kernel<8>, dim3(g), dim3(128), 0, nullptr, it, fs, sink); });
-        sweep("iu8 nacc8", 8 * 8192.0, [&](unsigned g, int it) { hipLaunchKernelGGL(wmma_iu8_ceiling_kernel<8>, dim3(g), dim3(128), 0, nullptr, it, 1, isink); });
+        sweep("f16 nacc1", 8192.0, [&](unsigned g, int it) { STRIX_HIP_LAUNCH_GGL(Rdna3Layout, wmma_f16_ceiling_kernel<1>, dim3(g), dim3(128), 0, nullptr, it, fs, sink); });
+        sweep("f16 nacc4", 4 * 8192.0, [&](unsigned g, int it) { STRIX_HIP_LAUNCH_GGL(Rdna3Layout, wmma_f16_ceiling_kernel<4>, dim3(g), dim3(128), 0, nullptr, it, fs, sink); });
+        sweep("f16 nacc8", 8 * 8192.0, [&](unsigned g, int it) { STRIX_HIP_LAUNCH_GGL(Rdna3Layout, wmma_f16_ceiling_kernel<8>, dim3(g), dim3(128), 0, nullptr, it, fs, sink); });
+        sweep("iu8 nacc8", 8 * 8192.0, [&](unsigned g, int it) { STRIX_HIP_LAUNCH_GGL(Rdna3Layout, wmma_iu8_ceiling_kernel<8>, dim3(g), dim3(128), 0, nullptr, it, 1, isink); });
         // Sustained: 30 back-to-back launches of ~100 ms (f16 nacc8, grid 640), each timed.
         {
-            const double probe = timed_ms([&] { hipLaunchKernelGGL(wmma_f16_ceiling_kernel<8>, dim3(640), dim3(128), 0, nullptr, 256, fs, sink); });
+            const double probe = timed_ms([&] { STRIX_HIP_LAUNCH_GGL(Rdna3Layout, wmma_f16_ceiling_kernel<8>, dim3(640), dim3(128), 0, nullptr, 256, fs, sink); });
             const int iters = static_cast<int>(256.0 * 100.0 / std::max(probe, 1e-3));
             std::vector<hipEvent_t> ev(31);
             for (auto& e : ev) hip_ok(hipEventCreate(&e), "ev");
             hip_ok(hipEventRecord(ev[0], nullptr), "rec");
             for (std::size_t r = 0; r < 30; ++r) {
-                hipLaunchKernelGGL(wmma_f16_ceiling_kernel<8>, dim3(640), dim3(128), 0, nullptr, iters, fs, sink);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, wmma_f16_ceiling_kernel<8>, dim3(640), dim3(128), 0, nullptr, iters, fs, sink);
                 hip_ok(hipEventRecord(ev[r + 1], nullptr), "rec");
             }
             hip_ok(hipEventSynchronize(ev[30]), "sync");
@@ -3078,8 +3171,8 @@ struct Bench {
                 (void)bits;
             };
             auto* us = reinterpret_cast<std::uint32_t*>(sink);
-            dsweep("decode 3bit", 3, [&](unsigned g, int it) { hipLaunchKernelGGL(decode_ceiling_kernel<3>, dim3(g), dim3(128), 0, nullptr, tr, 64, it, us); });
-            dsweep("decode 6bit", 6, [&](unsigned g, int it) { hipLaunchKernelGGL(decode_ceiling_kernel<6>, dim3(g), dim3(128), 0, nullptr, tr, 64, it, us); });
+            dsweep("decode 3bit", 3, [&](unsigned g, int it) { STRIX_HIP_LAUNCH_GGL(Rdna3Layout, decode_ceiling_kernel<3>, dim3(g), dim3(128), 0, nullptr, tr, 64, it, us); });
+            dsweep("decode 6bit", 6, [&](unsigned g, int it) { STRIX_HIP_LAUNCH_GGL(Rdna3Layout, decode_ceiling_kernel<6>, dim3(g), dim3(128), 0, nullptr, tr, 64, it, us); });
             hip_ok(hipFree(tr), "free");
         }
         hip_ok(hipFree(sink), "free");
@@ -3211,7 +3304,7 @@ struct Bench {
     // Size-matched read ceiling per dense site: the same trellis buffers (rotating copies) read by read_kernel at a
     // few grid sizes; the best grid is the ceiling a GEMV of that matrix could reach in one launch.
     static bool baseline_linears() {  // ceiling / lparts only in the default (two-launch) arm
-        const char* e = std::getenv("STRIX_MMX_LINEAR_V");
+        const char* e = ::strix::levers::raw("STRIX_MMX_LINEAR_V");
         return e == nullptr || std::atoi(e) == 4 || std::atoi(e) == 1;
     }
     void bench_ceiling() {
@@ -3232,7 +3325,7 @@ struct Bench {
                     for (auto* ds : g) {
                         const Mat& m = ds->copies[static_cast<std::size_t>(i < 0 ? 0 : i) % ds->copies.size()];
                         const std::size_t words = static_cast<std::size_t>(m.dev.input / 16) * (m.dev.output / 16) * m.dev.bits * 32 / 16;
-                        hipLaunchKernelGGL(read_kernel, dim3(grid), dim3(256), 0, nullptr, reinterpret_cast<const uint4*>(m.dev.trellis), words, guard);
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, read_kernel, dim3(grid), dim3(256), 0, nullptr, reinterpret_cast<const uint4*>(m.dev.trellis), words, guard);
                     }
                 }, o.iters);
                 std::printf("  grid %u %.1f us %.1f GB/s", grid, us, static_cast<double>(bytes) / us / 1e3);
@@ -3295,7 +3388,7 @@ struct Bench {
         const double tick_us = 1000.0 / khz;
         constexpr std::size_t kCtas = 8192;
         auto* tr = dalloc<std::uint64_t>(kCtas * 5);
-        const char* ve = std::getenv("STRIX_MMX_LINEAR_V");
+        const char* ve = ::strix::levers::raw("STRIX_MMX_LINEAR_V");
         const std::string ver = ve != nullptr ? ve : "4";
         for (auto& g : dense_groups()) {
             if (g.size() == 1 && g[0]->name == "head") continue;
@@ -3382,7 +3475,7 @@ struct Bench {
                         const Mat& m = ds->copies[static_cast<std::size_t>(i < 0 ? 0 : i) % ds->copies.size()];
                         const dim3 grid((P + 3) / 4);
                         auto launch = [&](auto kern) {
-                            hipLaunchKernelGGL(kern, grid, dim3(128), 0, nullptr, m.dev.trellis, m.dev.output, m.dev.input, splits, guard);
+                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kern, grid, dim3(128), 0, nullptr, m.dev.trellis, m.dev.output, m.dev.input, splits, guard);
                         };
                         switch (static_cast<int>(m.dev.bits) * 100 + depth) {
                             case 304: launch(pattern_kernel<3, 4>); break;
@@ -3417,7 +3510,7 @@ struct Bench {
                         const Mat& m = ds->copies[static_cast<std::size_t>(i < 0 ? 0 : i) % ds->copies.size()];
                         const dim3 grid((m.dev.output / 16 / C) * splits);
                         auto launch = [&](auto kern) {
-                            hipLaunchKernelGGL(kern, grid, dim3(128), 0, nullptr, m.dev.trellis, m.dev.output, m.dev.input, splits, guard);
+                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kern, grid, dim3(128), 0, nullptr, m.dev.trellis, m.dev.output, m.dev.input, splits, guard);
                         };
 #define PB(B) \
     if (m.dev.bits == B) { \
@@ -3555,7 +3648,7 @@ std::size_t pipe_tail_cells(const std::uint32_t* trellis_d, unsigned bits, unsig
                 it.row0 = row0;
                 const dim3 grid(it.gx * gy * splits);
                 it.part = a_d;
-                hipLaunchKernelGGL((pipe_tail_ref_kernel<MT>), grid, dim3(128), 0, nullptr, it);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (pipe_tail_ref_kernel<MT>), grid, dim3(128), 0, nullptr, it);
                 hip_ok(hipGetLastError(), (cell + " reference launch").c_str());
                 std::vector<std::uint32_t> ref(n), got(n);
                 hip_ok(hipMemcpy(ref.data(), a_d, n * 4, hipMemcpyDeviceToHost), "pipe tail ref");
@@ -3568,11 +3661,11 @@ std::size_t pipe_tail_cells(const std::uint32_t* trellis_d, unsigned bits, unsig
                     it.part = b_d;
                     const char* names[] = {"scalar", "packed", "n16 scalar", "n16 packed", "n16 packed v3 tail"};
                     const char* arm = names[a];
-                    if (a == 2) hipLaunchKernelGGL((pipe_n16_new_kernel<false, true>), grid, dim3(256), 0, nullptr, it);
-                    else if (a == 3) hipLaunchKernelGGL((pipe_n16_new_kernel<true, true>), grid, dim3(256), 0, nullptr, it);
-                    else if (a == 4) hipLaunchKernelGGL((pipe_n16_new_kernel<true, false>), grid, dim3(256), 0, nullptr, it);
-                    else if (packed) hipLaunchKernelGGL((pipe_tail_new_kernel<MT, true>), grid, dim3(128), 0, nullptr, it);
-                    else hipLaunchKernelGGL((pipe_tail_new_kernel<MT, false>), grid, dim3(128), 0, nullptr, it);
+                    if (a == 2) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (pipe_n16_new_kernel<false, true>), grid, dim3(256), 0, nullptr, it);
+                    else if (a == 3) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (pipe_n16_new_kernel<true, true>), grid, dim3(256), 0, nullptr, it);
+                    else if (a == 4) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (pipe_n16_new_kernel<true, false>), grid, dim3(256), 0, nullptr, it);
+                    else if (packed) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (pipe_tail_new_kernel<MT, true>), grid, dim3(128), 0, nullptr, it);
+                    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (pipe_tail_new_kernel<MT, false>), grid, dim3(128), 0, nullptr, it);
                     hip_ok(hipGetLastError(), (cell + " " + arm + " launch").c_str());
                     hip_ok(hipMemcpy(got.data(), b_d, n * 4, hipMemcpyDeviceToHost), "pipe tail got");
                     check_output(got, arm);

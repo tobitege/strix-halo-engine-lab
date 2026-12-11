@@ -7,6 +7,7 @@ set -u
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=scripts/bench/common/runlib.sh
 source "$here/runlib.sh"
+kit_take_node_lease || exit $?
 dir=$1 cap=$2; shift 2
 [[ ${1:-} == -- ]] && shift
 # The arm's own STRIX_* assignments travel as `env A=B` words inside CMD, so a clean slate is safe here.

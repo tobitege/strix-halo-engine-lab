@@ -1,17 +1,43 @@
 #include "strix/ds41_prepared_load.hpp"
+#include <charconv>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+
+namespace {
+constexpr auto usage = "usage: strix-ds41-prepare-load [--dry-run] MODEL [DIRECTORY|-] RANK ep|tp [OVERLAY|-] [LAYERS=40] [packed|dup]";
+
+unsigned number(std::string_view text, const char* field) {
+    unsigned value = 0;
+    const auto end = text.data() + text.size();
+    const auto [pos, error] = std::from_chars(text.data(), end, value);
+    if (error != std::errc{} || pos != end) throw std::invalid_argument(std::string("invalid ") + field);
+    return value;
+}
+} // namespace
+
 int main(int argc, char** argv) {
     try {
-        const bool omitted = argc >= 4 && (std::string(argv[3]) == "ep" || std::string(argv[3]) == "tp");
-        const int shift = omitted ? 1 : 0;
-        if (argc < 5 - shift || argc > 8 - shift) throw std::invalid_argument("usage: strix-ds41-prepare-load MODEL [NEW_DIRECTORY|-] RANK ep|tp [OVERLAY|-] [LAYERS=40] [packed|dup]");
-        const std::string mode = argv[4 - shift], layout = argc > 7 - shift ? argv[7 - shift] : "packed";
+        if (argc == 2 && std::string_view(argv[1]) == "--help") {
+            std::puts(usage);
+            return 0;
+        }
+        const bool dry_run = argc > 1 && std::string_view(argv[1]) == "--dry-run";
+        const int model = dry_run ? 2 : 1;
+        const int mode_without_destination = model + 2;
+        const bool omitted = argc > mode_without_destination &&
+            (std::string_view(argv[mode_without_destination]) == "ep" || std::string_view(argv[mode_without_destination]) == "tp");
+        const int mode_arg = omitted ? mode_without_destination : mode_without_destination + 1;
+        if (argc <= mode_arg || argc > mode_arg + 4) throw std::invalid_argument(usage);
+        const std::string_view mode = argv[mode_arg], layout = argc > mode_arg + 3 ? argv[mode_arg + 3] : "packed";
         if ((mode != "ep" && mode != "tp") || (layout != "packed" && layout != "dup")) throw std::invalid_argument("invalid mode/layout");
-        strix::ds41::prepared::prepare(argv[1], argc > 5 - shift && std::string(argv[5 - shift]) != "-" ? argv[5 - shift] : "", omitted ? "" : argv[2],
-                                     static_cast<unsigned>(std::stoul(argv[3 - shift])), 2, mode == "tp", layout == "packed",
-                                     argc > 6 - shift ? static_cast<unsigned>(std::stoul(argv[6 - shift])) : 40);
-        std::puts("prepared artifact committed"); return 0;
+        const auto rank = number(argv[mode_arg - 1], "rank");
+        if (rank >= 2) throw std::invalid_argument("rank must be 0 or 1");
+        const auto layers = argc > mode_arg + 2 ? number(argv[mode_arg + 2], "layer count") : 40;
+        const auto overlay = argc > mode_arg + 1 && std::string_view(argv[mode_arg + 1]) != "-" ? argv[mode_arg + 1] : "";
+        strix::ds41::prepared::prepare(argv[model], overlay, omitted ? "" : argv[model + 1],
+                                      rank, 2, mode == "tp", layout == "packed", layers, dry_run);
+        return 0;
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
 }

@@ -1,4 +1,4 @@
-// Device element decode (strix::hip_ggml::element, used by every launcher's generic load_weight for the
+// Device element decode (strix::hip_ggml::element and the 8-feature run8, used by every launcher's generic load_weight for the
 // GSQ-RCO formats) == host strix::ggml_dequant (bitwise llama.cpp dequantize_row_*), every element.
 // Random blocks with finite fp16 scales for each type; with GGUF paths as arguments, also the first,
 // middle and last row of every tensor of a supported type.
@@ -33,11 +33,22 @@ __global__ void decode_kernel(const void* weights, std::uint32_t row_width, std:
     out[i] = hg::element<Type>(weights, row_width, i / row_width, static_cast<std::uint32_t>(i % row_width));
 }
 
-void launch(std::uint32_t type, const void* w, std::uint32_t width, std::uint32_t rows, float* out) {
-    const std::uint64_t n = static_cast<std::uint64_t>(width) * rows;
+// hip_ggml::run8: features 8 t .. 8 t + 7 of a row per thread (the per-run decoder of the W4A4 stream encoder).
+template <std::uint32_t Type>
+__global__ void run8_kernel(const void* weights, std::uint32_t row_width, std::uint32_t rows, float* out) {
+    const std::uint64_t i = (static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 8U;
+    if (i >= static_cast<std::uint64_t>(row_width) * rows) return;
+    float v[8];
+    hg::run8<Type>(weights, row_width, i / row_width, static_cast<std::uint32_t>(i % row_width), v);
+    for (unsigned j = 0; j < 8U; ++j) out[i + j] = v[j];
+}
+
+void launch(std::uint32_t type, const void* w, std::uint32_t width, std::uint32_t rows, float* out, bool runs) {
+    const std::uint64_t n = static_cast<std::uint64_t>(width) * rows / (runs ? 8U : 1U);
     const dim3 grid(static_cast<std::uint32_t>((n + 255) / 256)), block(256);
     switch (type) {
-#define CASE(T) case T: hipLaunchKernelGGL(decode_kernel<T>, grid, block, 0, nullptr, w, width, rows, out); break;
+#define CASE(T) case T: if (runs) hipLaunchKernelGGL(run8_kernel<T>, grid, block, 0, nullptr, w, width, rows, out); \
+                        else hipLaunchKernelGGL(decode_kernel<T>, grid, block, 0, nullptr, w, width, rows, out); break;
     CASE(42) CASE(2) CASE(6) CASE(8) CASE(11) CASE(12) CASE(13) CASE(14) CASE(18) CASE(20) CASE(21) CASE(22) CASE(23)
 #undef CASE
     default: throw std::invalid_argument("type");
@@ -46,7 +57,7 @@ void launch(std::uint32_t type, const void* w, std::uint32_t width, std::uint32_
 }
 
 // Device decode of `rows` rows of `width` elements == host decode, bit for bit. Returns mismatches.
-long long compare(std::uint32_t type, const std::vector<std::byte>& bytes, std::uint32_t width, std::uint32_t rows) {
+long long compare(std::uint32_t type, const std::vector<std::byte>& bytes, std::uint32_t width, std::uint32_t rows, bool runs = false) {
     const std::size_t n = static_cast<std::size_t>(width) * rows;
     std::vector<float> host(n), device(n);
     const std::size_t rb = dq::row_bytes(type, width);
@@ -56,7 +67,7 @@ long long compare(std::uint32_t type, const std::vector<std::byte>& bytes, std::
     check(hipMalloc(&dw, bytes.size()), "malloc w");
     check(hipMalloc(reinterpret_cast<void**>(&dout), n * 4), "malloc out");
     check(hipMemcpy(dw, bytes.data(), bytes.size(), hipMemcpyHostToDevice), "copy");
-    launch(type, dw, width, rows, dout);
+    launch(type, dw, width, rows, dout, runs);
     check(hipMemcpy(device.data(), dout, n * 4, hipMemcpyDeviceToHost), "copy back");
     check(hipFree(dw), "free"); check(hipFree(dout), "free");
     long long bad = 0;
@@ -118,7 +129,7 @@ long long file_rows(const char* path) {
         for (std::uint64_t r : {std::uint64_t{0}, nrows / 2, nrows - 1}) {
             std::vector<std::byte> bytes(rb);
             in.seekg(static_cast<std::streamoff>(data + t.off + r * rb)); rd(bytes.data(), rb);
-            bad += compare(t.type, bytes, width, 1); ++rows;
+            bad += compare(t.type, bytes, width, 1) + (width % 8U == 0U ? compare(t.type, bytes, width, 1, true) : 0); ++rows;
         }
         ++tensors;
     }
@@ -137,9 +148,9 @@ int main(int argc, char** argv) try {
         std::vector<std::byte> bytes(dq::row_bytes(t, width) * rows);
         for (auto& x : bytes) x = static_cast<std::byte>(rng() & 0xff);
         for (std::size_t b = 0; b < bytes.size() / g.block_bytes; ++b) sanitize(t, bytes.data() + b * g.block_bytes, rng);
-        const long long bad = compare(t, bytes, width, rows);
-        std::printf("random %-8s width %u rows %u mismatches %lld\n", std::string(dq::name(t)).c_str(), width, rows, bad);
-        total += bad;
+        const long long bad = compare(t, bytes, width, rows), bad8 = compare(t, bytes, width, rows, true);
+        std::printf("random %-8s width %u rows %u mismatches %lld run8 %lld\n", std::string(dq::name(t)).c_str(), width, rows, bad, bad8);
+        total += bad + bad8;
     }
     for (int i = 1; i < argc; ++i) total += file_rows(argv[i]);
     std::printf("%s\n", total == 0 ? "PASS" : "FAIL");

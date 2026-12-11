@@ -1,5 +1,7 @@
 #include "strix/serve/short_first.hpp"
 #include "strix/serve/engine.hpp"
+#include "strix/levers.hpp"
+#include "strix/serve/startup_phases.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -102,10 +104,15 @@ void GenerationTicket::notify() {
 
 std::vector<std::uint32_t> GenerationTicket::wait(std::chrono::milliseconds timeout, bool& done, bool wake_on_cancel) {
     std::unique_lock lock(mutex_);
-    changed_.wait_for(lock, timeout, [&] { return done_ || woken_ || !pending_.empty() || (wake_on_cancel && cancelled_.load()); });
+    changed_.wait_for(lock, timeout, [&] { return done_ || woken_ || has_tokens() || (wake_on_cancel && cancelled_.load()); });
     woken_ = false;
     std::vector<std::uint32_t> out;
-    out.swap(pending_);
+    if (staged_count_ != 0U) {
+        out.assign(staged_ids_.data(), staged_ids_.data() + staged_count_);
+        staged_count_ = 0;
+    } else {
+        out.swap(pending_);
+    }
     done = done_;
     return out;
 }
@@ -118,7 +125,7 @@ void GenerationTicket::wake() {
 
 bool GenerationTicket::wait_admission(std::chrono::milliseconds timeout) {
     std::unique_lock lock(mutex_);
-    return changed_.wait_for(lock, timeout, [&] { return admitted_ || done_ || !pending_.empty(); });
+    return changed_.wait_for(lock, timeout, [&] { return admitted_ || done_ || has_tokens(); });
 }
 void GenerationTicket::admit() {
     const std::lock_guard lock(mutex_);
@@ -145,14 +152,35 @@ std::string GenerationTicket::error() const {
 }
 
 bool GenerationTicket::publish(std::span<const std::uint32_t> tokens) {
+    return publish_impl(tokens, std::nullopt);
+}
+
+bool GenerationTicket::publish_decode(std::uint64_t prompt_tokens, std::span<const std::uint32_t> tokens) {
+    return publish_impl(tokens, prompt_tokens);
+}
+
+bool GenerationTicket::publish_impl(std::span<const std::uint32_t> tokens, std::optional<std::uint64_t> prompt_tokens) {
     {
         const std::lock_guard lock(mutex_);
-        if (!tokens.empty() && progress_.phase == GenerationPhase::prefill) progress_.phase = GenerationPhase::decode;
+        if (prompt_tokens) progress_ = {GenerationPhase::decode, *prompt_tokens, 0U, *prompt_tokens};
+        else if (!tokens.empty() && progress_.phase == GenerationPhase::prefill) progress_.phase = GenerationPhase::decode;
         if (trace_emissions_ && !tokens.empty()) {
             const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(SteadyClock::now().time_since_epoch()).count();
             token_emissions_.push_back({ns, static_cast<std::uint64_t>(tokens.size())});
         }
-        pending_.insert(pending_.end(), tokens.begin(), tokens.end());
+        if (prompt_tokens && pending_.empty() && tokens.size() <= staged_ids_.size() - staged_count_) {
+            std::ranges::copy(tokens, staged_ids_.data() + staged_count_);
+            staged_count_ += tokens.size();
+        } else {
+            // Reserve before moving inline IDs so a failed allocation leaves them readable.
+            if (staged_count_ != 0U) {
+                pending_.reserve(staged_count_ + tokens.size());
+                pending_.insert(pending_.end(), staged_ids_.data(), staged_ids_.data() + staged_count_);
+                staged_count_ = 0;
+            }
+            pending_.insert(pending_.end(), tokens.begin(), tokens.end());
+        }
+        if (!tokens.empty()) record_startup_first_token();
         changed_.notify_all();
     }
     return !cancelled_.load();
@@ -168,7 +196,15 @@ void GenerationTicket::finish(GenerationStats stats, std::string error) {
     changed_.notify_all();
 }
 
+const std::shared_ptr<const levers::LeverSet>& GenerationQueue::request_levers() const {
+    std::call_once(request_levers_once_, [this] {
+        request_levers_ = std::make_shared<const levers::LeverSet>(levers::capture_process());
+    });
+    return request_levers_;
+}
+
 std::shared_ptr<GenerationTicket> GenerationQueue::submit(GenerationJob job) {
+    job.levers = request_levers();
     auto ticket = std::make_shared<GenerationTicket>();
     const std::lock_guard lock(mutex_);
     if (stopping_ || draining_ || entries_.size() >= max_queued_) return nullptr;
@@ -229,7 +265,10 @@ void GenerationQueue::run(GenerationEngine& engine, const std::function<void(con
             entry.job.on_tokens = [ticket, output = entry.job.output](std::span<const std::uint32_t> tokens) {
                 return publish_tokens(ticket, output, tokens);
             };
-            try { stats = engine.generate(entry.job); }
+            try {
+                const levers::RequestScope scope(*entry.job.levers, levers::RequestScope::Layer::startup);
+                stats = engine.generate(entry.job);
+            }
             catch (const GenerationRequestError& e) { stats = e.stats; error = e.what(); }
             catch (const std::exception& e) { error = e.what(); }
             catch (...) { error = "engine failure"; }
@@ -296,7 +335,12 @@ std::optional<TakenJob> GenerationQueue::take_serial(bool wait) {
 }
 
 std::optional<TakenJob> GenerationQueue::take(bool wait, bool short_first) {
-    return take_selected(wait, short_first, false, false);
+    return take_ordered(wait, short_first ? QueueSelection::short_first : QueueSelection::fifo);
+}
+
+std::optional<TakenJob> GenerationQueue::take_ordered(bool wait, QueueSelection selection,
+    const std::function<bool(std::chrono::steady_clock::time_point)>& reorder) {
+    return take_selected(wait, selection, false, false, {}, reorder);
 }
 
 std::optional<TakenJob> GenerationQueue::take(bool wait, QueueSelection selection,
@@ -304,7 +348,7 @@ std::optional<TakenJob> GenerationQueue::take(bool wait, QueueSelection selectio
     const std::function<bool(std::chrono::steady_clock::time_point)>& reorder,
     const std::function<bool(const GenerationJob&, std::chrono::steady_clock::time_point)>& timed_eligible,
     const std::function<void()>& overtake_blocked) {
-    return take_selected(wait, selection == QueueSelection::short_first, selection == QueueSelection::short_first, true, eligible, reorder, timed_eligible, overtake_blocked);
+    return take_selected(wait, selection, selection != QueueSelection::fifo, true, eligible, reorder, timed_eligible, overtake_blocked);
 }
 
 std::optional<TakenJob> GenerationQueue::take(bool wait, QueueSelection selection,
@@ -312,10 +356,10 @@ std::optional<TakenJob> GenerationQueue::take(bool wait, QueueSelection selectio
     const std::function<bool(std::chrono::steady_clock::time_point)>& reorder,
     const std::function<bool(const GenerationJob&, std::chrono::steady_clock::time_point)>& timed_eligible,
     const std::function<void()>& overtake_blocked, bool* blocked) {
-    return take_selected(wait, selection == QueueSelection::short_first, selection == QueueSelection::short_first, true, eligible, reorder, timed_eligible, overtake_blocked, blocked);
+    return take_selected(wait, selection, selection != QueueSelection::fifo, true, eligible, reorder, timed_eligible, overtake_blocked, blocked);
 }
 
-std::optional<TakenJob> GenerationQueue::take_selected(bool wait, bool short_first, bool cancel_first, bool finite,
+std::optional<TakenJob> GenerationQueue::take_selected(bool wait, QueueSelection selection, bool cancel_first, bool finite,
     const std::function<bool(const GenerationJob&)>& eligible,
     const std::function<bool(std::chrono::steady_clock::time_point)>& reorder,
     const std::function<bool(const GenerationJob&, std::chrono::steady_clock::time_point)>& timed_eligible,
@@ -345,7 +389,7 @@ std::optional<TakenJob> GenerationQueue::take_selected(bool wait, bool short_fir
             // Producers cannot extend the explicit MiniMax batch during cancellation cleanup.
             const auto end = entries_.begin() + static_cast<std::ptrdiff_t>(remaining);
             auto it = end;
-            const bool ordered = short_first && (!reorder || reorder(entries_.front().submitted));
+            const bool ordered = selection != QueueSelection::fifo && (!reorder || reorder(entries_.front().submitted));
             if (cancel_first && ordered) it = std::find_if(entries_.begin(), end,
                 [&](const Entry& e) {
 #ifdef STRIX_SERVE_QUEUE_TEST
@@ -353,7 +397,7 @@ std::optional<TakenJob> GenerationQueue::take_selected(bool wait, bool short_fir
 #endif
                     return e.ticket->cancelled(); });
             if (it == end) {
-                const auto pick = select_waiting(entries_, ordered,
+                const auto pick = select_waiting(entries_, ordered ? selection : QueueSelection::fifo,
                     [](const auto& e) { return e.job.prompt.size(); },
                     [](auto& e) -> std::uint32_t& { return e.overtakes; }, remaining,
                     [&](const Entry& e) {

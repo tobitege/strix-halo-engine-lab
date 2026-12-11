@@ -94,6 +94,17 @@ int main() {
         EXPECT(r[0] == 1 && r[1] == 1);
         EXPECT(qc::pack({}).empty());
     }
+    // Pricing and verify use the same segment cap. The graph sees these
+    // ordered per-session row counts even when some lanes are draining.
+    {
+        const auto mixed = qc::pack({1, 4, 8, 2, 1, 1, 0, 8, 8}, 8, 4);
+        EXPECT(mixed.size() == 3U);
+        EXPECT(rows_of(mixed, 9) == (std::vector<std::uint32_t>{1, 4, 3, 2, 1, 1, 1, 4, 3}));
+        for (std::uint32_t lane = 0; lane < 9U; ++lane)
+            EXPECT(qc::window_of(lane, 9, 8, 4) == 3U);
+        EXPECT(qc::window_of(9, 9, 8, 4) == 0U);
+        EXPECT(qc::window_of(0, 9, 0, 4) == 0U);
+    }
     // draft depth caps
     {
         using qc::DepthPolicy;

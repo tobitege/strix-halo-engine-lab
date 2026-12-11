@@ -8,10 +8,10 @@ rotated FP16 codebook coefficients and chunk16 FP32 dot order are declared in
 `g4-exl3-wmma-pf-v1` additionally replaces core dots with increasing K16
 WMMA instructions; it requires separate arithmetic and fidelity qualification.
 
-The streaming assembler is `tools/gemma4/exl3_assemble.py`:
+The streaming assembler is `tools/weight/exl3_assemble.py`:
 
 ```sh
-python tools/gemma4/exl3_assemble.py --source QUANT_DIR --output ARM_DIR --arm M4 --model-card BF16_DIR/README.md
+python tools/weight/exl3_assemble.py --source QUANT_DIR --output ARM_DIR --arm M4 --model-card BF16_DIR/README.md
 ```
 
 Inputs are immutable per-K safetensors and indices; the output is a contiguous
@@ -116,7 +116,7 @@ file for same-corpus qualification. Quality uses `--teacher TEACHER_DIR`,
 with resumable `--skip N --limit N` parent ranges. It validates ordinary
 teacher hashes, uses all rows for top-1 and next-token NLL, and full-vocabulary
 FP64 KL only where full reference rows exist. FP16 teacher logits are
-self-normalized. `tools/gemma4/exl3_quality.py` rejects incomplete or mixed
+self-normalized. `tools/weight/exl3_quality.py` rejects incomplete or mixed
 identity receipts and retains every language gate alongside pooled metrics.
 Record kernel and IOMMU PerfOpt state with timing receipts; compare complete
 tokens/state first. Full-model commands are explicit CLIs, never host ctest.

@@ -13,7 +13,7 @@ if(NOT TARGET strix_hip_runtime)
 endif()
 add_executable(strix-gpu-visibility
     visibility_main.hip
-    ../../src/hip_gpu_visibility_probe.hip
+    ../../tools/bench/hip/hip_gpu_visibility_probe.hip
     ../direct_gpu_stream/bounded_tcp_control.cpp)
 set_target_properties(strix-gpu-visibility PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
 target_compile_features(strix-gpu-visibility PRIVATE cxx_std_20)

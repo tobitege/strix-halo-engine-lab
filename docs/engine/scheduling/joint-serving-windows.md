@@ -26,6 +26,72 @@ capture, token selection and prefix commit. Padding is never published. These
 paths retain the selected arithmetic expression for every row; native identity
 qualification is required before promotion.
 
+`STRIX_COHORT_EXACT_BATCH=1` opts into cross-session execution for admitted
+non-A8 verify operators. Routed wave-row layers share one expert list over the
+tile and keep each output row's slot-ordered accumulation. Indexed attention
+shares the input and output projections at 16 or 32 rows. Compatible
+workspaces also share the norm and KV-append launches. Norm uses each
+request's RMS epsilon. Each request scores and selects against its own KV
+frontier. On the Qwen HIP profiles it is the builtin in every tier
+(`cohort_exact_batch`, an exact schedule row held at its builtin `1`; served
+C8 EXACT per-request ids equal the C1 serial ids): without it a served C8 pass
+over a Q4_K pack runs the routed experts once per lane
+(`STRIX_COHORT_WIDE_LOG=2`: `own ... 5:<2 x layers>`, `wide-moe 0`).
+`STRIX_COHORT_EXACT_BATCH=0` restores the per-lane schedule in any tier.
+
+The rest of that indexed-attention step (block scores, selection, attention
+scores, softmax, value/gate) runs in the merged verify form: one launch per
+stage covers every request of the 16- or 32-row tile. Each request keeps its
+own KV frontier and the kernels of its own verify window: the window score
+with pinned operand order and the value/gate shape of its window size. A
+fused softmax and value/gate tail keeps the same bodies and order. Only the
+block and request indices are virtualized, so each request's bytes stay those
+of its own window. It needs the merged prelude and at most 16 requests per
+tile. The split-K verify form has no merged form and keeps per-request
+launches. `STRIX_COHORT_QSA2_VERIFY=0` restores the per-request stages
+(in-process A/B name `qsa2v`). The first merged launch logs
+`lever active: STRIX_COHORT_QSA2_VERIFY`. Identity is the
+`strix-hip-known-window-tests --qsa-cohort-exact` fixture: every scratch and
+state byte equals the request's own window at C8 and C16 shapes, and with
+`STRIX_COHORT_QSA_IRREGULAR=1` on mixed 8-, 4- and 2-row tiles. Both fixture
+runs passed on gfx1151. Served Qwen4 FAST C8 and C16 produced the same token
+ids with the switch on and off.
+
+A cohort QSA step whose total is 9 to 32 rows but not 16 or 32 (mixed window
+sizes, a request clipped by its token budget or leaving the round) runs as one
+irregular tile in the same merged verify form, padded to the 16- or 32-row
+projections. Without it such a step ran once per 8-row chunk: one more pass
+over the attention projection weights per chunk, and per-request stages for
+a chunk of two requests. The irregular tile is on by default in every tier;
+`STRIX_COHORT_QSA_IRREGULAR_TILE=0` restores the chunk route. Its identity is
+the irregular shapes of the fixture above, which also replays every exact
+tile a second time over the same positions (all rows rejected, the slots
+reused). `STRIX_COHORT_QSA_IRREGULAR=1` keeps its planner meaning (configured
+step width, MoE combine lone tail) and implies the tile. With
+`STRIX_COHORT_WIDE_LOG` the `cohort call` line counts the QSA tiles of the
+call by route (`qsa-routes merged-verify`, `prelude-per-session`,
+`per-session`, `merged`, `segments`) and their requests by pool
+(`qsa-pools committed`, `window`, `none`).
+
+Every tier plans the served cohort step at the owner width
+(`cohort_plan_step_rows`): GDN, shared expert, HC and QSA run once per 8-row
+chunk through their 1..8-row forms (each row keeps its R1 bits) instead of once
+per member. Under the exact batch, GDN and shared-expert rows above 8 also run
+in one pass through the exact FP32 Q8 wide forms (T = 16 / 32, bitwise R1 per
+row) while no lossy IU4 / Q6P decode-window copy is registered
+(`known_window_exact_wide_rows`). `STRIX_COHORT_EXACT_CONFIGURED_STEP=1`
+restores the former 16-row / per-member step on EXACT routes.
+
+Diagnostics of a served cohort pass (both off by default): with
+`STRIX_STEP_FAMILY_TIMER=1` the pass stamps a family boundary whenever the step
+family changes (`recurrent`, `attn_core`, `shared_expert`, `moe_route`,
+`moe_experts`, `mixing`, `conv_residual`, `head`), so the
+`strix-step-family/v1` receipt partitions the pass by operation class; with
+`STRIX_COHORT_WIDE_LOG` the `cohort call` line ends with `issue_ms` (host time
+spent issuing the pass) and the issue time per step mode. Issue time close to
+the round's verify time means the pass is bound by eager host issue, not by
+device work.
+
 Diagnostics (off unless explicitly enabled):
 
 - `STRIX_MTP_BATCH_LOG=1`: cohort geometry, emitted tokens, wall time and steady

@@ -1,4 +1,4 @@
-#include "strix/mtp_output_contract.hpp"
+#include "strix/spec/mtp/mtp_output_contract.hpp"
 
 #include <iostream>
 #include <stdexcept>

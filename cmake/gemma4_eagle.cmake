@@ -2,8 +2,11 @@
 # DraftSession adapter; optional HIP device drafter. Included by the gemma4_*.cmake glob after gemma4_c/d2.
 if(TARGET strix_gemma4_dflash)
     # EAGLE fallback + MTP assistant (primary, src/gemma4/eagle/mtp) host code.
-    add_library(strix_gemma4_eagle STATIC src/gemma4/eagle/host.cpp src/gemma4/eagle/session.cpp
-        src/gemma4/eagle/mtp/host.cpp src/gemma4/eagle/mtp/session.cpp)
+    add_library(strix_gemma4_eagle STATIC src/spec/eagle/host.cpp
+    src/gemma4/eagle/assets.cpp
+    src/gemma4/eagle/target_cycle.cpp src/gemma4/eagle/session.cpp
+        src/spec/mtp/assistant/host.cpp
+    src/gemma4/eagle/mtp/assets.cpp src/gemma4/eagle/mtp/session.cpp)
     target_link_libraries(strix_gemma4_eagle PUBLIC strix_gemma4_dflash strix_gemma4_model)
     if(MSVC)
         target_compile_definitions(strix_gemma4_eagle PRIVATE _CRT_SECURE_NO_WARNINGS)
@@ -11,13 +14,13 @@ if(TARGET strix_gemma4_dflash)
     strix_target_warnings(strix_gemma4_eagle)
 
     if(TARGET strix_gemma4_device)
-        add_library(strix_gemma4_eagle_device STATIC src/gemma4/eagle/device.hip src/gemma4/eagle/device_session.cpp
-            src/gemma4/eagle/mtp/device.hip src/gemma4/eagle/mtp/device_session.cpp)
+        add_library(strix_gemma4_eagle_device STATIC src/spec/eagle/device.hip src/gemma4/eagle/device_session.cpp
+            src/spec/mtp/assistant/device.hip src/gemma4/eagle/mtp/device_session.cpp)
         target_link_libraries(strix_gemma4_eagle_device PUBLIC strix_gemma4_eagle strix_gemma4_device)
         set_target_properties(strix_gemma4_eagle_device PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         target_compile_options(strix_gemma4_eagle_device PRIVATE
-            $<$<COMPILE_LANGUAGE:HIP>:-mno-wavefrontsize64;-fno-fast-math;-ffp-contract=off;-fhip-fp32-correctly-rounded-divide-sqrt;-fdenormal-fp-math=ieee;-fno-gpu-flush-denormals-to-zero>)
-        set_property(SOURCE src/gemma4/eagle/device.hip src/gemma4/eagle/mtp/device.hip APPEND PROPERTY COMPILE_OPTIONS -fno-rounding-math)
+            $<$<COMPILE_LANGUAGE:HIP>:${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fhip-fp32-correctly-rounded-divide-sqrt;-fdenormal-fp-math=ieee;-fno-gpu-flush-denormals-to-zero>)
+        set_property(SOURCE src/spec/eagle/device.hip src/spec/mtp/assistant/device.hip APPEND PROPERTY COMPILE_OPTIONS -fno-rounding-math)
         strix_target_warnings(strix_gemma4_eagle_device)
     else()
         # Host compiler check of the device-facing sources (no HIP runtime, never linked).

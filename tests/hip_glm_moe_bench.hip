@@ -21,7 +21,7 @@
 #include "glm/common/glm_math.hpp"
 #include "glm/kernels/glm_tier_a.hpp"
 #include "glm/moe/glm_moe.hpp"
-#include "strix_trellis.h"
+#include "strix/core/trellis_sdk.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -211,7 +211,7 @@ public:
         p.suh = {h.suh.data(), h.suh.size() * 2};
         p.svh = {h.svh.data(), h.svh.size() * 2};
         strix_weights w = nullptr;
-        lib_ok(strix_weights_prepare_parts(ctx_, &p, &st_, &w), "prepare");
+        lib_ok(strix_stage_resident_weights_parts(ctx_, &p, &st_, &w), "prepare");
         owned_.push_back(w);
         return w;
     }

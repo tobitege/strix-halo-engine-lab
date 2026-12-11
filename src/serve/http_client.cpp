@@ -1,10 +1,14 @@
 #include "strix/serve/http_client.hpp"
+#include "strix/serve/http_wire.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <memory>
 #include <optional>
 
 #ifdef _WIN32
@@ -201,18 +205,28 @@ private:
     bool aborted_ = false;
 };
 
-Socket connect_to(const HttpClientRequest& request, const HttpClientSink& sink, HttpClientResult& result) {
+using AddrList = std::unique_ptr<addrinfo, decltype(&freeaddrinfo)>;
+
+AddrList resolve_tcp(const std::string& host, std::uint16_t port) {
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     addrinfo* list = nullptr;
-    const auto port = std::to_string(request.port);
-    if (getaddrinfo(request.host.c_str(), port.c_str(), &hints, &list) != 0 || !list) {
-        result.error = "cannot resolve " + request.host;
+    const auto service = std::to_string(port);
+    if (getaddrinfo(host.c_str(), service.c_str(), &hints, &list) != 0)
+        return {nullptr, freeaddrinfo};
+    return {list, freeaddrinfo};
+}
+
+Socket connect_to(const HttpClientRequest& request, const HttpClientSink& sink, HttpClientResult& result) {
+    const auto& host = request.connect_host.empty() ? request.host : request.connect_host;
+    const auto list = resolve_tcp(host, request.port);
+    if (!list) {
+        result.error = "cannot resolve " + host;
         return kNoSocket;
     }
     Socket connected = kNoSocket;
-    for (const addrinfo* a = list; a && connected == kNoSocket && !result.cancelled; a = a->ai_next) {
+    for (const addrinfo* a = list.get(); a && connected == kNoSocket && !result.cancelled; a = a->ai_next) {
         SocketGuard guard{::socket(a->ai_family, a->ai_socktype, a->ai_protocol)};
         if (guard.fd == kNoSocket) { result.error = socket_error(); continue; }
         if (!set_nonblocking(guard.fd)) { result.error = socket_error(); continue; }
@@ -233,7 +247,6 @@ Socket connect_to(const HttpClientRequest& request, const HttpClientSink& sink, 
         connected = guard.fd;
         guard.fd = kNoSocket;
     }
-    freeaddrinfo(list);
     return connected;
 }
 
@@ -259,6 +272,30 @@ bool send_all(Socket fd, std::string_view data, const HttpClientRequest& request
 
 } // namespace
 
+std::vector<std::string> resolve_http_hosts(const std::string& host, std::uint16_t port) {
+    std::vector<std::string> hosts;
+    if (!sockets_ready()) return hosts;
+    const auto list = resolve_tcp(host, port);
+    for (const addrinfo* a = list.get(); a; a = a->ai_next) {
+        char text[INET6_ADDRSTRLEN]{};
+        std::uint32_t scope = 0;
+        if (a->ai_family == AF_INET) {
+            const auto& v4 = *reinterpret_cast<const sockaddr_in*>(a->ai_addr);
+            if (!inet_ntop(AF_INET, &v4.sin_addr, text, sizeof(text))) continue;
+        } else if (a->ai_family == AF_INET6) {
+            const auto& v6 = *reinterpret_cast<const sockaddr_in6*>(a->ai_addr);
+            scope = v6.sin6_scope_id;
+            if (scope == 0 && IN6_IS_ADDR_V4MAPPED(&v6.sin6_addr)) {
+                if (!inet_ntop(AF_INET, &v6.sin6_addr.s6_addr[12], text, sizeof(text))) continue;
+            } else if (!inet_ntop(AF_INET6, &v6.sin6_addr, text, sizeof(text))) continue;
+        } else continue;
+        std::string numeric(text);
+        if (scope != 0) numeric += "%" + std::to_string(scope);
+        if (std::find(hosts.begin(), hosts.end(), numeric) == hosts.end()) hosts.push_back(std::move(numeric));
+    }
+    return hosts;
+}
+
 std::string HttpClientHead::header(std::string_view name) const {
     for (const auto& h : headers) if (h.first == name) return h.second;
     return {};
@@ -273,7 +310,9 @@ HttpClientResult http_exchange(const HttpClientRequest& request, const HttpClien
 
     result.stage = HttpClientStage::send;
     std::string head_out = request.method + " " + (request.target.empty() ? std::string("/") : request.target) + " HTTP/1.1\r\n";
-    head_out += "Host: " + request.host + ":" + std::to_string(request.port) + "\r\n";
+    const auto host = request.host.find(':') == std::string::npos
+        ? request.host : "[" + request.host.substr(0, request.host.find('%')) + "]";
+    head_out += "Host: " + host + ":" + std::to_string(request.port) + "\r\n";
     for (const auto& h : request.headers) head_out += h.first + ": " + h.second + "\r\n";
     if (!request.body.empty() || request.method == "POST" || request.method == "PUT" || request.method == "PATCH")
         head_out += "Content-Length: " + std::to_string(request.body.size()) + "\r\n";
@@ -386,6 +425,102 @@ HttpClientResult http_fetch(const HttpClientRequest& request, std::string& body,
         return true;
     };
     return http_exchange(request, sink);
+}
+
+HttpUrl parse_http_url(const std::string& u) {
+    if (u.rfind("http://", 0) != 0) throw std::invalid_argument("URL must start with http://");
+    HttpUrl r;
+    const std::string rest = u.substr(7);
+    const auto slash = rest.find('/');
+    const std::string hostport = rest.substr(0, slash);
+    if (slash != std::string::npos) r.path = rest.substr(slash);
+    if (!hostport.empty() && hostport[0] == '[') {
+        const auto close = hostport.find(']');
+        if (close == std::string::npos) throw std::invalid_argument("bad URL host");
+        r.host = hostport.substr(1, close - 1);
+        if (close + 1 < hostport.size() && hostport[close + 1] == ':') r.port = hostport.substr(close + 2);
+    } else if (const auto colon = hostport.rfind(':'); colon != std::string::npos) {
+        r.host = hostport.substr(0, colon);
+        r.port = hostport.substr(colon + 1);
+    } else {
+        r.host = hostport;
+    }
+    if (r.host.empty()) throw std::invalid_argument("URL without a host");
+    return r;
+}
+
+namespace {
+Socket keepalive_connect(const HttpUrl& u, int timeout_s) {
+    if (!sockets_ready()) throw std::runtime_error("sockets unavailable");
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    if (getaddrinfo(u.host.c_str(), u.port.c_str(), &hints, &res) != 0 || res == nullptr)
+        throw std::runtime_error("cannot resolve " + u.host);
+    Socket s = kNoSocket;
+    for (auto* a = res; a != nullptr; a = a->ai_next) {
+        s = ::socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (s == kNoSocket) continue;
+        if (::connect(s, a->ai_addr, static_cast<socklen_t>(a->ai_addrlen)) == 0) break;
+        close_socket(s);
+        s = kNoSocket;
+    }
+    freeaddrinfo(res);
+    if (s == kNoSocket) throw std::runtime_error("cannot connect to " + u.host + ":" + u.port);
+    const int one = 1;
+    (void)::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+    const int big = 8 << 20;  // bulk hand-offs stream hundreds of MB
+    (void)::setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&big), sizeof(big));
+    wire_set_timeouts(s, timeout_s);
+    return s;
+}
+}  // namespace
+
+HttpKeepAliveClient::HttpKeepAliveClient(const std::string& origin, int timeout_s)
+    : origin_(parse_http_url(origin + "/")), timeout_s_(timeout_s), socket_(0) {}
+HttpKeepAliveClient::~HttpKeepAliveClient() { drop(); }
+
+void HttpKeepAliveClient::drop() {
+    if (open_) close_socket(static_cast<Socket>(socket_));
+    open_ = false;
+    carry_.clear();
+}
+
+std::pair<int, std::string> HttpKeepAliveClient::request(const std::string& method, const std::string& path,
+    const Headers& headers, std::string_view body, std::size_t max_reply) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const bool reused = open_;
+        if (!reused) {
+            socket_ = static_cast<std::uintptr_t>(keepalive_connect(origin_, timeout_s_));
+            open_ = true;
+            carry_.clear();
+        }
+        const auto s = static_cast<Socket>(socket_);
+        std::string head = method + " " + path + " HTTP/1.1\r\nHost: " + origin_.host + ":" + origin_.port +
+                           "\r\nConnection: keep-alive\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+        for (const auto& [k, v] : headers) head += k + ": " + v + "\r\n";
+        head += "\r\n";
+        const bool sent = wire_send_all(s, head.data(), head.size()) &&
+                          (body.empty() || wire_send_all(s, body.data(), body.size()));
+        if (!sent) {
+            drop();
+            if (reused) continue;
+            throw std::runtime_error("send failed to " + origin_.host + ":" + origin_.port);
+        }
+        HttpWireMessage m;
+        const std::string err = wire_read_message(s, m, max_reply, true, carry_);
+        if (!err.empty()) {
+            drop();
+            if (reused && err == "connection closed") continue;
+            throw std::runtime_error("reply from " + origin_.host + ": " + err);
+        }
+        if (lower(m.header("connection")) == "close" || m.header("content-length").empty()) drop();
+        const auto sp = m.start.find(' ');
+        if (sp == std::string::npos) throw std::runtime_error("bad status line: " + m.start);
+        return {std::atoi(m.start.c_str() + sp + 1), std::move(m.body)};
+    }
+    throw std::runtime_error("request failed twice on " + origin_.host);
 }
 
 } // namespace strix::serve

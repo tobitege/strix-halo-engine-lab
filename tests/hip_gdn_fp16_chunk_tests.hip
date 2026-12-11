@@ -1,7 +1,9 @@
-// qwen-gdn-fp16-chunk revisions 2/3: the chunked route from raw projection rows (conv + L2 + chunk prep + staged scan +
+// qwen-gdn-fp16-chunk revisions 2/3/4: the chunked route from raw projection rows (conv + L2 + chunk prep + staged scan +
 // gated-norm epilogue) against an FP64 token recurrence (raw core, normed output, final state, conv history), run-to-run
 // determinism, aligned split == monolithic, every tail length, resets / tiny decays, both state layouts, and --time
 // (T 8192, 48 value heads, 16 key heads: prep / scan / total).
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <bit>
@@ -14,20 +16,20 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
+#include "strix/levers.hpp"
+#include "strix/prefill_identity.hpp"
 
 #include "row_fixture_stride.hpp"
+#include "ops/recur/gated_delta_projection_tile.hpp"
+#include "ops/recur/gated_delta_chunk_plan.hpp"
+#include "ops/recur/gated_delta_window.hpp"
 
-// Production definitions the route uses (copied from hip_gdn_launcher.hip).
-enum class GdnRecurrentStorage : std::uint32_t { key_value = 0, value_key = 1 };
+// Production definitions the route uses (copied from hip_gdn_launcher.hip; trees and layout from the shared form).
+using strix::GdnRecurrentStorage;
+namespace gwin = strix::ops::recur::window;  // state_index, key_sum
 struct GdnPrefillRows { float* qkv; float* z; float* beta; float* gate; float* core; std::uint64_t stride; };
-template <GdnRecurrentStorage Storage>
-__device__ __forceinline__ std::uint64_t gdn_window_state_index(std::uint32_t value_head, std::uint32_t lane,
-    std::uint32_t value_index, std::uint32_t head_dim) {
-    return (static_cast<std::uint64_t>(value_head) * head_dim +
-        (Storage == GdnRecurrentStorage::value_key ? value_index : lane)) * head_dim +
-        (Storage == GdnRecurrentStorage::value_key ? lane : value_index);
-}
 enum class SmallWeightKind : std::uint32_t { f32 = 0, f16 = 1, bf16 = 2 };
 __device__ float bf16_to_float(std::uint16_t bits) { return __uint_as_float(static_cast<std::uint32_t>(bits) << 16U); }
 __device__ std::uint16_t float_to_bf16(float value) {
@@ -42,31 +44,7 @@ __device__ float load_small(const void* values, SmallWeightKind kind, std::uint6
     default: return bf16_to_float(static_cast<const std::uint16_t*>(values)[index]);
     }
 }
-constexpr std::uint32_t kGdnWindowKernel = 4;
-__device__ __forceinline__ float gdn_window_add(float lower, float upper) {
-    float result;
-    asm("v_add_f32 %0, %1, %2" : "=v"(result) : "v"(lower), "v"(upper));
-    return result;
-}
-template <unsigned Distance>
-__device__ __forceinline__ float gdn_window_down(float value) {
-    if constexpr (Distance == 16U) {
-        const auto bits = __float_as_uint(value);
-        return __uint_as_float(__builtin_amdgcn_permlanex16(bits, bits, 0x76543210U, 0xfedcba98U, false, false));
-    } else {
-        const auto bits = __float_as_int(value);
-        return __int_as_float(__builtin_amdgcn_update_dpp(bits, bits, 0x100 + static_cast<int>(Distance), 0xf, 0xf, false));
-    }
-}
-__device__ __forceinline__ float gdn_window_key_sum(const float (&p)[4]) {
-    float sum = gdn_window_add(gdn_window_add(p[0], p[2]), gdn_window_add(p[1], p[3]));
-    sum = gdn_window_add(sum, gdn_window_down<16U>(sum));
-    sum = gdn_window_add(sum, gdn_window_down<8U>(sum));
-    sum = gdn_window_add(sum, gdn_window_down<4U>(sum));
-    sum = gdn_window_add(sum, gdn_window_down<2U>(sum));
-    sum = gdn_window_add(sum, gdn_window_down<1U>(sum));
-    return __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(sum)));
-}
+constexpr std::uint32_t kGdnRowSpanKernel = 4;
 
 #include "../src/core/wave_uniform.hpp"
 #include "../src/hip_gdn_fp16_chunk.inc"
@@ -85,7 +63,7 @@ template <bool Wave> struct TestNormT {
         const unsigned lane = threadIdx.x % 32U;
         float square[4];
         for (unsigned p = 0; p < 4U; ++p) square[p] = value[p] * value[p];
-        const float inv = rsqrtf(gdn_window_key_sum(square) / 128.0F + epsilon);
+        const float inv = rsqrtf(gwin::key_sum(square) / 128.0F + epsilon);
         for (unsigned p = 0; p < 4U; ++p) {
             const float result = value[p] * inv * w[p] * (1.0F / (1.0F + expf(-z[p])));
             if constexpr (Wave) strix::core::wave_row(rows.core, row * rows.stride + head * 128U + p * 32U)[lane] = result;
@@ -163,9 +141,9 @@ Problem make_problem(std::uint32_t count, std::uint32_t kh, std::uint32_t vh, bo
         if (r < count) for (std::uint32_t h = 0; h < vh; ++h) p.rows[std::size_t{r} * p.g.stride + p.g.gate + h] = -INFINITY;
     for (const auto r : tiny)
         if (r < count) for (std::uint32_t h = 0; h < vh; ++h) p.rows[std::size_t{r} * p.g.stride + p.g.gate + h] = -30.0F;
-    p.weights.resize(p.g.conv * kGdnWindowKernel);
+    p.weights.resize(p.g.conv * kGdnRowSpanKernel);
     for (auto& w : p.weights) w = 0.5F * uni(rng);
-    p.history.resize(p.g.conv * kGdnWindowKernel);
+    p.history.resize(p.g.conv * kGdnRowSpanKernel);
     for (auto& h : p.history) h = bf16_bits(0.7F * normal(rng));
     p.norm.resize(kD);
     for (auto& w : p.norm) w = 1.0F + 0.2F * uni(rng);
@@ -187,7 +165,7 @@ Expect expect(const Problem& p) {
     for (std::uint64_t c = 0; c < g.conv; ++c)
         for (std::uint32_t t = 0; t < T; ++t) {
             float sum = 0.0F;
-            for (std::uint32_t j = 0; j < kGdnWindowKernel; ++j) {
+            for (std::uint32_t j = 0; j < kGdnRowSpanKernel; ++j) {
                 const auto u = static_cast<std::int64_t>(t) - 3 + j;
                 const float x = u < 0 ? from_bits(p.history[c * 4U + 1U + static_cast<unsigned>(u + 3)])
                                       : bf16(p.rows[static_cast<std::size_t>(u) * g.stride + c]);
@@ -280,6 +258,7 @@ struct Device {
         ck(hipMalloc(&x16, h.size() * 2U), "x16");
         ck(hipMemcpy(x16, h.data(), h.size() * 2U, hipMemcpyHostToDevice), "up x16");
     }
+    template <strix::RecurrentStateType State = strix::RecurrentStateType::f32>
     void run(const Problem& p, std::uint32_t first, std::uint32_t count, bool normed) {
         GdnPrefillRows v = view;
         const std::uint64_t xw = p.g.conv + p.g.vw;
@@ -288,9 +267,9 @@ struct Device {
         v.qkv += off; v.z += off; v.beta += off; v.gate += off; v.core += off;
         const auto go = [&]<GdnRecurrentStorage S>() {
             if (normed)
-                launch_gdn_fp16_chunk_conv_fast<S>(v, count, state, history, weights, SmallWeightKind::f32, p.g.kh, p.g.vh, kEps,
+                launch_gdn_fp16_chunk_conv_fast<S, TestNorm, State>(v, count, state, history, weights, SmallWeightKind::f32, p.g.kh, p.g.vh, kEps,
                     nullptr, TestNorm{v, norm, kNormEps}, x, xw, p.g.conv);
-            else launch_gdn_fp16_chunk_conv_fast<S>(v, count, state, history, weights, SmallWeightKind::f32, p.g.kh, p.g.vh, kEps,
+            else launch_gdn_fp16_chunk_conv_fast<S, gdn_fp16_chunk::RawCore, State>(v, count, state, history, weights, SmallWeightKind::f32, p.g.kh, p.g.vh, kEps,
                     nullptr, gdn_fp16_chunk::RawCore{}, x, xw, p.g.conv);
         };
         if (p.vk) go.template operator()<GdnRecurrentStorage::value_key>();
@@ -318,6 +297,28 @@ struct Device {
 int failures = 0;
 void expect_true(bool ok, const std::string& what) {
     if (!ok) { ++failures; std::printf("FAIL %s\n", what.c_str()); }
+}
+void case_bf16_state(const Problem& p) {
+    using strix::attn_core::rstate::bf16_from_f32;
+    constexpr auto state_type = strix::RecurrentStateType::bf16;
+    std::vector<std::uint16_t> encoded(p.state.size());
+    std::transform(p.state.begin(), p.state.end(), encoded.begin(), bf16_from_f32);
+    Device full(p), split(p);
+    full.make_x16(p);
+    split.make_x16(p);
+    const auto bytes = encoded.size() * sizeof(encoded.front());
+    for (auto* device : {&full, &split})
+        ck(hipMemcpy(device->state, encoded.data(), bytes, hipMemcpyHostToDevice), "up BF16 matrix");
+    full.run<state_type>(p, 0U, p.count, true);
+    split.run<state_type>(p, 0U, 64U, true);
+    split.run<state_type>(p, 64U, p.count - 64U, true);
+    const auto f32_digest = Device::digest;
+    const auto a = full.read(p), b = split.read(p);
+    Device::digest = f32_digest;
+    expect_true(std::memcmp(a.rows.data(), b.rows.data(), a.rows.size() * sizeof(float)) == 0 &&
+        std::memcmp(a.state.data(), b.state.data(), bytes) == 0 && a.history == b.history,
+        "BF16 state aligned split preserves output, matrix and convolution bytes");
+    expect_true(std::memcmp(a.state.data(), encoded.data(), bytes) != 0, "BF16 matrix is written");
 }
 struct Err { double maxrel = 0.0, rel_l2 = 0.0; bool finite = true; };
 Err compare(const std::vector<double>& ref, const float* got, std::size_t n, std::size_t pitch_ref, std::size_t pitch_got,
@@ -447,7 +448,7 @@ void case_prep(const std::string& name, const Problem& p, bool b16, bool fallbac
     const Conv conv{d.history, d.weights, SmallWeightKind::f32, d.x16, p.g.conv + p.g.vw, p.g.conv};
     const unsigned n = (p.count + kC - 1U) / kC;
     const auto reference = [&]<bool B16>() {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(prep_kernel<B16>), dim3(p.g.kh, n), dim3(256), 0, nullptr,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(prep_kernel<B16>), dim3(p.g.kh, n), dim3(256), 0, nullptr,
             d.view, p.count, conv, p.g.kh, p.g.vh, kEps, old);
     };
     if (b16) reference.template operator()<true>(); else reference.template operator()<false>();
@@ -474,8 +475,9 @@ int time_main() {
     const Problem p = make_problem(8192U, 16U, 48U, true, 7U);
     Device d(p);
     const auto conv = gdn_fp16_chunk::Conv{d.history, d.weights, SmallWeightKind::f32, nullptr, 0U, 0U};
-    void* base = gdn_fp16_chunk::persistent_scratch(nullptr, gdn_fp16_chunk::scratch_bytes(p.count, 16U, 48U));
-    const auto scratch = gdn_fp16_chunk::scratch_view(base, p.count, 16U, 48U);
+    const auto geometry = gdn_fp16_chunk::chunk_rows();
+    void* base = gdn_fp16_chunk::persistent_scratch(nullptr, gdn_fp16_chunk::scratch_bytes(p.count, 16U, 48U, geometry));
+    const auto scratch = gdn_fp16_chunk::scratch_view(base, p.count, 16U, 48U, geometry);
     const TestNorm norm{d.view, d.norm, kNormEps};
     hipEvent_t e0, e1;
     ck(hipEventCreate(&e0), "event"); ck(hipEventCreate(&e1), "event");
@@ -534,6 +536,30 @@ int time_main() {
     mix(st.data(), st.size());
     std::printf("rows stride_bytes=%llu tight_bytes=%llu hash=%016llx\n", static_cast<unsigned long long>(p.g.stride * 4U),
         static_cast<unsigned long long>(tight * 4U), static_cast<unsigned long long>(h));
+    // Typed recurrent state (RecurrentStateType trait): the BF16-row scan+norm above with the matrix stored as FP32 /
+    // FP16 / BF16, each from the encoded initial state; the hash covers the rows and the stored matrix bytes after the
+    // 23 timed calls (an identity line for an A/B of the scan kernel).
+    const auto typed = [&]<strix::RecurrentStateType State>(const char* name) {
+        using Codec = strix::attn_core::rstate::Codec<State>;
+        using Elem = typename Codec::Elem;
+        std::vector<Elem> matrix(p.state.size());
+        std::transform(p.state.begin(), p.state.end(), matrix.begin(), [](float v) { return Codec::store(v); });
+        ck(hipMemcpy(d.state, matrix.data(), matrix.size() * sizeof(Elem), hipMemcpyHostToDevice), "up typed state");
+        const float ms = median([&] {
+            enqueue_gdn_fp16_chunk_scan<GdnRecurrentStorage::value_key, TestNorm, State>(scratch, d.view, p.count, d.state, conv16,
+                16U, 48U, nullptr, norm);
+        });
+        ck(hipMemcpy(matrix.data(), d.state, matrix.size() * sizeof(Elem), hipMemcpyDeviceToHost), "down typed state");
+        ck(hipMemcpy(out.data(), d.rows, out.size() * 4U, hipMemcpyDeviceToHost), "down rows");
+        h = 1469598103934665603ULL;
+        for (std::uint32_t r = 0; r < p.count; ++r) mix(&out[std::size_t{r} * p.g.stride], tight);
+        const auto* bytes = reinterpret_cast<const unsigned char*>(matrix.data());
+        for (std::size_t i = 0; i < matrix.size() * sizeof(Elem); ++i) { h ^= bytes[i]; h *= 1099511628211ULL; }
+        std::printf("time typed state %s: scan+norm %.3f ms | hash=%016llx\n", name, ms, static_cast<unsigned long long>(h));
+    };
+    typed.template operator()<strix::RecurrentStateType::f32>("f32");
+    typed.template operator()<strix::RecurrentStateType::f16>("f16");
+    typed.template operator()<strix::RecurrentStateType::bf16>("bf16");
     return 0;
 }
 } // namespace
@@ -546,8 +572,23 @@ int main(int argc, char** argv) {
     }
     try {
         std::printf("%s (STRIX_QPF2K_GDN_FP16_CHUNK=%s)\n", gdn_fp16_chunk::identity(),
-            std::getenv("STRIX_QPF2K_GDN_FP16_CHUNK") ? std::getenv("STRIX_QPF2K_GDN_FP16_CHUNK") : "unset");
+            ::strix::levers::raw("STRIX_QPF2K_GDN_FP16_CHUNK") ? ::strix::levers::raw("STRIX_QPF2K_GDN_FP16_CHUNK") : "unset");
         if (argc > 1 && std::string(argv[1]) == "--time") return time_main();
+        if (argc > 1 && std::string(argv[1]) == "--c64" && gdn_fp16_chunk::revision() != 4U)
+            throw std::runtime_error("C64 fixture requires STRIX_QPF2K_GDN_FP16_CHUNK=4");
+        if (gdn_fp16_chunk::revision() == 4U) {
+            for (const bool vk : {false, true}) {
+                for (std::uint32_t t = 1U; t <= 64U; ++t)
+                    case_screen("c64 tail " + std::to_string(t), make_problem(64U + t, 2U, 4U, vk, 100U + t));
+                const auto p = make_problem(257U, 4U, 16U, vk, 85U, {31U, 32U, 63U, 64U}, {5U, 90U, 129U});
+                case_screen("c64 reset and tiny decay", p);
+                case_bitwise("c64 split", p, 128U);
+                case_b16("c64 BF16 input", p, 64U);
+            }
+            case_screen("c64 Qwen4 heads", make_problem(1000U, 16U, 32U, false, 89U));
+            case_bf16_state(make_problem(137U, 4U, 12U, false, 27U));
+            return failures ? 1 : 0;
+        }
         for (const std::uint32_t t : {1U, 3U, 31U, 32U, 33U, 64U, 100U, 257U})
             case_screen("len " + std::to_string(t) + " 4/12 vk", make_problem(t, 4U, 12U, true, 11U + t));
         case_screen("len 200 4/12 kv", make_problem(200U, 4U, 12U, false, 5U));
@@ -562,6 +603,7 @@ int main(int argc, char** argv) {
         case_bitwise("bitwise 16/48 kv", make_problem(300U, 16U, 48U, false, 22U), 128U);
         case_b16("b16 16/48 vk", make_problem(333U, 16U, 48U, true, 23U), 160U);
         case_b16("b16 4/12 kv", make_problem(97U, 4U, 12U, false, 24U), 64U);
+        case_bf16_state(make_problem(97U, 4U, 12U, false, 27U));
         for (const bool vk : {false, true})
             for (const std::uint32_t cut : {1U, 15U, 31U, 33U, 47U, 64U, 100U, 255U})
                 case_open_tail(std::string("open tail 4/12") + (vk ? " vk" : " kv"), make_problem(300U, 4U, 12U, vk, 30U + cut), cut);

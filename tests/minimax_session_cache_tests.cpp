@@ -5,6 +5,7 @@
 #include "strix/minimax/session_startup.hpp"
 #include "strix/minimax/model_assets.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/levers.hpp"
 #ifndef _WIN32
 #include "minimax/engine/mm_common.hpp"
 #endif
@@ -544,6 +545,8 @@ int main() {
         data[8 + header.size() + at + 1] = 0x3c; // F16 one
       }
       atomic_write(model / "model.safetensors", data);
+      const std::string index = R"({"weight_map":{"layer.trellis":"model.safetensors","layer.suh":"model.safetensors","layer.svh":"model.safetensors"}})";
+      atomic_write(model / "model.safetensors.index.json", Bytes(index.begin(), index.end()));
       { strix::minimax::engine::detail::PackReader valid(model.string());
         check(valid.weight_map().size() == 1, "finite transform fixture admitted"); }
       data[8 + header.size() + 4097] = 0x7c; // F16 infinity
@@ -615,7 +618,7 @@ int main() {
       check(pack.floats("tensor").at(0) == 2, "retarget load two");
       const auto snapshot = pack.loader_snapshot();
       check(snapshot.size() == 3 && snapshot[0].identity.ino != 0,
-            "index, data and header fd identities recorded");
+            "manifest, retained descriptor and path identities recorded");
       const auto loaded_two = compatibility({}, snapshot, dir / "exe"); // warm two
       check(loaded_two != original, "loaded bytes must select a different key");
       refuses([&] { decode(checkpoint, loaded_two, 0, 1, checkpoint.size()); });
@@ -641,7 +644,7 @@ int main() {
                 << sha(Bytes(original.begin(), original.end())) << " loaded_key="
                 << sha(Bytes(loaded_two.begin(), loaded_two.end())) << " closed_path=refused\n";
       // A cold cache must reject opening one to hash a snapshot of two.
-      const char* hash_setting = std::getenv("STRIX_HASH_CACHE");
+      const char* hash_setting = ::strix::levers::raw("STRIX_HASH_CACHE");
       const bool had_hash_setting = hash_setting != nullptr;
       const std::string previous_hash_setting = hash_setting ? hash_setting : "";
       setenv("STRIX_HASH_CACHE", "0", 1);
@@ -672,8 +675,13 @@ int main() {
       std::filesystem::create_directory_symlink(external / "sub", model / "link");
       atomic_write(model / "weights", shard(1, "local"));
       atomic_write(external / "weights", shard(1, "external"));
-      const std::string index = R"({"weight_map":{"external":"link/../weights","local":"weights","alias":"./weights"}})";
-      atomic_write(model / "model.safetensors.index.json", Bytes(index.begin(), index.end()));
+      const auto declare_external = [&](const Bytes& data) {
+        const std::string index = R"({"weight_map":{"external":"link/../weights","local":"weights","alias":"./weights"},)"
+          R"("shard_integrity":{"link/../weights":{"bytes":)" + std::to_string(data.size()) +
+          R"(,"sha256":")" + sha(data) + R"("}}})";
+        atomic_write(model / "model.safetensors.index.json", Bytes(index.begin(), index.end()));
+      };
+      declare_external(shard(1, "external"));
       const auto before_collision = compatibility({}, model, dir / "exe");
       std::map<std::string, std::string> expected_roots;
       for (const auto& paths : std::vector<std::vector<std::filesystem::path>>{
@@ -687,9 +695,32 @@ int main() {
       const auto expected_root = sha(Bytes(expected_record.begin(), expected_record.end()));
       check(before_collision.find(expected_root) != std::string::npos,
             "inventory must retain both references to the same real shard");
-      { strix::minimax::engine::detail::PackReader pack(model.string());
-        check(pack.floats("external").at(0) == 1, "directory symlink parent load"); }
+      {
+        const char* value = ::strix::levers::raw("STRIX_MM_LOAD_DIRECT");
+        const bool had_setting = value != nullptr;
+        const std::string previous = value ? value : "";
+        Bytes baseline(sizeof(float));
+        check(::setenv("STRIX_MM_LOAD_DIRECT", "0", 1) == 0, "disable direct pack reads");
+        {
+          strix::minimax::engine::detail::PackReader pack(model.string());
+          const auto& tensor = pack.info("external");
+          check(pack.source(tensor).alignment() == 1, "forced buffered source");
+          pack.read(tensor, 0, baseline.size(), baseline.data());
+          check(pack.floats("external").at(0) == 1, "directory symlink parent load");
+          refuses([&] { pack.read(tensor, UINT64_MAX - 1, baseline.size(), baseline.data()); });
+        }
+        check(::unsetenv("STRIX_MM_LOAD_DIRECT") == 0, "restore default direct pack preference");
+        {
+          strix::minimax::engine::detail::PackReader pack(model.string());
+          Bytes loaded(baseline.size());
+          pack.read(pack.info("external"), 0, loaded.size(), loaded.data());
+          check(loaded == baseline && sha(loaded) == sha(baseline), "pack tensor bytes and SHA across I/O settings");
+        }
+        if (had_setting) check(::setenv("STRIX_MM_LOAD_DIRECT", previous.c_str(), 1) == 0, "restore direct setting");
+      }
       atomic_write(external / "weights", shard(2, "external"));
+      refuses([&] { strix::minimax::engine::detail::PackReader pack(model.string()); });
+      declare_external(shard(2, "external"));
       { strix::minimax::engine::detail::PackReader pack(model.string());
         check(pack.floats("external").at(0) == 2, "directory symlink parent mutation load"); }
       check(before_collision != compatibility({}, model, dir / "exe"),
@@ -703,12 +734,19 @@ int main() {
       const auto target = dir / "symlink-target";
       atomic_write(target, shard(1));
       std::filesystem::create_symlink(target, dir / "model/linked.safetensors");
-      const std::string index = R"({"weight_map":{"tensor":"linked.safetensors"}})";
-      atomic_write(dir / "model/model.safetensors.index.json", Bytes(index.begin(), index.end()));
+      const auto declare_link = [&](const Bytes& data) {
+        const std::string index = R"({"weight_map":{"tensor":"linked.safetensors"},)"
+          R"("shard_integrity":{"linked.safetensors":{"bytes":)" + std::to_string(data.size()) +
+          R"(,"sha256":")" + sha(data) + R"("}}})";
+        atomic_write(dir / "model/model.safetensors.index.json", Bytes(index.begin(), index.end()));
+      };
+      declare_link(shard(1));
       stable = compatibility({{"flag", "a"}}, dir / "model", dir / "exe");
       { strix::minimax::engine::detail::PackReader pack((dir / "model").string());
         check(pack.floats("tensor").at(0) == 1, "symlink shard load"); }
       atomic_write(target, shard(2));
+      refuses([&] { strix::minimax::engine::detail::PackReader pack((dir / "model").string()); });
+      declare_link(shard(2));
       { strix::minimax::engine::detail::PackReader pack((dir / "model").string());
         check(pack.floats("tensor").at(0) == 2, "symlink target load after change"); }
       const auto changed = compatibility({{"flag", "a"}}, dir / "model", dir / "exe");
@@ -825,6 +863,15 @@ int main() {
     check(!disk_lru.on_disk("A") && disk_lru.on_disk("B") && disk_lru.on_disk("C"), "disk LRU eviction");
     check(disk_lru.stats().disk_bytes <= 1400000, "aggregate disk cap");
     check(disk_lru.describe().size() == 2, "restart disk list metadata");
+    const auto tie_dir = dir / "disk-lru-tie";
+    Cache disk_tie(c.compat, 0, 1, 32ULL << 20, tie_dir, self, 8, 1400000);
+    ca.id = "B"; disk_tie.checkpoint(ca);
+    ca.id = "A"; disk_tie.checkpoint(ca);
+    const auto tied = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24);
+    for (const auto& file : std::filesystem::directory_iterator(tie_dir))
+      if (file.path().extension() == ".session") std::filesystem::last_write_time(file.path(), tied);
+    ca.id = "C"; disk_tie.checkpoint(ca);
+    check(!disk_tie.on_disk("A") && disk_tie.on_disk("B") && disk_tie.on_disk("C"), "disk LRU breaks mtime ties by id");
     Cache tiny_disk(c.compat, 0, 1, 32ULL << 20, dir / "tiny-disk", self, 8, 1);
     refuses([&] { tiny_disk.checkpoint(sample()); });
     check(!tiny_disk.on_disk("A"), "oversized disk checkpoint unpublished");

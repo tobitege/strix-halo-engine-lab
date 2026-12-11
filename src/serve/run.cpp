@@ -1,41 +1,42 @@
+#include "strix/token_sampling.hpp"
+#include "strix/pair/mode.hpp"
+#include "strix/profile/all_on.hpp"
+#include "strix/profile/decline.hpp"
+#include "strix/profile/loop.hpp"
+#include "strix/profile/pair_mode.hpp"
 #include "strix/serve/run.hpp"
+#include "strix/serve/prefix_mark_options.hpp"
 #include "strix/serve/serve_config.hpp"
+#include "strix/session/kv_precision.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <filesystem>
 #include <iostream>
-#include <mutex>
+#include <iterator>
 #include <set>
-#include <thread>
 
-#ifdef STRIX_SERVE_GEMMA4
-namespace strix::gemma4::engine { void install_session_service(strix::serve::ServiceFactories&); }
-#endif
-
-#ifdef STRIX_SERVE_MINIMAX
-namespace strix::minimax::serve { void install_session_service(strix::serve::ServiceFactories&); }
-#endif
+// Engine rows come from the generated table (cmake: strix_serve_register_engine); this file names no model.
+#define STRIX_SERVE_ENGINE(key, ns) namespace ns { void install_session_service(strix::serve::ServiceFactories&); }
+#include "serve_engines.inc"
+#undef STRIX_SERVE_ENGINE
 
 namespace strix::serve {
-void ServiceFactories::install(std::string family, ServiceFactory f) {
-    if (family.empty() || !f.create || !f.validate || !f.inspect)
-        throw std::invalid_argument("service factory requires family, validation, inspection and construction");
-    if (!factories_.emplace(std::move(family), std::move(f)).second)
-        throw std::invalid_argument("duplicate service factory");
+namespace {
+constexpr ServeEngine kEngines[] = {
+#define STRIX_SERVE_ENGINE(key, ns) {#key, &ns::install_session_service},
+#include "serve_engines.inc"
+#undef STRIX_SERVE_ENGINE
+    {nullptr, nullptr}};  // terminator: keeps the array non-empty in a build without engines
 }
-const ServiceFactory* ServiceFactories::find(const std::string& family) const {
-    const auto it = factories_.find(family);
-    return it == factories_.end() ? nullptr : &it->second;
+std::span<const ServeEngine> built_serve_engines() noexcept { return {kEngines, std::size(kEngines) - 1U}; }
+bool install_serve_engine(std::string_view key, ServiceFactories& factories) {
+    for (const auto& engine : built_serve_engines())
+        if (key == engine.key) { engine.install(factories); return true; }
+    return false;
 }
 void install_service_factories(ServiceFactories& factories) {
-#ifdef STRIX_SERVE_GEMMA4
-    gemma4::engine::install_session_service(factories);
-#else
-    (void)factories;
-#endif
-#ifdef STRIX_SERVE_MINIMAX
-    minimax::serve::install_session_service(factories);
-#endif
+    for (const auto& engine : built_serve_engines()) engine.install(factories);
 }
 namespace {
 std::string text(const model_description::ModelDescription& d, const char* key) {
@@ -44,49 +45,51 @@ std::string text(const model_description::ModelDescription& d, const char* key) 
     if (!s) throw std::invalid_argument(std::string("description missing string: ") + key);
     return *s;
 }
-void serve(const HttpServerConfig& config, HttpHandler handler, SessionRuntime& runtime, SessionService& service) {
-    HttpServer server(config, std::move(handler));
-    std::once_flag stopped;
-    const auto stop = [&] { std::call_once(stopped, [&] { service.shutdown(); server.stop(); }); };
-    std::exception_ptr owner_error;
-    std::thread owner;
-    try {
-        server.listen();
-        service.listening(config, server.port());
-        owner = std::thread([&] {
-            try { runtime.run(); } catch (...) { owner_error = std::current_exception(); }
-            stop();
-        });
-        server.serve();
-    } catch (...) {
-        service.failed(); runtime.shutdown(); stop();
-        if(owner.joinable())owner.join();
-        throw;
-    }
-    runtime.shutdown(); stop();
-    if(owner.joinable())owner.join();
-    if(owner_error)std::rethrow_exception(owner_error);
-}
 
 }
 int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& out,
         std::ostream& error, const ServeShell& shell) {
+    std::string startup_family;
+    std::string startup_backend;
+    std::string_view startup_stage;
+    const auto report_failure = [&](std::string_view reason, bool configuration_error) {
+        if (!startup_stage.empty()) {
+            const auto origin = configuration_error || startup_stage == "validate"
+                ? profile::DeclineOrigin::resolver : profile::DeclineOrigin::load;
+            profile::record_decline({"serve-startup", "serve", "failed", origin,
+                "stage=" + std::string(startup_stage) + " family=" + startup_family + " backend=" + startup_backend,
+                reason.empty() ? "service startup failed" : std::string(reason)}, error);
+        }
+        error << "strix-serve: " << reason << '\n';
+        return 2;
+    };
     try {
         // --serve-config FILE: the shell options below, validated and expanded in front of the command line
         using config_file::Kind;
         static constexpr config_file::Option shell_options[] = {
             {"model", "--model", Kind::value}, {"registry_root", "--registry-root", Kind::path}, {"registry", "--registry", Kind::path},
-            {"description", "--description", Kind::value}, {"bind", "--bind", Kind::value}, {"port", "--port", Kind::value}};
+            {"description", "--description", Kind::value}, {"bind", "--bind", Kind::value}, {"port", "--port", Kind::value},
+            {"profile", "--profile", Kind::value}, {"backend", "--backend", Kind::value}, {"asset", "--asset", Kind::path},
+            {"device_count", "--device-count", Kind::value}, {"concurrency", "--concurrency", Kind::value},
+            {"placement", "--placement", Kind::value},
+            {"prefix_cache_intermediate_limit", "--prefix-cache-intermediate-limit", Kind::value},
+            {"all_on", "--all-on", Kind::flag}, {"all_on_band", "--all-on-band", Kind::value},
+            {"loop", "--loop", Kind::value}, {"loop_exit", "--loop-exit", Kind::value},
+            session::kv_precision::kServeConfigOption};
         auto file = config_file::expand(argc, argv, shell_options);
         if (file.print) { out << file.effective; return 0; }
         std::vector<char*> expanded;
         for (auto& arg : file.argv) expanded.push_back(arg.data());
         argc = static_cast<int>(expanded.size());
         argv = expanded.data();
-        std::string root = ".", registry = "models/registry.toml", model, description;
+        std::string root = shell.registry_root, registry = "models/registry.toml", model, description;
         std::vector<std::string> family_args;
         HttpServerConfig config;
+        ServeShell::NativeRequest request;
         bool list = false, inspect = false, family_inspect = false;
+        std::optional<pair::StartupMode> pair_mode;
+        std::optional<Json> pair_receipt;   // a mode the shell resolved for a family whose engine does not read it
+        std::optional<std::uint32_t> device_count;
         const auto value = [&](int& i) {
             if (++i >= argc) throw std::invalid_argument("missing option value");
             return std::string(argv[i]);
@@ -95,7 +98,16 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             const std::string arg = argv[i];
             if (arg == "--") { while (++i < argc) family_args.emplace_back(argv[i]); break; }
             if (arg == "--help" || arg == "-h") {
-                out << "strix-serve --model FAMILY|ID|NAME [family arguments]\n"
+                out << "strix-serve --model FAMILY|ID|NAME [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--asset PATH]\n"
+                    "  --backend hip|cuda --native-profile --print-effective-config [-- ENGINE_ARGS]\n"
+                    "  --topology FILE --rank R --device-count N --concurrency N --placement FORM --placement-prompt-rows N\n"
+                    "  (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
+                    "  --pair-mode auto|replica|split|disaggregate (native HIP route of every family: the engine's own\n"
+                    "              ledger where it reads the option, the model's [multi_device] declaration otherwise)\n"
+                    "  --pair --replica URL --replica URL (route to two running workers)\n"
+                    "  Family options: --pair-form --pair-cut --pair-placement --pair-split-tail\n"
+                    "                  --pair-receipt --pair-timing --pair-port --pair-mbps --pair-decode-batch\n"
+                    "  --prefix-cache-intermediate-limit N\n"
                     "  --registry-root DIR --registry PATH --description PATH\n"
                     "  --list-models --inspect --family-inspect --bind ADDRESS --port N\n"
                     "Use -- before family arguments that overlap shell options.\n"
@@ -106,12 +118,91 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             else if (arg == "--registry") registry = value(i);
             else if (arg == "--model") model = value(i);
             else if (arg == "--description") description = value(i);
+            else if (pair::is_mode_option(arg))
+                pair::take_mode(pair_mode, arg, [&] { return value(i); });
+            else if (arg == "--pair") {
+                if (request.pair) throw std::invalid_argument("duplicate --pair");
+                request.pair = true;
+            } else if (arg == "--replica") request.pair_replicas.push_back(value(i));
+            else if (arg == "--profile" || arg.starts_with("--profile=")) {
+                if (request.tier) throw std::invalid_argument("duplicate --profile");
+                request.tier = profile::parse_tier(arg == "--profile" ? value(i) : arg.substr(10));
+            } else if (arg == "--all-on") {
+                if (request.all_on) throw std::invalid_argument("duplicate --all-on");
+                request.all_on = true;
+            } else if (arg == "--all-on-band") {
+                request.all_on_band = value(i);
+            } else if (arg == "--loop") {
+                if (!request.loop.empty()) throw std::invalid_argument("duplicate --loop");
+                request.loop = value(i);
+                (void)profile::loop::parse_value_text(request.loop);
+            } else if (arg == "--loop-exit") {
+                if (!request.loop_exit.empty()) throw std::invalid_argument("duplicate --loop-exit");
+                request.loop_exit = value(i);
+                (void)profile::loop::parse_exit_text(request.loop_exit);
+            } else if (arg == "--native-profile") {
+                if (request.native_profile) throw std::invalid_argument("duplicate --native-profile");
+                request.native_profile = true;
+            } else if (arg == "--asset") request.asset = value(i);
+            else if (arg == kPrefixIntermediateOption) {
+                if (request.prefix_intermediate_limit)
+                    throw std::invalid_argument("duplicate --prefix-cache-intermediate-limit");
+                request.prefix_intermediate_limit = parse_prefix_intermediate_limit(value(i));
+            }
+            else if (arg == "--backend") {
+                request.backend = value(i);
+                if (request.backend == "intel")
+                    throw std::invalid_argument("--backend intel is a family reference option. Pass it after -- for a family that supports it "
+                                                "or use a dedicated model reference executable. strix-serve supports hip or cuda at the shell level.");
+                if (request.backend == "vulkan" || request.backend == "metal")
+                    throw std::invalid_argument("--backend " + request.backend + " only exposes the RMSNorm operator reference. "
+                                                "strix-serve supports hip or cuda at the shell level.");
+                if (request.backend != "hip" && request.backend != "cuda")
+                    throw std::invalid_argument("--backend requires hip or cuda");
+            }
+            else if (arg == "--topology") {
+                if (!request.topology.empty()) throw std::invalid_argument("duplicate --topology");
+                request.topology = value(i);
+            } else if (arg == "--rank") {
+                if (!request.rank.empty()) throw std::invalid_argument("duplicate --rank");
+                request.rank = value(i);
+                family_args.insert(family_args.end(), {"--rank", request.rank});
+            } else if (arg == "--device-count") {
+                const auto number = value(i);
+                unsigned devices = 0;
+                const auto parsed = std::from_chars(number.data(), number.data() + number.size(), devices);
+                if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size() || devices < 1 || devices > 64)
+                    throw std::invalid_argument("--device-count requires an integer in 1..64");
+                request.placement.devices = devices;
+                device_count = devices;
+            } else if (arg == "--concurrency") {  // requests expected in flight (default 1): the model's regimes may pick replicas
+                const auto number = value(i);
+                std::uint64_t ready = 0;
+                const auto parsed = std::from_chars(number.data(), number.data() + number.size(), ready);
+                if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size() || ready < 1 || ready > 4096)
+                    throw std::invalid_argument("--concurrency requires an integer in 1..4096");
+                request.placement.ready_requests = ready;
+            } else if (arg == "--placement-prompt-rows") {
+                if (request.placement.prompt_rows) throw std::invalid_argument("duplicate --placement-prompt-rows");
+                const auto number = value(i);
+                std::uint32_t rows = 0;
+                const auto parsed = std::from_chars(number.data(), number.data() + number.size(), rows);
+                if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size() || rows == 0 || rows == UINT32_MAX)
+                    throw std::invalid_argument("--placement-prompt-rows requires a positive row count below UINT32_MAX");
+                request.placement.prompt_rows = rows;
+            } else if (arg == "--placement") {
+                const auto form = value(i);
+                request.placement.placement = profile::multi_device::parse_form(form);
+                if (!request.placement.placement)
+                    throw std::invalid_argument("--placement requires single, replica, layers, tensor, speculation, hybrid_ep_tp or prefill_decode");
+            }
+            else if (arg == "--print-effective-config") request.print = true;
             else if (arg == "--list-models") list = true;
             else if (arg == "--inspect") inspect = true;
             else if (arg == "--family-inspect") family_inspect = true;
-            else if (arg == "--bind") config.bind_address = value(i);
+            else if (arg == "--bind") config.bind_address = request.bind = value(i);
             else if (arg == "--port") {
-                const auto number = value(i);
+                const auto& number = request.port = value(i);
                 unsigned port = 0;
                 const auto parsed = std::from_chars(number.data(), number.data() + number.size(), port);
                 if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size() || port > 65535)
@@ -149,7 +240,9 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         bool exact = false;
         for (const auto& e : entries) if (e.id == model || e.name == model) exact = true;
         for (const auto& e : entries) {
-            if (!model.empty() && !(exact ? e.id == model || e.name == model : e.family == model)) continue;
+            // A row marked select = "exact" (a second described contract of a family) never answers the family alias.
+            if (!model.empty() && !(exact ? e.id == model || e.name == model : e.family == model && e.select != "exact"))
+                continue;
             if (!description.empty() && fs::path(e.description).lexically_normal() != fs::path(description).lexically_normal()) continue;
             selected.push_back(&e);
         }
@@ -162,31 +255,178 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 << '\t' << selection.model.description << '\t' << (factory ? "built" : "unbuilt") << '\n';
             return 0;
         }
+        if (request.pair || !request.pair_replicas.empty()) {
+            if (!request.pair) throw std::invalid_argument("--replica requires --pair");
+            if (!shell.launch) throw std::invalid_argument("this server shell has no pair router launcher");
+            if (pair_mode || std::ranges::any_of(selection.arguments, pair::is_mode_option))
+                throw std::invalid_argument("set --pair-mode when starting workers before launching their router");
+            if (family_inspect || device_count.value_or(1U) > 1U || request.placement.placement ||
+                request.placement.prompt_rows || request.placement.ready_requests > 1)
+                throw std::invalid_argument("--pair has its own placement and cannot be combined with worker inspection");
+            return shell.launch(selection, request, out);
+        }
+        if (request.asset.empty() && selection.arguments.empty() && selection.description.find("presets")) {
+            auto local = profile::load_model_launch(".", selection.model.name, "serve");
+            request.asset = std::move(local.asset);
+            selection.arguments = std::move(local.args);
+            if (request.backend.empty()) request.backend = std::move(local.backend);
+        }
+        if (pair_mode) {
+            if (request.asset.empty() && selection.arguments.empty())
+                throw std::invalid_argument("--pair-mode requires an engine asset");
+            if (!request.backend.empty() && request.backend != "hip")
+                throw std::invalid_argument("--pair-mode requires the native HIP route");
+            if (request.placement.placement || device_count.value_or(1U) > 1)
+                throw std::invalid_argument("--pair-mode selects placement; omit --placement and --device-count");
+            // One resolver with the strix launcher (strix/profile/pair_mode.hpp): an engine that reads the option
+            // receives it; every other family is resolved from its [multi_device] declaration.
+            if (profile::engine_reads_pair_mode(selection.model.family))
+                selection.arguments.emplace_back(pair::mode_argument(*pair_mode));
+            else if (std::ranges::any_of(selection.arguments, pair::is_mode_option))
+                throw std::invalid_argument("duplicate --pair-mode");
+            else {
+                request.placement.asset = request.asset;
+                pair_receipt = profile::resolve_launcher_pair_mode(*pair_mode,
+                    {selection.model.family, selection.model.name}, selection.description, request.tier,
+                    request.placement, "strix-serve");
+            }
+        }
+        profile::multi_device::configure_topology(request.placement, request.topology, device_count, request.rank, selection.arguments);
+        request.placement.asset = request.asset;
+        const bool n_rank_inspection = request.placement.devices > 2;
+        if (n_rank_inspection && request.placement.asset.empty() && !selection.arguments.empty() &&
+            !std::string_view(selection.arguments.front()).starts_with('-'))
+            request.placement.asset = selection.arguments.front();
+        const std::string_view backend = request.backend.empty() ? "hip" : std::string_view(request.backend);
+        const bool start_service = !request.print && !family_inspect;
+        if (start_service) {
+            startup_family = selection.model.family;
+            startup_backend = request.backend.empty() ? "auto" : request.backend;
+            startup_stage = "validate";
+        }
+        const auto native_option = profile::native_profile_option(selection.arguments);
+        const auto native_word = native_option ? std::optional<std::string>(*native_option) : std::nullopt;
+        const bool migrated = profile::uses_native_resolution(selection.description, backend, request.tier);
+        const bool native = request.native_profile || migrated ||
+            (!request.tier && !request.print && native_word.has_value());
+        const bool preset_requested = native || request.tier || request.print ||
+            !request.asset.empty() || !request.backend.empty();
+        const bool placement_requested = request.placement.placement || request.placement.devices != 1;
+        const auto placement_for = [&](std::string_view backend_name) {
+            if (native) {
+                auto query = request.placement;
+                if (request.tier) query.tier = *request.tier;
+                else if (native_word) {
+                    try { query.tier = profile::parse_tier(*native_word); } catch (const std::invalid_argument&) {}   // the engine rejects it
+                } else if (migrated) query.tier = profile::model_default_tier(selection.description);
+                return profile::multi_device::resolve(selection.description, query);
+            }
+            return profile::resolve_model_preset(selection.description, request.tier, backend_name, request.placement).placement;
+        };
+        // --loop / STRIX_LOOP: the decision shared with the strix launcher.
+        const auto loop = profile::loop::launch(&selection.description, request.tier, request.loop, request.loop_exit);
+        if (!request.print) profile::loop::admit(loop);
+        if (request.print && (n_rank_inspection || (request.asset.empty() && selection.arguments.empty()))) {
+            if (request.native_profile) throw std::invalid_argument("--native-profile inspection requires an engine asset");
+            auto effective = profile::resolve_model_preset(selection.description, request.tier, backend, request.placement).config;
+            if (loop.reported()) effective.set("loop", loop.json());
+            if (pair_receipt) effective.set("pair_mode", *pair_receipt);
+            out << effective.dump() << '\n';
+            return 0;
+        }
+        // A pair mode the shell resolved leaves its receipt on every path that goes on from here: as a member of
+        // the effective configuration the shell prints, and as a `pair-mode {...}` line wherever another component
+        // (a backend launcher, an engine's own inspection) writes the rest.
+        const auto pair_receipt_line = [&] {
+            if (pair_receipt) out << "pair-mode " << pair_receipt->dump() << '\n' << std::flush;
+        };
+        // --all-on / STRIX_ALL_ON=1: the resolver shared with the strix launcher; one line per lever, then the exports.
+        std::optional<profile::all_on::Scope> all_on;
+        if (request.all_on || profile::all_on::env_requested())
+            all_on.emplace(profile::all_on::begin(&selection.description, request.tier, backend, request.all_on_band, out,
+                                                  !request.print, selection.arguments));
+        const bool external_cuda = backend == "cuda" && !(factory && factory->serves_cuda);
+        if ((preset_requested || placement_requested) && (!factory || external_cuda) && shell.launch) {
+            // The native handoff carries the whole query (device count, placement) to the backend launcher, which
+            // resolves it again; refuse here first so no launch starts for a form one engine does not execute.
+            if (!request.print) profile::multi_device::admit(placement_for(backend), profile::multi_device::Executor::engine);
+            startup_stage = {};
+            // The launcher starts the plain worker (no --pair-mode reaches it): the receipt is written first.
+            pair_receipt_line();
+            return shell.launch(selection, request, out);
+        }
         if (!factory) {
             error << "known family '" << selection.model.family << "' has no built shared serve adapter; legacy entry points remain separate\n";
             return 3;
         }
+        if (external_cuda) throw std::invalid_argument("no CUDA launcher in this build");
+        if (!request.topology.empty() && !request.print)
+            selection.arguments.insert(selection.arguments.end(), {"--topology", request.topology});
+        std::optional<profile::PresetScope> scope;
+        if (placement_requested && !preset_requested)
+            profile::multi_device::admit(placement_for(backend), profile::multi_device::Executor::engine);
+        if (preset_requested) {
+            if (!request.asset.empty()) {
+                selection.arguments.insert(selection.arguments.begin(), request.asset);
+                if (!factory->asset_option.empty())
+                    selection.arguments.emplace(selection.arguments.begin(), factory->asset_option);
+            }
+            if (native) {
+                if (!request.print) profile::multi_device::admit(placement_for(backend), profile::multi_device::Executor::engine);
+                profile::append_native_profile(selection.arguments, request.tier);
+                if (request.print) {
+                    pair_receipt_line();   // the engine prints its own configuration
+                    selection.arguments.emplace_back("--print-effective-config");
+                }
+                scope.emplace(false);
+            } else {
+                const auto preset = profile::resolve_model_preset(selection.description, request.tier, backend, request.placement);
+                // This process serves one worker: only `single` executes here (replicas run behind strix-router).
+                if (!request.print) profile::multi_device::admit(preset.placement, profile::multi_device::Executor::engine);
+                preset.append_options(selection.arguments);
+                if (request.print) {
+                    auto effective = preset.config;
+                    if (pair_receipt) effective.set("pair_mode", *pair_receipt);
+                    out << effective.dump() << '\n' << std::flush;
+                    selection.arguments.emplace_back("--print-effective-config");
+                }
+                scope.emplace();
+            }
+        }
+        selection.sampler_options = validate_sampling_startup_environment(factory->sampling_default);
+        const PrefixIntermediateScope prefix_scope(request.prefix_intermediate_limit);
         factory->validate(selection);
         if(factory->early_exit) if(auto result=factory->early_exit(selection,out)) return *result;
         if (family_inspect) { factory->inspect(selection, out); return 0; }
+        if (start_service) pair_receipt_line();
+        if (start_service) startup_stage = "load";
+        const auto serve_leader = [&](SessionService& service, bool owner_on_caller) {
+            service.configure_listener(config);
+            startup_stage = {};
+            if (!shell.serve) { serve_session(config, service, owner_on_caller); return; }
+            auto& runtime = service.runtime();
+            const HttpHandler handler = [&](const HttpRequest& http_request, HttpResponseWriter& writer) {
+                service.handle(http_request, writer);
+            };
+            try { shell.serve(config, handler, runtime); }
+            catch (...) { service.failed(); runtime.shutdown(); service.shutdown(); throw; }
+            runtime.shutdown(); service.shutdown(); service.stopped();
+        };
+        if (factory->create_scoped)
+            return factory->create_scoped(selection, [&](SessionService& service) { serve_leader(service, true); });
         auto service = factory->create(selection);
         if (!service) throw std::runtime_error("factory returned no service");
         if (auto result=service->startup()) return *result;
         if (service->role() == ServiceRole::follower) {
+            startup_stage = {};
             try { const int result=service->follow(); service->shutdown(); return result; }
             catch (...) { service->failed(); service->shutdown(); throw; }
         }
-        service->configure_listener(config);
-        auto& runtime = service->runtime();
-        try {
-            const HttpHandler handler = [&](const HttpRequest& request, HttpResponseWriter& writer) { service->handle(request, writer); };
-            if (shell.serve) shell.serve(config, handler, runtime);
-            else serve(config, handler, runtime, *service);
-        } catch (...) { service->failed(); runtime.shutdown(); service->shutdown(); throw; }
-        runtime.shutdown(); service->shutdown(); service->stopped();
+        serve_leader(*service, false);
         return 0;
-    } catch (const std::exception& e) { error << "strix-serve: " << e.what() << '\n'; return 2; }
-    catch (...) { error << "strix-serve: service failure\n"; return 2; }
+    } catch (const std::invalid_argument& e) { return report_failure(e.what(), true); }
+    catch (const std::exception& e) { return report_failure(e.what(), false); }
+    catch (...) { return report_failure("service failure", false); }
 }
 int run(int argc, char** argv) {
     ServiceFactories factories;

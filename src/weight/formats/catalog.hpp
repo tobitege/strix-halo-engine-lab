@@ -36,7 +36,7 @@ std::span<const FormatDescriptor> exl3_formats();
 std::span<const FormatDescriptor> channel_formats();
 std::span<const FormatDescriptor> nvfp4_formats();
 Status decode_plain(const WeightView&, const std::vector<Byte>&, std::vector<float>&);
-Status decode_ggml(const WeightView&, const std::vector<Byte>&, std::vector<float>&);
+Status decode_ggml(const WeightView&, std::vector<Byte>&, std::vector<float>&);
 Status decode_ds41(const WeightView&, const std::vector<Byte>&, std::vector<float>&);
 Status decode_packed(const WeightView&, const std::vector<Byte>&, std::vector<float>&);
 Status decode_fp8(const WeightView&, const std::vector<Byte>&, std::vector<float>&);

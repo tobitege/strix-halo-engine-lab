@@ -1,6 +1,7 @@
 #pragma once
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 #include <stdexcept>
 
@@ -20,6 +21,37 @@ struct SmallProgress {
     }
     static constexpr bool eligible(std::size_t bytes) noexcept {
         return bytes != 0 && bytes <= max_frame_bytes;
+    }
+};
+
+// The governed form of the switch (STRIX_XPORT_SMALL_SPIN). The policy only decides where the progress thread waits
+// between two small frames: it never changes a byte on the wire or an order of frames, so it is bitwise for every
+// tier. "0" is the off switch; "1" spins on every channel; "auto" spins on the latency-bound channels, those whose
+// frames move on the progress thread's eager loop (ChannelOptions::eager_bytes != 0). Unset keeps the binding's
+// default, which stays off until the binding's own receipt makes it "auto".
+struct SmallProgressPolicy {
+    enum class Mode : std::uint8_t { off = 0, on = 1, automatic = 2 };
+    Mode mode = Mode::off;
+    bool explicit_switch = false;  // the environment decided, not the binding's default
+
+    [[nodiscard]] static SmallProgressPolicy resolve(const char* value, Mode binding_default = Mode::off) {
+        if (value == nullptr || *value == '\0') return {binding_default, false};
+        const std::string_view text(value);
+        if (text == "0") return {Mode::off, true};
+        if (text == "1") return {Mode::on, true};
+        if (text == "auto") return {Mode::automatic, true};
+        throw std::invalid_argument("STRIX_XPORT_SMALL_SPIN must be 0, 1 or auto");
+    }
+    // The channel spins between small frames.
+    [[nodiscard]] constexpr bool on(std::size_t eager_bytes) const noexcept {
+        return mode == Mode::on || (mode == Mode::automatic && eager_bytes != 0);
+    }
+    // This frame (payload and trailer bytes) is followed by the bounded mailbox spin.
+    [[nodiscard]] constexpr bool spins(std::size_t frame_bytes, std::size_t eager_bytes) const noexcept {
+        return on(eager_bytes) && SmallProgress::eligible(frame_bytes);
+    }
+    [[nodiscard]] constexpr const char* describe() const noexcept {
+        return mode == Mode::off ? "0" : mode == Mode::on ? "1" : "auto(eager frames)";
     }
 };
 

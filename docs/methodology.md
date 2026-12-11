@@ -39,8 +39,8 @@ Hardware: **1 node** = one Strix Halo (128 GB). **2 nodes** = two Strix Halo joi
 
 ## Exactness
 
-All engines are exact by default **to their declared reference path**: identical token IDs for the
-same model assets, numerical profile pair, prompt/state and selection policy. Exactness is independent
+EXACT preserves the engine's declared reference path with the same model assets, numerical profile,
+prompt/state and selection policy. A model can choose a different default tier. Exactness is independent
 of speculative decoding and concurrency. Drafting changes how work is proposed; batching, nesting,
 prefix restore and replicas change when it runs. Their gates must preserve each request's complete
 sequence and committed state relative to its reference.
@@ -108,6 +108,81 @@ A one-token step is limited by memory bandwidth (all active weights are read for
 tokens costs far less than 4 or 8 steps. Batched serving goes one step further: joint windows verify the rows of
 several requests together, reading each weight once for all of them.
 
+## Tiers and gate v2
+
+CLI and serving resolve `--profile exact|fast|turbo` through the same profile rules. Each lever
+declares a versioned identity, its admitted device and workload regime, receipts, tier default
+and off switch. Use the same binary for every tier and every lever arm. Select the profile and
+apply off switches at runtime, with a process restart when the route reads the switch at load.
+
+| Tier | Admission |
+| --- | --- |
+| EXACT | Preserve the declared reference bit for bit. Schedule changes require complete token, logit or state identity evidence and machine-code identity for untouched kernels. Use BASE beside measurements when the device path has only its own reference. |
+| FAST | A bit-changing lever must pass gate v2 against the same engine's EXACT reference and show a measured gain in its enabled regime. It defaults on in FAST for that regime. |
+| TURBO | Under `--profile turbo`, inherit FAST and automatically enable levers that pass the TURBO gate and beat FAST in their measured regimes. A lever that passes FAST belongs in FAST. |
+
+Gate v2 scores held-out labels that neither arm generated. Declare each plain-text window's
+content class and prompt-length band before scoring. Collect an EXACT reference and its
+evaluation-order null on the same rows. The null must exercise a genuine one-ULP-class change.
+The gate refuses a missing or bit-identical null. For MoE arithmetic comparisons, replay the reference
+expert IDs and weights and report free-running route flips against the free-running null.
+
+| Base bar | FAST | TURBO |
+| --- | ---: | ---: |
+| KL divergence, maximum | 0.02 | 0.12 |
+| Top-1 agreement, minimum | 0.93 | 0.85 |
+| Candidate minus reference NLL, maximum (nats/token) | 0.01 | 0.06 |
+| Candidate-to-null free-running route flip ratio, maximum | 1.5 | 3.0 |
+
+### FAST class rule
+
+In the gate revision with class verdicts, FAST judges each declared content class and the
+pooled total. A class needs at least 800 scored rows for a final verdict. The pooled run
+also needs at least 800 scored dNLL rows. A frozen qualification plan can require both
+content-class and prompt-band partitions. An undersized or unresolved partition remains
+provisional and keeps the lever opt-in.
+
+With at least three consistent null arms, pool each arm by row within the class or
+total. For each of KL, top-1 disagreement and dNLL with null evidence, use the larger of
+the base bar and the mean of the null-arm values plus two sample standard deviations.
+The adjusted dNLL pass bar is capped at 0.03 nats/token. With fewer null arms, the total
+uses the base bars and a class uses the larger of the base KL and disagreement bars
+and 1.5 times the corresponding null value. The dNLL pass bar remains 0.01 in that case.
+
+KL has pass and fail states. Let `L` be the effective disagreement bar and `n` the number
+of scored rows. Top-1 passes at disagreement up to `L` and fails above
+`L + 2 sqrt(L (1 - L) / n)`. dNLL passes at its effective bar and fails above the bar plus
+two candidate row standard errors. The intervals between pass and fail are UNRESOLVED.
+
+FAST reports the individual window thresholds as diagnostics. A window fails the catastrophe
+guard when KL exceeds `max(0.06, 3 × mean null KL)` or top-1 agreement falls below 0.85.
+The free-running MoE flip ratio keeps its independent bound.
+
+### TURBO window rule
+
+TURBO keeps the per-window rules. The window KL and disagreement pass bars use the larger
+of the base bar and 1.5 times the corresponding window null. Top-1 uses the same sampling
+interval formula. dNLL passes at 0.06 and fails above 0.06 plus two row standard errors,
+with the candidate standard error capped at 1.5 times the null's when that null is available.
+A final passing class can clear an unresolved window in that class. Any window above 0.5 KL
+or below 0.70 top-1 agreement fails the catastrophe guard.
+
+The separate pooled null-floor diagnostic always appears. With explicit `--allow-null-floor`,
+a pooled null that fails a base bar or is within two null standard errors of failing can
+relax that bar to null KL plus 0.02, null agreement minus 0.01, or null dNLL plus 0.01.
+Each adjustment can only relax its base bar. A passing floor can clear the corresponding
+failed or unresolved FAST total metric. The window, class and route-flip bounds still apply.
+
+The gate prints reference NLL per window. A candidate that beats the reference by more
+than three standard errors without a corresponding null movement triggers a reference
+check. A reference window with NLL far above the others also holds qualification.
+
+The verdicts are PASS, FAIL, UNRESOLVED and HOLD. A compiler pass and native operator
+check precede model fidelity and complete-workload measurements. Published timing identifies
+the dated build, device and power state, tier, workload regime and repetition count where
+recorded. For a pair route, distinguish comparisons between two schedules on the pair
+from a one-device-to-pair comparison.
+
 ## Model fidelity
 
 **Quality is measured, not assumed.** A teacher-forced harness compares the engine's full output distribution with
@@ -134,10 +209,12 @@ Methodology: [docs/engine/prefill/teacher-forced-tiled-prefill.md](engine/prefil
 
 ## Defaults and off switches
 
-Start with the plain command for the selected engine. Production optimizations are **ON by default**
-when their model, shape, resource and reference guards pass. Legacy opt-in organization flags can take
-over route selection and decline the automatic path. Required assets, rank arguments and explicit
-numerical policies remain part of the launch contract.
+Start with the plain command for the selected engine. FAST is the default production profile. Selecting
+`--profile turbo` inherits FAST and automatically enables the eligible TURBO levers. The same
+rule applies to each tier in CLI, server and deployment presets. A lever runs automatically
+when its assigned tier and its model, shape, resource and reference guards admit it. Individual
+lever switches only disable a lever for controls such as A/B runs. Explicit topology options,
+required assets and rank arguments are part of the launch contract.
 
 | Engine | Inspect before device work | Master baseline |
 |---|---|---|

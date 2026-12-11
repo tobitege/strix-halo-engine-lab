@@ -52,9 +52,9 @@ and splits each activation into `high = RNE16(x)` and
 run on high and low, and each output is `h + l * 2^-12` in FP32. In
 `hilo_k128` both chains restart every 128 inputs and the block parts are
 added in increasing K (`s = s + part`, separately rounded FP32 adds). `emulate_linear_v2`
-(`emulator.cpp`) is the specification; every device kernel (`hilo_gemm`,
-`hilo_direct`, `staged_hilo`, the fused gate/up with its low panel and the
-narrow tiles) equals it byte for byte in `strix-gemma4-prefill-device-tests`.
+(`emulator.cpp`) is the specification; the linears run on the shared FP16 tall
+GEMM's hi/lo form (`src/core/f16_dense_tall_hilo.hpp`), and it and the fused
+gate/up with its low panel equal it byte for byte in `strix-gemma4-prefill-device-tests`.
 The precision is chosen per linear by a `LinearPolicy`, a list of
 `regex=mode` rules (`fp16`, `exact`, `hilo`, `hilo_k128`; first match wins),
 for example `ple_model=fp16;.*=hilo`. `strix-gemma4-prefill-check` takes it as
@@ -100,6 +100,37 @@ Norms, residuals, nonlinearities, PLE embedding boundaries, RoPE and canonical
 attention retain `g4-v1` semantics. Bulk norms use the target library's public primitive; the
 elementwise PLE and RoPE stages preserve its operation boundaries. All
 producer rows of the prompt chunk stay in the unpublished overlay.
+
+Row liveness (`LAST_KV`, `include/strix/prefill_row_liveness.hpp`): layers 24..41
+own no K/V, so a pass's rows run only up to the last layer that owns K/V or that a
+consumer taps; above it only a read last row continues (logits now or kept for
+`last_logits()`), and only on the exact route (decode-target linears and canonical
+attention give a row the same bytes whatever rows share the call). The engine calls
+`keep_last_row(false)`: its chunks end after layer 23's K/V writes (layer 35 with
+block-drafter taps; no cut when every row's final output is read). Committed KV,
+last logits and taps are unchanged (`strix-gemma4-prefill-check --last-kv-ab`).
+`STRIX_G4_PREFILL_LAST_KV=0` runs every layer for every row.
+A last row read only as the MTP drafter's hidden (`HiddenDemand::last_committed`, no logits, not kept) is a
+tolerant reader (`head_row_tolerant`): the one-row tail also runs on the WMMA / a8 / EXL3 linears and flash
+attention, at the row's own position. Committed KV, packs and emitted ids are unchanged; the drafter's input row
+is computed in a one-row call. `STRIX_G4_PREFILL_DRAFT_TAIL=0` keeps the full stack for such a pass.
+
+On the single-device `g4-wmma-pf-v1` plus flash route, the coordinator defers
+the MTP hidden row while more than the anchor remains in the prompt. Those
+chunks stop at K/V or the deepest tap. The last evaluated prompt rows supply
+the drafter's state before it proposes. Set `STRIX_G4_PREFILL_DEFER_DRAFT_HIDDEN=0`
+at startup to request the hidden row per chunk. Backend identity reports
+`prefill_defer_draft_hidden`; request receipts count `defer_draft_hidden` chunks.
+
+With `STRIX_G4_PREFILL_DEFER_GROUPED_HIDDEN=1` at startup (default off, no
+device measurement yet), a prompt's final chunk that shares a prefill call with
+other prompts also defers its MTP hidden row. A pass of several prompts keeps
+only one tolerant tail row, so a read member makes every row run the whole
+stack. With the switch on, the anchor's decode row supplies the drafter's first
+hidden row, and that lane's first decode step has no proposal. Ids and
+committed K/V are unchanged. Such a lane has no prompt-frontier hidden row, so
+it offers no prefix-cache candidate. Unset or `0`, grouped members keep the
+full stack.
 
 Canonical attention evaluates the whole chunk with the kernels in
 `canonical.hip`, byte-identical to the target's `gpu::attention` called row by

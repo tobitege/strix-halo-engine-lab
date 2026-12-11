@@ -1,5 +1,5 @@
 #include "rotary_mock.hpp"
-#include "strix/mtp_draft_contract.hpp"
+#include "strix/spec/mtp/mtp_draft_contract.hpp"
 #include "strix/rotary_descriptor.hpp"
 
 #include <iostream>

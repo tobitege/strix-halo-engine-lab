@@ -375,7 +375,7 @@ int main(int argc, char** argv) {
                 stream.sync();
                 if (hotres) {
                     hotres->begin_token();
-                    for (std::uint32_t r = 0; r < R; ++r) hotres->after_layer(a.layer, host.last_host_ids() + std::size_t{r} * K, K, host.last_done_event());
+                    hotres->after_window(a.layer, host.last_host_ids(), R, K, host.last_done_event());
                     dyn_hits += hotres->token_stats().dynamic_hits;
                     dyn_copies += hotres->token_stats().copies;
                 }

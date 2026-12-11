@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/ple_rolling.hpp"
 #include "strix/ple_direct.hpp"
 #include "strix/ple_discard_safety.hpp"
@@ -63,7 +63,7 @@ struct Config {
     std::uint64_t rolling_positions = 0; // zero preserves the historical planner and receipts
     std::uint64_t rolling_cap_bytes = 0; // zero selects the shared 3 GiB owned-buffer default
     bool strict = true;                  // throw on a bound violation (STRIX_PLE_RECLAIM_STRICT=0: log only, diagnosis)
-    bool stage_prefetch = true;          // c1: gather the next block into the idle staging slot (STRIX_PLE_STAGE_PREFETCH=0 off)
+    bool stage_prefetch = true;          // c1: gather the next block into the idle staging slot (STRIX_PLE_PREPARED_ROWS_PREFETCH=0 off)
     // Drops clean unmapped page cache of a file byte range; returns 0 or an errno (MappedModelFile::drop_page_cache).
     std::function<int(std::uint64_t, std::uint64_t)> drop_page_cache;
     std::function<int()> open_direct_read_only; // returns an owned descriptor of this backing
@@ -95,7 +95,7 @@ struct PromptPlan {
     std::vector<std::uint32_t> rows;
     Stats stats;
 };
-[[nodiscard]] PromptPlan plan_prompt(const Config& config, const PleHashContract& contract,
+[[nodiscard]] PromptPlan plan_prompt(const Config& config, const PleHistoryHashContract& contract,
     std::span<const std::uint32_t> prompt);
 [[nodiscard]] std::uint64_t decode_allowance(std::uint64_t generate_tokens, std::uint64_t lookups_per_token,
     std::uint64_t heads, std::uint64_t page, std::uint64_t requested_bytes = 0);
@@ -119,7 +119,7 @@ public:
     // then drops the reclaim intervals (MADV_RANDOM, MADV_DONTNEED on this mapping's PTEs, page-cache drop) and starts
     // the helper, which prefetches the first ahead_rows suffix positions.
     // Automatic setup defers diagnostics until success so a rejected attempt can fall back to the warm path silently.
-    Prefetcher(Config config, const PleHashContract& contract, std::span<const std::uint32_t> prompt,
+    Prefetcher(Config config, const PleHistoryHashContract& contract, std::span<const std::uint32_t> prompt,
         bool automatic = false);
     ~Prefetcher();
     Prefetcher(const Prefetcher&) = delete;
@@ -169,7 +169,7 @@ public:
         bool stage_error = false;                                // the c1 worker failed (inline gather used)
         std::uint64_t stage_ns = 0, stage_wait_ns = 0, stage_majflt = 0;  // worker time (hidden), join wait (exposed)
     };
-    void on_gather(std::uint64_t first_position, std::span<const PleHashResult> hashes, const GatherReceipt& receipt);
+    void on_gather(std::uint64_t first_position, std::span<const PleHistoryHashResult> hashes, const GatherReceipt& receipt);
     // c1: the precomputed row ids of prompt positions [first, first + n) with n = min(max_count, prompt - first)
     // (n x heads() ids in out); returns n, 0 if first is past the prompt or the staging prefetch is off. The caller
     // passes its window capacity, so the next block hits whatever size the plan gives it (T, a merged or balanced

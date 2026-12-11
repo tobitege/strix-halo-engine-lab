@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 
 namespace repacked_test {
 using strix::hc_projection_diagnostic::Shape;
@@ -457,7 +458,7 @@ void synthetic(const std::vector<Schedule>& admitted) {
 int main(int argc, char** argv) try {
     repacked_test::schedule_parser_controls(); // CPU-only, before any HIP owner.
     if (argc == 1) {
-        const char* text = std::getenv("STRIX_HC_REPACKED_ADMITTED_SCHEDULES");
+        const char* text = ::strix::levers::raw("STRIX_HC_REPACKED_ADMITTED_SCHEDULES");
         repacked_test::require(text != nullptr, "STRIX_HC_REPACKED_ADMITTED_SCHEDULES required before HIP");
         const auto admitted = repacked_test::parse_schedules(text);
         repacked_test::synthetic(admitted); return 0;

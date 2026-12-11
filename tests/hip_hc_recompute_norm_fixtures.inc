@@ -5,7 +5,7 @@ struct RecomputeFixture {
     Fixture f;
     // STRIX_HC_RECOMPUTE_STREAM_STRIDE (bytes, >= 20480, multiple of 8): the stream row pitch of the timed fixture.
     static inline const std::uint64_t ss = [] {
-        const char* v = std::getenv("STRIX_HC_RECOMPUTE_STREAM_STRIDE");
+        const char* v = ::strix::levers::raw("STRIX_HC_RECOMPUTE_STREAM_STRIDE");
         const std::uint64_t n = v ? std::strtoull(v, nullptr, 0) : 0U;
         return n >= kWidth * 2U && n % 8U == 0U ? n : std::uint64_t{(kWidth + 64U) * 2U};
     }();
@@ -162,7 +162,7 @@ void fixtures_recompute_norm(hipStream_t stream) {
 void time_recompute_norm(unsigned kind, unsigned output, hipStream_t stream) {
     // Immutable inputs in the timed transaction: no reset/copy cost and no drift
     // between arms, including the combine variant. Every destination is overwritten.
-    const unsigned timed_rows = [] { const char* v = std::getenv("STRIX_HC_RECOMPUTE_TIME_ROWS"); return v ? static_cast<unsigned>(std::atoi(v)) : 16384U; }();
+    const unsigned timed_rows = [] { const char* v = ::strix::levers::raw("STRIX_HC_RECOMPUTE_TIME_ROWS"); return v ? static_cast<unsigned>(std::atoi(v)) : 16384U; }();
     RecomputeFixture f(timed_rows, kind, 0U, false, 1e-6F);
     const unsigned low_band = output == 7U ? 3U : 0U;
     f.compare(output, low_band, stream);

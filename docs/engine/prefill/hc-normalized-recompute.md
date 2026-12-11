@@ -1,11 +1,10 @@
 # Exact HC normalized recomputation
 
-Status: implemented candidate, native qualification pending. No performance or
-native equality result is recorded here. `STRIX_QPF2K_HC_RECOMPUTE_NORM=1` enables
-the candidate at eligible sites; `=0` restores the FP32 image. The unset default
-remains OFF until the compiler, byte comparisons and interleaved timing establish
-that ON is exact and not slower. Enabling the production default requires that
-evidence. Restart after changing this cached control. Numerical identity remains
+An unset switch enables the schedule on FlashNext with OUT16 and on Qwen4 HIP TURBO
+with the admitted FP16 OUT16 and inject+norm route. On Qwen4 gfx1151, the 8K and 32K
+TURBO comparisons kept identical logits and saved 193 ms and 868 ms, respectively.
+`STRIX_QPF2K_HC_RECOMPUTE_NORM=1` requests the schedule at eligible sites, and `=0`
+restores the FP32 image. Restart after changing this control. Numerical identity remains
 `fp16-v1+hcout16` when that profile is selected; this control has no registry bit.
 
 The existing inject+norm and combine+inject+norm kernels still store their BF16
@@ -20,9 +19,8 @@ existing FP32 mix. There is no extra launch or stream reread to compute inverse.
 The qpf2k prefetched projection, OUT16 and output3 (including band16/lowband) use a
 separate recompute view, without setting the older `wide.inverse` dispatch field.
 All existing folds, low16 controls, prefetch depth, weight packs/copies and output
-schedules remain eligible. ON prints once per process:
-`HC normalized recompute: ON (byte-identical)`. This is a route witness, not a
-substitute for the pending native comparisons.
+schedules remain eligible. FlashNext logs `HC normalized recompute: ON (byte-identical)` once per process.
+Qwen4 logs `HC prompt recompute: ON` with the admitted geometry and row count.
 
 ## Stream lifetime and site admission
 
@@ -41,16 +39,14 @@ overwrite streams until the current output finishes. The inverse scratch has the
 same stream-ordered lifetime. The test seam also rejects stream/destination
 overlap, and fixtures exercise in-place producers and disjoint consumers.
 
-Admission requires uniform, aligned BF16 rows, H=2560, four streams, rank=320,
-FP32 norm weights, fast prefill, the qpf2k prefetched projection and either OUT16
-or 32-row output3. Unsupported sites keep their existing image and all existing
-folds. These include nonuniform rows, other activation/weight/shape profiles,
-projection-mask bit 3 disabled, the older norm16/inverse modes, HC diagnostic
-checks, and output configurations selecting the base/packed/16-row output instead
-of OUT16/output3. No such site is redirected to a slower consumer. MTP and other
-profiles retain their existing contracts.
+Admission requires uniform, aligned BF16 rows, FP32 norm weights, fast prefill
+and the qpf2k prefetched projection. FlashNext (2560 × 4, rank 320) admits OUT16 and
+explicit 32-row output3. Qwen4 (2048 × 4, rank 256) admits OUT16 with FP16 projection
+operands. Both use a BF16 mirror when the stream pitch is a multiple of 4096 bytes.
+Unsupported output, activation, geometry and diagnostic combinations keep the
+FP32 image.
 
-## Counts at T=16384
+## FlashNext counts at T=16384
 
 There are 10,240 values per row and five 64-column projection CTAs. Each value is
 recomputed once in **each** projection column block (five times); the same value

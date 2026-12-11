@@ -62,7 +62,7 @@ at 128 KiB; the local status is separate from the eight-byte deferred first-erro
 record. Positions that use all visible tokens keep the incumbent direct path.
 For sparse selection the caller resets only its local status, computes the
 unchanged block scores, and invokes the shared backend. A final publisher records
-nonfinite rejection in the distinct `qsa_selection` error domain while preserving
+nonfinite rejection in the distinct `sparse_key_selection` error domain while preserving
 any earlier first error. On rejection it writes safe zero indices before later
 attention gathers. The token completion fence rejects the token before session
 publication; this does not promise rollback of partially written device state.

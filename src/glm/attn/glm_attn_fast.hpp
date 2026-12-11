@@ -9,6 +9,7 @@
 // as glm_dsa.hpp DsaSlot. All pointers are device pointers. Rows = independent sequence slots unless stated.
 #include "glm/kernels/glm_dsa.hpp"
 #include "glm/kernels/glm_tier_a.hpp"
+#include "strix/attn/group_score_plan.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -106,6 +107,11 @@ void dsa_store(const DsaRows& d, const float* latent, const float* key, const fl
 // R11 scores of every visible pool (P_r = (t_r + 1) / 4) -> ordered keys [rows][key_stride] + top-byte histogram.
 // wraw = R1 output of weights_proj [rows][32] (the * 32^-1/2 scale is applied here, as in the host). qI [rows][32][128].
 // p_bound: grid bound (>= every P_r), key_stride >= p_bound.
+using IndexerScoreLaunch = ::strix::attn::group_scan::ScoreLaunch;
+[[nodiscard]] IndexerScoreLaunch indexer_score_launch(unsigned rows, unsigned p_bound, bool same_slot);
+// MLA score schedule the launch will take (staged vs lane); part of the forward-graph key.
+[[nodiscard]] bool mla_scores_staged(unsigned max_tokens, unsigned rows);
+
 void indexer_score(const DsaRows& d, const float* qI, const float* wraw, std::uint32_t* keys, unsigned key_stride,
                    std::uint32_t* hist0, unsigned p_bound, hipStream_t s, bool same_slot = false);
 // R5 exact top-k (k = min(512, P)) + canonical token list: tokens [rows][kTokStride], n [rows].

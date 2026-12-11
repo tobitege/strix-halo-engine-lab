@@ -13,11 +13,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 
 #include "cpu/core/routed_expert.hpp"
+#include "strix/env_flags.hpp"
 
 namespace ex = strix::cpu::expert;
 using u8 = std::uint8_t;
@@ -27,7 +30,7 @@ using i8 = std::int8_t;
 using i32 = std::int32_t;
 
 static int g_fail = 0;
-static unsigned g_cases = 0;
+static unsigned g_cases = 0, g_l3_workers = 0;
 static void expect(bool ok, const std::string& what) {
     if (!ok) { ++g_fail; std::printf("FAIL %s\n", what.c_str()); }
 }
@@ -313,6 +316,23 @@ static bool same(const Out& a, const Out& b) {
     return a.raw.size() == b.raw.size() && std::memcmp(a.raw.data(), b.raw.data(), a.raw.size() * 4) == 0 && a.status == b.status;
 }
 
+// The first difference of two outputs and how many elements differ (diagnostic text of a failed comparison).
+static std::string difference(const Out& a, const Out& b) {
+    if (a.raw.size() != b.raw.size()) return " (sizes differ)";
+    size_t first = a.raw.size(), count = 0;
+    for (size_t i = 0; i < a.raw.size(); ++i)
+        if (std::memcmp(&a.raw[i], &b.raw[i], 4) != 0) { if (first == a.raw.size()) first = i; ++count; }
+    std::string out = " (" + std::to_string(count) + " of " + std::to_string(a.raw.size()) + " values differ";
+    if (count) {
+        u32 x, y; std::memcpy(&x, &a.raw[first], 4); std::memcpy(&y, &b.raw[first], 4);
+        char text[96];
+        std::snprintf(text, sizeof text, "; first at %zu: %08x vs %08x", first, x, y);
+        out += text;
+    }
+    if (a.status != b.status) out += "; status differs";
+    return out + ")";
+}
+
 static void write_tables(const std::string& dir, Rng& r) {
     std::filesystem::create_directories(dir);
     {
@@ -333,14 +353,61 @@ static void write_tables(const std::string& dir, Rng& r) {
     }
 }
 
+static void check_short_bitmap(const std::string& dir) {
+    std::filesystem::create_directories(dir);
+    const u32 bitmap = 0xffffffffU;
+    const u32 hard[] = {0x3e800000U, 0x3f980000U};  // reduced input 0.25 -> synthetic result
+    {
+        std::ofstream bits_file(dir + "/tbl_exp_pm.bin", std::ios::binary);
+        std::ofstream hard_file(dir + "/hard_v_exp_f32.bin", std::ios::binary);
+        bits_file.write(reinterpret_cast<const char*>(&bitmap), sizeof(bitmap));
+        hard_file.write(reinterpret_cast<const char*>(hard), sizeof(hard));
+        bits_file.close();
+        hard_file.close();
+        if (!bits_file || !hard_file) {
+            expect(false, "write short exp fixture");
+            return;
+        }
+    }
+    const HostExp oracle(dir);
+    const ex::Gfx1151Exp exp(dir);
+    const struct { u32 input, output; const char* label; } cases[] = {
+        {0x32b17217U, 0x3f800000U, "below bitmap domain"},
+        {0x32b17218U, 0x3f800001U, "first stored bitmap bit"},
+        {0x32b17243U, 0x3f800001U, "last stored bitmap bit"},
+        {0x32b17244U, 0x3f800000U, "first missing bitmap word"},
+        {0xb2b17218U, 0x3f800000U, "missing negative bitmap word"},
+        {0x3e317218U, 0x3f980000U, "hard entry beyond bitmap storage"},
+        {0xc2c80000U, 0x0000001bU, "subnormal exp result"},
+        {0xc2ce8ed1U, 0x00000000U, "underflow clamp"},
+        {0x42b17219U, 0x7f800000U, "overflow clamp"},
+    };
+    for (const auto& c : cases) {
+        const float x = f_of(c.input);
+        expect(b_of(oracle.expf_(x)) == c.output, std::string("short exp oracle: ") + c.label);
+        expect(b_of(exp.expf(x)) == c.output, std::string("short exp shared: ") + c.label);
+    }
+}
+
+// The oracle rounds every product before the next add, as the library does (both are built with -ffp-contract=off).
+// (1 + 2^-12)^2 - (1 + 2^-11) is 0 with a rounded product and 2^-24 when the compiler fuses it into an FMA.
+static bool oracle_rounds_products() {
+    volatile float a = 1.0F + 0x1p-12F, c = 1.0F + 0x1p-11F;
+    const float x = a, y = c;
+    const float r = x * x - y;
+    return r == 0.0F;
+}
+
 int main() {
+    expect(oracle_rounds_products(), "oracle TU fuses a * b - c into an FMA: build this test with -ffp-contract=off");
     Rng rng(0x5eedULL);
     std::string dir;
     bool synthetic = false;
-    if (const char* e = std::getenv("STRIX_EXP_TABLES")) dir = e;
+    if (const char* e = ::strix::levers::raw("STRIX_EXP_TABLES")) dir = e;
     else {
         dir = (std::filesystem::temp_directory_path() / "strix_expert_test_tables").string();
         write_tables(dir, rng);
+        check_short_bitmap(dir + "/short");
         synthetic = true;
     }
     const HostExp hx(dir);
@@ -350,23 +417,26 @@ int main() {
     const std::vector<Sz> sizes = {{{512, 256}, {1, 2, 3, 5, 8, 13, 16, 40}, 6}, {{2560, 640}, {1, 5, 16, 40}, 4}};
     const unsigned thread_counts[] = {1, 3, 16};
     for (const auto& sz : sizes)
-        for (int gf = 0; gf < 2; ++gf)
-            for (int df = 0; df < 2; ++df) {
-                const Layer L = make_layer(rng, sz.sh, static_cast<ex::GateFormat>(gf), static_cast<ex::DownFormat>(df), sz.experts);
+        for (const auto gf : {ex::GateFormat::q4_k, ex::GateFormat::q5_k})
+            for (const auto df : {ex::DownFormat::q5_1, ex::DownFormat::q8_0}) {
+                const Layer L = make_layer(rng, sz.sh, gf, df, sz.experts);
                 for (u32 n : sz.counts) {
                     Case c = make_case(rng, sz.sh.hidden, sz.experts, n, false);
-                    const std::string tag = std::string(gf ? "q5k" : "q4k") + (df ? "/q8_0 " : "/q5_1 ") + std::to_string(sz.sh.hidden) + "x" +
+                    const std::string tag = std::string(gf == ex::GateFormat::q5_k ? "q5k" : "q4k") +
+                                            (df == ex::DownFormat::q8_0 ? "/q8_0 " : "/q5_1 ") + std::to_string(sz.sh.hidden) + "x" +
                                             std::to_string(sz.sh.ffn) + " n=" + std::to_string(n);
                     const u32 rows = static_cast<u32>(c.rows.size());
                     Out ref = blank(rows, sz.sh.hidden), orc = blank(rows, sz.sh.hidden);
                     { ex::Job j = make_job(L, c, ref); ex::reference_run(j, exp); }
                     oracle_run(hx, L, c, orc);
-                    expect(same(ref, orc), "reference_run vs verbatim oracle: " + tag);
+                    expect(same(ref, orc), "reference_run vs verbatim oracle: " + tag + (same(ref, orc) ? "" : difference(ref, orc)));
                     expect(ref.status == std::vector<u32>(rows, 0), "finite case has no status: " + tag);
                     ++g_cases;
                     for (unsigned t : thread_counts)
                         for (int simd = 0; simd < 2; ++simd) {
                             ex::Executor E(t, exp, simd != 0);
+                            expect(E.l3_workers() < E.threads(), "only background workers can be pinned");
+                            g_l3_workers = std::max(g_l3_workers, E.l3_workers());
                             Out got = blank(rows, sz.sh.hidden);
                             ex::Job j = make_job(L, c, got);
                             E.run(j);
@@ -400,6 +470,8 @@ int main() {
                     for (unsigned t : thread_counts)
                         for (int simd = 0; simd < 2; ++simd) {
                             ex::Executor E(t, exp, simd != 0);
+                            expect(E.l3_workers() < E.threads(), "only background workers can be pinned");
+                            g_l3_workers = std::max(g_l3_workers, E.l3_workers());
                             Out got = blank(rows, sz.sh.hidden);
                             ex::Job j = make_job(L, c, got); E.run(j);
                             expect(same(bref, got), "non-finite executor " + std::string(E.isa()) + " threads=" + std::to_string(t));
@@ -409,6 +481,11 @@ int main() {
             }
     if (synthetic) { std::error_code ec; std::filesystem::remove_all(dir, ec); }
     ex::Executor probe(1, exp);
+    expect(probe.atomic_doorbell() == strix::env_flag_default_off("STRIX_CPU_EXPERT_ATOMIC_DOORBELL"),
+           "CPU expert doorbell policy");
+    const bool l3 = strix::env_flag_default_off("STRIX_CPU_EXPERT_L3");
+    expect(l3 || g_l3_workers == 0U, "expert worker affinity is off by default");
+    if (l3) std::printf("strix-cpu-routed-expert-tests: L3 workers %u\n", g_l3_workers);
     std::printf("strix-cpu-routed-expert-tests: %s (%u cases, tables %s, simd isa %s)\n", g_fail ? "FAILED" : "PASS", g_cases,
                 synthetic ? "synthetic" : "real", probe.isa());
     return g_fail ? 1 : 0;

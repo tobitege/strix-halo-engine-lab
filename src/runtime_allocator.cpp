@@ -49,6 +49,7 @@ RuntimeExecutionMemoryOwner::RuntimeExecutionMemoryOwner(
     RuntimeExecutionMemoryOwner&& other) noexcept
     : allocator_(other.allocator_),
       allocator_owner_(std::move(other.allocator_owner_)),
+      scratch_owner_(std::move(other.scratch_owner_)),
       scratch_(other.scratch_),
       state_(other.state_),
       original_scratch_(other.original_scratch_),
@@ -69,6 +70,7 @@ RuntimeExecutionMemoryOwner::operator=(
         release();
         allocator_ = other.allocator_;
         allocator_owner_ = std::move(other.allocator_owner_);
+        scratch_owner_ = std::move(other.scratch_owner_);
         scratch_ = other.scratch_;
         state_ = other.state_;
         original_scratch_ = other.original_scratch_;
@@ -94,6 +96,13 @@ RuntimeExecutionMemoryOwner::allocate(
     const SerialSessionStateLayout& state_layout,
     RuntimeMemoryAllocator& allocator,
     AllocationGenerationSource& generations) {
+    return allocate_pools(compiled, state_layout, allocator, generations, {});
+}
+
+RuntimeExecutionMemoryOwner RuntimeExecutionMemoryOwner::allocate_pools(
+    const CompiledSerialExecution& compiled, const SerialSessionStateLayout& state_layout,
+    RuntimeMemoryAllocator& allocator, AllocationGenerationSource& generations,
+    std::shared_ptr<const RuntimeExecutionMemoryOwner> scratch_owner) {
     if (compiled.execution_identity == 0 ||
         compiled.arena.total_bytes == 0 ||
         state_layout.layout_identity == 0) {
@@ -105,20 +114,15 @@ RuntimeExecutionMemoryOwner::allocate(
     owner.allocator_ = &allocator;
 
     try {
-        owner.scratch_.execution_identity =
-            compiled.execution_identity;
-        owner.scratch_.arena_bytes =
-            compiled.arena.total_bytes;
-        owner.scratch_.allocation_generation =
-            generations.next();
-        owner.scratch_.arena_base =
-            allocator.allocate_device(
-                owner.scratch_.arena_bytes,
-                compiled.arena.alignment);
-        validate_returned_address(
-            owner.scratch_.arena_base,
-            compiled.arena.alignment,
-            "scratch");
+        if (scratch_owner) {
+            owner.scratch_owner_ = std::move(scratch_owner);
+            owner.scratch_ = owner.scratch_owner_->scratch();
+        } else {
+            owner.scratch_ = {compiled.execution_identity, 0, compiled.arena.total_bytes, generations.next()};
+            owner.scratch_.arena_base = allocator.allocate_device(owner.scratch_.arena_bytes, compiled.arena.alignment);
+            validate_returned_address(owner.scratch_.arena_base, compiled.arena.alignment, "scratch");
+        }
+        validate_execution_memory_binding(compiled.execution_identity, compiled.arena, owner.scratch_);
 
         owner.state_.layout_identity =
             state_layout.layout_identity;
@@ -153,10 +157,6 @@ RuntimeExecutionMemoryOwner::allocate(
                 "host state");
         }
 
-        validate_execution_memory_binding(
-            compiled.execution_identity,
-            compiled.arena,
-            owner.scratch_);
         validate_session_state_memory_binding(
             state_layout,
             owner.state_);
@@ -173,16 +173,29 @@ RuntimeExecutionMemoryOwner RuntimeExecutionMemoryOwner::allocate(
     std::shared_ptr<RuntimeMemoryAllocator> allocator,AllocationGenerationSource& generations) {
     if(!allocator) throw std::invalid_argument("retained runtime allocation requires an actual shared allocator");
     auto owner=allocate(compiled,state_layout,*allocator,generations);
-    owner.allocator_owner_=std::move(allocator);
-    owner.original_scratch_=owner.scratch_;
-    owner.original_state_=owner.state_;
-    owner.allocation_leases_[0]=owner.allocator_->allocation_lease_identity(
-        owner.scratch_.arena_base,owner.scratch_.arena_bytes,false);
-    if(owner.state_.device_bytes) owner.allocation_leases_[1]=owner.allocator_->allocation_lease_identity(
-        owner.state_.device_base,owner.state_.device_bytes,false);
-    if(owner.state_.host_bytes) owner.allocation_leases_[2]=owner.allocator_->allocation_lease_identity(
-        owner.state_.host_base,owner.state_.host_bytes,true);
+    owner.remember_pool_leases(std::move(allocator));
     return owner;
+}
+
+RuntimeExecutionMemoryOwner RuntimeExecutionMemoryOwner::allocate_with_serial_scratch(
+    const CompiledSerialExecution& compiled, const SerialSessionStateLayout& state_layout,
+    std::shared_ptr<const RuntimeExecutionMemoryOwner> scratch_owner, AllocationGenerationSource& generations) {
+    if (!scratch_owner || scratch_owner->borrows_serial_scratch())
+        throw std::invalid_argument("serial scratch requires a primary retained owner");
+    scratch_owner->validate_inventory_ownership();
+    auto allocator = scratch_owner->retained_allocator();
+    auto owner = allocate_pools(compiled, state_layout, *allocator, generations, std::move(scratch_owner));
+    owner.remember_pool_leases(std::move(allocator));
+    return owner;
+}
+
+void RuntimeExecutionMemoryOwner::remember_pool_leases(std::shared_ptr<RuntimeMemoryAllocator> allocator) {
+    allocator_owner_ = std::move(allocator);
+    original_scratch_ = scratch_;
+    original_state_ = state_;
+    allocation_leases_[0] = allocator_->allocation_lease_identity(scratch_.arena_base, scratch_.arena_bytes, false);
+    if (state_.device_bytes) allocation_leases_[1] = allocator_->allocation_lease_identity(state_.device_base, state_.device_bytes, false);
+    if (state_.host_bytes) allocation_leases_[2] = allocator_->allocation_lease_identity(state_.host_base, state_.host_bytes, true);
 }
 
 void RuntimeExecutionMemoryOwner::validate_inventory_ownership() const {
@@ -223,7 +236,7 @@ void RuntimeExecutionMemoryOwner::release() noexcept {
             state_.device_base,
             state_.device_bytes);
     }
-    if (scratch_.arena_base != 0) {
+    if (scratch_.arena_base != 0 && !scratch_owner_) {
         allocator_->free_device(
             scratch_.arena_base,
             scratch_.arena_bytes);
@@ -235,6 +248,7 @@ void RuntimeExecutionMemoryOwner::release() noexcept {
     original_scratch_ = {};
     original_state_ = {};
     allocation_leases_ = {};
+    scratch_owner_.reset();
     // Last: freeing pools above still needs the actual allocator alive.
     allocator_owner_.reset();
 }

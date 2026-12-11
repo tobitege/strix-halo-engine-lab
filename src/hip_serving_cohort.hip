@@ -2,7 +2,7 @@
 #include "strix/hip_serving_greedy_backend.hpp"
 #include "strix/hip_shared_serving_cohort.hpp"
 #include "strix/hip_setup_quiescence.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/runtime_allocator.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -58,12 +58,13 @@ struct HipServingCohort::Impl {
     AllocationGenerationSource generations;
     Stats counters;
     bool failed=false;
-    Impl(std::shared_ptr<const void> owner,std::uint32_t rows,Resolver resolve)
+    Impl(std::shared_ptr<const void> owner,std::uint32_t rows,Resolver resolve,SharedServingGeometry geometry)
         :model_owner(std::move(owner)),resolver(std::move(resolve)) {
         cohort_require(!current_hip_launch_context(),"serving cohort setup requires no active launch scope");
         cohort_require(model_owner!=nullptr,"serving cohort requires retained shared model owners");
-        const auto bytes=HipServingCohort::requested_reservation_bytes(rows);
-        staging.capacity_rows=rows; staging.bytes=bytes;
+        cohort_require(geometry.admitted(),"serving cohort shared geometry is not admitted");
+        const auto bytes=HipServingCohort::requested_reservation_bytes(rows,geometry);
+        staging.capacity_rows=rows; staging.bytes=bytes; staging.geometry=geometry;
         // Exactly one fixed allocation for this retained owner; no rebinding or
         // reuse while any request/event can borrow it.
         staging.allocation_generation=generations.next();
@@ -105,10 +106,13 @@ struct HipServingCohort::Impl {
             "serving cohort mutable owner exceeds its actual native allocation");
     }
 };
-HipServingCohort::HipServingCohort(std::shared_ptr<const void> owner,std::uint32_t rows,Resolver resolver)
-    :impl_(std::make_unique<Impl>(std::move(owner),rows,std::move(resolver))) {}
+HipServingCohort::HipServingCohort(std::shared_ptr<const void> owner,std::uint32_t rows,Resolver resolver,
+    SharedServingGeometry geometry)
+    :impl_(std::make_unique<Impl>(std::move(owner),rows,std::move(resolver),geometry)) {}
 HipServingCohort::~HipServingCohort()=default;
-std::uint64_t HipServingCohort::requested_reservation_bytes(std::uint32_t rows) { return hip_shared_serving_staging_bytes(rows); }
+std::uint64_t HipServingCohort::requested_reservation_bytes(std::uint32_t rows,SharedServingGeometry geometry) {
+    return hip_shared_serving_staging_bytes(rows,geometry);
+}
 HipServingCohort::Stats HipServingCohort::stats() const noexcept { return impl_->counters; }
 bool HipServingCohort::compatible(std::span<SerialGreedyStepBackend* const> backends) const noexcept {
     try {
@@ -121,7 +125,10 @@ bool HipServingCohort::compatible(std::span<SerialGreedyStepBackend* const> back
             const auto* native=impl_->resolver(*backends[i]);
             if(!native || native->failed()) return false;
             const auto key=native->cohort_key();
-            if(key.device!=impl_->guard->device_index() || !key.execution_identity || !key.weights) return false;
+            if(key.device!=impl_->guard->device_index() || !key.execution_identity || !key.weights || !key.model) return false;
+            // A model whose shared geometry is not the staging's keeps the per-request R1 path (no mid-step refusal).
+            if(key.model->hidden_size!=impl_->staging.geometry.hidden ||
+                key.model->shared_expert_intermediate_size!=impl_->staging.geometry.intermediate) return false;
             for(std::size_t j=0;j<i;++j) if(native==resolved[j] || key.session==sessions[j]) return false;
             resolved[i]=native; sessions[i]=key.session;
             if(!i) first=key;
@@ -157,8 +164,9 @@ void HipServingCohort::execute(std::span<ServingCohortTarget> targets) {
             telemetry[row]=current_execution_telemetry(); correlations[row]=current_execution_correlation();
         });
         auto& member=members[row]; const auto& state=*member.resources->session_state_memory;
-        cohort_require(member.model->hidden_size==2560U && member.model->shared_expert_intermediate_size==640U &&
-            member.config->activation==HipActivationStorage::bf16,"serving cohort shared profile is not canonical BF16");
+        cohort_require(member.model->hidden_size==s.staging.geometry.hidden &&
+            member.model->shared_expert_intermediate_size==s.staging.geometry.intermediate &&
+            member.config->activation==HipActivationStorage::bf16,"serving cohort shared profile is not the staging BF16 geometry");
         cohort_check(hipStreamIsCapturing(member.scope.stream,&capture),"serving request capture query");
         cohort_require(capture==hipStreamCaptureStatusNone,"serving cohort request is being captured");
         writes[row]={CohortRange{member.resources->scratch->arena_base,member.resources->scratch->arena_bytes},
@@ -175,7 +183,7 @@ void HipServingCohort::execute(std::span<ServingCohortTarget> targets) {
         }
         for(std::size_t previous=0;previous<row;++previous) {
             cohort_require(member.session!=members[previous].session && member.scope.stream!=members[previous].scope.stream &&
-                member.resources->ple_lookup!=members[previous].resources->ple_lookup &&
+                member.resources->ple_embedding_lookup!=members[previous].resources->ple_embedding_lookup &&
                 member.resources->ple_prefetch!=members[previous].resources->ple_prefetch,
                 "serving cohort sessions share stream, history, PLE or session metadata");
         }
@@ -219,13 +227,13 @@ void HipServingCohort::execute(std::span<ServingCohortTarget> targets) {
         cohort_check(hipPeekAtLastError(),"serving cohort stale error before submission");
         for(std::size_t row=0;row<targets.size();++row) {
             const auto& member=members[row]; const auto& resources=*member.resources;
-            if(resources.ple_lookup && resources.ple_hash_contract && resources.ple_prefetch) {
+            if(resources.ple_embedding_lookup && resources.ple_history_hash_contract && resources.ple_prefetch) {
                 const auto found=std::find_if(member.serial->execution.steps.begin(),member.serial->execution.steps.end(),
                     [](const auto& step){return step.op==SerialOp::ple;});
                 cohort_require(found!=member.serial->execution.steps.end(),"serving cohort PLE resources have no PLE step");
-                start_ple_lookup_prefetch(*resources.ple_hash_contract,found->id,targets[row].input.token,
+                start_ple_embedding_lookup_prefetch(*resources.ple_history_hash_contract,found->id,targets[row].input.token,
                     targets[row].input.position,*resources.model_manifest,*resources.model_weights,*resources.tensor_access,
-                    *resources.session_state_layout,*resources.session_state_memory,*resources.ple_lookup,*resources.ple_prefetch);
+                    *resources.session_state_layout,*resources.session_state_memory,*resources.ple_embedding_lookup,*resources.ple_prefetch);
             }
         }
         for(std::size_t step=0;step<steps;++step) {
@@ -302,7 +310,7 @@ void HipServingCohort::execute(std::span<ServingCohortTarget> targets) {
         if(submitted) { s.failed=true; s.guard->recover_or_fail_stop(); }
         for(std::size_t row=0;row<targets.size();++row) {
             const auto& resources=*members[row].resources;
-            if(resources.ple_lookup && resources.ple_prefetch) cancel_ple_lookup_prefetch(*resources.ple_lookup,*resources.ple_prefetch);
+            if(resources.ple_embedding_lookup && resources.ple_prefetch) cancel_ple_embedding_lookup_prefetch(*resources.ple_embedding_lookup,*resources.ple_prefetch);
             targets[row].selected.reset();
             if(submitted) native[row]->poison_cohort_target();
             else native[row]->publish_cohort_target(targets[row].input,{});

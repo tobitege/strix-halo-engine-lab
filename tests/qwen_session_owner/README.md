@@ -1,6 +1,6 @@
 # Qwen native-control owner host replay
 
-The target links the actual `qwen::HttpSessionOwner` and shared
+The target links the actual `serve::NativeBatchOwner` and shared
 `SessionRuntime`/`GenerationQueue`/`KvStore`/`ApiService`. CMake extracts the
 current production native binding between unique markers; the test compiles
 that binding against a bounded native request/callback ABI double. It does not

@@ -1,4 +1,4 @@
-#include "strix/mtp_shared_execution_witness.hpp"
+#include "strix/spec/mtp/mtp_shared_execution_witness.hpp"
 
 #include <iostream>
 #include <string>

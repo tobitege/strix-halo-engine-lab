@@ -1,0 +1,119 @@
+#include "strix/weight/rot_lut_pack.hpp"
+
+#include "strix/weight/pack_source.hpp"
+
+#include <cmath>
+#include <utility>
+
+namespace strix::weight::rot_lut {
+namespace {
+
+Status fail(Error code, std::string detail) { return {code, std::move(detail)}; }
+const Status kOk{Error::ok, {}};
+
+// The index rules of one entry (no payload access).
+Status entry_admitted(const LowbitPackEntry& e) {
+    const unsigned bits = rot_lut_bits(e.storage);
+    if (bits == 0U) return fail(Error::unsupported_arithmetic, e.tensor + ": not a rot-lut entry");
+    if (e.coding.coder != identity_of(bits))
+        return fail(Error::unsupported_arithmetic,
+                    e.tensor + ": coder label " + e.coding.coder + " is not the identity " + std::string(identity_of(bits)));
+    if (const auto why = rot_lut_header_defect(e.storage, e.rot_lut_header); !why.empty())
+        return fail(Error::malformed, e.tensor + ": " + why);
+    std::uint64_t want = 0;
+    if (const auto status = rot_lut_payload_bytes(e.storage, e.rows, e.columns, want); !status) return status;
+    if (want != e.bytes) return fail(Error::malformed, e.tensor + ": payload size does not match the shape");
+    return kOk;
+}
+
+std::string hex16(const Digest256& d) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string s;
+    for (std::size_t i = 0; i < 8U; ++i) {
+        s.push_back(digits[d.bytes[i] >> 4U]);
+        s.push_back(digits[d.bytes[i] & 15U]);
+    }
+    return s;
+}
+
+}  // namespace
+
+Status bind_matrix(const LowbitPack& pack, std::string_view tensor, PackMatrix& out) {
+    out = {};
+    if (pack.version() != PackVersion::checked)
+        return fail(Error::unsupported_arithmetic, "a rot-lut matrix is bound from a checked pack (strix-lowbit-pack/v3) only");
+    const auto* e = pack.entry(tensor);
+    if (!e) return fail(Error::malformed, "pack has no tensor " + std::string(tensor));
+    if (const auto status = entry_admitted(*e); !status) return status;
+    MappedBytes mapping;
+    if (const auto status = pack.map_tensor(tensor, mapping); !status) return status;
+    if (mapping.bytes.size() != e->bytes) return fail(Error::malformed, e->tensor + ": short mapping");
+    const auto* base = reinterpret_cast<const std::uint8_t*>(mapping.bytes.data());
+    const std::size_t scale_bytes = static_cast<std::size_t>(e->rows) * 4U;
+    if ((reinterpret_cast<std::uintptr_t>(base) & 3U) != 0U)
+        return fail(Error::malformed, e->tensor + ": payload mapping is not 4-byte aligned");
+    PackMatrix m;
+    m.tensor = e->tensor;
+    m.role = e->coding.role;
+    m.bits = rot_lut_bits(e->storage);
+    m.rows = static_cast<std::uint32_t>(e->rows);
+    m.columns = static_cast<std::uint32_t>(e->columns);
+    m.header = e->rot_lut_header;
+    m.row_scales = {base, scale_bytes};
+    m.tiles = {base + scale_bytes, static_cast<std::size_t>(e->bytes) - scale_bytes};
+    m.source = e->source;
+    m.calibration = e->coding.calibration;
+    m.payload = e->payload;
+    for (std::size_t r = 0; r < m.rows; ++r)
+        if (!std::isfinite(m.row_scale(r)))
+            return fail(Error::malformed, e->tensor + ": row scale " + std::to_string(r) + " is not finite");
+    m.mapping = std::move(mapping);
+    out = std::move(m);
+    return kOk;
+}
+
+Status bind_matrix(const LowbitPack& pack, std::string_view tensor, const PackMatrixSource& source, PackMatrix& out) {
+    out = {};
+    const auto* e = pack.entry(tensor);
+    if (!e) return fail(Error::malformed, "pack has no tensor " + std::string(tensor));
+    // find() compares the shape and the source digest (and verifies the payload digest).
+    std::optional<Slice> slice;
+    if (const auto status = pack.find(tensor, e->storage, source, slice); !status) return status;
+    return bind_matrix(pack, tensor, out);
+}
+
+Status summarise(const LowbitPack& pack, PackSummary& out) {
+    out = {};
+    if (pack.version() != PackVersion::checked)
+        return fail(Error::unsupported_arithmetic, "a rot-lut pack is the checked container version (strix-lowbit-pack/v3)");
+    if (pack.entries().empty()) return fail(Error::malformed, "empty rot-lut pack");
+    PackSummary s;
+    for (const auto& e : pack.entries()) {
+        if (const auto status = entry_admitted(e); !status) return status;
+        ++(rot_lut_bits(e.storage) == 4U ? s.lut4_entries : s.lut6_entries);
+        s.weights += e.rows * e.columns;
+        s.payload_bytes += e.bytes;
+    }
+    s.identity = std::string(s.lut4_entries == 0U ? kLut6Identity : s.lut6_entries == 0U ? kLut4Identity : kMixedIdentity);
+    s.tag = s.identity + "@" + hex16(pack.identity());
+    s.first_gate = s.lut4_entries == 0U ? "fast" : "turbo";
+    out = std::move(s);
+    return kOk;
+}
+
+Status open_pack(const std::string& path, const Digest256& checkpoint, std::shared_ptr<const LowbitPack>& pack,
+                 PackSummary& summary, const Digest256* expected) {
+    pack.reset();
+    summary = {};
+    auto opened = std::make_shared<LowbitPack>();
+    if (const auto status = LowbitPack::open_host(path, checkpoint, *opened); !status) return status;
+    if (expected && opened->identity().bytes != expected->bytes)
+        return fail(Error::stale_source, "rot-lut pack content does not match the pinned identity");
+    if (const auto status = summarise(*opened, summary); !status) return status;
+    // The declared whole-file digest is the identity quoted above: it must be the digest of the file read here.
+    if (const auto status = opened->verify_identity(); !status) return status;
+    pack = std::move(opened);
+    return kOk;
+}
+
+}  // namespace strix::weight::rot_lut

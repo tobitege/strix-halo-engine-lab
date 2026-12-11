@@ -1,4 +1,4 @@
-#include "strix/mtp_draft_tensor_audit.hpp"
+#include "strix/spec/mtp/mtp_draft_tensor_audit.hpp"
 
 #include <algorithm>
 #include <iostream>

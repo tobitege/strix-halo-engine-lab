@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/core/chunked_dot.hpp"
+
 // deepseek41 layer sites outside attention and the MoE: hyper-connections (mHC) with the Sinkhorn
 // mix, RMSNorm, YaRN RoPE and its inverse, the Q8_0 / F16 projection sites, the token embedding,
 // the output head with a vocabulary-split argmax and the Engram gated injection.
@@ -17,6 +19,8 @@
 // c * hidden + i. Weights keep their GGUF layout: a weight [in, out] is `out` contiguous rows of `in`.
 
 #include "strix/ds41_moe.hpp"
+#include "strix/numeric/declared.hpp"
+#include "strix/weight/formats/ieee_half.hpp"
 
 #include <array>
 #include <cstddef>
@@ -29,96 +33,20 @@ namespace strix::ds41 {
 inline constexpr std::uint32_t hc_copies = 4;                            // hc_mult of this model
 inline constexpr std::uint32_t hc_mix_count = (2U + hc_copies) * hc_copies;  // pre 4, post 4, comb 16
 
-STRIX_DS41_HD inline float declared_sigmoid(float x) { return 1.0F / (1.0F + declared_exp(-x)); }
-STRIX_DS41_HD inline float declared_rsqrt(float x) { return 1.0F / declared_sqrt(x); }
-// IEEE half to float (exact; NaN payloads kept). CUDA uses hardware conversion with payload restoration;
-// the host uses selects, and HIP keeps the qualified branch-based formula.
-STRIX_DS41_HD inline float f16_to_float(std::uint16_t h) {
-#if defined(__CUDA_ARCH__)
-    float f;
-    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
-    const bool nan = (h & 0x7c00U) == 0x7c00U && (h & 0x3ffU) != 0U;
-    return nan ? __uint_as_float((static_cast<std::uint32_t>(h & 0x8000U) << 16U) | 0x7f800000U | (static_cast<std::uint32_t>(h & 0x3ffU) << 13U)) : f;
-#elif defined(__HIPCC__)
-    // Keep the qualified HIP implementation; CUDA and host use their own forms.
-    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000U) << 16U;
-    std::uint32_t exponent = (h >> 10U) & 0x1fU, mantissa = h & 0x3ffU;
-    if (exponent == 0x1fU) return __builtin_bit_cast(float, sign | 0x7f800000U | (mantissa << 13U));
-    if (exponent == 0) {
-        if (mantissa == 0) return __builtin_bit_cast(float, sign);
-        // subnormal half: mantissa * 2^-24, exact in float
-        const float v = static_cast<float>(mantissa) * 5.9604644775390625e-8F;
-        return sign ? -v : v;
-    }
-    return __builtin_bit_cast(float, sign | ((exponent + 112U) << 23U) | (mantissa << 13U));
-#else
-    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000U) << 16U;
-    const std::uint32_t exponent = (h >> 10U) & 0x1fU, mantissa = h & 0x3ffU;
-    const std::uint32_t special = sign | 0x7f800000U | (mantissa << 13U);
-    // zero or subnormal half: mantissa * 2^-24, exact in float (+0 for a zero mantissa), with the sign bit
-    const std::uint32_t small = sign | __builtin_bit_cast(std::uint32_t, static_cast<float>(mantissa) * 5.9604644775390625e-8F);
-    const std::uint32_t normal = sign | ((exponent + 112U) << 23U) | (mantissa << 13U);
-    return __builtin_bit_cast(float, exponent == 0x1fU ? special : exponent == 0U ? small : normal);
-#endif
-}
-// f16_to_float by selects instead of branches (so that loads ahead of it are not held behind a branch per
-// value): the same bits for every input, NaN payloads included (the host tests compare all 65536).
-STRIX_DS41_HD inline float f16_to_float_select(std::uint16_t h) {
-    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000U) << 16U;
-    const std::uint32_t exponent = (h >> 10U) & 0x1fU, mantissa = h & 0x3ffU;
-    const std::uint32_t special = sign | 0x7f800000U | (mantissa << 13U);
-    const std::uint32_t normal = sign | ((exponent + 112U) << 23U) | (mantissa << 13U);
-    const std::uint32_t small = sign | __builtin_bit_cast(std::uint32_t, static_cast<float>(mantissa) * 5.9604644775390625e-8F);
-    return __builtin_bit_cast(float, exponent == 0x1fU ? special : (exponent == 0 ? small : normal));
-}
-// Round a float to the nearest bfloat16 (ties to even), returned as float. NaN stays NaN.
-STRIX_DS41_HD inline float round_to_bf16(float x) {
-    const auto bits = __builtin_bit_cast(std::uint32_t, x);
-    if ((bits & 0x7f800000U) == 0x7f800000U && (bits & 0x7fffffU)) return x;
-    const std::uint32_t rounded = (bits + 0x7fffU + ((bits >> 16U) & 1U)) & 0xffff0000U;
-    return __builtin_bit_cast(float, rounded);
-}
-
-// sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot)): the sign bit of dot (also of -0) carries over and a
-// NaN dot stays NaN.
-STRIX_DS41_HD inline float engram_gate_of(float dot) {
-    const auto bits = __builtin_bit_cast(std::uint32_t, dot);
-    const float a = __builtin_bit_cast(float, bits & 0x7fffffffU);
-    const float root = declared_sqrt(a < 1e-6F ? 1e-6F : a);
-    return declared_sigmoid(__builtin_bit_cast(float, __builtin_bit_cast(std::uint32_t, root) | (bits & 0x80000000U)));
-}
+using ::strix::numeric::declared_rsqrt;
+using ::strix::numeric::declared_sigmoid;
+using ::strix::numeric::engram_gate_of;
+using ::strix::numeric::f16_to_float;
+using ::strix::numeric::f16_to_float_select;
+using ::strix::numeric::round_to_bf16;
 
 // ---- reductions ---------------------------------------------------------------------------------
 // Lane dot of a[i] * b[i] over n elements (the rule above). b == nullptr gives the sum of a[i] * a[i].
 [[nodiscard]] float lane_dot(const float* a, const float* b, std::size_t n);
-// Lane dot where a is produced on the fly: a(i) for i in [0, n).
-template <class A, class B>
-[[nodiscard]] float lane_dot_of(A a, B b, std::size_t n) {
-    std::array<float, 32> v{};
-    for (std::size_t l = 0; l < 32; ++l)
-        for (std::size_t i = l; i < n; i += 32) v[l] = v[l] + a(i) * b(i);
-    for (std::size_t d = 16; d; d >>= 1U) {
-        std::array<float, 32> next{};
-        for (std::size_t l = 0; l < 32; ++l) next[l] = v[l] + v[l ^ d];
-        v = next;
-    }
-    return v[0];
-}
+using core::chunked_dot_of;
+using core::dot_chunk;
+using core::lane_dot_of;
 
-// Chunked dot (the long reductions: RMSNorm, hyper-connection mixes, Engram gate): the n elements are
-// cut into chunks of dot_chunk; each chunk is a lane dot of its own elements (lane l takes chunk
-// elements l, l + 32, ...), and total = total + chunk_sum in ascending chunk order from 0. Every chunk
-// can run in its own wave.
-inline constexpr std::size_t dot_chunk = 640;
-template <class A, class B>
-[[nodiscard]] float chunked_dot_of(A a, B b, std::size_t n, std::size_t chunk = dot_chunk) {
-    float total = 0.0F;
-    for (std::size_t c0 = 0; c0 < n; c0 += chunk) {
-        const std::size_t len = n - c0 < chunk ? n - c0 : chunk;
-        total = total + lane_dot_of([&](std::size_t i) { return a(c0 + i); }, [&](std::size_t i) { return b(c0 + i); }, len);
-    }
-    return total;
-}
 // chunked_dot_of of a[i] * b[i]; b == nullptr gives the sum of squares.
 [[nodiscard]] float chunked_dot(const float* a, const float* b, std::size_t n);
 

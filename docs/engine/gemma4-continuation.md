@@ -176,11 +176,15 @@ Host tests establish none of those native or performance gates.
 ## Explicit final-turn commit and reuse producer
 
 `SessionEngine::commit_pending(KvHandle&)` implements the shared terminal
-operation on HostBackend `g4-v1` with **no configured drafter factory**, for
-both legacy `Request` and input lanes. Check `caps().turn_commit`; ordinary
-Host prefix-cache admission remains false. Other identities, default native backends
-and every configured drafter remain unsupported, even if drafting is disabled
-for the request or no pending token exists. The production Api can activate
+operation on HostBackend `g4-v1`, for both legacy `Request` and input lanes.
+Check `caps().turn_commit`; ordinary Host prefix-cache admission remains false.
+Other identities and default native backends remain unsupported. Input lanes
+still require **no configured drafter factory**. A legacy `Request` lane commits
+with a drafter bound: the commit releases the finished request's drafter (its
+receipt keys stay with the lane), the kept turn holds no drafter payload, and a
+follow-up restored from it gets a fresh drafter seeded at the restored frontier
+(`DraftSession::seed`). A drafter that cannot be seeded declines the restore by
+name: the request prefills from row 0 and its receipt carries `prefix_decline`. The production Api can activate
 these hooks through the explicit library configuration below. Legacy/default service callers leave this option OFF.
 
 Call it after a successful, quiescent stop, length or context result, without
@@ -254,14 +258,15 @@ index envelopes are charged by their shared owner separately. Allocator and
 shared-pointer bookkeeping, fragmentation and process RSS are outside this
 object/storage byte measure; it is not a process RAM bound.
 
-Unknown/drafter payloads cannot produce complete-turn candidates. Explicitly activated exact native
+Unknown payloads cannot produce complete-turn candidates; a live drafter is released at the commit and is not part
+of the candidate (see the final-turn commit below). Explicitly activated exact native
 streams now declare complete retained payloads at quiescent boundaries; busy,
 poisoned and derived FAST owners remain unknown. Native cache work additionally
 requires the narrow resolved profile below. Existing legacy cache paths keep their historical
 estimate-only accounting when a complete query is unavailable, preserving frozen
 replays; that estimate must not be used as a complete-turn RAM bound. Host
 snapshots are honest full copies, never physical COW. Native completed-turn retention requires the separate bounded library admission
-below. COW/fork, request-lane batch and configured drafters remain unsupported.
+below. COW/fork, request-lane batch and drafters on input lanes remain unsupported.
 
 `gemma4-session-turn-commit` shares
 the tiny loaded-model fixture and independent serial causal reference with the

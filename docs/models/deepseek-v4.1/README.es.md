@@ -40,13 +40,12 @@ la [caché de prefijos](../../engine/serving/prefix-state-cache.md#deepseek-pair
 los [contextos largos](long-context.md) y
 la [colocación de expertos calientes](hot-placement.md).
 
-Todas las aplicaciones del par (`rank`, `batch`, `prefill`, `serve`) aceptan `--profile default|fast|quality`;
-use el mismo perfil en los dos ranks. `default` es la configuración de producción exacta descrita arriba y no
-cambia nada. `fast` añade el epílogo MoE relajado (`STRIX_DS41_FAST_MOE=1`, cambia bits; su cualificación está en curso) e
-indica la atención dispersa FP16, aún pendiente, en el recibo y en una línea de stderr. `quality` no tiene paquete para este modelo y ejecuta `default` con
-un aviso. Una variable de entorno u opción explícita siempre tiene prioridad; `--allow-pending` ejecuta las opciones
-pendientes cuyo código está en el build, solo para benchmarks, marcadas como `unqualified`.
-`--print-effective-config` muestra el perfil y todas las opciones.
+Todas las aplicaciones del par (`rank`, `batch`, `prefill`, `serve`) aceptan
+`--profile exact|fast|turbo`. Use el mismo perfil en los dos ranks. FAST y TURBO
+conservan la aritmética anterior de prefill fuera del recibo D1. Las variables de
+entorno explícitas permiten realizar pruebas. `--print-effective-config` muestra la
+resolución al arrancar.
+Consulte [los perfiles del par y el alcance del recibo](production-defaults.md#product-profiles).
 
 **RTX + par:** use el [contrato de lanzamiento de etapas del pipeline](pipeline-stages.md).
 La RTX ejecuta las capas 0–21; el par ejecuta las capas 22–39 y la cabeza. Conserve la identidad compuesta declarada
@@ -109,6 +108,46 @@ límites y ruta de datos: [entrada de imágenes](../../engine/vision.es.md).
 <a id="how-fast"></a>
 
 ## Resultados medidos: el par
+
+### Decode en Strix Halo
+
+Los nodos Strix Halo usados en estas pruebas tienen Radeon 8060S, 128 GB por nodo y límites de potencia
+de fábrica.
+
+Medido en `697e0a9296`, 2026-11-30. FAST con sus ajustes por defecto. Una petición HTTP (C1), hasta 256
+tokens de salida en modo voraz, tras el calentamiento. La tasa excluye el tiempo hasta el primer token
+(TTFT). Cada triplete sigue el orden de los tamaños de prompt.
+
+| Modelo | Hardware | Contenido | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| DeepSeek V4.1 Flash | Par USB4 | Código | DSpark | 1,796 / 6,348 / 21,249 | 60.2 / 54.4 / 59.1 | 24.6 / 24.6 / 24.6 |
+| DeepSeek V4.1 Flash | Par USB4 | Prosa | DSpark | 1,745 / 6,260 / 24,151 | 50.7 / 52.6 / 54.2 | 24.7 / 24.4 / 24.5 |
+| DeepSeek V4.1 Flash | Par USB4 | Chat | DSpark | 1,716 / 6,601 / 24,778 | 31.8 / 31.7† / 35.4 | 24.7 / 24.7† / 24.7 |
+
+† DeepSeek chat de 6,601 tokens: 245 tokens de salida.
+
+### Prefill en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto salvo donde figura TURBO. Los pares
+medidos usaron transporte USB4 host-only en la configuración 2bq. Las filas CLI de 32,500 tokens proceden
+de una sola ejecución. En HTTP se descartó el calentamiento.
+
+| Modelo | Hardware | Ruta | Perfil | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| DeepSeek V4.1 Flash | Par USB4 | CLI (TP2) | FAST | 2,048 / 8,192 / 32,500 | 785.7 / 1,681.7 / 1,522.3 |
+| DeepSeek V4.1 Flash | Par USB4 | HTTP | FAST | 1,971 | 695.7 |
+
+### Cohortes HTTP en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto. C indica clientes concurrentes.
+Tasas agregadas en tok/s de pared, incluido TTFT, con hasta 128 tokens por petición tras el
+calentamiento. Se usaron prompts cortos y las plazas indicadas.
+
+| Modelo | Hardware | Servidor | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| DeepSeek V4.1 Flash | Par USB4 | 8 plazas, contexto de 8,192 | 37.5 | 44.7 | 48.9 | 67.0 | 67.4 |
+
+### Mediciones anteriores
 
 Fuentes: [rendimiento publicado](../../performance.md) y [valores predeterminados actuales del par](production-defaults.md).
 
@@ -210,7 +249,10 @@ TTFT del servidor en el par, media de ambos órdenes, mismos logits e ids genera
 `--prefill-rows auto` se detiene ahora en piezas de 16384 filas: desde el cono del decodificador diferido, las piezas de
 32768 filas son más lentas en el par (8.01 / 28.30 / 39.94 s frente a 7.94 / 27.44 / 38.98 s con 8,399 / 32,499 / 44,699
 tokens, mismo binario, una carga por brazo; 25.03 frente a 24.44 s con 32,499 en `--profile fast`); un
-`--prefill-rows 32768` explícito sigue funcionando. Los flujos residuales guardan ahora solo las filas de este rank
+`--prefill-rows 32768` explícito sigue funcionando. Con `--profile fast` / `turbo` la banda D1 (prompts
+enteros de 4,096-32,768 tokens) pide ahora a auto una capacidad de 32,768 filas cuando cabe (9.9 GiB de scratch con
+contexto 36,864 en vez de 5.5): un prompt nuevo dentro de la banda y sin captura de caché corre en una pieza, la ejecución
+de la CLI; el resto de peticiones sigue en piezas de 16384 filas y EXACT no cambia. Los flujos residuales guardan ahora solo las filas de este rank
 (80 KiB menos por fila, 1.25 GiB con piezas de 16384 filas; sin efecto en la velocidad). Mismos logits e ids generados.
 Con ambos, TTFT del servidor, un cliente, caché desactivada: **7.94 / 27.73 / 38.61 s** (1,057 / 1,172 / 1,158 tok/s)
 en `default` y 7.05 / 24.32 / 32.95 s (1,192 / 1,336 / 1,357 tok/s) con `--profile fast` en la misma ejecución

@@ -1,5 +1,6 @@
 #include "strix/ple_rolling.hpp"
 #include "strix/ple_direct.hpp"
+#include "strix/residency/replacement.hpp"
 #include <algorithm>
 #include <charconv>
 #include <iterator>
@@ -150,7 +151,8 @@ RollingStats RollingPages::stats() const { const std::lock_guard lock(mutex_); r
 namespace strix::ple_reclaim {
 RollingPipeline::RollingPipeline(std::uint64_t h, std::uint64_t page, std::uint64_t offset,
     std::uint64_t row_bytes, std::uint32_t heads, std::span<const std::uint32_t> rows,
-    std::uint64_t admitted, std::uint64_t decode, std::uint64_t cap, std::uint64_t ahead, RollingPages::Io io, std::uint64_t block_rows)
+    std::uint64_t admitted, std::uint64_t decode, std::uint64_t cap, std::uint64_t ahead, RollingPages::Io io, std::uint64_t block_rows,
+    bool prelude)
     : h_(h), page_(page), offset_(offset), row_bytes_(row_bytes), admitted_(admitted),
       decode_allowance_(decode), cap_(cap),
       reserve_(page ? std::min(cap / 2U / page * page, h * heads * ((row_bytes + 2U * page - 2U) / page) * page) : 0U),
@@ -161,6 +163,7 @@ RollingPipeline::RollingPipeline(std::uint64_t h, std::uint64_t page, std::uint6
         !io_.prefetch || !io_.evict || !io_.resident || !io_.reclaimable)
         throw std::invalid_argument("PLE rolling pipeline configuration incomplete or cap below two source positions");
     target_ = std::min<std::uint64_t>(rows_.size() / heads_, ahead_);
+    prelude_ = prelude;
     thread_ = std::thread([this] { helper(); });
 }
 RollingPipeline::~RollingPipeline() {
@@ -227,6 +230,12 @@ bool RollingPipeline::make_room(const Pages& p, std::uint64_t limit) {
     return true;
 }
 void RollingPipeline::retain(const Pages& p) {
+    if (io_.acquire) {
+        // Report pages entering this pipeline's set before any read or copy touches them.
+        Pages fresh;
+        for (auto pg : p) if (!refs_.contains(pg) && !cold_.contains(pg)) fresh.push_back(pg);
+        if (!fresh.empty()) io_.acquire(fresh);
+    }
     for (auto pg : p) { cold_.erase(pg); ++refs_[pg]; }
     const auto owned = (refs_.size() + cold_.size() - decode_.size()) * page_;
     stats_.peak_owned_bytes = std::max<std::uint64_t>(stats_.peak_owned_bytes, owned);
@@ -255,7 +264,8 @@ void RollingPipeline::helper() noexcept {
             // Complete the entire next GPU block before issuing later blocks.
             // A small cap splits this ordered wave; it never changes its order.
             const auto first = planned_;
-            const bool critical = first < gpu_end_ + std::min(block_rows_, rows_.size() / heads_ - gpu_end_);
+            // A prelude has no GPU consumer yet: its block is not on the critical path.
+            const bool critical = !prelude_ && first < gpu_end_ + std::min(block_rows_, rows_.size() / heads_ - gpu_end_);
             auto count = std::min(block_rows_ - planned_ % block_rows_, target_ - planned_);
             Pages p;
             for (;;) {
@@ -303,6 +313,10 @@ void RollingPipeline::helper() noexcept {
         error_ = std::current_exception();
         wake_.notify_all();
     }
+}
+void RollingPipeline::adopt() {
+    { const std::lock_guard lock(mutex_); check(); prelude_ = false; }
+    wake_.notify_all();
 }
 void RollingPipeline::advance(std::uint64_t gpu_end) {
     const std::lock_guard lock(mutex_);
@@ -392,12 +406,11 @@ void RollingPipeline::source(std::span<const std::uint64_t> rows, const std::fun
             if (extra > decode_allowance_ / page_)
                 throw std::runtime_error("PLE rolling: source wave exceeds owned decode quota");
             while (extra > decode_allowance_ / page_ - decode_.size()) {
-                auto victim = decode_lru_.end();
-                for (auto it = decode_lru_.end(); it != decode_lru_.begin();) {
-                    --it;
-                    if (refs_.at(*it) == 1U && !std::binary_search(p.begin(), p.end(), *it)) { victim = it; break; }
-                }
-                if (victim == decode_lru_.end()) throw std::runtime_error("PLE rolling: owned decode quota held by readers");
+                const auto oldest = residency::select_oldest(decode_lru_.rbegin(), decode_lru_.rend(), [&](auto page) {
+                    return refs_.at(page) == 1U && !std::binary_search(p.begin(), p.end(), page);
+                });
+                if (oldest == decode_lru_.rend()) throw std::runtime_error("PLE rolling: owned decode quota held by readers");
+                const auto victim = std::prev(oldest.base());
                 const auto pg = *victim;
                 decode_lru_index_.erase(pg); decode_lru_.erase(victim); decode_.erase(pg);
                 release(Pages{pg});
@@ -406,6 +419,11 @@ void RollingPipeline::source(std::span<const std::uint64_t> rows, const std::fun
         } else if (extra > decode_allowance_ / page_ - decode_.size()) {
             error_ = std::make_exception_ptr(std::runtime_error("PLE rolling: turn decode page allowance exceeded"));
             std::rethrow_exception(error_);
+        }
+        if (io_.acquire) {
+            Pages fresh;
+            for (auto pg : p) if (!refs_.contains(pg) && !cold_.contains(pg)) fresh.push_back(pg);
+            if (!fresh.empty()) io_.acquire(fresh);
         }
         for (auto pg : p) {
             if (!refs_.contains(pg)) {
@@ -488,6 +506,38 @@ namespace {
 std::mutex authorities_mutex;
 std::set<std::string> authorities;
 }
+PageLedger::PageLedger(Evict evict) : evict_(std::move(evict)) {
+    if (!evict_) throw std::invalid_argument("PLE page ledger: evict callback required");
+}
+void PageLedger::acquire(std::span<const std::uint64_t> pages) {
+    const std::lock_guard lock(mutex_);
+    std::size_t done = 0;
+    try { for (auto pg : pages) { ++owners_[pg]; ++done; } }
+    catch (...) {
+        for (std::size_t i = 0; i < done; ++i) if (auto it = owners_.find(pages[i]); !--it->second) owners_.erase(it);
+        throw;
+    }
+}
+void PageLedger::drop(std::span<const std::uint64_t> pages) {
+    const std::lock_guard lock(mutex_);
+    for (auto pg : pages) if (const auto it = owners_.find(pg); it == owners_.end() || !it->second)
+        throw std::logic_error("PLE page ledger: drop without an owner");
+    std::vector<std::uint64_t> dead;
+    dead.reserve(pages.size());
+    for (auto pg : pages) {
+        auto it = owners_.find(pg);
+        if (!--it->second) { owners_.erase(it); dead.push_back(pg); }
+    }
+    // Under the lock: an owner acquiring one of these pages waits until the erase completed and reads it again.
+    if (!dead.empty()) evict_(dead);
+}
+std::uint32_t PageLedger::owners(std::uint64_t page) const {
+    const std::lock_guard lock(mutex_);
+    const auto it = owners_.find(page);
+    return it == owners_.end() ? 0U : it->second;
+}
+std::size_t PageLedger::pages() const { const std::lock_guard lock(mutex_); return owners_.size(); }
+
 ResidencyManager::ResidencyManager(std::string backing, std::uintptr_t table, std::uint64_t generation,
     std::uint64_t h, std::uint64_t page, std::uint64_t offset, std::uint64_t row_bytes,
     std::uint64_t row_count, std::uint32_t heads, std::uint64_t admitted,
@@ -499,6 +549,7 @@ ResidencyManager::ResidencyManager(std::string backing, std::uintptr_t table, st
         row_count_ > (UINT64_MAX - offset_) / row_bytes_ || h_ > UINT64_MAX / heads_ ||
         !io_.evict || !io_.resident || !io_.reclaimable)
         throw std::invalid_argument("PLE residency manager configuration incomplete");
+    ledger_ = std::make_shared<PageLedger>(io_.evict);
     const std::lock_guard lock(authorities_mutex);
     if (!authorities.insert(backing_).second)
         throw std::runtime_error("PLE residency: backing already has an eviction authority");
@@ -511,7 +562,10 @@ void ResidencyManager::invalidate() noexcept { const std::lock_guard lock(mutex_
 bool ResidencyManager::healthy() const {
     const std::lock_guard lock(mutex_);
     if (failed_) return false;
-    for (const auto& [id, s] : turns_) { (void)id; if (s.pipeline && !s.pipeline->healthy()) return false; }
+    for (const auto& [id, s] : turns_) {
+        (void)id;
+        if ((s.pipeline && !s.pipeline->healthy()) || (s.pending && !s.pending->healthy())) return false;
+    }
     return true;
 }
 namespace {
@@ -526,15 +580,40 @@ void merge_prompt_stats(RollingStats& a, const RollingStats& b) {
 RollingStats ResidencyManager::stats() const {
     const std::lock_guard lock(mutex_);
     auto result = stats_;
-    for (const auto& [id,s] : turns_) { (void)id; if (s.pipeline) merge_prompt_stats(result,s.pipeline->stats()); }
+    for (const auto& [id,s] : turns_) {
+        (void)id;
+        if (s.pipeline) merge_prompt_stats(result,s.pipeline->stats());
+        if (s.pending) merge_prompt_stats(result,s.pending->stats());
+    }
     return result;
 }
-void ResidencyManager::retire_prompt(State& s) {
-    if (!s.pipeline) return;
+void ResidencyManager::retire(std::shared_ptr<RollingPipeline>& pipeline) {
+    if (!pipeline) return;
     std::exception_ptr error;
-    try { s.pipeline->finish(); } catch (...) { error = std::current_exception(); }
-    merge_prompt_stats(stats_,s.pipeline->stats()); s.pipeline.reset();
+    try { pipeline->finish(); } catch (...) { error = std::current_exception(); }
+    merge_prompt_stats(stats_,pipeline->stats()); pipeline.reset();
     if (error) { failed_ = true; std::rethrow_exception(error); }
+}
+void ResidencyManager::retire_prompt(State& s) { retire(s.pipeline); }
+std::shared_ptr<RollingPipeline> ResidencyManager::make_prompt_pipeline(bool prelude) {
+    // The pipeline and this manager's turn caches own pages of one backing: both report ownership to the
+    // shared ledger, which evicts a page only when its last owner leaves.
+    auto io = io_;
+    io.acquire = [ledger = ledger_](auto pages) { ledger->acquire(pages); };
+    io.evict = [ledger = ledger_](auto pages) { ledger->drop(pages); };
+    try { return std::make_shared<RollingPipeline>(h_, page_, offset_, row_bytes_, heads_,
+        prompt_config_.rows, admitted_, quota_, prompt_config_.cap, prompt_config_.ahead, std::move(io), prompt_config_.block_rows,
+        prelude); }
+    catch (...) { failed_ = true; throw; }
+}
+bool ResidencyManager::prestart(std::uint64_t id) {
+    const std::lock_guard lock(mutex_);
+    auto& s = state(id);
+    if (prompt_config_.rows.empty() || s.prompt || s.pipeline || s.pending) return false;
+    // Budget: the pipeline ctor requires admitted >= cap + decode quota, so it fits beside this turn's
+    // calibration cache (<= quota); shared pages count once.
+    s.pending = make_prompt_pipeline(true);
+    return true;
 }
 ResidencyManager::State& ResidencyManager::state(std::uint64_t id) {
     auto it = turns_.find(id);
@@ -569,6 +648,15 @@ ResidencyManager::Pages ResidencyManager::pages(std::span<const std::uint64_t> r
     return result;
 }
 void ResidencyManager::retain(const Pages& pages) {
+    // Pages entering this manager's set join the shared ledger first (a pre-started prompt pipeline may own
+    // them too); the ledger evicts a page only when its last owner leaves.
+    Pages fresh;
+    try {
+        for (auto pg : pages) if (!refs_.contains(pg)) fresh.push_back(pg);
+        std::sort(fresh.begin(), fresh.end());
+        fresh.erase(std::unique(fresh.begin(), fresh.end()), fresh.end());
+        if (!fresh.empty()) ledger_->acquire(fresh);
+    } catch (...) { failed_ = true; throw; }
     std::size_t acquired = 0;
     try { for (auto pg : pages) { ++refs_[pg]; ++acquired; } }
     catch (...) {
@@ -578,6 +666,7 @@ void ResidencyManager::retain(const Pages& pages) {
             auto it = refs_.find(pages[i]);
             if (!--it->second) refs_.erase(it);
         }
+        try { ledger_->drop(fresh); } catch (...) {}
         failed_ = true; throw;
     }
 }
@@ -591,7 +680,7 @@ void ResidencyManager::release(const Pages& pages) {
     }
     if (!dead.empty()) {
         std::sort(dead.begin(), dead.end());
-        try { io_.evict(dead); stats_.evicted_pages += dead.size(); }
+        try { ledger_->drop(dead); stats_.evicted_pages += dead.size(); }
         catch (...) { failed_ = true; throw; }
     }
 }
@@ -644,6 +733,7 @@ void ResidencyManager::source(std::uint64_t id, std::uintptr_t table, std::uint6
         return;
     }
     const auto p = pages(rows);
+    bool demand_first = false;
     {
         const std::lock_guard lock(mutex_);
         auto& s = state(id);
@@ -659,12 +749,11 @@ void ResidencyManager::source(std::uint64_t id, std::uintptr_t table, std::uint6
         if (uncached) *uncached = needed.size();
         const bool refresh = s.cache.size() + needed.size() > capacity;
         while (s.cache.size() + needed.size() > capacity) {
-            auto victim = s.lru.end();
-            for (auto it = s.lru.end(); it != s.lru.begin();) {
-                --it;
-                if (!s.sources.contains(*it) && !std::binary_search(p.begin(), p.end(), *it)) { victim = it; break; }
-            }
-            if (victim == s.lru.end()) throw std::runtime_error("PLE residency: in-flight sources exhaust reserved quota");
+            const auto oldest = residency::select_oldest(s.lru.rbegin(), s.lru.rend(), [&](auto page) {
+                return !s.sources.contains(page) && !std::binary_search(p.begin(), p.end(), page);
+            });
+            if (oldest == s.lru.rend()) throw std::runtime_error("PLE residency: in-flight sources exhaust reserved quota");
+            const auto victim = std::prev(oldest.base());
             const auto pg = *victim; s.cache.erase(pg); s.lru.erase(victim); release(Pages{pg});
         }
         if (refresh) { ++stats_.epochs; sample(); }
@@ -692,6 +781,7 @@ void ResidencyManager::source(std::uint64_t id, std::uintptr_t table, std::uint6
                 if (!--s.sources.at(p[i])) s.sources.erase(p[i]);
             failed_ = true; throw; // cache refs remain owned and can be drained
         }
+        demand_first = s.pending && io_.critical;
         ++s.readers;
         try { if (io_.missing) stats_.faulted_pages += io_.missing(p); }
         catch (...) {
@@ -701,7 +791,12 @@ void ResidencyManager::source(std::uint64_t id, std::uintptr_t table, std::uint6
         }
     }
     std::exception_ptr error;
-    try { if (io_.prepare) io_.prepare(p); copy(); } catch (...) { error = std::current_exception(); }
+    try {
+        // While a prelude pipeline reads at lookahead priority, this turn's demand reads go first.
+        if (demand_first) (void)io_.critical(p);
+        else if (io_.prepare) io_.prepare(p);
+        copy();
+    } catch (...) { error = std::current_exception(); }
     {
         const std::lock_guard lock(mutex_);
         auto& s = turns_.at(id); // closing is legal: this reader owns its lease
@@ -755,11 +850,12 @@ void ResidencyManager::phase(std::uint64_t id, bool prompt) {
     retire_prompt(s);
     clear(s); sample(); s.prompt = prompt; ++s.epoch; ++stats_.epochs;
     if (prompt && !prompt_config_.rows.empty()) {
-        // Calibration pages are retired before a single prompt authority starts.
-        // Turn::owner_ retains the row-id storage and mapped backing.
-        try { s.pipeline = std::make_shared<RollingPipeline>(h_, page_, offset_, row_bytes_, heads_,
-            prompt_config_.rows, admitted_, quota_, prompt_config_.cap, prompt_config_.ahead, io_, prompt_config_.block_rows); }
-        catch (...) { failed_ = true; throw; }
+        // Calibration pages are retired before a single prompt authority starts (a pre-started pipeline keeps the
+        // pages it owns through the ledger). Turn::owner_ retains the row-id storage and mapped backing.
+        if (s.pending) {
+            s.pipeline = std::move(s.pending);
+            try { s.pipeline->adopt(); } catch (...) { failed_ = true; throw; }
+        } else s.pipeline = make_prompt_pipeline(false);
     }
 }
 void ResidencyManager::close(std::uint64_t id, bool cancelled) {
@@ -775,6 +871,8 @@ void ResidencyManager::close(std::uint64_t id, bool cancelled) {
     std::exception_ptr error;
     try { retire_prompt(it->second); }
     catch (...) { error = std::current_exception(); }
+    try { retire(it->second.pending); }
+    catch (...) { if (!error) error = std::current_exception(); }
     try { clear(it->second); sample(); } catch (...) { if (!error) error = std::current_exception(); }
     lock.unlock();
     try { if (io_.finish) io_.finish(); } catch (...) { if (!error) error = std::current_exception(); }
@@ -805,6 +903,7 @@ void ResidencyManager::Turn::observe(std::uint64_t first, std::span<const std::u
     catch (...) { manager_->invalidate(); throw; }
 }
 void ResidencyManager::Turn::phase(bool prompt) { manager_->phase(id_, prompt); }
+bool ResidencyManager::Turn::prestart_prompt() { return manager_->prestart(id_); }
 bool ResidencyManager::Turn::prompt() const {
     const std::lock_guard lock(manager_->mutex_); return manager_->state(id_).prompt;
 }

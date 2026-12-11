@@ -1,5 +1,6 @@
 #include "../apps/http_slot_capacity.hpp"
 #include "../apps/hip_decode_options.hpp"
+#include "strix/serve/owner_admission.hpp"
 #include <iostream>
 using namespace strix::decode_cli;
 int main() {
@@ -35,7 +36,7 @@ int main() {
         const auto initial_device=initial_headroom+cost.shared_device+6+5;
         expect(resolve_http_bridge_capacity(1,cost,initial_host,initial_device,
             initial_headroom,initial_headroom).slots==6);
-        HttpBridgeGrowthObservation observed{initial_host,initial_device,0,0};
+        HttpBridgeGrowthObservation observed{initial_host,initial_device,0,0,{},{}};
         unsigned observations=0;
         const auto growth=make_http_bridge_growth_check(1,cost,fixed,cache_cap,staging_cap,[&] {
             ++observations;
@@ -49,7 +50,7 @@ int main() {
             const auto cache_resident=cache_cap*fraction/2;
             const auto staging_resident=staging_cap*fraction/2;
             observed={host-cache_resident-staging_resident,device-cache_resident-staging_resident,
-                cache_resident,staging_resident};
+                cache_resident,staging_resident,{},{}};
             const auto remaining=http_shared_growth_headroom(fixed,cache_cap,cache_resident,
                 staging_cap,staging_resident);
             for (unsigned built=4;built<6;++built) {
@@ -64,7 +65,8 @@ int main() {
         expect(observations==9);
     }
     expect(http_shared_growth_headroom(4,3,99,2,99)==4);
-    expect(http_eager_slots(25) == 4U);
+    expect(http_eager_slots(25) == 25U);
+    expect(http_eager_slots(25, 4) == 4U);
     expect(http_eager_slots(2) == 2U);
     expect(http_eager_slots(25, 0) == 25U);
     expect(http_eager_slots(25, 1) == 1U);
@@ -102,6 +104,20 @@ int main() {
     expect(deploy_single.http_batch_explicit && !deploy_single.http_batch_cap && !deploy_single.deployment_spec->slots);
     auto parsed = parse({"decoder", "model.gguf", "1"});
     expect(!parsed.http_batch_explicit);
+    expect(!parsed.http_build_slots_at_admission);
+    const auto parsed_legacy = parse({"decoder", "model.gguf", "1", "--http-slot-build", "on-demand"});
+    expect(!parsed_legacy.http_build_slots_at_admission);
+    bool refused_growth = false;
+    try { (void)parse({"decoder", "model.gguf", "1", "--http-slot-build", "admission"}); }
+    catch (const std::invalid_argument& e) {
+        refused_growth = std::string_view(e.what()).find("requires batched HTTP serving") != std::string_view::npos;
+    }
+    expect(refused_growth);
+    std::size_t built = 0;
+    const auto build = [&] { ++built; return true; };
+    expect(strix::serve::prepare_admission_slots(1, 1, 2, 2, 3, true, build) && built == 0);
+    expect(!strix::serve::prepare_admission_slots(2, 1, 2, 2, 3, true, build) && built == 0);
+    expect(strix::serve::prepare_admission_slots(2, 0, 2, 2, 3, true, build) && built == 1);
     parsed = parse({"decoder", "model.gguf", "1", "--http-batch", "0"});
     expect(parsed.http_batch_explicit && !parsed.http_batch_cap);
     parsed = parse({"decoder", "model.gguf", "1", "--http-batch", "16"});
@@ -122,10 +138,99 @@ int main() {
     o.http_batch_explicit = false; o.mtp.copy_wide_rows.clear(); o.mtp.draft_chain = false;
     resolve_http_route(o); expect(o.http_batch == 0U);
     o.mtp.draft_chain = true; o.rtx_state_import = true;
-    resolve_http_route(o); expect(o.http_batch == 0U && o.http_slot_reason == "single-only state import");
+    resolve_http_route(o);
+    expect(o.http_batch == 0U && o.http_slot_reason == "state import batch needs an explicit slot cap");
+    o.http_batch_explicit = true; o.http_batch_cap = 2U;
+    resolve_http_route(o);
+    expect(o.http_batch == 2U && serve_route_cohort(o) && admit_http_batch_slots(o, 2U, false) == 2U);
+    o.http_batch_cap = 0;
+    resolve_http_route(o);
+    expect(o.http_batch == 0U && !serve_route_cohort(o));
     o.rtx_state_import = false; o.http_sampling = "sample";
     o.http_batch_explicit = true; o.http_batch_cap = 1U;
     resolve_http_route(o); expect(o.http_batch == 1U);
+    // The route prescan reads --http-batch as the option parser does: every zero spelling is the single route.
+    expect(http_batch_value_single("0") && http_batch_value_single("00") && http_batch_value_single("000"));
+    expect(!http_batch_value_single("1") && !http_batch_value_single("") && !http_batch_value_single("x") &&
+           !http_batch_value_single("10"));
+    {
+        // When an auto or larger cap fits only one slot, use the single runner.
+        Options a;
+        a.http_serve = true; a.http_batch = 4U;
+        expect(admit_http_batch_slots(a, 0U, false) == 0U && admit_http_batch_slots(a, 1U, false) == 0U);
+        a.http_batch_explicit = true; a.http_batch_cap = 4U;
+        expect(admit_http_batch_slots(a, 1U, false) == 0U && admit_http_batch_slots(a, 3U, false) == 3U);
+        a.http_batch_cap = 1U;
+        expect(admit_http_batch_slots(a, 1U, false) == 1U);
+        a.session_live_control = true;
+        expect(admit_http_batch_slots(a, 1U, false) == 0U && admit_http_batch_slots(a, 4U, false) == 0U);
+    }
+    {   // base owner admission: 90.6 GB needed vs 89.4 GB available refuses with per-term numbers; cache is never charged
+        constexpr std::uint64_t gb = 1000000000ULL;
+        strix::serve::OwnerFitTerms t;
+        t.weights = 60 * gb; t.kv = 8 * gb; t.workspace = 8 * gb; t.metadata = gb; t.staging = 2 * gb;
+        t.bridge = 6 * gb; t.external = gb; t.headroom = 4600000000ULL;   // 90.6 GB
+        t.load_transient = 3 * gb; t.cache_requested = 30 * gb;
+        const auto r = strix::serve::owner_fit(t, 89400000000ULL);
+        expect(r.steady == 90600000000ULL && !r.fits() && std::string(r.binding()) == "host-available");
+        const auto text = strix::serve::format_owner_fit(t, r);
+        expect(text.find("weights=60000000000") != std::string::npos && text.find("cache_uncharged=30000000000") != std::string::npos &&
+            text.find("steady=90600000000") != std::string::npos && text.find("available=89400000000") != std::string::npos);
+        auto off = t; off.cache_requested = 0;
+        expect(strix::serve::owner_fit(off, 91 * gb).fits() && strix::serve::owner_fit(t, 91 * gb).fits());   // cache ON == OFF
+        auto load = t; load.load_transient = 40 * gb;                      // warmed file-RSS at load, steady fits
+        const auto lr = strix::serve::owner_fit(load, 91 * gb);
+        expect(lr.steady_fits && !lr.load_fits && std::string(lr.binding()) == "load-peak" &&
+            lr.load == 60 * gb + 40 * gb + gb + 4600000000ULL);
+    }
+    {
+        // Served cohort verify capability (review 1426e item 5): the slot admission consults the window verifier's own
+        // predicate (spec::mtp_cohort_verify_admitted). Head classes x STRIX_MTP_GREEDY_ROWS x --http-batch {0,1,8,32}:
+        // a cohort is admitted exactly where the verifier attaches greedy rows; otherwise the automatic route keeps the
+        // single runner with the named reason and an explicit cap is refused before listen, naming the capability.
+        struct Head { bool virtual_q8, prefetch; };
+        const Head heads[] = {{true, true}, {true, false}, {false, false}, {false, true}};  // Q8 wave8, Q8 no prefetch, K-quant
+        const char* modes[] = {nullptr, "0", "1"};
+        const auto set_mode = [](const char* value) {
+#ifdef _WIN32
+            (void)_putenv_s("STRIX_MTP_GREEDY_ROWS", value ? value : "");
+#else
+            if (value) (void)setenv("STRIX_MTP_GREEDY_ROWS", value, 1); else (void)unsetenv("STRIX_MTP_GREEDY_ROWS");
+#endif
+        };
+        for (const auto& head : heads)
+            for (const char* mode : modes) {
+                set_mode(mode);
+                const bool head_rows = head.virtual_q8 && head.prefetch;
+                // Per-row members are admitted (pi-servud); only a refused window configuration is declined.
+                const bool verifier = !strix::spec::mtp_greedy_rows_refused(strix::spec::mtp_greedy_rows_mode(mode), head_rows);
+                for (const std::uint32_t batch : {0U, 1U, 8U, 32U})
+                    for (const bool explicit_cap : {false, true}) {
+                        Options opt;
+                        opt.http_serve = true; opt.mtp.enabled = true;
+                        opt.virtual_q8_lm_head = head.virtual_q8; opt.prefetch_q8_lm_head = head.prefetch;
+                        opt.http_batch = batch; opt.http_batch_explicit = explicit_cap && batch != 0U;
+                        opt.http_batch_cap = opt.http_batch_explicit ? batch : 0U;
+                        const std::uint32_t capacity = batch ? batch : 8U;
+                        const bool wants_cohort = batch != 0U && (capacity > 1U || opt.http_batch_explicit);
+                        expect(http_cohort_verify_admitted(opt) == verifier);
+                        if (wants_cohort && !verifier && opt.http_batch_explicit) {
+                            bool refused = false;
+                            try { (void)admit_http_batch_slots(opt, capacity, false); }
+                            catch (const std::invalid_argument& e) {
+                                refused = std::string_view(e.what()).find("cohort-verify-greedy-rows") != std::string_view::npos;
+                            }
+                            expect(refused);
+                            continue;
+                        }
+                        const auto slots = admit_http_batch_slots(opt, capacity, false);
+                        expect(slots == (wants_cohort && verifier ? capacity : 0U));
+                        if (wants_cohort && !verifier)
+                            expect(opt.http_slot_reason == strix::spec::mtp_cohort_verify_decline);
+                    }
+            }
+        set_mode(nullptr);
+    }
     std::cout << "HTTP slot tests: failures=" << failures << '\n';
     return failures ? 1 : 0;
 }

@@ -74,9 +74,15 @@ std::vector<float> run(Site site, const ModelContract& model, std::uint64_t posi
         } else if (score) {
             if (site == Site::score) {
                 auto k = ROTARY_FIXTURE_KERNEL(block_score_kernel, kind);
-                hipLaunchKernelGGL(k, dim3(block + 1U), dim3(dim), 2U * dim * sizeof(float), hipStreamLegacy,
-                    q.as<float>(), keys.as<std::uint16_t>(), 1U, dim, 4U, norm.p, 0.0F, 64U, model.rope_theta,
-                    output.as<float>(), GraphSelectionArguments{}, source...);
+                // The live kernel takes the stage gate (nullptr = ungated); the frozen snapshot predates it.
+                if constexpr (Frozen)
+                    hipLaunchKernelGGL(k, dim3(block + 1U), dim3(dim), 2U * dim * sizeof(float), hipStreamLegacy,
+                        q.as<float>(), keys.as<std::uint16_t>(), 1U, dim, 4U, norm.p, 0.0F, 64U, model.rope_theta,
+                        output.as<float>(), GraphSelectionArguments{}, source...);
+                else
+                    hipLaunchKernelGGL(k, dim3(block + 1U), dim3(dim), 2U * dim * sizeof(float), hipStreamLegacy,
+                        q.as<float>(), keys.as<std::uint16_t>(), 1U, dim, 4U, norm.p, 0.0F, 64U, model.rope_theta,
+                        output.as<float>(), GraphSelectionArguments{}, static_cast<const std::uint32_t*>(nullptr), source...);
             } else if (site == Site::known_score) {
                 QsaRowsScoreViews<1U> v{}; v.index_query[0] = q.as<float>(); v.block_scores[0] = output.as<float>(); v.blocks[0] = block + 1U;
                 auto k = ROTARY_FIXTURE_KERNEL(block_score_rows_kernel, kind, 1U);
@@ -118,9 +124,14 @@ std::vector<float> run(Site site, const ModelContract& model, std::uint64_t posi
         } else {
             auto k = ROTARY_FIXTURE_KERNEL(norm_rope_kernel, kind);
             const GraphPositionKernelArguments dynamic{site == Site::dynamic_query ? pos.as<std::uint64_t>() : nullptr, 0U, nullptr};
-            hipLaunchKernelGGL(k, dim3(1), dim3(dim), 2U * dim * sizeof(float), hipStreamLegacy,
-                values.as<float>(), 1U, dim, stride, norm.p, 0.0F, 64U, model.rope_theta,
-                site == Site::dynamic_query ? 0U : position, dynamic, source...);
+            if constexpr (Frozen)
+                hipLaunchKernelGGL(k, dim3(1), dim3(dim), 2U * dim * sizeof(float), hipStreamLegacy,
+                    values.as<float>(), 1U, dim, stride, norm.p, 0.0F, 64U, model.rope_theta,
+                    site == Site::dynamic_query ? 0U : position, dynamic, source...);
+            else
+                hipLaunchKernelGGL(k, dim3(1), dim3(dim), 2U * dim * sizeof(float), hipStreamLegacy,
+                    values.as<float>(), 1U, dim, stride, norm.p, 0.0F, 64U, model.rope_theta,
+                    site == Site::dynamic_query ? 0U : position, dynamic, static_cast<const std::uint32_t*>(nullptr), source...);
         }
 #undef ROTARY_FIXTURE_KERNEL
     };
@@ -178,7 +189,7 @@ void publication_probes(const ModelContract& model) {
         const QwenRotarySource source{static_cast<const float2*>(table.data()),table.extent(),status.as<unsigned>()};
         hipLaunchKernelGGL(HIP_KERNEL_NAME(norm_rope_kernel<SmallWeightKind::f32,QwenRotarySource>),dim3(1),dim3(256),2048U,
             stream,values.as<float>(),1U,256U,256U,weights.p,0.0F,64U,model.rope_theta,0ULL,
-            (GraphPositionKernelArguments{position.as<std::uint64_t>(),0U,nullptr}),source);
+            (GraphPositionKernelArguments{position.as<std::uint64_t>(),0U,nullptr}),nullptr,source);
     };
     // Positive control proves this owner really reaches production durable stores.
     { Owner owner;reset();const std::uint64_t valid=1;position.put(&valid,8U);owner.begin();norm(hipStreamLegacy);
@@ -237,7 +248,7 @@ void rejection_probes(const ModelContract& model) {
     const auto dynamic = [&] (hipStream_t stream) {
         hipLaunchKernelGGL(HIP_KERNEL_NAME(norm_rope_kernel<SmallWeightKind::f32, QwenRotarySource>), dim3(1), dim3(256),
             2048U, stream, values.as<float>(), 1U, 256U, 256U, weights.p, 0.0F, 64U, model.rope_theta,
-            0ULL, (GraphPositionKernelArguments{position.as<std::uint64_t>(), 0U, nullptr}), source);
+            0ULL, (GraphPositionKernelArguments{position.as<std::uint64_t>(), 0U, nullptr}), nullptr, source);
     };
     for (std::uint64_t p : {static_cast<std::uint64_t>(table.extent()), UINT64_MAX}) {
         reset(); position.put(&p, sizeof(p)); dynamic(hipStreamLegacy); failed();
@@ -489,7 +500,7 @@ void eager_lifetime(std::shared_ptr<const HipQwenRotaryTable> table,unsigned cou
                 with_qwen_rotary(model,streams[i],[&](auto... source) {
                     hipLaunchKernelGGL(HIP_KERNEL_NAME(norm_rope_kernel<SmallWeightKind::f32,decltype(source)...>),
                         dim3(1),dim3(256),2048U,streams[i],values.as<float>()+i*256U,1U,256U,256U,
-                        weights.p,0.0F,64U,model.rope_theta,1ULL,GraphPositionKernelArguments{},source...);
+                        weights.p,0.0F,64U,model.rope_theta,1ULL,GraphPositionKernelArguments{},nullptr,source...);
                     if(failure==4U) throw std::runtime_error("induced failure after first reader submission");
                 });
             } catch(const std::runtime_error&) { refused=true; }
@@ -594,7 +605,7 @@ void lifetime_probes(std::shared_ptr<const HipQwenRotaryTable> table) {
         with_qwen_rotary(model,stream,[&](auto... source) {
             hipLaunchKernelGGL(HIP_KERNEL_NAME(norm_rope_kernel<SmallWeightKind::f32,decltype(source)...>),
                 dim3(1),dim3(256),2048U,stream,values.as<float>(),1U,256U,256U,weights.p,0.0F,64U,
-                model.rope_theta,1ULL,GraphPositionKernelArguments{},source...);
+                model.rope_theta,1ULL,GraphPositionKernelArguments{},nullptr,source...);
         });
         check_hip(hipStreamEndCapture(stream,&graph),"lifetime end");
         check_hip(hipGraphInstantiate(&exec,graph,nullptr,nullptr,0),"lifetime instantiate");

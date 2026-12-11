@@ -2,7 +2,7 @@
 // max_new cuts, the TAIL's decision log and a FRONT <-> TAIL session over a lossy in-memory channel (VERIFY dropped,
 // duplicated, sent with a stale epoch; SPEC_ACCEPT dropped and duplicated) against a toy target and drafter: the
 // published tokens equal greedy decoding, both sides end at the same committed position, and no window is verified twice.
-#include "strix/ds41_pipeline_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_pipeline_dspark.hpp"
 
 #include <cstdio>
 #include <cstdlib>

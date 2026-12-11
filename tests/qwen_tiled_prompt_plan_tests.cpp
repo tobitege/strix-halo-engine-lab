@@ -1,4 +1,8 @@
 #include "../apps/qwen_tiled_prompt_plan.hpp"
+#include "strix/known_window_output_policy.hpp"
+#include "strix/prefill_identity.hpp"
+#include <map>
+#include <string>
 #include <iostream>
 #include <memory>
 #include <set>
@@ -6,6 +10,44 @@ using namespace strix;
 using namespace strix::decode_cli;
 namespace {
 void require(bool ok,const char* message) {if(!ok) throw std::runtime_error(message);}
+void prompt_group_output_admission() {
+    using Policy = strix::KnownWindowOutputPolicy;
+    QwenTiledPlanConfig plan;
+    plan.rows = 8192U;
+    plan.block = {plan.rows, QwenPlanOutput::terminal};
+    plan.schedule = 12U;
+    plan.tails = {{1024U, QwenPlanOutput::terminal}, {256U, QwenPlanOutput::terminal},
+        {64U, QwenPlanOutput::terminal}, {32U, QwenPlanOutput::all_rows}, {16U, QwenPlanOutput::terminal}};
+    const auto group_supports = [](Policy group, Policy member, std::size_t rows, std::uint32_t member_rows, bool head) {
+        return known_prefill_group_supports_segment(group, 8192U, member, member_rows, rows, head);
+    };
+    for (const auto size : {56U, 60U}) {
+        QwenPlanCursor cursor;
+        const auto wide = qwen_tiled_next(plan, cursor, 0U, size);
+        require(wide && wide->end == 32U && wide->owner.policy == QwenPlanOutput::all_rows && !wide->final,
+            "short serving prompts start with the wide-copy tail");
+        require(!group_supports(Policy::terminal_row, Policy::all_rows, wide->end - wide->begin, 32U, wide->final),
+            "headless all-rows tails must run solo");
+        const auto tail = qwen_tiled_next(plan, cursor, wide->end, size);
+        require(tail && tail->end == 48U && tail->owner.policy == QwenPlanOutput::terminal &&
+            group_supports(Policy::terminal_row, Policy::terminal_row, tail->end - tail->begin, 16U, tail->final),
+            "the next eligible blocks can still group");
+    }
+    for (const auto group : {Policy::all_rows, Policy::terminal_row, Policy::state_only}) {
+        for (const auto member : {Policy::all_rows, Policy::terminal_row, Policy::state_only}) {
+            for (const bool head : {false, true}) {
+                const bool expected = group != Policy::all_rows && member != Policy::all_rows &&
+                    (!head || (group == Policy::terminal_row && member == Policy::terminal_row));
+                require(group_supports(group, member, 32U, 32U, head) == expected, "whole block output compatibility");
+                require(group_supports(group, member, 24U, 32U, head) == expected, "partial block output compatibility");
+            }
+        }
+    }
+    for (const auto rows : {8U, 20U, 40U})
+        require(!group_supports(Policy::terminal_row, Policy::terminal_row, rows, 32U, false), "invalid partial block geometry");
+    require(!known_prefill_group_supports_segment(Policy::terminal_row, 16U, Policy::terminal_row, 32U, 32U, false),
+        "block must fit the group owner");
+}
 // Adapter lets the frozen old algorithm retain its backend/owner selection expressions.
 using KnownWindowOutputPolicy=QwenPlanOutput;
 struct Backend { QwenPlanOutput policy; QwenPlanOutput output_policy() const {return policy;} };
@@ -49,9 +91,82 @@ void compare(const QwenTiledPlanConfig& c,std::uint64_t n,bool small=false) {
     }
     ++shapes;
 }
+// SCHED bit 256 (prompt packet): the remainder after the T blocks runs as one partial T-owner block covering every
+// ladder unit; plans without a remainder off the 128 grid (8K, 32K) are unchanged.
+std::vector<std::uint64_t> plan_units(std::uint32_t t,std::uint32_t sched,std::uint64_t n,bool suppressed=false) {
+    QwenTiledPlanConfig c;c.rows=t;c.block={t,QwenPlanOutput::terminal};c.schedule=sched;c.tiled_start=true;c.suppressed=suppressed;
+    for(const auto r:{1024U,256U,64U,16U}) {c.tails.push_back({r,QwenPlanOutput::terminal});c.ladder.push_back(r);}
+    QwenPlanCursor cursor;std::uint64_t pos=0;std::vector<std::uint64_t> out;
+    while(pos<n) {
+        const auto u=qwen_tiled_next(c,cursor,pos,n,false);
+        if(!u) {out.push_back(n-pos);break;}  // the serial suffix
+        require(u->begin==pos && u->end>pos,"packet plan: unit does not continue the cursor");
+        out.push_back(u->end-u->begin);pos=u->end;
+    }
+    return out;
+}
+void prompt_packet_plan() {
+    const std::vector<std::uint32_t> ladder{1024U,256U,64U,16U};
+    require(known_prefill_packet_rows(3472,8192,ladder)==3472 && known_prefill_merged_tail_rows(3472,8192,ladder)==3328,
+        "packet absorbs every ladder unit, bit 4 only the 128-grid ones");
+    require(known_prefill_packet_rows(3473,8192,ladder)==3472 && known_prefill_packet_rows(1040,8192,ladder)==1040 &&
+        known_prefill_packet_rows(1024,8192,ladder)==0 && known_prefill_packet_rows(15,8192,ladder)==0 &&
+        known_prefill_packet_rows(8192,8192,ladder)==0 && known_prefill_packet_rows(11664,16384,ladder)==11664,
+        "packet rows: serial suffix kept, single units and full T blocks untouched");
+    require(known_prefill_tail_block_rows(3472,8192,ladder,true,false)==3328 && known_prefill_tail_block_rows(3472,8192,ladder,false,false)==0 &&
+        known_prefill_tail_block_rows(3472,8192,ladder,false,true)==3472 && known_prefill_tail_block_rows(1024,8192,ladder,true,true)==0,
+        "tail block selector");
+    require(known_prefill_tail_absorbed(3472,8192,ladder,64,true) && !known_prefill_tail_absorbed(3472,8192,ladder,64,false) &&
+        known_prefill_tail_absorbed(3472,8192,ladder,1024,false) && known_prefill_tail_absorbed(3472,8192,ladder,16,true) &&
+        !known_prefill_tail_absorbed(1024,8192,ladder,1024,true),
+        "owner pruning follows the packet");
+    using U=std::vector<std::uint64_t>;
+    require(plan_units(8192,12,11664)==U{8192,3328,64,64,16},"incumbent 11,664 ladder");
+    require(plan_units(8192,12U|256U,11664)==U{8192,3472} && plan_units(8192,256U,11664)==U{8192,3472},"11,664 packet");
+    require(plan_units(8192,12U|256U,11664,true)==plan_units(8192,0,11664),"defaults off restores the plain ladder");
+    require(plan_units(8192,12U|256U,11667)==U{8192,3472,3},"serial suffix kept");
+    for(const std::uint64_t n:{8192ULL,16384ULL,11520ULL}) require(plan_units(8192,12U|256U,n)==plan_units(8192,12,n),"no off-grid remainder: plan unchanged");
+    require(plan_units(16384,12U|256U,32768)==plan_units(16384,12,32768),"32K plan unchanged");
+    require(plan_units(16384,12U|256U,11664)==U{11664},"T16384 owner: one epoch for 11,664 rows");
+    // All-rows capture (teacher-forced scoring): the packet's partial T-owner block fits the owner's staging.
+    const std::uint64_t vocab=248320U, staging=8192ULL*vocab;
+    require(known_window_all_rows_block_fits(8192,vocab,staging) && known_window_all_rows_block_fits(3472,vocab,staging) &&
+        known_window_all_rows_block_fits(1,vocab,staging),"all-rows staging admits a full or partial owner block");
+    require(!known_window_all_rows_block_fits(8193,vocab,staging) && !known_window_all_rows_block_fits(0,vocab,staging) &&
+        !known_window_all_rows_block_fits(16,0,staging) && !known_window_all_rows_block_fits(16,vocab,15ULL*vocab),
+        "all-rows staging refuses an oversized or empty block");
+}
+// The prompt packet: a registry candidate the FAST profile applies (STRIX_PREFILL_PROMPT_PACKET=1), route-gated to a
+// FAST prompt arithmetic, with the individual and master OFF controls; the plan schedule binds the admitted packet as
+// bit 256, never the raw alias bit.
+void prompt_packet_ready_option() {
+    const unsigned pkt=prefill_option_bit(PrefillOption::prompt_packet);
+    require(!(kPrefillOptionsReady & pkt) && (kPrefillOptionsCandidates & pkt)!=0U,"prompt_packet is a profile-applied candidate");
+    const auto env=[](std::map<std::string,std::string> m) {
+        return [m](const char* name) -> const char* { const auto it=m.find(name); return it==m.end()?nullptr:it->second.c_str(); };
+    };
+    const std::map<std::string,std::string> on{{"STRIX_PREFILL_PROMPT_PACKET","1"}};
+    require(resolve_prefill_options(env({}))==kPrefillOptionsReady,"no profile value: the ladder (EXACT bytes unchanged)");
+    require(resolve_prefill_options(env(on))==(kPrefillOptionsReady|pkt),"the profile value applies the packet");
+    require(!(resolve_prefill_options(env({{"STRIX_PREFILL_PROMPT_PACKET","0"}})) & pkt),"individual env OFF");
+    require(!(resolve_prefill_options(env(on),false,parse_prefill_option_list("prompt_packet")) & pkt),"--prefill-disable prompt_packet");
+    require(resolve_prefill_options(env(on),true)==0U &&
+        resolve_prefill_options(env({{"STRIX_PREFILL_PROMPT_PACKET","1"},{"STRIX_PREFILL_EXACT_FP16","1"}}))==0U,"master OFF");
+    require(prompt_packet_admitted(kFastPrefillQsa,kPrefillOptionsReady|pkt) && !prompt_packet_admitted(0U,kPrefillOptionsReady|pkt) &&
+        !prompt_packet_admitted(kFastPrefillQsa,kPrefillOptionsReady),"route gate: FAST arithmetic and the option");
+    require(prefill_identity_name(kPrefillOptionsReady|pkt,0U,0U)=="fp16-v1+hcout16+pkt-v1" &&
+        prefill_identity_hash(kPrefillOptionsReady|pkt,0U,0U)!=prefill_identity_hash(1U,0U,0U) &&
+        prefill_identity_name(1U,0U,0U)=="fp16-v1+hcout16","identity names the packet; OFF keeps the old bytes");
+    require(qwen_bridge_plan_schedule("14",true)==(12U|256U) && qwen_bridge_plan_schedule("270",false)==12U &&
+        qwen_bridge_plan_schedule("14")==12U && qwen_bridge_plan_schedule(nullptr,true)==256U,
+        "plan schedule binds the admitted packet, not the raw bit");
+}
 }
 int main() {
 try {
+    prompt_packet_plan();
+    prompt_packet_ready_option();
+    prompt_group_output_admission();
     for(const std::uint32_t t:{1024U,2048U,4096U,8192U})
     for(unsigned mask=0;mask<16;++mask)
     for(const std::uint32_t sched:{0U,4U,12U,16U,20U})
@@ -209,12 +324,80 @@ try {
             "join accepts a cache grid dividing T, including the HTTP 1024-row checkpoint default");
         require(!qwen_prefix_join_grid(0,8192) && !qwen_prefix_join_grid(3072,8192) && !qwen_prefix_join_grid(1024,0),
             "join refuses a missing or non-dividing cache grid");
-        QwenPrefixJoinWait wait{42,9216};
-        require(wait.pending(42,true,true,1024) && wait.pending(42,true,true,9216),"wait keeps incomplete producer");
-        require(!wait.pending(43,true,true,0),"ABA slot generation releases waiter");
-        require(!wait.pending(42,false,true,1024) && !wait.pending(42,true,false,1024),"producer cancellation/completion releases waiter");
-        require(!wait.pending(42,true,true,10240),"passed boundary releases waiter");
     }
+    std::uint64_t class_pairs=0;
+    {
+        // Row-class checkpoints. Independent row-segment formulation: every row below at_p lies in a class unit of the
+        // cold plan; from at_p each row lies in a class unit on both sides or in the identical unit; same tiled end.
+        const auto independent=[](const QwenTiledPlanConfig& rc,std::uint64_t len,std::uint64_t at_p) {
+            if(!at_p || at_p>=len || at_p%128U) return false;
+            const auto cold=qwen_row_class_trace(rc,len,0),resumed=qwen_row_class_trace(rc,len,at_p);
+            if(!cold || !resumed || cold->end!=resumed->end || cold->end<at_p) return false;
+            const auto at=[](const std::vector<QwenPlanUnit>& units,std::uint64_t row)->const QwenPlanUnit* {
+                for(const auto& u:units) if(u.begin<=row && row<u.end) return &u;
+                return nullptr;
+            };
+            std::set<std::uint64_t> cuts{0,at_p};
+            for(const auto& u:cold->units) {cuts.insert(u.begin);cuts.insert(u.end);}
+            for(const auto& u:resumed->units) {cuts.insert(u.begin);cuts.insert(u.end);}
+            for(const auto row:cuts) {
+                if(row>=cold->end) break;
+                const auto* a=at(cold->units,row);
+                if(!a) return false;
+                if(row<at_p) {if(!qwen_row_class_unit(*a)) return false;continue;}
+                const auto* b=at(resumed->units,row);
+                if(!b) return false;
+                const bool ca=qwen_row_class_unit(*a),cb=qwen_row_class_unit(*b);
+                if(ca!=cb || (!ca && !qwen_row_class_same_unit(*a,*b))) return false;
+            }
+            return true;
+        };
+        for(const std::uint32_t t:{2048U,4096U})
+        for(const std::uint32_t sched:{0U,12U,16U})
+        for(const bool full:{true,false}) {
+            QwenTiledPlanConfig rc;rc.rows=t;rc.block={t,QwenPlanOutput::terminal};rc.schedule=sched;
+            rc.ladder=full?std::vector<std::uint32_t>{2048,1024,512,256,128,64,32,16}:std::vector<std::uint32_t>{1024,256,64,16};
+            for(const auto r:rc.ladder) rc.tails.push_back({r,QwenPlanOutput::terminal});
+            rc.generations_per_row={1,0,0,0,0,0};
+            std::set<std::uint64_t> lengths;
+            for(std::uint64_t len=2;len<=2U*t+700U;len+=37U) lengths.insert(len);
+            for(const std::uint64_t edge:{std::uint64_t{t},2U*std::uint64_t{t},2U*std::uint64_t{t}+128U})
+                for(std::uint64_t len=edge-17U;len<=edge+17U;++len) lengths.insert(len);
+            for(const auto len:lengths) {
+                const auto point=qwen_row_class_point(rc,len);
+                require(point%128U==0 && point<=len,"class point on the grid, within the prompt");
+                if(full && len>=128U) require(point+128U>len,"full ladder: the class point is the prompt's last 128-row grid point");
+                for(std::uint64_t at_p=128;at_p<len;at_p+=128) {
+                    ++class_pairs;
+                    require(qwen_row_class_continuation(rc,len,at_p).has_value()==independent(rc,len,at_p),
+                        "row-class continuation equals the independent row-segment check");
+                }
+                // A follow-up that extends this prompt resumes at its class point (full ladder).
+                if(full && point) for(const std::uint64_t extra:{1U,8U,72U,128U,300U,1000U})
+                    require(qwen_row_class_continuation(rc,len+extra,point).has_value(),"follow-up resumes at the producer's class point");
+            }
+        }
+        QwenTiledPlanConfig rc;rc.rows=4096;rc.block={4096,QwenPlanOutput::terminal};rc.schedule=12;
+        rc.ladder={2048,1024,512,256,128,64,32,16};for(const auto r:rc.ladder)rc.tails.push_back({r,QwenPlanOutput::terminal});
+        rc.generations_per_row={1,0,0,0,0,0};
+        // The receipt corner: an 8,192 prompt's deepest full-T checkpoint is 4,096 (its last T unit is final).
+        require(qwen_full_t_certificate(rc,8192,4096).size() && qwen_full_t_certificate(rc,8192,8192).empty(),"T-grid corner");
+        require(qwen_row_class_point(rc,8192)==8192 && qwen_row_class_point(rc,8184)==8064 && qwen_row_class_point(rc,8264)==8192,
+            "class points of the receipt prompts");
+        require(qwen_row_class_continuation(rc,8264,8192) && qwen_row_class_continuation(rc,8264,8064),"8,264 resumes at 8,192 or 8,064");
+        require(!qwen_row_class_continuation(rc,8264,8100) && !qwen_row_class_continuation(rc,8192,8192) &&
+            !qwen_row_class_continuation(rc,8264,0),"off-grid, prompt-end or empty restore refused");
+        const auto class_proof=qwen_row_class_certificate(rc,8192);
+        require(qwen_row_class_proof(class_proof) && !qwen_row_class_proof(qwen_full_t_certificate(rc,8264,4096)),"class proof tagged");
+        require(class_proof!=qwen_row_class_certificate(rc,8064),"generations bind the position");
+        auto other=rc;other.tails[3].execution=7;
+        require(class_proof!=qwen_row_class_certificate(other,8192),"owner set binds the class_proof");
+        // A sparse ladder (no 128-row owner) leaves sub-grid units below at_p: refused.
+        auto sparse=rc;sparse.rows=2048;sparse.block={2048,QwenPlanOutput::terminal};sparse.ladder={1024,256,64,16};
+        sparse.tails.clear();for(const auto r:sparse.ladder)sparse.tails.push_back({r,QwenPlanOutput::terminal});
+        require(!qwen_row_class_continuation(sparse,2500,2432),"sub-grid units below at_p refused");
+    }
+    std::cout<<"row-class: "<<class_pairs<<" (n, p) pairs passed\n";
     std::cout<<"planner passed: "<<shapes<<" shapes, "<<units<<" units; certificates and capture eligibility passed\n";
     return 0;
 } catch(const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}

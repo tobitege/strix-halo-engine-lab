@@ -1,0 +1,27 @@
+#pragma once
+
+#include "strix/dist/open_transport.hpp"
+#include "strix/pair/gather_fn.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+namespace strix::serve {
+
+// Host binding for the HIP pair gather. The owners need no HIP types.
+class HipTpGather {
+public:
+    HipTpGather(dist::OpenedTransport, std::uint32_t rank, std::size_t capacity, void* stream, bool channel_requested);
+    ~HipTpGather();
+    [[nodiscard]] pair::GatherFn callback() noexcept;
+    [[nodiscard]] dist::Transport& host_transport();
+    [[nodiscard]] double agree_max(double value);
+    void finish();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace strix::serve

@@ -1,0 +1,167 @@
+// Host tests of the pure pairing and route-calibration rules (src/dist_pairing_rules.hpp): the cable order of the
+// striping plan, the cable-rate ceiling of calibrated weights, the declared load of STRIX_DIST_ROUTE=auto_loaded and
+// the route-table message. No stream and no device are needed.
+#include "dist_pairing_rules.hpp"
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+namespace rules = strix::dist::rules;
+
+int failures = 0;
+void expect(bool ok, const std::string& what) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+        ++failures;
+    }
+}
+template <class F> bool refuses(F&& call, const char* text) {
+    try {
+        call();
+    } catch (const std::invalid_argument& e) {
+        return std::string(e.what()).find(text) != std::string::npos;
+    }
+    return false;
+}
+
+void test_cable_order() {
+    using Order = std::vector<std::size_t>;
+    // Two cables, 20 then 40 Gb/s, two streams each (rank 0's index order): the 40 Gb/s cable's streams come first.
+    const std::vector<std::string> cable{"slow", "slow", "fast", "fast"};
+    expect(rules::fastest_cable_first(cable, std::vector<double>{20.0, 20.0, 40.0, 40.0}) == Order({2U, 3U, 0U, 1U}), "40/20: the faster cable first, streams in order");
+    // Already fastest first: unchanged.
+    expect(rules::fastest_cable_first(cable, std::vector<double>{40.0, 40.0, 20.0, 20.0}) == Order({0U, 1U, 2U, 3U}), "20/40 reversed input: unchanged");
+    // Equal rates keep the index order.
+    expect(rules::fastest_cable_first(cable, std::vector<double>{40.0, 40.0, 40.0, 40.0}) == Order({0U, 1U, 2U, 3U}), "equal rates keep the index order");
+    // An unknown rate (0) sorts last and keeps its order among unknowns.
+    const std::vector<std::string> three{"a", "b", "c"};
+    expect(rules::fastest_cable_first(three, std::vector<double>{0.0, 20.0, 0.0}) == Order({1U, 0U, 2U}), "an unknown rate goes behind a known one");
+    expect(rules::fastest_cable_first(three, std::vector<double>{0.0, 0.0, 0.0}) == Order({0U, 1U, 2U}), "all unknown: unchanged");
+    // A single cable: unchanged; interleaved streams of two cables stay grouped by their cable's best rate.
+    expect(rules::fastest_cable_first(std::vector<std::string>{"x", "x"}, std::vector<double>{40.0, 40.0}) == Order({0U, 1U}), "one cable: unchanged");
+    const std::vector<std::string> mixed{"slow", "fast", "slow", "fast"};
+    expect(rules::fastest_cable_first(mixed, std::vector<double>{20.0, 40.0, 20.0, 40.0}) == Order({1U, 3U, 0U, 2U}), "interleaved streams: fast cable's streams first");
+    // A cable's rate is the highest its streams report (one stream without a reading).
+    expect(rules::fastest_cable_first(mixed, std::vector<double>{20.0, 0.0, 20.0, 40.0}) == Order({1U, 3U, 0U, 2U}), "a cable's rate is its best stream's");
+    expect(rules::fastest_cable_first({}, {}).empty(), "no streams: empty");
+    expect(refuses([] { (void)rules::fastest_cable_first(std::vector<std::string>{"a"}, std::vector<double>{}); }, "one rate per stream"), "mismatched sizes are refused");
+}
+
+void test_cable_ceiling() {
+    const std::vector<std::string> cable{"g3", "g2", "g3", "g2"};  // striping order: one stream of each cable in turn
+    const std::vector<double> gbps{40.0, 20.0, 40.0, 20.0};
+    // Off (0): weights untouched whatever they are.
+    {
+        std::vector<std::uint32_t> w{30000U, 15000U, 30000U, 15000U};
+        const auto before = w;
+        rules::apply_cable_ceiling(w, cable, gbps, 0U);
+        expect(w == before, "ceiling 0: off");
+    }
+    // 40/20 with both cables measured above 930 per mille of their rate: each is scaled to its ceiling, ratio 2:1.
+    {
+        std::vector<std::uint32_t> w{20000U, 11000U, 20000U, 11000U};  // 40000 on g3 (cap 37200), 22000 on g2 (cap 18600)
+        rules::apply_cable_ceiling(w, cable, gbps, 930U);
+        expect(w[0] == 18600U && w[2] == 18600U && w[1] == 9300U && w[3] == 9300U, "40/20 above the ceiling: scaled to 37200 / 18600");
+    }
+    // Only the cable above its ceiling changes; shares inside the cable keep their proportion.
+    {
+        std::vector<std::uint32_t> w{30000U, 6000U, 10000U, 9000U};  // g3: 40000 > 37200; g2: 15000 <= 18600
+        rules::apply_cable_ceiling(w, cable, gbps, 930U);
+        expect(w[1] == 6000U && w[3] == 9000U, "a cable under its ceiling keeps its weights");
+        expect(w[0] == 27900U && w[2] == 9300U, "a cable above its ceiling is scaled in proportion (27900 / 9300)");
+    }
+    // Exactly at the ceiling: untouched.
+    {
+        std::vector<std::uint32_t> w{18600U, 9300U, 18600U, 9300U};
+        const auto before = w;
+        rules::apply_cable_ceiling(w, cable, gbps, 930U);
+        expect(w == before, "at the ceiling: unchanged");
+    }
+    // Unknown link rate: what was measured stays.
+    {
+        std::vector<std::uint32_t> w{50000U, 50000U};
+        rules::apply_cable_ceiling(w, std::vector<std::string>{"a", "b"}, std::vector<double>{0.0, 20.0}, 930U);
+        expect(w[0] == 50000U && w[1] == 18600U, "an unknown rate is not capped; a known one is");
+    }
+    // A single cable, equal rates on two cables, and a weight that never drops to 0.
+    {
+        std::vector<std::uint32_t> one{25000U, 25000U};
+        rules::apply_cable_ceiling(one, std::vector<std::string>{"x", "x"}, std::vector<double>{40.0, 40.0}, 930U);
+        expect(one[0] == 18600U && one[1] == 18600U, "a single cable is capped as a whole");
+        std::vector<std::uint32_t> equal{45000U, 45000U};
+        rules::apply_cable_ceiling(equal, std::vector<std::string>{"a", "b"}, std::vector<double>{40.0, 40.0}, 930U);
+        expect(equal[0] == 37200U && equal[1] == 37200U, "equal rates: equal ceilings");
+        std::vector<std::uint32_t> skew{1U, 4000000U};
+        rules::apply_cable_ceiling(skew, std::vector<std::string>{"x", "x"}, std::vector<double>{1.0, 1.0}, 500U);
+        expect(skew[0] == 1U && skew[1] <= 500U, "a scaled weight stays at least 1");
+    }
+    // Another declared ceiling (per mille is the operator's, not a constant of the code).
+    {
+        std::vector<std::uint32_t> w{40000U};
+        rules::apply_cable_ceiling(w, std::vector<std::string>{"x"}, std::vector<double>{40.0}, 800U);
+        expect(w[0] == 32000U, "ceiling 800 per mille of 40 Gb/s");
+    }
+    expect(refuses([] {
+        std::vector<std::uint32_t> w{1U};
+        rules::apply_cable_ceiling(w, std::vector<std::string>{"a", "b"}, std::vector<double>{1.0, 1.0}, 930U);
+    }, "one cable and rate per weight"), "mismatched sizes are refused");
+}
+
+void test_route_load() {
+    const auto load = rules::parse_route_load("ring=128M,passes=32,blocks=24,gap_us=200,gap_up_to=163840");
+    expect(load.ring_bytes == (std::uint64_t{128} << 20U) && load.passes == 32U && load.blocks == 24U && load.gap_us == 200U && load.gap_up_to == 163840U,
+           "a full declaration parses");
+    expect(load.text() == "ring=134217728,passes=32,blocks=24,gap_us=200,gap_up_to=163840", "canonical text: " + load.text());
+    // Key order and suffixes do not matter to the canonical text both ranks compare.
+    expect(rules::parse_route_load("gap_up_to=160K,blocks=24,ring=134217728,gap_us=200,passes=32") == load, "another spelling of the same regime is the same regime");
+    expect(rules::parse_route_load(load.text()) == load, "the canonical text parses back");
+    expect(!(rules::parse_route_load("ring=64M,passes=32,blocks=24,gap_us=200,gap_up_to=163840") == load), "another ring is another regime");
+    expect(rules::parse_route_load("ring=1G,passes=1,blocks=1,gap_us=0,gap_up_to=0").gap_up_to == 0U, "no gap is a valid regime");
+    expect(refuses([] { (void)rules::parse_route_load(""); }, "every key is required"), "empty: refused");
+    expect(refuses([] { (void)rules::parse_route_load("ring=128M,passes=32,blocks=24,gap_us=200"); }, "every key is required"), "a missing key is refused");
+    expect(refuses([] { (void)rules::parse_route_load("ring=128M,ring=1M,passes=32,blocks=24,gap_us=200,gap_up_to=1"); }, "repeated key"), "a repeated key is refused");
+    expect(refuses([] { (void)rules::parse_route_load("ring=128M,passes=32,blocks=24,gap_us=200,gap_up_to=1,x=2"); }, "unknown key"), "an unknown key is refused");
+    expect(refuses([] { (void)rules::parse_route_load("ring=128Q,passes=32,blocks=24,gap_us=200,gap_up_to=1"); }, "not a number"), "a bad suffix is refused");
+    expect(refuses([] { (void)rules::parse_route_load("ring=-1,passes=32,blocks=24,gap_us=200,gap_up_to=1"); }, "not a number"), "a negative is refused");
+    expect(refuses([] { (void)rules::parse_route_load("ring=100,passes=32,blocks=24,gap_us=200,gap_up_to=1"); }, "ring:"), "a ring below a page is refused");
+    expect(refuses([] { (void)rules::parse_route_load("ring=4100,passes=32,blocks=24,gap_us=200,gap_up_to=1"); }, "ring:"), "a ring that is not whole 16-byte groups is refused");
+    expect(refuses([] { (void)rules::parse_route_load("ring=128M,passes=0,blocks=24,gap_us=200,gap_up_to=1"); }, "passes:"), "zero passes are refused");
+    expect(refuses([] { (void)rules::parse_route_load("ring=128M,passes=1,blocks=0,gap_us=200,gap_up_to=1"); }, "blocks:"), "zero workgroups are refused");
+    expect(refuses([] { (void)rules::parse_route_load("ring=128M,passes=1,blocks=5000000000,gap_us=200,gap_up_to=1"); }, "too large"), "an oversized count is refused");
+    expect(refuses([] { (void)rules::parse_route_load("ring=128M,passes,blocks=1,gap_us=200,gap_up_to=1"); }, "missing '='"), "a bare key is refused");
+}
+
+void test_route_table_message() {
+    const std::string table = "64:host,1024:host,4096:gpu:1,inf:gpu:2";
+    // Plain auto: the table alone (what a rank of the incumbent sends and expects).
+    expect(rules::route_table_message("auto", table) == table, "auto sends the table alone");
+    const auto plain = rules::parse_route_table_message(table);
+    expect(plain.mode == "auto" && plain.table == table, "a bare table is an auto calibration");
+    // Loaded: the mode and its regime travel with the table, and a rank that calibrated otherwise sees the difference.
+    const auto load = rules::parse_route_load("ring=128M,passes=32,blocks=24,gap_us=200,gap_up_to=163840");
+    const std::string mode = "auto_loaded " + load.text();
+    const auto message = rules::route_table_message(mode, table);
+    const auto parsed = rules::parse_route_table_message(message);
+    expect(parsed.mode == mode && parsed.table == table, "a loaded calibration states its mode and regime: " + message);
+    expect(parsed.mode != plain.mode, "auto against auto_loaded differ");
+    const auto other = rules::parse_route_table_message(
+        rules::route_table_message("auto_loaded " + rules::parse_route_load("ring=64M,passes=32,blocks=24,gap_us=200,gap_up_to=163840").text(), table));
+    expect(other.mode != parsed.mode && other.table == parsed.table, "two regimes differ even when their tables agree");
+    expect(message.size() < 1024U, "the message fits the fixed-size exchange");
+}
+}  // namespace
+
+int main() {
+    test_cable_order();
+    test_cable_ceiling();
+    test_route_load();
+    test_route_table_message();
+    if (failures) {
+        std::fprintf(stderr, "dist pairing rules: %d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("dist pairing rules tests: PASS\n");
+    return 0;
+}

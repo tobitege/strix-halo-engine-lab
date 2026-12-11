@@ -2,6 +2,7 @@
 
 #include "strix/model_contract.hpp"
 #include "strix/memory_plan.hpp"
+#include "strix/indexed_attention_state.hpp"
 
 #include <iostream>
 #include <limits>
@@ -241,6 +242,78 @@ int main() {
             raw_base.address +
                 raw_per_layer,
         "second indexed layer resolves one per-layer stride into both pools");
+
+    // Occupied-row handoff views (pair handoff, MTP pair handoff): the shared per-layer resolver in the
+    // canonical order, KV / raw-index clipped to the frontier rows, every other component whole.
+    {
+        const auto rows_contract = strix::build_indexed_attention_state_layout(model);
+        const auto layers = static_cast<std::uint32_t>(model.hidden_layers);
+        const auto full = strix::resolve_layer_states(layout, memory, model, 0U, layers, layout.context_tokens);
+        bool order = full.size() == 2U * model.hidden_layers, whole = order;
+        for (std::size_t i = 0; order && i < full.size(); ++i) {
+            const auto layer = static_cast<std::uint32_t>(i / 2U);
+            const bool attention = (layer + 1U) % model.full_attention_interval == 0U;
+            const auto component = attention
+                ? (i % 2U ? strix::SessionStateComponent::sparse_index : strix::SessionStateComponent::attention_kv)
+                : (i % 2U ? strix::SessionStateComponent::gdn_convolution : strix::SessionStateComponent::recurrent_matrix);
+            order = full[i].layer == layer && full[i].state.component == component;
+            const auto reference = attention
+                ? strix::resolve_indexed_attention_layer_state(layout, memory, model, layer, component)
+                : strix::resolve_gdn_layer_state(layout, memory, model, layer, component);
+            whole = whole && full[i].state.address == reference.address && full[i].state.bytes == reference.bytes;
+        }
+        expect(order, "layer states follow the canonical transfer order (KV, index | recurrent, convolution)");
+        expect(whole, "capacity rows keep every extent and address of the per-layer resolvers");
+
+        const std::uint64_t frontier = 8'192U + 5U;
+        const auto occupied = strix::resolve_layer_states(layout, memory, model, 20U, layers, frontier);
+        const auto reference = strix::resolve_layer_states(layout, memory, model, 20U, layers, layout.context_tokens);
+        bool clipped = occupied.size() == reference.size() && !occupied.empty();
+        std::uint64_t full_bytes = 0, occupied_bytes = 0;
+        for (std::size_t i = 0; clipped && i < occupied.size(); ++i) {
+            const auto& a = occupied[i].state;
+            const auto& b = reference[i].state;
+            full_bytes += b.bytes;
+            occupied_bytes += a.bytes;
+            const bool is_kv = a.component == strix::SessionStateComponent::attention_kv;
+            const bool is_index = a.component == strix::SessionStateComponent::sparse_index;
+            const auto row = is_kv ? rows_contract.kv_row_bytes : rows_contract.raw_index_row_bytes;
+            // Same base address; rows [0, frontier) are inside the slice, row `frontier` (the next write) is not.
+            clipped = a.address == b.address && a.component == b.component && occupied[i].layer == reference[i].layer &&
+                ((is_kv || is_index) ? a.bytes == frontier * row && (frontier - 1U) * row + row <= a.bytes &&
+                                     frontier * row + row > a.bytes && a.bytes < b.bytes
+                               : a.bytes == b.bytes);
+        }
+        expect(clipped, "frontier rows clip KV and raw index to [0, rows) at the same base; GDN state stays whole");
+        expect(occupied_bytes < full_bytes, "occupied handoff moves fewer bytes than the capacity");
+
+        const auto empty = strix::resolve_layer_states(layout, memory, model, 3U, 4U, 0U);
+        expect(empty.size() == 2U && empty[0].state.bytes == 0U && empty[1].state.bytes == 0U,
+            "zero rows give empty KV and raw-index slices");
+        const auto gdn = strix::resolve_layer_states(layout, memory, model, 0U, 1U, 0U);
+        expect(gdn.size() == 2U && gdn[0].state.bytes ==
+            strix::resolve_gdn_layer_state(layout, memory, model, 0U, strix::SessionStateComponent::recurrent_matrix).bytes,
+            "GDN recurrent state is mutable and never clipped");
+
+        bool over = false, bad_slice = false, bad_range = false;
+        try { (void)strix::resolve_layer_states(layout, memory, model, 0U, 4U, layout.context_tokens + 1U); }
+        catch (const std::out_of_range&) { over = true; }
+        try {
+            auto truncated = strix::resolve_indexed_attention_layer_state(layout, memory, model, 3U,
+                strix::SessionStateComponent::attention_kv);
+            truncated.bytes -= rows_contract.kv_row_bytes;
+            (void)strix::occupied_layer_state(layout, model, truncated, 1U);
+        } catch (const std::invalid_argument&) { bad_slice = true; }
+        try { (void)strix::resolve_layer_states(layout, memory, model, 4U, layers + 1U, 1U); }
+        catch (const std::out_of_range&) { bad_range = true; }
+        expect(over, "frontier rows above the capacity are refused");
+        expect(bad_slice, "a non-canonical KV slice is refused, not clipped");
+        expect(bad_range, "a layer range past the model is refused");
+        const auto ple = strix::resolve_session_state(layout, memory, strix::SessionStateComponent::ple_convolution);
+        const auto ple_kept = strix::occupied_layer_state(layout, model, ple, 0U);
+        expect(ple_kept.bytes == ple.bytes && ple_kept.address == ple.address,
+            "session-wide components pass through unchanged");
+    }
 
     if (failures == 0) {
         std::cout << "session state memory tests passed\n";

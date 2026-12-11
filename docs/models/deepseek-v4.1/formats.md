@@ -5,7 +5,7 @@ routed-expert rows for gfx1151, with host references that define every result bi
 execution uses them yet.
 
 Files: `include/strix/ds41_formats.hpp` and `src/ds41_formats.cpp` (host), `include/strix/hip_ds41_formats.hpp`
-and `src/hip_ds41_formats.hip` (device), `include/strix/ds41_iq2_xxs_grid.inc` (IQ2_XXS grid, shared by both),
+and `src/hip_ds41_formats.hip` (device), `include/strix/ggml_iq2_xxs_grid.inc` (IQ2_XXS grid, shared by both),
 `tests/ds41_formats_tests.cpp` (CPU) and `tests/hip_ds41_formats_tests.hip` (device). Both libraries are separate
 targets (`strix_ds41_formats`, `strix_ds41_hip`) built with `-ffp-contract=off`, IEEE denormals and correctly
 rounded division; no existing target changes.

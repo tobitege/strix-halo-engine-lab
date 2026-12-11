@@ -14,6 +14,7 @@
 // Host only (no GPU header): the HIP part is hip_weight_uploader.hpp, tests use a host uploader.
 #include "byte_budget.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/lever.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -31,6 +32,14 @@
 #include <vector>
 
 namespace strix::core {
+
+inline constexpr lever::Decl startup_upload_pipeline_lever{
+    "serve-startup-upload-pipeline", "STRIX_SERVE_STARTUP_UPLOAD_PIPELINE", lever::Exactness::bitwise,
+    true, {}, {}, "overlap positioned resident shard reads and native weight copies"};
+
+[[nodiscard]] inline bool startup_upload_pipeline_enabled() {
+    return lever::select(startup_upload_pipeline_lever, {}).on;
+}
 
 // 64-bit content hash of loaded bytes (identity gates: old loader vs queue). Not cryptographic.
 inline std::uint64_t weight_hash64(const void* data, std::uint64_t bytes, std::uint64_t seed = 0) {

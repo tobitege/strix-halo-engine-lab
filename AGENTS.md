@@ -21,14 +21,26 @@ pass; theoretical throughput and external results do not establish local qualifi
 
 # Shared code first (all engines)
 
-Every improvement that can apply to more than one engine is implemented once, in shared code, and
-each engine only adapts it. This is the default for new work, not a later refactor.
+Models are TOML specifications on the shared core. The executable stage declaration supplies
+the graph and the shared exec catalogue supplies operation forms for HIP and CUDA. The loader
+and family binding supply checkpoint tensor roles, required arithmetic, state views and admitted
+launch arguments. Keep all reusable execution, including device kernels, loading, KV and state,
+placement, speculation and serving, in its shared owner. Bind the model's drafter by default on
+every supported generation path, with runtime admission and an explicit target-only switch.
+See [model specifications](docs/model-specification.md) for executable and compiled bindings.
 
-- Shared homes: `src/core` (linear/integer/IU4 kernels and plans), `src/moe_core` (MoE routing,
-  grouped GEMM, activation quantisation policies), `src/attn_core` (attention kernels),
-  `include/strix/session` and `include/strix/serve` (engine contract, KV/prefix/conversation
-  caches, scheduling, batching, fanout, receipts), `include/strix/pair` and `include/strix/dist`
-  (two-node pipelines, transports, exchange overlap).
+- Shared execution lives in `include/strix/exec`, `src/exec` and `data/catalog`. Shared
+  kernel families live in `src/core`, `src/moe_core`, `src/attn_core` and `src/cuda/core`.
+  Container readers, format semantics and binding admission live in `src/weight/readers` and
+  `include/strix/weight`. The device instruction capability table is
+  `include/strix/lowprec/capability.hpp`. A readable format still needs an admitted binding.
+- `include/strix/session` and `include/strix/serve` own the engine contract, KV and prefix
+  state, scheduling, batching, fanout and receipts. The `strix-serve` shell in `src/serve/run.cpp`
+  selects a registered family and owns the HTTP service lifecycle. `include/strix/pair` and
+  `include/strix/dist` own partition planning, transports and exchange overlap.
+- Include public headers from their canonical shared homes. Put standalone probes,
+  microbenchmarks and their build helpers under `tools/bench` or `lab`, and keep
+  test-only helpers with their tests.
 - Engine code holds only what is truly model-specific: tensor layouts and names, numerics the model
   requires, its family adapter (hooks the shared layer calls) and `models/<model>.toml` settings.
 - A variant is a policy or trait on the existing shared kernel, never a parallel copy. If a shared
@@ -38,12 +50,173 @@ each engine only adapts it. This is the default for new work, not a later refact
   states what moves to shared code and which engines adopt it next.
 - Reviews reject new engine-local copies of logic that already exists, or obviously belongs, in a
   shared home.
+- A shared-code improvement never travels inside a model PR. It lands in main first, in its own
+  small PR off main, with the identity evidence for the engines that already use that shared code
+  (same machine code, or same tokens / logits) in the PR body; the model PR is then rebased on it.
+  Work that one engine needs but that is engine-neutral (a kernel form, a tile, a graph, a launcher,
+  a sampler, a session or serve piece) is shared work by definition, even when only one engine
+  binds it today. Reviews reject model PRs that carry such changes, so no other engine waits for a
+  model to merge and no improvement is done twice.
+- One kernel family per operation class and backend: tall / dense GEMM, MoE grouped GEMM, attention,
+  recurrence (GDN), hyper-connection, engram lookup, weight decoders, LM head. An engine that needs
+  different operands or an epilogue adds a trait to that family. A second family in a model directory
+  is a defect: the change that finds it binds the engine to the shared family and deletes the private
+  one in the same change set, with the bitwise (EXACT) or gated (FAST) proof.
+- Backend split: tile and window planning, operand scheduling policy, quantisation contracts and
+  identities, decoder tables, gates, cost models, placement and the option resolver are
+  backend-neutral shared code that CUDA and HIP both bind. Only kernel bodies are per backend, and
+  they live in that backend's shared home (`src/cuda/core`, `src/core`), never in a model directory.
+  Work done for one device that another engine or backend can reuse lands in the shared home first.
+- Operand classes are chosen from the measured peak of the device for each class (for example the
+  integer 4-bit by 4-bit tensor rate against the FP16 rate), not from habit; a FAST class uses the
+  narrowest class that passes its gate, as a trait of the shared kernel under a versioned identity.
+- No device, node count, memory size, link or measured cost of one laboratory is compiled in:
+  such values come from the device and topology declarations or from a calibration at load.
+
+## Adding a model
+
+Add new models by writing a [model specification](docs/model-specification.md) that binds the
+model to the shared core. Add engine-specific code only when the change includes a written
+reason why the specification and shared components cannot express the model's requirement.
+
+1. Write the forward pass down stage by stage and map every stage to the shared component that
+   already implements that mechanism on each backend. The closest existing family is extended, not
+   copied.
+2. Register `models/<model>.toml` in `models/registry.toml`, and use `[exec].spec` to point
+   to an executable declaration under `models/spec` when that route binds it. Keep the tensor
+   naming map, model-required numerics and the thin family adapter in the family.
+   Declare the drafter contract in `[drafter]` and its route defaults in `[drafter.policy]`.
+   Retain the runtime controls for choosing assets and turning drafting off.
+   Tokenizer, chat template, quant decoders, loaders, caches, speculation, serving, placement and
+   every kernel come from shared code.
+3. A stage with no shared implementation is built in the shared home as a trait or policy of an
+   existing core, so the next model gets it; a piece that today is private to another engine is
+   moved to the shared home and that engine is re-bound to it (byte-compared) in the same work.
+4. The pull request carries the table `stage | shared component | model-specific code` and lists
+   every new file under the model directory with the reason it cannot be shared.
+
+# Performance tiers, quality gate and the route to main
+
+## Tiers (one mechanism: the shared `strix::profile` resolver, word `--profile exact|fast|turbo`)
+
+- **EXACT**: bitwise the reference path of the engine. No tolerance. An optimisation that keeps
+  every bit is an EXACT schedule change and needs an identity proof (ids, logits or state digest,
+  and identical machine code for untouched kernels). An engine whose device path has no bitwise
+  host reference names its reference class BASE and says so next to every number.
+- **FAST**: may change bits. A FAST lever needs (1) the quality gate below against the exact path
+  of the same engine and (2) a measured gain in the regime where it is enabled. There is no
+  minimum gain. Once both exist the lever is a registry row and is **on by default under
+  `--profile fast`** in that regime. Changing bits is not a defect in FAST; "gate not run" and
+  "gate failed" are the only reportable states.
+- **TURBO**: FAST plus levers that trade more quality for speed. Tiers are nested: the resolved
+  turbo set contains the fast set. Under `--profile turbo`, a lever that passes the TURBO gate
+  turns on automatically in regimes where a receipt shows it beats FAST. FAST is the default
+  profile. A lever that passes the FAST gate belongs in FAST.
+- **quality** (`--profile quality`): a base tier (EXACT or FAST) plus extra depth (`--loop`, the model's
+  `[loop]` section, `strix/core/loop_plan.hpp`). It may be slower per token, so the speed ladder does not
+  apply; a quality gate judges it. Opt-in, never a default; `--loop off` keeps every model's native schedule
+  ([loop depth](docs/engine/loop-and-quality.md)).
+- Levers are data (name, versioned identity, receipts, regime, default per tier, off switch). The
+  generated inventory in `docs/levers` records the environment keys and their metadata. Read
+  switches through `strix::levers` or the governed `strix::envcfg` helpers. The profile tables
+  govern tier eligibility and defaults. The server and CLI resolve through the same code and a
+  parity test covers it. With matching request inputs, model, backend, tier and effective lever
+  values, both entry points must produce the same output. Record a qualified
+  value as the default in its measured regime, with an individual runtime switch to restore the
+  incumbent. During integration retain incumbent defaults and EXACT arithmetic. Expose changed
+  behavior with an explicit value and list any such decisions. Use one build for every tier
+  and lever setting. EXACT admits only bit-exact levers.
+- Quality levers that spend compute for quality (for example [SCL](docs/optimizations/scl.md),
+  `--scl`) are off on every model and outside the tiers; off must keep the bits.
+
+## Quality gate for FAST levers
+
+- Limits, pooled over the gate set: KL <= 0.02, top-1 agreement >= 0.93, dNLL <= 0.01. The pooled
+  limits are relaxed only by the class rule below (mean + 2 sd of >= 3 nulls). The null floor is advisory by default; only an
+  explicit `qual --allow-null-floor` may use its relaxed pooled bars to decide PASS/FAIL. When enabled,
+  a pooled bar whose pooled null fails it or is within 2 null row standard errors of failing is relaxed to
+  `KL <= null + 0.02`, `top-1 >= null - 0.01` or `dNLL <= null + 0.01` (never stricter than the
+  absolute bar). The gate always prints the NULL-FLOOR diagnostic, including whether the policy was
+  enabled; it never relaxes a window, content class or route flip ratio.
+- The null of a window is the distance between two exact runs that differ only in evaluation order
+  (one-ulp class), measured on that same window. A re-run that reproduces the same bits is not a
+  null; an engine without a null arm gets no verdict (the tool refuses it) until it binds a null hook.
+- FAST verdict (class rule): each content class (final at >= 800 scored rows) and the total decide,
+  each bar at `max(absolute, mean + 2 sd of the K >= 3 null arms)` on the same rows (dNLL capped at
+  0.03; fewer than three nulls: classes at 1.5 x null, total absolute, as before). A FAST window only fails the catastrophe guard:
+  `KL > max(0.06, 3 x its mean null KL)` or `top-1 < 0.85`; the per-window bars below are printed as
+  advisory. The pooled free-running KL and the free route flip ratio <= 1.5 still apply. TURBO keeps
+  the per-window rule below.
+- Per window (TURBO verdict; FAST advisory), with n scored rows:
+  - KL passes up to `max(0.02, 1.5 x the null's KL)`.
+  - top-1: with `L = max(0.07, 1.5 x the null's disagreement)`, the window passes at a disagreement
+    `<= L`, fails above `L + 2 x sqrt(L (1 - L) / n)` and is unresolved in between.
+  - dNLL: the window passes at `<= 0.01`, fails above `0.01 + 2 x se` and is unresolved in between,
+    where `se` is the standard error of the per-row difference (TURBO: at most 1.5 x the null's; FAST:
+    the rows' own se).
+- An unresolved window is not a pass. The gate set declares a content class for every window before
+  it is scored (prose, code, structured output, each prompt-length band). The rows of a class are
+  pooled and judged by the same rule; a class verdict is final on at least 800 scored rows. A
+  verdict with an unresolved class, or on fewer rows, is provisional: the lever stays opt-in for
+  that class or band until more held-out rows of the same class settle it.
+- Reference check: a window where the lever beats the exact reference on the true text by more than
+  3 standard errors, and the null does not move the same way, is reported as "reference suspect".
+  It is never counted as a pass: the exact path is examined on that window first, and the gate is
+  run again after the finding.
+- Gate windows are plain text: no control or chat-template ids, and timing prompts are never gate
+  windows. The gate prints the reference's own NLL per window; a window whose reference NLL is far
+  above the rest of the set is flagged as off-distribution and holds the verdict like a reference
+  suspect.
+- MoE engines: the lever arm replays the expert routes of the reference arm, so the gate measures
+  arithmetic and not route flips; the route flip rate of the free-running arm is reported.
+- dNLL is scored on token ids that neither arm generated, with its standard error printed.
+- One gate tool for every engine (`tools/strix-gate/gate_v2.py`: PASS / UNRESOLVED / FAIL, HOLD for
+  the reference check); an engine only binds its route output and input.
+
+## Quality gate for TURBO levers
+
+- Run `gate_v2.py qual --tier turbo` with the same held-out evidence and rules. The pooled limits are
+  KL <= 0.12, top-1 agreement >= 0.85, dNLL <= 0.06 and route flip ratio <= 3.0. Use the same
+  per-window and per-class formulas with those limits. Any window with KL > 0.5 or top-1 agreement
+  < 0.70 fails outright, including on the free-running arm.
+
+## Measuring
+
+- State class (EXACT / BASE / FAST / TURBO), hardware and power state with every number. Label
+  predictions as predictions. Do not benchmark while a key optimisation of the path is missing.
+- Multi-device: always report the one-device number, the multi-device number and their ratio, for
+  decode and for prefill. A plan that loses to one device is refused by the planner.
+- A negative result needs a device receipt (a bench), not only reasoning. A technique that is
+  known to work elsewhere and loses here is treated as an implementation defect until measured.
+- Kernel work requires reading the generated code (registers, spills, occupancy) and a no-model
+  bench before any model run.
+
+## Using several devices together
+
+The shared N-rank planner takes a model stage declaration, device and link facts, and a phase
+and regime. It can describe single, replica, layer, rotated, tensor, grouped and row partitions,
+including rank ownership and exchanges. Treat the result as a host prediction until the selected
+route binds that form and passes its device gates. Transports and backends supply channel bodies
+and device-waited primitives. See [topology and partition forms](docs/engine/topology.md).
+
+## Route to main
+
+Use one integration branch for each integration batch. Fold shared owners before their model
+bindings in that branch and qualify the resulting tree together.
+
+A change merges only with: an independent review that says GO, identity proof for every engine
+whose shared code changed, a clean build under the public CI warning set
+(`-Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror`), and green CI. Pull request text
+carries `Docs:` and `Home:` lines, numbers only from receipts on the tree being merged, and no
+laboratory paths. Publish README performance numbers from merged main receipts only.
 
 # Production defaults for humans and coding agents
 
-The fast path is the default for all five public engines. Start with the plain command; let the
-resolver select qualified production settings. Do not pass legacy opt-in organization flags that
-are already defaults: they can force an explicit route and decline the automatic one.
+Start with the model's recorded preset and let the shared resolver select qualified settings for
+the route and regime. Keep runtime overrides for controlled comparisons. When a READY binding
+changes the implementation, retain the recorded serving default until the same-build device
+check establishes bitwise EXACT identity and confirms the winning regime. Record resolved
+route, capacity and policy. [Cohort serving defaults and readiness](docs/engine/scheduling/multi-request-cohort.md#shared-serving-decoder).
 
 | Engine | Recommended command / contract | Inspect | Baseline |
 |---|---|---|---|
@@ -51,7 +224,7 @@ are already defaults: they can force an explicit route and decline the automatic
 | DeepSeek pair | `strix-deepseek41-serve MODEL.gguf --rank R --transport usb4auto`, one rank per node; [production defaults](docs/models/deepseek-v4.1/production-defaults.md) | `--print-effective-config` | `STRIX_DS41_BASELINE=1` |
 | DeepSeek RTX | Use the [standalone command and required receipt/state/reference assets](docs/models/deepseek-v4.1/rtx-standalone.md#run-and-persistent-worker) | `--print-config` | `--baseline` / `STRIX_DS41_RTX_BASELINE=1` |
 | MiniMax | `strix-minimax-rank MODEL_DIR R usb4-auto OUTPUT_DIR`, one rank per node; [resolver](src/minimax/engine/mm_defaults.cpp) | `--print-effective-config` | `STRIX_MM_BASELINE=1` |
-| GLM | `strix-glm5-rank MODEL_DIR --world 2 --rank R --transport usb4-auto --prompt PROMPT.u32 --decode 64`, one rank per node; [resolver](apps/glm_rank_defaults.hpp) | `--print-effective-config` | `--baseline` / `STRIX_GLM_BASELINE=1` |
+| GLM | `strix-glm5-rank MODEL_DIR --world 2 --rank R --transport usb4-auto --prompt PROMPT.u32 --decode 64`, one rank per node; [resolver](src/glm/load/glm_rank_defaults.hpp) | `--print-effective-config` | `--baseline` / `STRIX_GLM_BASELINE=1` |
 
 Qwen startup prints one `strix-build-info` and one `strix-startup-event` JSON line on stderr (read-only
 [preflight and build identity](docs/operations/startup-preflight.md); not in `--print-effective-config`
@@ -96,7 +269,7 @@ Use each engine's built-in exactness gates and compare complete token IDs and lo
 Qwen: profile-pair qualification and operator byte checks; DeepSeek pair: both-rank prefill/greedy/verify/batch
 and transport gates; RTX: replica canonical/pressure/plain-speculative chat gates; MiniMax: golden logits,
 decode/verify/exchange checks; GLM: G3/G4, identity, prefill and speculative-oracle gates.
-Once the bench kit lands, inspect availability and run:
+Use the checked-in bench kit to discover engine availability and run:
 
 ```sh
 bash scripts/bench/bench.sh list
@@ -104,11 +277,13 @@ bash scripts/bench/bench.sh check --engine E --only exactness --suite quick --js
 bash scripts/bench/bench.sh run --engine E --only exactness --suite quick --json
 ```
 
-Use the engine key reported by `list`. Verdicts are `EXACT`, `MISMATCH` and `NO-REFERENCE`;
-missing reference data is not an exactness pass. Do not assume the planned kit is installed today.
+Use an engine key reported as available by `list`. Verdicts are `EXACT`, `MISMATCH` and `NO-REFERENCE`;
+missing reference data is not an exactness pass. A `pending-publication` engine reports a skipped run.
 
-For A/B, change one off switch at a time, preserve model/profile/state/capacity, restart startup-cached
-readers and both ranks as needed, verify tokens/digests first, then compare medians from interleaved runs.
+For A/B, change one off switch at a time, preserve model/profile/state/capacity, and restart
+startup-cached readers and both ranks as needed. Discard the first request after each load
+from the timed comparison. Verify tokens and digests before comparing medians from
+interleaved runs.
 Do not add individual gains from different workloads or call a changed numerical identity bit-identical.
 Qwen long-context answers are checked with `tools/qualification/longctx_fidelity/` (generator ground truth,
 CPU tests first; its README states what a pilot does and does not establish). Keep comparative-runtime
@@ -122,6 +297,31 @@ on the same kernel.
 Keep deployment endpoints, machine/account identifiers, private paths, prompts, receipts and unpublished
 benchmark/review material out of public changes. Use relative asset placeholders in commands and public
 implementation or qualification contracts for links.
+
+## Optional quality controls
+
+Default `--loop`, `--loop-exit` and `--scl` to off. Off runs the native schedule
+and preserves the EXACT reference bits. Keep schedule planning and verification in
+shared code and model-specific ranges, sidecar roles and thresholds in the model
+specification. Inspect the resolved plan and require each binding to state how it
+maintains KV and recurrent state for a skipped pass.
+[Adaptive depth and SCL](docs/quality/adaptive-depth.md).
+
+Require [Q-gate evidence](docs/quality/q-gate.md) for optional quality claims.
+Freeze tasks, aligned windows and arm identities before capture. Record the
+reference and both null arms, bitwise bypass parity, per-class correctness,
+token budgets, answer latency and applicable MoE routes. A pilot receipt
+establishes only the checks it exercised.
+
+## KV precision defaults
+
+Resolve precision through the shared KV policy. EXACT keeps native reference storage.
+Qwen3.8-27B HIP decode and speculative CLI FAST defaults to Int8G16 with BF16 sink and
+recent tiles. The READY HIP Int4G16 row is TURBO, with `--kv int8` and `--kv bf16`
+as runtime overrides. Keep CUDA four-bit KV explicit pending its own device checks and
+gate. Verify the format and source in effective configuration and keep separate cache
+identities for each numerical policy.
+[KV precision and route qualification](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 
 ## Bit-changing Qwen prefill options
 
@@ -138,7 +338,7 @@ These controls are server-level only; changing a shared prefill plan or prefix-s
 cache identity requires a server restart. See the
 [option catalog](docs/optimizations.md#bit-changing-prefill-options).
 
-Qwen `hc_output_wmma` is default ON. `hc_output_wmma` passed a pre-declared confirmation held-out set; its NLL endpoint is measured against a rounding-equivalent control whose per-case movement is capped at +-0.02 nats/token (a bounded control allowance, not an unbiased estimate of the uncapped difference); the absolute NLL change vs the exact reference also passed (-0.37 % NLL/token, upper bound +0.38 %). The off switch restores the exact output path.
+Qwen `hc_output_wmma` is ON under `--profile fast` and `--profile turbo`; `--profile exact`, the bit-exact reference, resolves it off together with the FP16 WMMA prefill; a run with no `--profile` resolves the FAST preset (the model's `presets.default`, as `strix run` does), so the default keeps it on. `hc_output_wmma` passed a pre-declared confirmation held-out set; its NLL endpoint is measured against a rounding-equivalent control whose per-case movement is capped at +-0.02 nats/token (a bounded control allowance, not an unbiased estimate of the uncapped difference); the absolute NLL change vs the exact reference also passed (-0.37 % NLL/token, upper bound +0.38 %). The off switch restores the exact output path.
 Controls are server-level only: `STRIX_PREFILL_HC_OUTPUT_WMMA=0`,
 `--prefill-disable hc_output_wmma`, or config `prefill_disable = ["hc_output_wmma"]`;
 master `STRIX_PREFILL_EXACT_FP16=1`, `--prefill-exact-fp16`, or config
@@ -162,7 +362,7 @@ T16384 must fall back to T8192 when its full UMA/GTT reservation does not fit.
 opt in with `STRIX_PREFILL_INDEX_PROJ_WMMA=1`. It uses tag `idxproj16` and the standard
 individual/master OFF controls. This explicit draft exception stays OFF until compiler,
 native execution, model fidelity and complete-workload gates pass. Existing
-`hc_output_wmma` behavior and the default/exact prefill hashes remain unchanged.
+`hc_output_wmma` behavior and the FAST prefill hashes remain unchanged.
 See the [native bundle gates](docs/engine/prefill/hc-output-wmma-qualification.md#bundle-native-gates).
 
 HC low-band layout defaults to mode 3 through decoder qpf2k defaults;
@@ -181,8 +381,7 @@ default ON for eligible full-T score-ring owners;
 `STRIX_QPF2K_COMPACT_IMAGES=0` restores FP32 containers after restart.
 Calculated memory saving is 96 MiB per T8192 owner. Native local CI passed the
 host/HIP fixtures and 32K last-row bitwise logit comparison. Interleaved 32K A/B
-was neutral within noise (OFF 19.95 s, n=2, versus default 20.09 s); no speed
-gain claimed. Already rounded BF16 bits widen identically. Numerical,
+was neutral within noise. Already rounded BF16 bits widen identically. Numerical,
 rotary, kernel-plan and saved-state/cache numerical identities are unchanged.
 The physical execution identity must change because it hashes the smaller arena
 sizes, offsets and strides; it is not a numerical identity. Effective config
@@ -196,9 +395,7 @@ unchanged. Native local CI passed all 11 device/host fixtures, including the PLE
 launcher and staged-gather tests. Baseline and `STRIX_QPF2K_DEFAULTS=0` each turn
 every controlled exact organization item off. At 32K, last-row logits match bitwise between
 default and each OFF arm (early setup, eager loading, T16384, index batching, compact
-images). Three-round interleaved medians were 20.09 s default, 20.48 s early setup
-OFF, 20.34 s T16384 OFF and 20.07 s eager loading OFF. Early setup and T16384 show
-measured gains; eager loading is neutral within noise. These gains are not additive.
+images). See the linked qualification record for the interleaved comparisons.
 At 131,072 and 262,143 real-text tokens the default admits automatic T16384, and with
 `STRIX_QPF2K_T16K=0` it admits T8192 as before, with no fallback. Open, nonblocking gates
 are the seven state payloads, T16384 at 262K and pressure fallback, and staged versus

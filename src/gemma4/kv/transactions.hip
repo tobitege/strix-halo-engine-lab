@@ -1,48 +1,21 @@
 #include <hip/hip_runtime.h>
 #include "storage.hpp"
+#include "attn_core/kv_publication_device.hpp"
 #include "gemma4/kernels/internal.hpp"
+#include "strix/attn/cache_rows.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/env_flags.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::gpu {
 namespace {
 void fork_checked(hipError_t e) {
     if (e != hipSuccess)
         throw std::runtime_error(std::string("gemma4 stream fork: ") + hipGetErrorString(e));
-}
-__device__ void publish_rows(float* k, float* v, std::uint64_t* tags, const float* ok, const float* ov,
-                             std::uint64_t start, unsigned rows, unsigned slots, unsigned width, bool global) {
-    // One block per producer: rows published in position order even if a prompt spans a ring.
-    for (unsigned r = 0; r < rows; ++r) {
-        const auto p = start + r, slot = global ? p : p % slots;
-        for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
-            k[slot * width + i] = ok[std::size_t(r) * width + i];
-            v[slot * width + i] = ov[std::size_t(r) * width + i];
-        }
-        __syncthreads();
-        if (threadIdx.x == 0)
-            tags[slot] = p;
-        __syncthreads();
-    }
-}
-__global__ void publish_kernel(float* k, float* v, std::uint64_t* tags, const float* ok, const float* ov,
-                               std::uint64_t start, unsigned rows, unsigned slots, unsigned width, bool global) {
-    publish_rows(k, v, tags, ok, ov, start, rows, slots, width, global);
-}
-__global__ void publish_batch_kernel(const detail::Publication* descriptors, std::uint64_t start, unsigned rows) {
-    const auto d = descriptors[blockIdx.x];
-    if (d.width)
-        publish_rows(d.k, d.v, d.tags, d.overlay_k, d.overlay_v, start, rows, d.slots, d.width, d.global);
-}
-__global__ void store_kernel(const float* k, const float* v, const KvWrite* dst, unsigned width) {
-    const auto r = blockIdx.x;
-    for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
-        dst[r].k[std::size_t(dst[r].row) * width + i] = k[std::size_t(r) * width + i];
-        dst[r].v[std::size_t(dst[r].row) * width + i] = v[std::size_t(r) * width + i];
-    }
 }
 void stream_checked(hipError_t e) {
     if (e != hipSuccess)
@@ -56,12 +29,32 @@ void stream_copy(Queue q, void* dst, const void* src, std::size_t bytes, hipMemc
     stream_checked(hipStreamSynchronize(static_cast<hipStream_t>(q)));
 }
 } // namespace
+namespace detail {
+void launch_publication(const Publication* descriptors, unsigned producers, std::uint64_t start, unsigned rows,
+                        PublishOrder order, void* queue) {
+    if (!rows || !producers)
+        return;
+    const auto stream = static_cast<hipStream_t>(queue);
+    if (order == PublishOrder::grid)
+        hipLaunchKernelGGL(attn_core::kv_publication::publish_grid_kernel, dim3(rows, producers), dim3(128), 0, stream, descriptors, start, rows);
+    else
+        hipLaunchKernelGGL(attn_core::kv_publication::publish_batch_kernel, dim3(producers), dim3(128), 0, stream, descriptors, start, rows);
+    launch_checked();
+}
+PublishOrder publish_order() {
+    // Opt-in (=1) enables the grid after end-to-end qualification; keep the historical ordered publish by default.
+    // The byte-equivalent per-(row,producer) implementation remains available for explicit measurement.
+    static const PublishOrder order =
+        envcfg::flag("STRIX_G4_KV_PUBLISH_GRID", false, EnvFlagMatch::exact) ? PublishOrder::grid : PublishOrder::ordered;
+    return order;
+}
+} // namespace detail
 DeviceStream::Impl::~Impl() {
     if (pinned_publication)
         (void)hipHostFree(pinned_publication);
 }
 void store_overlay(const float* k, const float* v, const KvWrite* dst, unsigned rows, unsigned width, Queue q) {
-    hipLaunchKernelGGL(store_kernel, dim3(rows), dim3(128), 0, static_cast<hipStream_t>(q), k, v, dst, width);
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(attn_core::kv_publication::store_overlay_kernel<KvWrite>), dim3(rows), dim3(128), 0, static_cast<hipStream_t>(q), k, v, dst, width);
     launch_checked();
 }
 DeviceStream::Impl::Txn::Txn(std::shared_ptr<Impl> s)
@@ -104,16 +97,14 @@ void DeviceStream::Impl::Txn::commit(std::size_t count) {
                                               hipMemcpyHostToDevice, static_cast<hipStream_t>(stream->queue)));
             } else
                 stream->publication.upload(descriptors.data(), bytes);
-            hipLaunchKernelGGL(publish_batch_kernel, dim3(unsigned(descriptors.size())), dim3(128), 0,
-                               static_cast<hipStream_t>(stream->queue),
-                               stream->publication.as<detail::Publication>(), start, unsigned(count));
-            launch_checked();
+            detail::launch_publication(stream->publication.as<detail::Publication>(), unsigned(descriptors.size()),
+                                       start, unsigned(count), detail::publish_order(), stream->queue);
         } else if (count)
             for (std::size_t l = 0; l < stream->cache.size(); ++l) {
                 auto& c = stream->cache[l];
                 if (!c.width)
                     continue;
-                hipLaunchKernelGGL(publish_kernel, dim3(1), dim3(128), 0, static_cast<hipStream_t>(stream->queue),
+                hipLaunchKernelGGL(attn_core::kv_publication::publish_ordered_kernel, dim3(1), dim3(128), 0, static_cast<hipStream_t>(stream->queue),
                                    c.k.as<float>(), c.v.as<float>(),
                                    c.tags.as<std::uint64_t>(), overlay[l].k.as<float>(), overlay[l].v.as<float>(),
                                    start, unsigned(count), c.slots, c.width, c.global);
@@ -154,12 +145,12 @@ DeviceStream::DeviceStream(const ModelConfig& config, unsigned admitted) : impl_
     impl_->config = config;
     impl_->admitted = admitted;
     static const bool pooled = [] {
-        const auto* p = std::getenv("STRIX_G4_KV_POOL");
+        const auto* p = ::strix::levers::raw("STRIX_G4_KV_POOL");
         return !p || std::string_view(p) != "0";
     }();
     impl_->pooled = pooled;
     static const bool publish_batch = [] {
-        const auto* p = std::getenv("STRIX_G4_KV_PUBLISH");
+        const auto* p = ::strix::levers::raw("STRIX_G4_KV_PUBLISH");
         return !p || std::string_view(p) != "0";
     }();
     impl_->publish_batch = publish_batch;
@@ -167,7 +158,7 @@ DeviceStream::DeviceStream(const ModelConfig& config, unsigned admitted) : impl_
         impl_->publication.resize(std::size_t(config.layers) * sizeof(detail::Publication));
     // Read per stream (cheap, once per request), so an in-process A/B can switch it between requests.
     const bool own_queue = [] {
-        const auto* p = std::getenv("STRIX_G4_KV_QUEUE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_KV_QUEUE");
         return !p || std::string_view(p) != "0";
     }();
     impl_->writer_queue = own_queue;
@@ -190,6 +181,13 @@ DeviceStream::DeviceStream(const ModelConfig& config, unsigned admitted) : impl_
         }
 }
 DeviceStream::~DeviceStream() = default;
+// Bound once, right after the stream is created or forked (its mirror is empty then).
+void DeviceStream::bind_decode_attention(std::int32_t form) {
+    if (form < -1 || form > 2)
+        throw std::invalid_argument("decode attention form");
+    impl_->decode_attention = form;
+}
+std::int32_t DeviceStream::decode_attention() const { return impl_->decode_attention; }
 std::optional<memory::Payload> DeviceStream::memory_payload() const {
     const auto& s=*impl_;
     if(impl_.use_count()!=1 || s.busy || s.poisoned || s.fp16_mirror || s.flash_pack ||
@@ -237,6 +235,10 @@ KvView DeviceStream::kv_view(std::uint32_t layer, const KvTxn* transaction) cons
     }
     return v;
 }
+bool compact_checkpoint_enabled() {
+    static const bool on = envcfg::flag("STRIX_G4_KV_COMPACT_CHECKPOINT", false, EnvFlagMatch::exact);
+    return on;
+}
 std::unique_ptr<DeviceStream> DeviceStream::fork(std::uint32_t admitted) const {
     if (impl_->busy || impl_->poisoned || admitted < impl_->frontier)
         throw std::runtime_error("device stream cannot be forked");
@@ -252,11 +254,20 @@ std::unique_ptr<DeviceStream> DeviceStream::fork(std::uint32_t admitted) const {
             const auto& from = impl_->cache[l];
             auto& to = out->impl_->cache[l];
             if (!from.width) continue;
-            const auto slots = from.global ? impl_->frontier : std::uint64_t(from.slots);
-            const auto bytes = slots * from.width * sizeof(float);
-            copy(to.k.data(), from.k.data(), bytes);
-            copy(to.v.data(), from.v.data(), bytes);
-            copy(to.tags.data(), from.tags.data(), slots * sizeof(std::uint64_t));
+            namespace cr = strix::attn::cache_rows;
+            const cr::Rows layout{from.width, from.global ? 0U : from.slots};
+            const auto spans = compact_checkpoint_enabled()
+                ? cr::checkpoint_spans(layout, impl_->frontier, impl_->config.window)
+                : cr::slot_spans(layout, 0U, from.global ? impl_->frontier : from.slots);
+            for (unsigned i = 0; i < spans.count; ++i) {
+                const auto [slot, rows] = spans.span[i];
+                const auto offset = std::size_t(slot) * from.width;
+                const auto bytes = std::size_t(rows) * from.width * sizeof(float);
+                copy(to.k.as<float>() + offset, from.k.as<float>() + offset, bytes);
+                copy(to.v.as<float>() + offset, from.v.as<float>() + offset, bytes);
+                copy(to.tags.as<std::uint64_t>() + slot, from.tags.as<std::uint64_t>() + slot,
+                     std::size_t(rows) * sizeof(std::uint64_t));
+            }
         }
         fork_checked(hipStreamSynchronize(q));
     } catch (...) {
@@ -275,7 +286,7 @@ std::string DeviceStream::digest() const {
         throw std::runtime_error("busy/failed device stream has no canonical state");
     // STRIX_G4_DIGEST_BATCH (default on, read per call): one copy per cache array; =0 restores the reads of three
     // values per position. Both hash the same bytes in the same order.
-    const auto* batch_switch = std::getenv("STRIX_G4_DIGEST_BATCH");
+    const auto* batch_switch = ::strix::levers::raw("STRIX_G4_DIGEST_BATCH");
     const bool batched = !batch_switch || std::string_view(batch_switch) != "0";
     strix::Sha256Fast h;
     h.update({reinterpret_cast<const std::byte*>(&impl_->frontier), sizeof(impl_->frontier)});

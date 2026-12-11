@@ -4,6 +4,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <string_view>
+#include "strix/levers.hpp"
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "core/hip_exact_rows_vopd.inc"
 
 namespace strix::gemma4::gpu {
 namespace {
@@ -11,7 +14,7 @@ constexpr unsigned tile_waves = 8U;
 // One workgroup = eight waves over T * 8 consecutive outputs (pairs for Gate)
 // and R consecutive rows. Lane L of every wave is the shared-pass lane L: it
 // owns chunks L, L+32, ... of K. Per 512-element K block, each wave decodes its
-// lane chunk of T matrices once (the shared WeightChunk decoder) and applies
+// lane chunk of T matrices once (the format's chunk decoder) and applies
 // every decoded value to R rows. The rows' FP32 inputs for that block are
 // staged in LDS, G groups of four elements per barrier, as [row][group][lane]
 // float4 so that the 32 lanes of a read touch 32 consecutive float4 values.
@@ -27,10 +30,14 @@ template <WeightFormat Format, bool M24, class C> __device__ inline float decode
     else
         return c.at(e);
 }
-template <WeightFormat Format, bool Gate, unsigned T, unsigned R, unsigned G, unsigned S = 1, bool M24 = false>
+// Vopd: the 16-row x 4-output step runs as the shared hand-paired VOPD block (src/core/hip_exact_rows_vopd.inc):
+// same products, same ascending per-accumulator additions, same wave_sum; only the issue schedule changes.
+template <WeightFormat Format, bool Gate, unsigned T, unsigned R, unsigned G, unsigned S, bool M24,
+          bool HardwareHalf = false, bool Vopd = false>
 __global__ void __launch_bounds__(256) rows_linear_kernel(LinearView w, LinearView up, const float* x, unsigned rows,
                                                          float* out, unsigned* failure, bool hardware_half) {
     static_assert(4U % G == 0U && (R * 32U * G) % 256U == 0U && (S == 1U || S == 2U));
+    static_assert(!Vopd || ((Gate ? 2U * T : T) == 4U && R == 16U && G == 2U), "VOPD step is 16 rows x 4 outputs");
     __shared__ float4 tiles[S * R * G * 32U];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
     const unsigned first = (blockIdx.y * tile_waves + wave) * T, row0 = blockIdx.x * R;
@@ -45,16 +52,18 @@ __global__ void __launch_bounds__(256) rows_linear_kernel(LinearView w, LinearVi
         uptr[t] = Gate ? up.data + std::size_t(o) * up.row_bytes : wp[t];
     }
     float acc[T][R] = {}, uacc[T][R] = {};
+    // Vopd accumulators: accv[4 r + j], j < T the plain (or gate) outputs, j >= T the up outputs of the fused tile.
+    float accv[Vopd ? 64U : 1U] = {};
     for (unsigned b = 0; b < blocks; ++b) {
         const unsigned c = b * 32U + lane;
         const bool active = c < chunks && first < w.outputs;
-        WeightChunk<Format> a[T], u[T];
+        LinearWeightChunk<Format, false, HardwareHalf> a[T], u[T];
         if (active) {
 #pragma unroll
             for (unsigned t = 0; t < T; ++t) {
-                a[t] = WeightChunk<Format>(wp[t], c * 16U, true, hardware_half);
+                a[t] = load_linear_chunk<Format, false, HardwareHalf>(wp[t], c * 16U, true, hardware_half);
                 if constexpr (Gate)
-                    u[t] = WeightChunk<Format>(uptr[t], c * 16U, true, hardware_half);
+                    u[t] = load_linear_chunk<Format, false, HardwareHalf>(uptr[t], c * 16U, true, hardware_half);
             }
         }
 #pragma unroll
@@ -84,6 +93,17 @@ __global__ void __launch_bounds__(256) rows_linear_kernel(LinearView w, LinearVi
                             if constexpr (Gate)
                                 uv[t][k] = decoded<Format, M24>(u[t], (h * G + g) * 4U + k);
                         }
+                    if constexpr (Vopd) {
+                        float wv[16];
+#pragma unroll
+                        for (unsigned j = 0; j < 4U; ++j)
+#pragma unroll
+                            for (unsigned k = 0; k < 4; ++k)
+                                wv[4U * j + k] = j < T ? v[j % T][k] : uv[j % T][k];
+                        exact_rows_vopd_16x4(
+                            accv, wv, static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(&tile[g * 32U + lane])));
+                        continue;
+                    }
 #pragma unroll
                     for (unsigned rr = 0; rr < R; ++rr) {
                         const float4 in4 = tile[(rr * G + g) * 32U + lane];
@@ -101,6 +121,16 @@ __global__ void __launch_bounds__(256) rows_linear_kernel(LinearView w, LinearVi
                 }
             }
         }
+    }
+    if constexpr (Vopd) {
+#pragma unroll
+        for (unsigned rr = 0; rr < R; ++rr)
+#pragma unroll
+            for (unsigned t = 0; t < T; ++t) {
+                acc[t][rr] = accv[4U * rr + t];
+                if constexpr (Gate)
+                    uacc[t][rr] = accv[4U * rr + T + t];
+            }
     }
     if constexpr (Gate) {
         // Pair p = t * R + rr is reduced by the whole wave, kept by lane p % 32,
@@ -146,10 +176,14 @@ __global__ void __launch_bounds__(256) rows_linear_kernel(LinearView w, LinearVi
 // l, l + 32, ... of K and adds their 16 elements in ascending order from +0 as
 // RN(acc + RN(w * x)); wave_sum combines the 32 lane values. Same bytes as
 // rows_linear_kernel; only who decodes a weight and how often changes.
-template <WeightFormat Format, unsigned O, unsigned RW>
+// Vopd (16 outputs x 4 rows): each group step runs as the shared VOPD block (exact_rows_vopd_16x4_s2048) with the
+// decoded weights of output o at LDS lane address + o * 2048 and the four rows' float4 in registers:
+// acc[4 o + r] gets the same RN(acc + RN(w * x)) chain in the same k order.
+template <WeightFormat Format, unsigned O, unsigned RW, bool HardwareHalf = false, bool Vopd = false>
 __global__ void __launch_bounds__(256) shared_rows_kernel(LinearView w, const float* x, unsigned rows, float* out,
                                                           unsigned* failure, bool hardware_half) {
     static_assert(O % tile_waves == 0U);
+    static_assert(!Vopd || (O == 16U && RW == 4U && !HardwareHalf), "VOPD step is 16 outputs x 4 rows");
     __shared__ float4 weights[O * 4U * 32U];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
     const unsigned first = blockIdx.y * O, row0 = (blockIdx.x * tile_waves + wave) * RW;
@@ -171,7 +205,7 @@ __global__ void __launch_bounds__(256) shared_rows_kernel(LinearView w, const fl
         if (active) {
 #pragma unroll
             for (unsigned j = 0; j < per_wave; ++j) {
-                const WeightChunk<Format> a(wp[j], c * 16U, true, hardware_half);
+                const auto a = load_linear_chunk<Format, false, HardwareHalf>(wp[j], c * 16U, true, hardware_half);
                 const unsigned o = wave + j * tile_waves;
 #pragma unroll
                 for (unsigned g = 0; g < 4U; ++g)
@@ -188,6 +222,21 @@ __global__ void __launch_bounds__(256) shared_rows_kernel(LinearView w, const fl
 #pragma unroll
                 for (unsigned r = 0; r < RW; ++r)
                     in[r] = *reinterpret_cast<const float4*>(xr[r] + c * 16U + g * 4U);
+                if constexpr (Vopd) {
+                    float xv[16];
+#pragma unroll
+                    for (unsigned r = 0; r < RW; ++r) {
+                        xv[4U * r] = in[r].x;
+                        xv[4U * r + 1U] = in[r].y;
+                        xv[4U * r + 2U] = in[r].z;
+                        xv[4U * r + 3U] = in[r].w;
+                    }
+                    // acc[o][r] is float[64] element 4 o + r: the step's accumulator layout.
+                    exact_rows_vopd_16x4_s2048(
+                        reinterpret_cast<float(&)[64]>(acc), xv,
+                        static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(&weights[g * 32U + lane])));
+                    continue;
+                }
 #pragma unroll
                 for (unsigned o = 0; o < O; ++o) {
                     const float4 wv = weights[(o * 4U + g) * 32U + lane];
@@ -217,7 +266,7 @@ __global__ void __launch_bounds__(256) shared_rows_kernel(LinearView w, const fl
 }
 bool hardware_half() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_HARDWARE_HALF");
+        const auto* p = ::strix::levers::raw("STRIX_G4_HARDWARE_HALF");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -231,7 +280,7 @@ bool hardware_half() {
 // first table. STRIX_G4_ROWS_TILE forces one variant everywhere.
 int default_variant(WeightFormat format, unsigned outputs, unsigned rows) {
     static const int forced = [] {
-        const auto* p = std::getenv("STRIX_G4_ROWS_TILE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_ROWS_TILE");
         const int v = p ? std::atoi(p) : -1;
         return v >= 0 && v < rows_linear_variants ? v : -1;
     }();
@@ -256,11 +305,52 @@ int default_variant(WeightFormat format, unsigned outputs, unsigned rows) {
         return 3;
     return format == WeightFormat::q4_k && m24 ? 12 : 4;
 }
+// STRIX_G4_ROWS_VOPD (read per call; unset/1/rows = the 16-row tiles, all = also the shared tile, 0 = off): the
+// 16-row x 4-output tiles (see launch) run their multiply-add step as the shared hand-paired VOPD block; with =all
+// the 16-output x 4-row shared decoded-weight tile (variant 17, see launch_shared) does as well. Issue schedule only:
+// same bytes (rows-linear device gate, 22,247 cases, the full-model exact-ab, and Nemotron 8K committed digest and
+// last logits with the shared tile on). The shared tile's step stays opt-in: on one binary it measured slower
+// (Nemotron EXACT 8K prefill 571 / 564 tok/s with it vs 611 / 608 without, gfx1151). The values are matched exactly:
+// any other text (ALL, 2, a typo) selects the default, the 16-row tiles only.
+bool rows_vopd() {
+    const auto* p = ::strix::levers::raw("STRIX_G4_ROWS_VOPD");
+    return !p || std::string_view(p) != "0";
+}
+bool rows_vopd_shared() {
+    const auto* p = ::strix::levers::raw("STRIX_G4_ROWS_VOPD");
+    return p && std::string_view(p) == "all";
+}
+template <WeightFormat Format, bool Gate, unsigned T, unsigned R, unsigned G, unsigned S = 1, bool M24 = false,
+          bool Vopd = false>
+void launch_kernel(LinearView w, LinearView up, const float* x, unsigned rows, float* out, Queue q, unsigned* failure) {
+    const dim3 grid((rows + R - 1U) / R, (w.outputs + tile_waves * T - 1U) / (tile_waves * T));
+    const bool use_hardware_half = hardware_half();
+    if constexpr (Vopd && Format != WeightFormat::q8_0) {
+        hipLaunchKernelGGL((rows_linear_kernel<Format, Gate, T, R, G, S, M24, false, true>), grid, dim3(256), 0,
+                           static_cast<hipStream_t>(q), w, up, x, rows, out, failure, use_hardware_half);
+        return;
+    }
+    if constexpr (Format == WeightFormat::q8_0) {
+        if (use_hardware_half) {
+            hipLaunchKernelGGL((rows_linear_kernel<Format, Gate, T, R, G, S, M24, true>), grid, dim3(256), 0,
+                               static_cast<hipStream_t>(q), w, up, x, rows, out, failure, true);
+            return;
+        }
+    }
+    hipLaunchKernelGGL((rows_linear_kernel<Format, Gate, T, R, G, S, M24>), grid, dim3(256), 0, static_cast<hipStream_t>(q), w,
+                       up, x, rows, out, failure, use_hardware_half);
+}
+// Every tile whose step is 16 rows x 4 outputs with two groups per barrier (variants 4, 9, 12, 14 and the fused
+// gate/up fallback of 16-18) takes the shared VOPD step when rows_vopd(); other shapes keep the compiler schedule.
 template <WeightFormat Format, bool Gate, unsigned T, unsigned R, unsigned G, unsigned S = 1, bool M24 = false>
 void launch(LinearView w, LinearView up, const float* x, unsigned rows, float* out, Queue q, unsigned* failure) {
-    const dim3 grid((rows + R - 1U) / R, (w.outputs + tile_waves * T - 1U) / (tile_waves * T));
-    hipLaunchKernelGGL((rows_linear_kernel<Format, Gate, T, R, G, S, M24>), grid, dim3(256), 0, static_cast<hipStream_t>(q), w,
-                       up, x, rows, out, failure, hardware_half());
+    if constexpr ((Gate ? 2U * T : T) == 4U && R == 16U && G == 2U && Format != WeightFormat::q8_0) {
+        if (rows_vopd()) {
+            launch_kernel<Format, Gate, T, R, G, S, M24, true>(w, up, x, rows, out, q, failure);
+            return;
+        }
+    }
+    launch_kernel<Format, Gate, T, R, G, S, M24>(w, up, x, rows, out, q, failure);
 }
 // Variants (outputs per wave, rows, groups per barrier): 4x16x4, 4x32x2, 8x16x4,
 // 2x32x2, 4x16x2, 4x16x1, 4x8x4, 8x8x2; two-tile stages 4x32x1, 4x16x2, 2x32x1;
@@ -268,8 +358,26 @@ void launch(LinearView w, LinearView up, const float* x, unsigned rows, float* o
 template <WeightFormat Format, unsigned O, unsigned RW>
 void launch_shared(LinearView w, const float* x, unsigned rows, float* out, Queue q, unsigned* failure) {
     const dim3 grid((rows + tile_waves * RW - 1U) / (tile_waves * RW), (w.outputs + O - 1U) / O);
+    const bool use_hardware_half = hardware_half();
+    if constexpr (Format == WeightFormat::q8_0) {
+        if (use_hardware_half) {
+            hipLaunchKernelGGL((shared_rows_kernel<Format, O, RW, true>), grid, dim3(256), 0,
+                               static_cast<hipStream_t>(q), w, x, rows, out, failure, true);
+            return;
+        }
+    }
+    // With STRIX_G4_ROWS_VOPD=all (opt-in, see rows_vopd_shared) the 16-output x 4-row tile (variant 17, the wide Q6_K
+    // default) runs its step as the shared VOPD block with the decoded weights in the LDS role (2048-byte output
+    // stride): same chain per accumulator, issue schedule only. Otherwise it keeps the compiler schedule below.
+    if constexpr (O == 16U && RW == 4U && Format != WeightFormat::q8_0) {
+        if (rows_vopd_shared()) {
+            hipLaunchKernelGGL((shared_rows_kernel<Format, O, RW, false, true>), grid, dim3(256), 0,
+                               static_cast<hipStream_t>(q), w, x, rows, out, failure, use_hardware_half);
+            return;
+        }
+    }
     hipLaunchKernelGGL((shared_rows_kernel<Format, O, RW>), grid, dim3(256), 0, static_cast<hipStream_t>(q), w, x, rows,
-                       out, failure, hardware_half());
+                       out, failure, use_hardware_half);
 }
 template <WeightFormat Format, bool Gate>
 void launch_variant(int variant, LinearView w, LinearView up, const float* x, unsigned rows, float* out, Queue q,
@@ -330,20 +438,20 @@ bool many_rows(LinearView w, LinearView up, const float* x, unsigned rows, float
 }
 } // namespace
 bool shared_q6() {
-    const auto* p = std::getenv("STRIX_G4_PREFILL_SHARED_Q6");
+    const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_SHARED_Q6");
     return !p || std::string_view(p) != "0";
 }
 bool decode24() {
-    const auto* p = std::getenv("STRIX_G4_PREFILL_DECODE24");
+    const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_DECODE24");
     return !p || std::string_view(p) != "0";
 }
 bool rows_tile_v2() {
-    const auto* p = std::getenv("STRIX_G4_PREFILL_ROWS_TILE_V2");
+    const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_ROWS_TILE_V2");
     return !p || std::string_view(p) != "0";
 }
 bool rows_linear_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_EXACT_MANYROW");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_EXACT_MANYROW");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -375,7 +483,7 @@ void gate_up_rows(LinearView gate, LinearView up, const float* x, unsigned rows,
     // the GELU product on all 32 lanes (+4-5 % exact prefill at 512/2K over the
     // split schedule). STRIX_G4_ROWS_GATE_SPLIT=1 restores the split schedule.
     static const bool split_default = [] {
-        const auto* p = std::getenv("STRIX_G4_ROWS_GATE_SPLIT");
+        const auto* p = ::strix::levers::raw("STRIX_G4_ROWS_GATE_SPLIT");
         return p && std::string_view(p) == "1";
     }();
     if (many && scratch && rows > 8U && (split < 0 ? split_default : split != 0)) {

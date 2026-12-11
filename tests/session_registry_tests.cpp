@@ -1,7 +1,10 @@
 #include "strix/serve/run.hpp"
+#include "strix/serve/native_control_owner.hpp"
+#include "strix/serve/native_loop_service.hpp"
 #include "session_replay/legacy_reference.hpp"
 
 #include <filesystem>
+#include <set>
 #include <fstream>
 #include <sstream>
 
@@ -46,6 +49,137 @@ int main(int argc, char** argv) {
         CHECK(argc == 2);
         const std::string root = argv[1];
         sv::ServiceFactories production;sv::install_service_factories(production);
+        {
+            // Native-loop family through the shell: the family entry receives its program name and family arguments,
+            // builds its request owner on the shared native control owner and serves exactly once through the scope.
+            struct Seen { std::vector<std::string> argv; unsigned served = 0, shutdown = 0, stopped = 0, entries = 0; } seen;
+            int mode = 0;  // 0 serve once, 1 return without serving (follower / check-only), 2 serve twice
+            sv::ServiceFactories natives;
+            natives.install("deepseek41", sv::native_entry_factory("strix-family-serve",
+                [&](int family_argc, char** family_argv, const sv::ServiceFactory::ServeScoped* scoped) {
+                    ++seen.entries;
+                    seen.argv.assign(family_argv, family_argv + family_argc);
+                    CHECK(family_argv[family_argc] == nullptr);
+                    if (mode == 1) return 0;
+                    CHECK(scoped != nullptr);
+                    sv::GenerationQueue queue;
+                    sv::SessionHooks hooks;
+                    hooks.control_turn = [](sv::SessionRuntime&) {};
+                    hooks.native_drained = [] { return true; };
+                    sv::NativeControlOwner owner(queue, 4096, 2, {"FAMILY", true, true}, std::move(hooks));
+                    CHECK(owner.engine().caps().owner_control && owner.engine().caps().max_batch == 2);
+                    CHECK(owner.engine().caps().embed_rows && owner.engine().caps().temperature);
+                    sv::NativeLoopService::Bindings b;
+                    b.handle = [](const sv::HttpRequest&, sv::HttpResponseWriter& w) { w.send(200, "text/plain", "native", {}); };
+                    b.configure = [](sv::HttpServerConfig& c) { c.max_connections = 7; };
+                    b.shutdown = [&] { ++seen.shutdown; };
+                    b.stopped = [&] { ++seen.stopped; };
+                    sv::NativeLoopService service(owner.runtime(), std::move(b));
+                    sv::serve_native_loop({}, service, scoped);
+                    if (mode == 2) sv::serve_native_loop({}, service, scoped);
+                    return 0;
+                }, {}, strix::SampledAcceptance::coupled));
+            sv::ServeShell shell;
+            shell.serve = [&](const sv::HttpServerConfig& c, sv::HttpHandler, sv::SessionRuntime&) {
+                CHECK(c.max_connections == 7);
+                ++seen.served;
+            };
+            const std::vector<std::string> args{"serve","--registry-root",root,"--model","deepseek41","--","--rank","0"};
+            const auto served = invoke(args, natives, shell);
+            CHECK(served.code == 0);
+            CHECK(seen.entries == 1 && seen.served == 1 && seen.shutdown == 1 && seen.stopped == 1);
+            CHECK(seen.argv == std::vector<std::string>({"strix-family-serve", "--rank", "0"}));
+            mode = 1; seen = {};
+            CHECK(invoke(args, natives, shell).code == 0);
+            CHECK(seen.entries == 1 && seen.served == 0);
+            mode = 2; seen = {};
+            CHECK(invoke(args, natives, shell).code != 0);
+            CHECK(seen.served == 1);
+        }
+        {
+            namespace profile = strix::profile;
+            std::string expected_native_tier = "turbo";
+            sv::ServiceFactories factories;
+            factories.install("gemma4", {
+                [&expected_native_tier](const sv::ServiceSelection& s) {
+                    CHECK(profile::model_preset());
+                    CHECK(s.arguments == std::vector<std::string>(
+                        {"model.gguf", "--profile", expected_native_tier, "--print-effective-config"}));
+                },
+                [](const sv::ServiceSelection&, std::ostream&) {},
+                [](const sv::ServiceSelection&) -> std::unique_ptr<sv::SessionService> {
+                    throw std::logic_error("inspection constructed a service");
+                },
+                [](const sv::ServiceSelection&, std::ostream& out) -> std::optional<int> { out << "native config\n"; return 0; }});
+            const auto result = invoke({"serve", "--registry-root", root, "--model", "gemma4", "--profile", "turbo",
+                "--asset", "model.gguf", "--print-effective-config"}, factories);
+            CHECK(result.code == 0 && result.out.find("\"profile\":\"turbo\"") != std::string::npos &&
+                  result.out.ends_with("native config\n") && !profile::model_preset());
+            const auto host = invoke({"serve", "--registry-root", root, "--model", "qwen3.8-27b", "--profile=turbo",
+                "--backend", "cuda", "--print-effective-config"}, factories);
+            CHECK(host.code == 0 && host.out.find("\"policy\":\"fp8\"") != std::string::npos);
+            sv::ServeShell shell;
+            shell.launch = [](const sv::ServiceSelection& s, const sv::ServeShell::NativeRequest& request, std::ostream&) {
+                CHECK(s.model.family == "glm5" && request.tier == profile::Name::standard);
+                CHECK(request.asset == "model dir" && s.arguments == std::vector<std::string>({"--world", "2", "--rank", "1"}));
+                return 9;
+            };
+            CHECK(invoke({"serve", "--registry-root", root, "--model", "glm5", "--profile", "exact",
+                "--asset", "model dir", "--", "--world", "2", "--rank", "1"}, factories, shell).code == 9);
+            // A family that serves CUDA in process keeps the CUDA preset run instead of the external launcher.
+            sv::ServeShell no_launch;
+            no_launch.launch = [](const sv::ServiceSelection&, const sv::ServeShell::NativeRequest&, std::ostream&) -> int {
+                throw std::logic_error("in-process CUDA family sent to the external launcher");
+            };
+            const std::vector<std::string> cuda_args{"serve", "--registry-root", root, "--model", "gemma4", "--profile",
+                "fast", "--backend", "cuda", "--asset", "model.gguf", "--print-effective-config"};
+            CHECK(invoke(cuda_args, factories).code != 0);
+            sv::ServiceFactories in_process;
+            auto factory = *factories.find("gemma4");
+            factory.serves_cuda = true;
+            in_process.install("gemma4", std::move(factory));
+            expected_native_tier = "fast";
+            const auto cuda = invoke(cuda_args, in_process, no_launch);
+            CHECK(cuda.code == 0 && cuda.out.ends_with("native config\n"));
+        }
+        {
+            namespace profile = strix::profile;
+            sv::ServiceFactories factories;
+            std::optional<std::string_view> expected_tier;
+            factories.install("qwen", {
+                [&expected_tier](const sv::ServiceSelection& s) {
+                    CHECK(!profile::model_preset());
+                    CHECK(profile::native_profile_option(s.arguments) == expected_tier);
+                    CHECK(s.arguments.front() == "model.gguf");
+                    CHECK(s.arguments.back() == "--print-effective-config");
+                },
+                [](const sv::ServiceSelection&, std::ostream&) {},
+                [](const sv::ServiceSelection&) -> std::unique_ptr<sv::SessionService> {
+                    throw std::logic_error("inspection constructed a service");
+                },
+                [](const sv::ServiceSelection&, std::ostream& out) -> std::optional<int> { out << "native config\n"; return 0; }});
+            profile::PresetScope inherited;
+            const std::vector<std::string> args{"serve", "--registry-root", root, "--model", "qwen3.8-flash-next",
+                "--asset", "model.gguf", "--print-effective-config"};
+            CHECK(invoke(args, factories).out == "native config\n");
+            expected_tier = "exact";
+            auto exact = args;
+            exact.emplace_back("--profile=exact");
+            CHECK(invoke(exact, factories).out == "native config\n");
+            CHECK(profile::model_preset());
+        }
+        {   // engine table: unknown key installs nothing; each built key installs the rows install_service_factories does
+            sv::ServiceFactories none;
+            CHECK(!sv::install_serve_engine("no-such-engine", none) && !sv::install_serve_engine("", none));
+            CHECK(!none.find("gemma4") && !none.find("minimax") && !none.find("hy4_flash") && !none.find("qwen"));
+            std::set<std::string> keys;
+            for (const auto& engine : sv::built_serve_engines()) {
+                CHECK(engine.key && engine.install && keys.insert(engine.key).second);
+                sv::ServiceFactories one;
+                CHECK(sv::install_serve_engine(engine.key, one));
+                CHECK(one.find(engine.key) && production.find(engine.key));  // the engine key is its registry family
+            }
+        }
 #ifdef STRIX_EXPECT_GEMMA4_SERVICE
         CHECK(production.find("gemma4"));
         CHECK(invoke({"serve","--registry-root",root,"--model","gemma4","--inspect"},production).out.find("built")!=std::string::npos);
@@ -61,6 +195,19 @@ int main(int argc, char** argv) {
 #else
         CHECK(!production.find("minimax"));
         CHECK(invoke({"serve","--registry-root",root,"--model","minimax"},production).code==3);
+#endif
+        // Native-loop families (DS41 pair, GLM pair): the family binary's entry is the shell's engine row.
+#ifdef STRIX_EXPECT_DS41_SERVICE
+        CHECK(production.find("deepseek41"));
+        CHECK(invoke({"serve","--registry-root",root,"--model","deepseek41","--inspect"},production).out.find("built")!=std::string::npos);
+#else
+        CHECK(!production.find("deepseek41"));
+#endif
+#ifdef STRIX_EXPECT_GLM5_SERVICE
+        CHECK(production.find("glm5"));
+        CHECK(invoke({"serve","--registry-root",root,"--model","glm5","--inspect"},production).out.find("built")!=std::string::npos);
+#else
+        CHECK(!production.find("glm5"));
 #endif
         {
             Counts follower_counts;bool fail=false;

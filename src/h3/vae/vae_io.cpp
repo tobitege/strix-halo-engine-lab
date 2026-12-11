@@ -1,5 +1,7 @@
 #include "h3/vae/vae_io.hpp"
 
+#include "strix/weight/admission.hpp"
+
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -129,25 +131,24 @@ void pread_exact(const std::string& path, std::uint64_t offset, void* dst, std::
 }
 }  // namespace
 
-SafeTensors::SafeTensors(const std::string& path) : path_(path) {
-    std::uint64_t n = 0;
-    pread_exact(path, 0, &n, 8);
-    std::string header(n, '\0');
-    pread_exact(path, 8, header.data(), n);
-    const Json j = Json::parse(header);
-    for (const auto& [k, v] : j.obj) {
-        if (k == "__metadata__") {
-            for (const auto& [mk, mv] : v.obj) meta_ += mk + "=" + mv.str + "\n";
-            continue;
-        }
-        TensorInfo t;
-        t.dtype = dtype_norm(v["dtype"].str);
-        for (const auto& d : v["shape"].arr) t.shape.push_back(static_cast<std::int64_t>(d.num));
-        const auto& off = v["data_offsets"].arr;
-        t.offset = 8 + n + static_cast<std::uint64_t>(off[0].num);
-        t.bytes = static_cast<std::uint64_t>(off[1].num - off[0].num);
-        t.file = path;
-        info_[k] = t;
+SafeTensors::SafeTensors(const std::string& path) {
+    auto status = weight::open_source(path, source_);
+    if (!status) throw std::runtime_error("safetensors: " + status.detail);
+
+    weight::TensorIndex index;
+    status = weight::index_safetensors(source_, index, {.allow_legacy_float_dtype_names = true});
+    if (!status) throw std::runtime_error("safetensors: " + status.detail);
+
+    const std::map<std::string, std::string> metadata(index.metadata.begin(), index.metadata.end());
+    for (const auto& [key, value] : metadata) meta_ += key + "=" + value + "\n";
+    for (const auto& tensor : index.tensors) {
+        TensorInfo info;
+        info.dtype = dtype_norm(tensor.wire_dtype);
+        info.shape.assign(tensor.extents.begin(), tensor.extents.end());
+        info.offset = tensor.payload.range.offset;
+        info.bytes = tensor.payload.range.bytes;
+        info.file = path;
+        info_.emplace(tensor.name, std::move(info));
     }
 }
 const TensorInfo& SafeTensors::info(const std::string& name) const {
@@ -158,13 +159,15 @@ const TensorInfo& SafeTensors::info(const std::string& name) const {
 std::vector<std::uint8_t> SafeTensors::read(const std::string& name) const {
     const auto& t = info(name);
     std::vector<std::uint8_t> out(t.bytes);
-    pread_exact(path_, t.offset, out.data(), t.bytes);
+    read_into(name, out.data(), out.size());
     return out;
 }
 void SafeTensors::read_into(const std::string& name, void* dst, std::uint64_t capacity) const {
     const auto& t = info(name);
     if (t.bytes > capacity) throw std::runtime_error("safetensors: buffer too small for " + name);
-    pread_exact(path_, t.offset, dst, t.bytes);
+    const auto status = source_->read({t.offset, t.bytes},
+                                      {static_cast<weight::Byte*>(dst), static_cast<std::size_t>(t.bytes)});
+    if (!status) throw std::runtime_error("safetensors: " + status.detail);
 }
 
 Fixture::Fixture(const std::string& dir) : dir_(dir) {

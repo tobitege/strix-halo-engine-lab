@@ -130,8 +130,11 @@ quantiser are shared (`src/core/layer_set.hpp`, `src/core/i4_shadow.hpp`, `src/c
 
 Serial conversion on the engine stream is the default. `STRIX_MMX_FAST_I4_PREFETCH=1` converts
 only the next layer within the current range on a side stream, ordered by slot-free and ready
-events, without adding a host synchronization. Retain it only if 8K TTFT improves by at least
-0.4 s over serial. `STRIX_MMX_FAST_I4_STATS=1` reports event-based converter and whole-group MoE
+events, without adding a host synchronization. Measured on the pair at 8K (layers 38-59 with the FAST
+bundle, arms interleaved, two pairs): neutral (+1.2 %, -1.3 %), same state and final-row digests. The
+converter is GPU work (19.6 ms per layer, about 3.1 GiB moved, near the byte roof), not latency, so a
+side stream cannot hide it beside the saturated MoE products; serial stays the default.
+`STRIX_MMX_FAST_I4_STATS=1` reports event-based converter and whole-group MoE
 times per layer at the existing prompt completion fence; the latter includes inter-chunk gaps.
 The report belongs to the prefill task that completes (a nested child neither prints nor clears
 its parked parent's), gives IU4 and EXL3 launch counts for every MoE layer that launched (also

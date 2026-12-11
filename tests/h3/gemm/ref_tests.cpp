@@ -6,6 +6,7 @@
 //     exact-rotation chain (B_*), and the mismatch counts against the verbatim chain (A_*, bf16 matmul rotation).
 #include "h3/gemm/ref.hpp"
 #include "g1_gate.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -357,11 +358,11 @@ int main(int argc, char** argv) {
     test_fixed_rotation();
     test_rounding_carry();
     test_goldens();
-    const char* env = std::getenv("STRIX_H3_GEMM_DUMPS");
+    const char* env = ::strix::levers::raw("STRIX_H3_GEMM_DUMPS");
     const char* dumps = pos.size() > 0 ? pos[0] : env;
     if (dumps && std::filesystem::is_directory(dumps)) test_dumps(dumps);
     else std::printf("dumps: skipped (pass a directory or set STRIX_H3_GEMM_DUMPS)\n");
-    const char* qset = pos.size() > 1 ? pos[1] : std::getenv("STRIX_H3_QUANT_SET");
+    const char* qset = pos.size() > 1 ? pos[1] : ::strix::levers::raw("STRIX_H3_QUANT_SET");
     if (qset && std::filesystem::is_directory(qset)) test_quant_set(qset);
     else std::printf("quant set: skipped (second argument or STRIX_H3_QUANT_SET)\n");
     if (qualify) {

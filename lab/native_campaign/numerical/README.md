@@ -220,6 +220,8 @@ For the actual experimental integer LM head use `--execution-mode eager
 output head must be Q4_0 or IQ4_XS; IQ4_XS with IU4 and integer graph composition
 are rejected. Integer selection changes the LM head only; the remaining model
 keeps its compiled floating kernels and BF16 activation storage.
+The integer head changes logits (A8 / A4 activations): `--profile exact|quality` refuses all three modes, and
+under `--profile fast|turbo` (or no profile) it runs only with `--allow-pending`, like every unqualified candidate.
 
 To collect a restored replay, add `--prefix-cache-roundtrip` to the greedy
 capture and use a new private directory. This records the prefix once, captures

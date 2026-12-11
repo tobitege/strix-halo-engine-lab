@@ -2,8 +2,8 @@
 // The DSpark drafter of a pipeline TAIL (rank 0 drafts alone): host-only interface over the HIP drafter, fed with the
 // committed rows' inputs of the target's last three layers (DeviceForward::captured_streams with capture_main_hidden).
 
-#include "strix/ds41_dspark.hpp"
-#include "strix/ds41_dspark_context.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_context.hpp"
 
 #include <array>
 #include <cstdint>

@@ -1,8 +1,20 @@
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "glm/prefill/glm_pf_aux.hpp"
 // GLM-5.3-Flash chunked prefill seam (see glm_pf_path.hpp). Build with -ffp-contract=off -fno-fast-math
 // -fno-gpu-flush-denormals-to-zero (the Tier A kernels it calls are bitwise to src/glm/host).
 #include "glm/prefill/glm_pf_path.hpp"
+#include "strix/levers.hpp"
 
+#include "attn_core/flash_pf_policy.hpp"
+#include "core/trellis_tile_policy.hpp"
+#include "core/trellis_wmma_tile_scope.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/lowprec/a4_policy.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
+#include "strix/moe/expert_gemm_override.hpp"
+#include "moe_core/exl3_rot_source.hpp"
+#include "strix/sparse_select_policy.hpp"
 #include "glm/kernels/glm_dsa.hpp"
 #include "glm/kernels/glm_tier_a.hpp"
 #include "glm/prefill/glm_pf_moe.hpp"
@@ -19,11 +31,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -34,6 +48,7 @@ namespace strix::glm::pf {
 namespace {
 
 namespace D = strix::glm::dev;
+namespace tile = strix::core::trellis_tile;
 using namespace strix::glm::engine;
 
 void ok(hipError_t e, const char* what) {
@@ -78,7 +93,7 @@ std::uint64_t align256(std::uint64_t v) { return (v + 255) & ~std::uint64_t{255}
 constexpr unsigned kPinnedSplits = 1;
 bool exact_moe_enabled() {
     static const bool enabled = [] {
-        const char* s = std::getenv("STRIX_GLM_PF_EXACT_MOE");
+        const char* s = ::strix::levers::raw("STRIX_GLM_PF_EXACT_MOE");
         // default ON (measurement: real TP2 pair, gemv-chunked with it == reference prefill bitwise, 3000 tokens)
         if (!s || std::string(s) == "1") return true;
         if (std::string(s) == "0") return false;
@@ -87,6 +102,23 @@ bool exact_moe_enabled() {
     return enabled;
 }
 constexpr unsigned kExpertBits = 4;  // identity-4.05bpw.json: routed experts K4
+
+// FAST / TURBO W4A4 routed prefill (STRIX_MOE_EXPERT_GEMM=w4a4, default off): the model's [moe.a4_policy] on the shared rotated
+// body over the stored EXL3 experts (moe_core/exl3_rot_source.hpp). The layers the policy keeps at A4 only.
+constexpr auto kA4Policy = STRIX_A4_POLICY(::strix::model_data::glm_5_3_flash::moe);
+static_assert(kA4Policy.gate_up.rotation == 128 && kA4Policy.gate_up.group == 32 && kA4Policy.down.rotation == 128 &&
+                  kA4Policy.down.group == 32 && kA4Policy.gate_up.weight == kA4Policy.down.weight,
+              "the rotated W4A4 body is rotation 128, group 32, one weight rule");
+constexpr bool a4_layer(std::uint32_t layer) {
+    return layer != ~0U && kA4Policy.act_class(layer, ::strix::lowprec::a4::Projection::gate_up) == ::strix::lowprec::a4::ActClass::a4 &&
+           kA4Policy.act_class(layer, ::strix::lowprec::a4::Projection::down) == ::strix::lowprec::a4::ActClass::a4;
+}
+struct A4Swiglu {  // glm_pf_exact_moe.hip I4Binding::activation: silu(min(g, 10)) * clamp(u, +-10)
+    __device__ __forceinline__ float operator()(float g, float u) const {
+        const float gg = g > kClamp ? kClamp : g, uu = u > kClamp ? kClamp : (u < -kClamp ? -kClamp : u);
+        return silu(gg) * uu;
+    }
+};
 
 // [R][3C] row-major (q | k | v per row) from three [R][C] blocks.
 __global__ void pack_qkv_kernel(const float* q, const float* k, const float* v, float* out, unsigned C, unsigned R) {
@@ -108,17 +140,17 @@ __global__ void scatter_rows_kernel(const float* y, const std::uint32_t* dst, fl
 }
 
 bool stored_i4_format() {
-    const char* f = std::getenv("STRIX_GLM_MODEL_FORMAT");
+    const char* f = ::strix::levers::raw("STRIX_GLM_MODEL_FORMAT");
     return f != nullptr && std::string(f) == "fast_i4";
 }
 
 class GlmPfPath final : public PrefillPath {
 public:
-    GlmPfPath(unsigned kda_heads, unsigned mla_heads, std::uint64_t cap, unsigned max_rows, TierB tb)
+    GlmPfPath(unsigned kda_heads, unsigned mla_heads, std::uint64_t cap, unsigned max_rows, TierB tb, bool prefill_iu4)
         : Hk_(kda_heads), Hm_(mla_heads), I_(kExpertI * kda_heads / kKdaHeads), cap_(cap), Rmax_(max_rows),
           Qmax_(attention_scratch_rows(max_rows)), tb_(tb),
           moe_route_(prefill_moe_route(tb, I_ == kMoeInter, exact_moe_enabled(), capacity_layout().routed)),
-          path_bytes_(device_bytes(kda_heads, mla_heads, cap, max_rows, moe_route_, Qmax_)),
+          path_bytes_(device_bytes(kda_heads, mla_heads, cap, max_rows, moe_route_, Qmax_, prefill_iu4)),
           attention_window_(Qmax_ < max_rows ? Qmax_ : 0), xmoe_plan_(max_rows) {
         check_geometry(kda_heads, mla_heads, cap, max_rows);
         const std::size_t R = Rmax_, C = static_cast<std::size_t>(Hk_) * kKdaDim;
@@ -160,17 +192,23 @@ public:
         // disabled: no allocation if the exact linear switch is enabled.
         exact_wsb_ = exact_workspace_bytes(Hk_, Hm_, Rmax_);
         exact_ws_ = own_.alloc<unsigned char>(exact_wsb_);
-        const char* ex = std::getenv("STRIX_GLM_PF_EXACT_LIN");
+        const char* ex = ::strix::levers::raw("STRIX_GLM_PF_EXACT_LIN");
         if (ex && std::string(ex) != "0" && std::string(ex) != "1")
             throw std::invalid_argument("STRIX_GLM_PF_EXACT_LIN must be 0 or 1");
         exact_on_ = !(ex && std::string(ex) == "0");  // default ON (exact, gated 6322/0 + synthetic 6-layer engine gate; 0 = strix_gemv blocks)
-        const char* kp = std::getenv("STRIX_GLM_PF_KDA_PACK");
+        const char* kp = ::strix::levers::raw("STRIX_GLM_PF_KDA_PACK");
         if (kp && std::string(kp) != "0" && std::string(kp) != "1")
             throw std::invalid_argument("STRIX_GLM_PF_KDA_PACK must be 0 or 1");
         kda_pack_ = kp && std::string(kp) == "1";  // 1 = contiguous KDA projections + pack_qkv (the pre-strided form)
         kda_wmma_ = kda_wmma::enabled();  // FAST identity glm-pf-kda-wmma-v1 (f_a / g_a / b / f_b / g_b on WMMA): default with STRIX_GLM_PF_WMMA=1
         idxproj_wmma_ = idxproj_wmma::enabled();
         x16_ = kda_wmma::x16_enabled();  // x16 tiles for the WMMA groups of x (same bits); STRIX_GLM_PF_X16=0: direct form  // FAST identity glm-pf-idxproj-wmma-v1 (indexer wk / gate / weights_proj on WMMA)
+        if (const char* kv_tile = strix::envcfg::text("STRIX_GLM_PF_KV_TILE"))
+            kv_tile_mode_ = tile::parse(kv_tile, "STRIX_GLM_PF_KV_TILE");
+        if (kv_tile_mode_ != tile::kOff && (tb_ != TierB::wmma || !tile::wmma_override_available())) {
+            std::fprintf(stderr, "STRIX_GLM_PF_KV_TILE: pinned Trellis WMMA tile override unavailable\n");
+            kv_tile_mode_ = tile::kOff;
+        }
         (void)exact::tile_rows();
         route_ids_.resize(R * kTopE);
         route_weights_.resize(R * kTopE);
@@ -178,7 +216,9 @@ public:
             xmoe_wsb_ = exact_moe::workspace_bytes(Rmax_);
             xmoe_ws_ = own_.alloc<unsigned char>(xmoe_wsb_);
         }
-        if (stored_i4_format()) iu4_scratch_ = exact_moe::iu4::make_scratch(Rmax_);
+        if (prefill_iu4 && !moe_route_.exact)
+            throw std::runtime_error("STRIX_GLM_PF_IU4=1 requires the grouped routed prefill workspace");
+        if (stored_i4_format() || prefill_iu4) iu4_scratch_ = exact_moe::iu4::make_scratch(Rmax_);
         // gemv-mode per-row MoE scratch (DefaultMoe's)
         eo_ = own_.alloc<float>(static_cast<std::size_t>(kTopE) * kHidden);
         ge_ = own_.alloc<float>(kExpertI);
@@ -205,7 +245,7 @@ public:
     }
     // Exact bytes the constructor allocates, also used by both admission checks.
     static std::uint64_t device_bytes(unsigned Hk, unsigned Hm, std::uint64_t /*cap*/, unsigned Rmax, PrefillMoeRoute route,
-                                      unsigned attention_rows) {
+                                      unsigned attention_rows, bool prefill_iu4) {
         const std::uint64_t R = Rmax, C = std::uint64_t{Hk} * kKdaDim, I = std::uint64_t{kExpertI} * Hk / kKdaHeads;
         const std::uint64_t f = 3 * C + 3 * C + 2 * C + Hk + 2 * kKdaDim + std::uint64_t{Hk} * 4 * kKdaDim + Hk +
                                 std::max<std::uint64_t>(C, std::uint64_t{Hm} * kMlaDim) + C + 2 * kQLora + std::uint64_t{Hm} * kMlaDim +
@@ -220,7 +260,7 @@ public:
         // two matrix-specific H-wide FP16 input transforms and plan/table.
         // 792849408 bytes at R=2048; 1585660416 bytes at R=4096 (64-bit ABI).
         if (route.exact) b += exact_moe::workspace_bytes(Rmax);
-        if (stored_i4_format()) b += exact_moe::iu4::scratch_bytes(Rmax);
+        if (stored_i4_format() || prefill_iu4) b += exact_moe::iu4::scratch_bytes(Rmax);
         b += (std::uint64_t{kTopE} * kHidden + 3 * kExpertI + kHidden) * 4;
         b += 3 * R * std::max<std::uint64_t>(std::uint64_t{kDenseI} * Hk / kKdaHeads, I) * 4;
         if (I != kMoeInter) b += R * kTopE * (3 * kHidden * 4 + 2 * 4);
@@ -255,6 +295,10 @@ public:
 
     ~GlmPfPath() override {  // own_ frees every device buffer (the IU4 copies are separate allocations)
         exact_moe::iu4::release(iu4_scratch_);
+        for (auto& l : a4_layers_) strix::moe_core::exl3_rot::release_layer(l.second);
+        a4_pass_.release();
+        (void)hipFree(a4_none_);
+        (void)hipFree(a4_flag_);
         for (auto& t : pinned_tables_) (void)hipHostFree(t.second);
     }
 
@@ -273,13 +317,13 @@ public:
             linear(c, w.qkv[0], x, tq_, R, kHidden, C);
             linear(c, w.qkv[1], x, tk_, R, kHidden, C);
             linear(c, w.qkv[2], x, tv_, R, kHidden, C);
-            pack_qkv_kernel<<<dim3((C + 255) / 256, R), 256, 0, c.stream>>>(tq_, tk_, tv_, qkv_, C, R);
+            STRIX_HIP_LAUNCH(Rdna3Layout, pack_qkv_kernel<<<dim3((C + 255) / 256, R), 256, 0, c.stream>>>(tq_, tk_, tv_, qkv_, C, R));
             ok(hipGetLastError(), "pack_qkv");
         }
         {  // the three projections of x share one launch under dense v3 (v1 / v2 run them one by one); same bits
             const DenseProj px[3] = {{w.f_a, 0, kKdaDim, ta_}, {w.g_a, 0, kKdaDim, tb128_}, {w.b, 0, H, b_}};
             const DenseProj pf{w.f_b, 0, C, f_}, pg{w.g_b, 0, C, g_};
-            if (kda_wmma_ && kda_wmma::supported(D::WType::F16, kHidden, px, 3, R) &&
+            if ((kda_wmma_ || wmma_x::profile_enabled()) && kda_wmma::supported(D::WType::F16, kHidden, px, 3, R) &&
                 kda_wmma::supported(D::WType::F16, kKdaDim, &pf, 1, R) && kda_wmma::supported(D::WType::F16, kKdaDim, &pg, 1, R)) {
                 // FAST (default with the FAST route): the same five projections on the shared dense FP16 WMMA core.
                 kda_wmma::dense_group(x, kHidden, px, 3, R, c.stream, x16_ ? xt_ : nullptr);  // x16 from kX16Rows rows (same bits)
@@ -310,20 +354,32 @@ public:
         linear(c, w.q_a, x, qa_, R, kHidden, kQLora);
         D::rmsnorm(qa_, w.q_a_norm, D::WType::BF16, kQLora, kEps, qr_, R, c.stream);
         linear(c, w.q_b, qr_, q_, R, kQLora, H * kMlaDim);
-        linear(c, w.kv_a, x, kva_, R, kHidden, kKvLora);
+        {
+            const int config = R > 8 ? tile::select(R, kv_tile_mode_) : tile::kOff;
+            const tile::WmmaTileScope scope(config);
+            linear(c, w.kv_a, x, kva_, R, kHidden, kKvLora);
+            if (config >= 0 && kv_tile_receipts_.insert(R).second)
+                std::printf("glm pfkvtile rows=%u requested=%d used=%d\n", R, config, scope.applied());
+        }
         const bool fused_latent = !st.shard && w.kv_a_norm && aux::enabled("STRIX_GLM_PF_AUX_NORM");
         if (!fused_latent) D::rmsnorm(kva_, w.kv_a_norm, D::WType::BF16, kKvLora, kEps, lat_, R, c.stream);
-        linear(c, w.wq_b, qr_, qI_, R, kQLora, kIdxHeads * kIdxDim);
+        static const bool skip_identity_query = aux::enabled("STRIX_GLM_PF_SHORT_INDEX_QUERY");
+        constexpr strix::sparse_select::Geometry selection{kKpool, kIdxPools, false};
+        const bool query = !skip_identity_query || st.shard || idxproj_wmma_ ||
+            !strix::sparse_select::selection_is_identity(selection, std::uint64_t{t0} + R - 1U);
+        if (query) linear(c, w.wq_b, qr_, qI_, R, kQLora, kIdxHeads * kIdxDim);
         const D::IndexerDev iw{w.wk, w.gate, w.weights_proj, w.k_norm_w, w.k_norm_b, w.ape};
         const D::DsaSlot sl{st.latent + static_cast<std::size_t>(slot) * st.cap * kKvLora, st.ikey + static_cast<std::size_t>(slot) * st.cap * kIdxDim,
                             st.igate + static_cast<std::size_t>(slot) * st.cap * kIdxDim,
                             st.pooled + static_cast<std::size_t>(slot) * (st.cap / kKpool) * kIdxDim, static_cast<unsigned>(st.cap)};
         {  // wk, gate and weights_proj of x in one dense v3 launch (wh_ is read only by the indexer below); same bits
             const DenseProj px[3] = {{w.wk, 0, kIdxDim, key_}, {w.gate, 0, kIdxDim, gate_}, {w.weights_proj, 0, kIdxHeads, wh_}};
+            // Keep both cache producers, including their arithmetic under the indexer WMMA lever.
+            const unsigned jobs = query ? 3U : 2U;
             if (idxproj_wmma_ && kda_wmma::supported(D::WType::F16, kHidden, px, 3, R)) {
                 kda_wmma::dense_group(x, kHidden, px, 3, R, c.stream, x16_ ? xt_ : nullptr, idxproj_wmma::calls);  // FAST glm-pf-idxproj-wmma-v1
             } else {
-                dense_rows_group(x, D::WType::F16, kHidden, px, 3, R, c.stream);
+                dense_rows_group(x, D::WType::F16, kHidden, px, jobs, R, c.stream);
             }
         }
         if (st.shard) {
@@ -333,16 +389,16 @@ public:
             dsa_append_rows(sl, t0, fused_latent ? kva_ : lat_, key_, gate_, iw, c.flag, R, c.stream, false, 0,
                             fused_latent ? w.kv_a_norm : nullptr);
             indexer_select_rows_bounded(sl, t0, qI_, wh_, keys_, tok_, ntok_, R, c.stream);
-            if (attention_window_ == 0)
-                mla_attention_rows(sl, tok_, ntok_, q_, w.kv_b, H, qt_, e_, ob_, o_, R, c.stream);
-            else
-                mla_attention_rows(sl, tok_, ntok_, q_, w.kv_b, H, qt_, e_, ob_, o_, R, c.stream, attention_window_);
+            // Window 0 = one window of R rows (attention_scratch_rows), the same launches as the unwindowed entry.
+            // Rows t0 .. t0 + R - 1 select distinct causal keys, at most kMaxTokens: the flash core's Pf bound.
+            const unsigned max_keys = strix::attn_core::sparse::causal_list_bound(std::uint64_t{t0} + R, kMaxTokens);
+            mla_attention_rows(sl, tok_, ntok_, q_, w.kv_b, H, qt_, e_, ob_, o_, R, c.stream, attention_window_, max_keys);
         }
         linear(c, w.o, o_, y, R, H * kMlaDim, kHidden);
     }
 
     void moe(const MoeLayerWeights& w, const CallCtx& c, const float* x, const std::uint32_t* ids, const float* wts, float* y) override {
-        const unsigned R = rows(c), I = I_;
+        const unsigned R = rows_any(c), I = I_;
         if (tb_ == TierB::gemv && xmoe_ws_ != nullptr && c.flag != nullptr && exact_moe::device_plan(R)) {
             // Device plan: no route download, host grouping or plan upload. The layer's expert table is kept in
             // pinned host memory and copied in stream order into the workspace table slot.
@@ -370,7 +426,23 @@ public:
             v.ids = ids;
             v.weights = wts;
             v.out = y;
-            if (w.i4.on()) {  // fast_i4 resident layer: the engine-owned pack
+            // W4A4 routed prefill: the shared expert stays on this incumbent path alone (every row's routed ids replaced by
+            // invalid ones: the planner drops the routed pairs and leaves the shared pair), into sh_; the routed experts run
+            // on the shared rotated body below and the engine combine adds sh_.
+            static const bool a4_switch = strix::moe_core::expert_gemm::override_from_env() == strix::moe_core::expert_gemm::Override::w4a4;
+            const bool a4 = a4_switch && wmma_x::enabled() && R > 8U && !c.decode && c.spec == nullptr && I == kMoeInter &&
+                            !w.i4.on() && a4_layer(w.layer);
+            if (a4) {
+                if (a4_none_ == nullptr) {
+                    ok(hipMalloc(reinterpret_cast<void**>(&a4_none_), std::size_t{Rmax_} * kTopE * sizeof(std::uint32_t)), "w4a4 ids");
+                    ok(hipMemset(a4_none_, 0xff, std::size_t{Rmax_} * kTopE * sizeof(std::uint32_t)), "w4a4 ids");
+                    ok(hipMalloc(reinterpret_cast<void**>(&a4_flag_), sizeof(unsigned)), "w4a4 flag");
+                }
+                v.ids = a4_none_;
+                v.out = sh_;
+            }
+            const auto& image = w.i4.on() ? w.i4 : w.prefill_i4;
+            if (image.on() && (w.i4.on() || (wmma_x::enabled() && R > 8U))) {
                 if (!wmma_x::enabled())
                     throw std::invalid_argument("STRIX_GLM_MODEL_FORMAT=fast_i4: the exact prefill identity is refused (STRIX_GLM_PF_WMMA=1)");
                 if (iu4_scratch_.max_rows == 0) throw std::logic_error("stored INT4 scratch was not planned at startup");
@@ -378,18 +450,19 @@ public:
                 if (it == i4_views_.end()) {
                     exact_moe::iu4::Layer q;
                     for (unsigned m = 0; m < 3; ++m) {
-                        q.wq[m] = w.i4.wq[m];
-                        q.ws[m] = w.i4.ws[m];
-                        q.svh[m] = w.i4.svh[m];
+                        q.wq[m] = image.wq[m];
+                        q.ws[m] = image.ws[m];
+                        q.svh[m] = image.svh[m];
                     }
-                    q.bytes = w.i4.bytes;
-                    q.replace = true;
+                    q.bytes = image.bytes;
+                    q.replace = w.i4.on();
                     it = i4_views_.emplace(&w, q).first;
                 }
                 v.iu4 = &it->second;
                 v.iu4_scratch = &iu4_scratch_;
             }
-            exact_moe::enqueue_device(v, xmoe_plan_, xmoe_ws_, xmoe_wsb_, c.stream, c.flag);
+            exact_moe::enqueue_device(v, xmoe_plan_, xmoe_ws_, xmoe_wsb_, c.stream, a4 ? a4_flag_ : c.flag);
+            if (a4) a4_routed(w, c, x, ids, wts, y, R);
             return;
         }
         auto& hid = route_ids_;
@@ -453,7 +526,7 @@ public:
     }
 
     void dense(const Mlp& m, const CallCtx& c, const float* x, unsigned I, float* y) override {
-        const unsigned R = rows(c);
+        const unsigned R = rows_any(c);
         linear(c, m.gate, x, ta_big(R, I), R, kHidden, I);
         linear(c, m.up, x, tb_big(R, I), R, kHidden, I);
         D::swiglu(ta_big(R, I), tb_big(R, I), tc_big(R, I), static_cast<std::size_t>(R) * I, c.stream);
@@ -464,17 +537,24 @@ public:
     void linear_exact(const Linear& l, const CallCtx& c, const float* x, float* y,
                       unsigned K, unsigned N) const override {
         if (!exact_linears()) throw std::logic_error("MTP prefill requires the exact gemv identity");
-        linear(c, l, x, y, rows(c), K, N);
+        linear(c, l, x, y, rows_any(c), K, N);
     }
 
 private:
+    // Attention (kda / dsa): a call is consecutive positions of ONE slot (the engine calls it per slot run of a
+    // grouped prompt pass). Row-local work (moe / dense / linears) takes the rows of several slots: a row's bits do not
+    // depend on the other rows of the call (exact MoE / exact linears / gemv blocks, the contracts above).
     unsigned rows(const CallCtx& c) const {
-        const auto R = static_cast<unsigned>(c.rows.size());
-        if (R == 0 || R > Rmax_) throw std::invalid_argument("glm pf path: rows per chunk");
-        if (c.spec) throw std::logic_error("glm pf path: prefill chunks are plain rows");
+        const auto R = rows_any(c);
         for (unsigned r = 1; r < R; ++r)
             if (c.rows[r].slot != c.rows[0].slot || c.rows[r].pos != c.rows[0].pos + r)
                 throw std::invalid_argument("glm pf path: a chunk is consecutive positions of one slot");
+        return R;
+    }
+    unsigned rows_any(const CallCtx& c) const {
+        const auto R = static_cast<unsigned>(c.rows.size());
+        if (R == 0 || R > Rmax_) throw std::invalid_argument("glm pf path: rows per chunk");
+        if (c.spec) throw std::logic_error("glm pf path: prefill chunks are plain rows");
         return R;
     }
     // Tier B by identity: pinned WMMA over the chunk, or strix_gemv R = 1 per row.
@@ -522,13 +602,13 @@ private:
             if (M == 0) continue;
             float* xe = pe_x_ + off[e] * kHidden;
             float* ye = pe_y_ + off[e] * kHidden;
-            gather_rows_kernel<<<dim3(kHidden / 256, M), 256, 0, c.stream>>>(x, pe_rows_ + off[e], xe);
+            STRIX_HIP_LAUNCH(Rdna3Layout, gather_rows_kernel<<<dim3(kHidden / 256, M), 256, 0, c.stream>>>(x, pe_rows_ + off[e], xe));
             ok(hipGetLastError(), "gather");
             linear(c, w.experts[e].gate, xe, ta_big(R8_cap(), I), M, kHidden, I);
             linear(c, w.experts[e].up, xe, tb_big(R8_cap(), I), M, kHidden, I);
             D::swiglu(ta_big(R8_cap(), I), tb_big(R8_cap(), I), tc_big(R8_cap(), I), static_cast<std::size_t>(M) * I, c.stream);
             linear(c, w.experts[e].down, tc_big(R8_cap(), I), ye, M, I, kHidden);
-            scatter_rows_kernel<<<dim3(kHidden / 256, M), 256, 0, c.stream>>>(ye, pe_dst_ + off[e], pe_eo_);
+            STRIX_HIP_LAUNCH(Rdna3Layout, scatter_rows_kernel<<<dim3(kHidden / 256, M), 256, 0, c.stream>>>(ye, pe_dst_ + off[e], pe_eo_));
             ok(hipGetLastError(), "scatter");
         }
         D::moe_combine(wts, pe_eo_, sh_, y, R, c.stream);
@@ -598,6 +678,8 @@ private:
     unsigned Rmax_;
     const unsigned Qmax_;
     TierB tb_;
+    int kv_tile_mode_ = tile::kOff;
+    std::set<unsigned> kv_tile_receipts_;
     const PrefillMoeRoute moe_route_;
     const std::uint64_t path_bytes_;
     const unsigned attention_window_;
@@ -606,6 +688,30 @@ private:
     std::size_t xmoe_wsb_ = 0;
     std::array<moe::ExpertSlices, moe::kExperts> exact_table_{};
     std::map<const MoeLayerWeights*, moe::ExpertSlices*> pinned_tables_;  // host-pinned [289] per MoE layer
+    // W4A4 routed prefill (lazy, outside the prefill budget: first use of a policy layer builds its resident step table, first
+    // use of the path its buffers): per layer steps, one codes scratch + routed buffers, ids that no route accepts, a scratch flag.
+    std::map<const MoeLayerWeights*, strix::moe_core::exl3_rot::Layer> a4_layers_;
+    strix::moe_core::exl3_rot::Pass<moe::kExperts, kTopE> a4_pass_;
+    std::uint32_t* a4_none_ = nullptr;
+    unsigned* a4_flag_ = nullptr;
+    // Routed experts of the call on the rotated W4A4 body, raw slot rows combined with the shared expert (sh_) by the engine's
+    // own combine (R16 order). exact_table_ holds this layer's 288 expert views (filled by the caller).
+    void a4_routed(const MoeLayerWeights& w, const CallCtx& c, const float* x, const std::uint32_t* ids, const float* wts, float* y,
+                   unsigned R) {
+        namespace er = strix::moe_core::exl3_rot;
+        auto it = a4_layers_.find(&w);
+        if (it == a4_layers_.end()) {
+            er::Layer l;
+            ok(er::build_layer(l, exact_table_.data(), moe::kExperts, kHidden, kMoeInter,
+                               strix::moe_core::grouped_iu4a4_csr::weight_rule(kA4Policy.gate_up.weight), c.stream),
+               "w4a4 layer steps");
+            it = a4_layers_.emplace(&w, l).first;
+        }
+        if (a4_pass_.base == nullptr) ok(a4_pass_.create(Rmax_, kHidden, kMoeInter), "w4a4 buffers");
+        ok(a4_pass_.run(it->second, ids, R, strix::moe_core::routed_iu4a4::F32Rows{x, kHidden}, A4Swiglu{}, c.flag, 1U, c.stream),
+           "w4a4 routed pass");
+        D::moe_combine(wts, a4_pass_.eo(), sh_, y, R, c.stream);
+    }
     std::map<const MoeLayerWeights*, exact_moe::iu4::Layer> i4_views_;  // fast_i4: views of MoeLayerWeights::i4 (not owned)
     exact_moe::iu4::Scratch iu4_scratch_{};
     std::vector<std::uint32_t> route_ids_;
@@ -635,7 +741,7 @@ private:
 }  // namespace
 
 TierB tierb_from_env() {
-    const char* e = std::getenv("STRIX_GLM_PF_TIERB");
+    const char* e = ::strix::levers::raw("STRIX_GLM_PF_TIERB");
     if (e == nullptr || std::string(e) == "gemv") return TierB::gemv;
     if (std::string(e) == "wmma") return TierB::wmma;
     throw std::invalid_argument("STRIX_GLM_PF_TIERB must be wmma or gemv");
@@ -643,7 +749,7 @@ TierB tierb_from_env() {
 
 unsigned gemv_block() {
     static const unsigned b = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_GEMV_BLOCK");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_GEMV_BLOCK");
         if (e == nullptr || *e == '\0') return 8U;
         const std::string v(e);
         if (v.size() != 1 || v[0] < '1' || v[0] > '8') throw std::invalid_argument("STRIX_GLM_PF_GEMV_BLOCK must be 1..8");
@@ -652,12 +758,12 @@ unsigned gemv_block() {
     return b;
 }
 
-PrefillBudget prefill_budget(unsigned kda_heads, unsigned mla_heads, std::uint64_t capacity, unsigned max_rows, bool mtp, TierB tierb, bool kv_shard) {
+PrefillBudget prefill_budget(unsigned kda_heads, unsigned mla_heads, std::uint64_t capacity, unsigned max_rows, bool mtp, TierB tierb, bool kv_shard, bool prefill_iu4) {
     check_geometry(kda_heads, mla_heads, capacity, max_rows);
     PrefillBudget b;
     b.moe_route = prefill_moe_route(tierb, kExpertI * kda_heads / kKdaHeads == kMoeInter, exact_moe_enabled(), capacity_layout().routed);
     b.attention_rows = attention_scratch_rows(max_rows);
-    b.path = GlmPfPath::device_bytes(kda_heads, mla_heads, capacity, max_rows, b.moe_route, b.attention_rows);
+    b.path = GlmPfPath::device_bytes(kda_heads, mla_heads, capacity, max_rows, b.moe_route, b.attention_rows, prefill_iu4);
     b.workspace = tierb == TierB::wmma ? GlmPfPath::workspace_bytes(kda_heads, mla_heads, max_rows) : 0;
     if (kv_shard) b.workspace += kKvShardPrefillTemporaryBytes;
     // Covers both explicit/default pipeline 2, including seqpar auto admission.
@@ -681,7 +787,7 @@ std::uint64_t mem_available_bytes() {  // /proc/meminfo MemAvailable; refuses wh
 }
 }  // namespace
 std::uint64_t admission_margin_bytes() {  // STRIX_GLM_PF_MARGIN_GIB: finite, 0 .. 1024 GiB; default 1
-    const char* m = std::getenv("STRIX_GLM_PF_MARGIN_GIB");
+    const char* m = ::strix::levers::raw("STRIX_GLM_PF_MARGIN_GIB");
     if (m == nullptr) return kPrefillSafetyBytes;
     char* end = nullptr;
     const double g = std::strtod(m, &end);
@@ -691,8 +797,9 @@ std::uint64_t admission_margin_bytes() {  // STRIX_GLM_PF_MARGIN_GIB: finite, 0 
 }
 
 std::shared_ptr<engine::PrefillPath> make_prefill_path(unsigned kda_heads, unsigned mla_heads, std::uint64_t capacity, unsigned max_rows,
-                                                       TierB tierb, std::uint64_t margin, bool kv_shard, std::uint64_t first_forward_reserve) {
-    const PrefillBudget b = prefill_budget(kda_heads, mla_heads, capacity, max_rows, true, tierb, kv_shard);  // validates the geometry
+                                                       TierB tierb, std::uint64_t margin, bool kv_shard, std::uint64_t first_forward_reserve,
+                                                       bool prefill_iu4) {
+    const PrefillBudget b = prefill_budget(kda_heads, mla_heads, capacity, max_rows, true, tierb, kv_shard, prefill_iu4);  // validates the geometry
     if (first_forward_reserve > std::numeric_limits<std::uint64_t>::max() - margin)
         throw std::runtime_error("glm pf path: admission margin overflow");
     margin += first_forward_reserve;
@@ -700,7 +807,7 @@ std::shared_ptr<engine::PrefillPath> make_prefill_path(unsigned kda_heads, unsig
     ok(hipMemGetInfo(&dev_free, &dev_total), "mem info");
     const std::uint64_t host_avail = mem_available_bytes();
     admit_prefill_bytes(b.path, b.workspace, margin, dev_free, host_avail);
-    auto path = std::make_shared<GlmPfPath>(kda_heads, mla_heads, capacity, max_rows, tierb);
+    auto path = std::make_shared<GlmPfPath>(kda_heads, mla_heads, capacity, max_rows, tierb, prefill_iu4);
     path->margin_ = margin;
     return path;
 }

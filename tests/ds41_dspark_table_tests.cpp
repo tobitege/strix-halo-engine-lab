@@ -1,7 +1,7 @@
 // the window controller's survival table (export, import with a cap, the text format) and the token
 // identity of speculative decoding whatever table the controller starts from (window sizes change, tokens never).
 // CPU only (no weights, no device).
-#include "strix/ds41_dspark_driver.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
 
 #include <cstdint>
 #include <cstdio>

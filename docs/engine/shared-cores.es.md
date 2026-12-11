@@ -13,6 +13,23 @@ Motores citados: Qwen (Qwen 3.8, nivel superior de `src/` e `include/strix/qwen_
 (`src/gemma4/`) y la torre de visión (`src/vision/`). "Usuarios" lista los ficheros que incluyen la cabecera
 compartida en la rama principal; es un punto de partida para leer, no un grafo de llamadas completo.
 
+## Ejecución y admisión de pesos
+
+El [catálogo de ejecución](../../include/strix/exec/catalog.hpp) describe las formas
+de operación compartidas para HIP y CUDA. El grafo TOML y los datos de familia
+aportan las etapas, tensores y estado. Los enlaces de backend eligen lanzadores y
+enlazan los búferes. Los cuerpos de los operadores viven en los directorios de
+kernels compartidos de HIP y CUDA. [Especificación del modelo](../model-specification.es.md)
+
+Los lectores de los contenedores GGUF, safetensors y Strix pack están en
+[`src/weight/readers/`](../../src/weight/readers/). La admisión compartida asigna los
+roles de tensor a sus formas y formatos de almacenamiento. `include/strix/weight/formats/`
+define la semántica de cada formato y la [tabla de capacidades de baja precisión](../../include/strix/lowprec/capability.hpp)
+describe las clases de instrucciones y los mosaicos de cada arquitectura. Una ruta
+requiere un contenedor legible, un formato admitido y una operación de backend
+compatible. Los adaptadores existentes pueden conservar sus vistas de pesos y
+compartir la lógica de lectura y admisión. [Formatos de pesos](weight-formats.md)
+
 ## Resumen
 
 | Componente | Hogar | Ficheros / tipos principales | Qué enlaza un motor | Usuarios hoy | Documentación |
@@ -41,8 +58,8 @@ compartida en la rama principal; es un punto de partida para leer, no un grafo d
 | Capa de sesión | `src/session`, `include/strix/session` | `engine.hpp`, `kv.hpp`, `backend.hpp`, `prefix_cache.hpp`, `parallel_job.hpp`, `embed_rows.hpp`, `embed_splice.hpp` | campos de identidad de un prefijo, filas de embedding de un prompt | caché de prefijos: caché de sesión de MiniMax, runtime de servidor compartido; splice de embeddings: DeepSeek V4.1 | [capa de sesión](session-layer.es.md), [caché de estado de prefijos](serving/prefix-state-cache.md) |
 | Puertas de entrada del servidor | `src/serve`, `include/strix/serve` | `api.hpp`, `http_server.hpp`, `media.hpp`, `run.hpp`, `session_runtime.hpp` | un adaptador (recursos, motor, cola, manejador) | todos los motores servidos | [servidor](../serving.es.md), [interno del servidor](serving/serving.md) |
 | Ayudantes de planificación del servidor | `include/strix/serve` | `prefill_interleave.hpp`, `prefill_group.hpp`, `token_memo.hpp`, `cycle_receipt.hpp` (`RunReceipt`), `row_budget.hpp` | llamadas de plan desde el planificador | intercalado: servidor de GLM; grupo de prefill: servidor de DeepSeek V4.1; memo de tokens: API de MiniMax, API compartida; recibo: servidor de DeepSeek V4.1, runtime MTP de Qwen, API compartida | [token memo](serving/token-memo.md), [cycle receipt](serving/cycle-receipt.md), [row budget](serving/row-budget.md) |
-| Compuerta de paridad servidor / CLI | `include/strix` | `serve_cli_parity.hpp`, test `tests/serve_cli_parity_tests.cpp` | la configuración clave=valor de ambas entradas y las diferencias nombradas | GLM (`apps/glm_rank_defaults.hpp`) | - |
-| Runtime de visión | `src/vision`, `include/strix/vision` | `preprocess.hpp`, `encoder.hpp` / `encoder.hip`, `api_media.hpp`, `embed_cache.hpp` (`EmbedCache`), `adapter.hpp` (`VisionAdapter`) | un `VisionAdapter` | DeepSeek V4.1 (`src/deepseek41/vision_adapter.hpp`, `apps/deepseek41_serve_main.cpp`) | [entrada de imágenes](vision.es.md), [adaptadores de visión](vision-adapters.md) |
+| Compuerta de paridad servidor / CLI | `include/strix` | `serve_cli_parity.hpp`, test `tests/serve_cli_parity_tests.cpp` | la configuración clave=valor de ambas entradas y las diferencias nombradas | GLM (`src/glm/load/glm_rank_defaults.hpp`) | - |
+| Runtime de visión | `src/vision`, `include/strix/vision` | `preprocess.hpp`, `encoder.hpp` / `encoder.hip`, `api_media.hpp`, `embed_cache.hpp` (`EmbedCache`), `adapter.hpp` (`VisionAdapter`) | un `VisionAdapter` | DeepSeek V4.1 (`src/deepseek41/vision_adapter.hpp`, `apps/deepseek41_serve_main.cpp`), GLM-5.3 Flash (`src/glm/vision/glm_vision.hpp`, `apps/glm_vision_main.cpp`; torre de referencia en el host) | [entrada de imágenes](vision.es.md), [adaptadores de visión](vision-adapters.md) |
 | Borradores especulativos | `src/spec`, `include/strix/spec` | `drafting.hpp` (`Source`, `Proposal`, `ContextProposer`, `ArbiterConfig`), `drafting.cpp` | fuentes de borrador (serial, lookup, model) | Gemma 4 (`src/gemma4/engine/lookup.hpp`) | [decodificación especulativa](../architecture/09-speculative-decoding.md), [prompt lookup](speculative/prompt-lookup.md) |
 | Compuerta de calidad | `tools/strix-gate` | `gate.py` (ejecutor A/B acotado), `fast_logit_gate.py` (compuerta FAST de logits, `--dnll-rule floor`) | una descripción de trabajo por motor | toda palanca FAST; la regla floor solo para el prefill FAST de DeepSeek V4.1 | [README de la compuerta](../../tools/strix-gate/README.md), [metodología](../methodology.es.md) |
 
@@ -63,7 +80,7 @@ k. Esa forma x16 es compartida (`X16Cols<Base>`, `enqueue_x16_tiles`, `kX16Rows`
 x FP32): MiniMax la usa en las proyecciones de índice (`STRIX_MM_PF_IDX_WMMA=1`, capas `STRIX_MM_PF_IDX_WMMA_LAYERS`,
 por defecto 40-59, opcional hasta su gate), GLM en los grupos WMMA de x de `kda_wmma::dense_group` (KDA f_a | g_a | b;
 `STRIX_GLM_PF_X16=0` = forma directa) y en sus proyecciones del indexador FAST `glm-pf-idxproj-wmma-v1`
-(`STRIX_GLM_PF_IDXPROJ_WMMA=1`, opcional hasta su gate). Kit: `STRIX_MMATTN_BENCH=wmma` en `src/minimax/attn/index_proj_tests.hip` (ABAB estricto, series `x16` / `diag` /
+(`STRIX_GLM_PF_IDXPROJ_WMMA=1`, opcional hasta su gate). Kit: `STRIX_MMATTN_BENCH=wmma` en `tools/bench/minimax/index_proj_tests.hip` (ABAB estricto, series `x16` / `diag` /
 `orders` en `STRIX_MMATTN_WMMA_SERIES`; línea de compilación en la cabecera del archivo).
 
 **Núcleo en mosaico y bucles enteros** ([`src/core/tiled_core.hpp`](../../src/core/tiled_core.hpp)). El núcleo
@@ -89,7 +106,7 @@ host) y la única fuente de operandos en dispositivo por la que todo motor lee p
 **Perfiles de motor y paquete FAST**
 ([`include/strix/engine_profile.hpp`](../../include/strix/engine_profile.hpp),
 [`include/strix/fast_profile.hpp`](../../include/strix/fast_profile.hpp)). Un interruptor `--profile
-default|fast|quality` elige el valor de cada palanca; cada palanca es una fila del `*_profile_table.hpp` del motor.
+exact|fast|turbo` elige el nivel; el resolvedor aplica los ajustes explícitos y los recibos del régimen; cada palanca es una fila del `*_profile_table.hpp` del motor.
 `fast_profile.hpp` es el paquete FAST de prefill compartido: un interruptor (por ejemplo
 `STRIX_DS41_FAST_PREFILL=1`, `STRIX_MM_FAST_PREFILL=1`) elige palancas miembro con nombre, y una variable miembro
 fijada gana al paquete. Sus dos lectores, `lever()` en el lado del dispositivo y `expand()` en el resolvedor del
@@ -149,7 +166,7 @@ Preprocesado, un codificador ViT guiado por datos, el puente con la capa de medi
 imagen proyectadas (`EmbedCache`). Una familia aporta un `VisionAdapter` ([adaptadores de visión](vision-adapters.md),
 en inglés).
 
-**Borradores especulativos** ([`include/strix/spec/drafting.hpp`](../../include/strix/spec/drafting.hpp)).
+**Borradores especulativos** ([`include/strix/spec/selector/drafting.hpp`](../../include/strix/spec/selector/drafting.hpp)).
 Propuestas de contexto, un árbitro y una línea de estadísticas para todo motor; las fuentes son `serial`, `lookup` y
 `model`.
 
@@ -184,8 +201,9 @@ con su propia decodificación de pesos, disposición, transformación de entrada
 ## Añadir un nuevo usuario de un núcleo
 
 Enlace el núcleo existente mediante su política, adaptador o traits; no copie un kernel dentro de un motor. Un modelo
-nuevo de una familia existente solo necesita su descripción y su fila de registro
-([añadir un modelo](adding-a-model.es.md)); una arquitectura nueva se describe en su sección de arquitectura nueva.
+nuevo de una familia existente necesita descripción y fila de registro. Un cambio en el contrato del checkpoint también
+requiere un adaptador que lo soporte. Consulta la [guía de modelos](adding-a-model.es.md) y la
+[guía de integración de motores](../adding-an-engine.md).
 Un valor por defecto sigue siendo bit a bit; todo lo que cambia bits se publica bajo una política FAST con nombre y
 pasa la [compuerta de calidad](../../tools/strix-gate/README.md)
 ([toggles: perfiles](../toggles.es.md#perfiles-exacto-frente-a-fast)).

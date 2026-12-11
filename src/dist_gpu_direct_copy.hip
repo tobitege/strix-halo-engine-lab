@@ -20,7 +20,12 @@ __device__ __forceinline__ unsigned long long mix(unsigned w, unsigned long long
 }
 
 // Blocks x parts; the last block to finish (over the whole grid) handles the header.
-template <bool Scatter, bool Vector>
+// WaveRelease (scatter only, GpuDirectScatterFence::wave_release): every wave of every block completes its slot stores
+// with a release fence before the block's reduction, so each block's count in `blocks_done`, and with it the last
+// block's `produced` store, follows every slot store of the grid. Without it (the incumbent form) only the wave of
+// thread 0 of each block fences (seq_cst, system scope); the other waves' stores are ordered by the end of the kernel,
+// which the caller's producer event observes.
+template <bool Scatter, bool Vector, bool WaveRelease>
 __global__ __launch_bounds__(threads) void exchange_kernel(GpuDirectParts parts, unsigned* __restrict__ message, GpuDirectIdentity id,
                                                            GpuDirectScratch* __restrict__ scratch, const unsigned long long* flag,
                                                            GpuDirectError* error, unsigned long long* produced) {
@@ -86,6 +91,8 @@ __global__ __launch_bounds__(threads) void exchange_kernel(GpuDirectParts parts,
         }
     }
     block_sum[threadIdx.x] = sum;
+    // No lane leaves before its wave's slot stores are complete (the early return below is after this fence).
+    if constexpr (Scatter && WaveRelease) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
     __syncthreads();
     for (unsigned s = threads / 2U; s; s /= 2U) {
         if (threadIdx.x < s) block_sum[threadIdx.x] += block_sum[threadIdx.x + s];
@@ -93,9 +100,10 @@ __global__ __launch_bounds__(threads) void exchange_kernel(GpuDirectParts parts,
     }
     if (threadIdx.x != 0) return;
     atomicAdd(&scratch->sum, block_sum[0]);
-    // System scope on the scatter: the last block's `produced` store then implies that every block's slot writes are
-    // visible outside the GPU (the controller reads the slots).
-    if constexpr (Scatter) __threadfence_system();
+    // Incumbent scatter: a system-scope seq_cst fence on thread 0's wave of each block. Wave-release scatter: every
+    // wave fenced above; this one orders thread 0's reduction behind them before the block is counted.
+    if constexpr (Scatter && WaveRelease) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+    else if constexpr (Scatter) __threadfence_system();
     else __threadfence();
     const unsigned total = gridDim.x * gridDim.y;
     if (atomicAdd(&scratch->blocks_done, 1U) + 1U != total) return;
@@ -116,9 +124,12 @@ __global__ __launch_bounds__(threads) void exchange_kernel(GpuDirectParts parts,
         header->tag = id.tag;
         header->layer = id.layer;
         header->reserved = 0;
-        __threadfence_system();
+        // The header's stores are complete before `produced` says so.
+        if constexpr (WaveRelease) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+        else __threadfence_system();
         // The CPU polls this (host-mapped) instead of querying the producer event in a loop: no HIP call while the
-        // caller's thread launches work. The event is still checked once before SUBMIT.
+        // caller's thread launches work. The event is still checked once before SUBMIT (the caller may drop that
+        // check only with the wave-release form: see GpuDirectScatterFence).
         if (produced) *reinterpret_cast<volatile unsigned long long*>(produced) = id.sequence;
     } else {
         const GpuDirectHeader h = *header;
@@ -139,16 +150,16 @@ __global__ __launch_bounds__(threads) void exchange_kernel(GpuDirectParts parts,
     }
 }
 
-template <bool Scatter, bool Vector>
+template <bool Scatter, bool Vector, bool WaveRelease>
 void launch_kernel(const GpuDirectParts& parts, void* message, const GpuDirectIdentity& id, GpuDirectScratch* scratch, const std::uint64_t* flag,
                    GpuDirectError* error, std::uint64_t* produced, hipStream_t stream, unsigned blocks) {
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(exchange_kernel<Scatter, Vector>), dim3(blocks, parts.count), dim3(threads), 0, stream, parts,
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(exchange_kernel<Scatter, Vector, WaveRelease>), dim3(blocks, parts.count), dim3(threads), 0, stream, parts,
                        static_cast<unsigned*>(message), id, scratch, reinterpret_cast<const unsigned long long*>(flag), error,
                        reinterpret_cast<unsigned long long*>(produced));
 }
 template <bool Scatter>
 void launch(const GpuDirectParts& parts, void* message, const GpuDirectIdentity& id, GpuDirectScratch* scratch, const std::uint64_t* flag,
-            GpuDirectError* error, std::uint64_t* produced, hipStream_t stream) {
+            GpuDirectError* error, std::uint64_t* produced, hipStream_t stream, [[maybe_unused]] bool wave_release = false) {
     if (!parts.count || parts.count > 8U || reinterpret_cast<std::uintptr_t>(message) % 4U) throw std::invalid_argument("gpu-direct copy: parts");
     std::size_t largest = 0;
     for (unsigned j = 0; j < parts.count; ++j) {
@@ -160,8 +171,14 @@ void launch(const GpuDirectParts& parts, void* message, const GpuDirectIdentity&
     const std::size_t units = vector ? (largest + 15U) / 16U : (largest + 3U) / 4U; // accesses per part
     const std::size_t want = (units + threads - 1U) / threads;
     const unsigned blocks = static_cast<unsigned>(want < 1U ? 1U : want > max_blocks ? max_blocks : want);
-    if (vector) launch_kernel<Scatter, true>(parts, message, id, scratch, flag, error, produced, stream, blocks);
-    else launch_kernel<Scatter, false>(parts, message, id, scratch, flag, error, produced, stream, blocks);
+    if constexpr (Scatter) {
+        if (wave_release) {
+            if (vector) launch_kernel<true, true, true>(parts, message, id, scratch, flag, error, produced, stream, blocks);
+            else launch_kernel<true, false, true>(parts, message, id, scratch, flag, error, produced, stream, blocks);
+        } else if (vector) launch_kernel<true, true, false>(parts, message, id, scratch, flag, error, produced, stream, blocks);
+        else launch_kernel<true, false, false>(parts, message, id, scratch, flag, error, produced, stream, blocks);
+    } else if (vector) launch_kernel<false, true, false>(parts, message, id, scratch, flag, error, produced, stream, blocks);
+    else launch_kernel<false, false, false>(parts, message, id, scratch, flag, error, produced, stream, blocks);
     const auto status = hipGetLastError();
     if (status != hipSuccess) throw std::runtime_error(std::string("gpu-direct copy launch: ") + hipGetErrorString(status));
 }
@@ -169,8 +186,9 @@ void launch(const GpuDirectParts& parts, void* message, const GpuDirectIdentity&
 } // namespace
 
 void enqueue_scatter(const GpuDirectParts& parts, const void* message, const GpuDirectIdentity& identity, GpuDirectScratch* scratch,
-                     std::uint64_t* produced, hipStream_t stream) {
-    launch<true>(parts, const_cast<void*>(message), identity, scratch, nullptr, nullptr, produced, stream);
+                     std::uint64_t* produced, hipStream_t stream, GpuDirectScatterFence fence) {
+    launch<true>(parts, const_cast<void*>(message), identity, scratch, nullptr, nullptr, produced, stream,
+                 fence == GpuDirectScatterFence::wave_release);
 }
 void enqueue_gather(const GpuDirectParts& parts, void* message, const GpuDirectIdentity& identity, GpuDirectScratch* scratch,
                     const std::uint64_t* flag, GpuDirectError* error, hipStream_t stream) {

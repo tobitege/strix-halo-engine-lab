@@ -1,4 +1,4 @@
-#include "strix/mtp_attention_contract.hpp"
+#include "strix/spec/mtp/mtp_attention_contract.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -28,7 +28,7 @@ int main() {
                contract.kv_heads == 2 &&
                contract.head_dim == 256,
            "MTP attention uses the pinned one-layer full-attention geometry");
-    expect(contract.qsa_indexer_required &&
+    expect(contract.sparse_index_projection_required &&
                contract.indexer_heads == 4 &&
                contract.indexer_kv_heads == 1 &&
                contract.indexer_head_dim == 128 &&

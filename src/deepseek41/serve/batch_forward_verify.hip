@@ -1,0 +1,157 @@
+#include "batch_forward_impl.hpp"
+#include "hip_ds41_carry_restore.hpp"
+
+namespace strix::deepseek41 {
+
+void BatchForward::commit(std::uint32_t slot, std::uint32_t kept) {
+    auto& m = *impl_;
+    const auto it = std::find_if(m.last_segments.begin(), m.last_segments.end(), [&](const auto& g) { return g.slot == slot; });
+    if (it == m.last_segments.end()) throw std::invalid_argument("deepseek41 batch forward: the slot had no rows in the last step");
+    const auto g = *it;
+    if (kept == 0U || kept > g.count) throw std::invalid_argument("deepseek41 batch forward: commit keeps 1..R rows of the slot");
+    if (kept == g.count) return;
+    auto& S = m.slots[slot];
+    const std::uint32_t last = g.position + kept - 1U;
+    const std::size_t D = ds41::attn::kHeadDim;
+    // the ratio-2 compressor's pending group after row kept - 1 (DeviceForward::commit_window, per request)
+    if (m.compress_ring) {
+        CarryRestores a{};
+        std::uint32_t n = 0;
+        const auto launch = [&] {
+            if (n == 0U) return;
+            restore_carries<<<n, 256, 0, m.stream>>>(a, last % 2U == 0U ? 1U : 0U);
+            check(hipGetLastError(), "rollback carry");
+            n = 0;
+        };
+        for (std::uint32_t l = m.last_first_layer; l < m.options.layers; ++l) {  // a TAIL step ran no layer before its cut
+            const auto& r = m.roles[l];
+            if (!r.owns_kv || r.ratio != 2U) continue;
+            auto& L = S.layers[l];
+            a.layer[n++] = {reinterpret_cast<std::uint32_t*>(L.carry[L.carry_cur].p), L.carry_valid[L.carry_cur].p,
+                            reinterpret_cast<const std::uint32_t*>(m.ckv[l].p + (g.first + kept - 1U) * D),
+                            reinterpret_cast<const std::uint32_t*>(m.cscore[l].p + (g.first + kept - 1U) * D)};
+            if (n == max_carry_restores) launch();
+        }
+        launch();
+    }
+    for (std::uint32_t l = m.last_first_layer; l < m.options.layers && !m.compress_ring; ++l) {
+        const auto& r = m.roles[l];
+        if (!r.owns_kv || r.ratio != 2U) continue;
+        auto& L = S.layers[l];
+        float* state = L.carry[L.carry_cur].p;
+        if (last % 2U == 0U) {
+            check(hipMemcpyAsync(state, m.ckv[l].p + (g.first + kept - 1U) * D, D * 4U, hipMemcpyDeviceToDevice, m.stream), "rollback carry");
+            check(hipMemcpyAsync(state + D, m.cscore[l].p + (g.first + kept - 1U) * D, D * 4U, hipMemcpyDeviceToDevice, m.stream), "rollback carry");
+            check(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(L.carry_valid[L.carry_cur].p), 1, 1, m.stream), "rollback carry");
+        } else {
+            check(hipMemsetAsync(state, 0, 2U * D * 4U, m.stream), "rollback carry");
+            check(hipMemsetAsync(L.carry_valid[L.carry_cur].p, 0, 4U, m.stream), "rollback carry");
+        }
+    }
+    S.hasher->truncate(g.position + kept);
+    S.position = g.position + kept;
+    it->count = kept;
+    if (!m.compress_ring) check(hipStreamSynchronize(m.stream), "rollback");
+}
+
+std::span<const float> BatchForward::row_logits(std::uint32_t row) const {
+    const auto& m = *impl_;
+    if (m.logits_host.empty()) throw std::logic_error("deepseek41 batch forward: logits are kept only with slice_logits or gather_logits");
+    if (row >= stats_.rows) throw std::out_of_range("deepseek41 batch forward: no such row in the last step");
+    const std::size_t n = m.options.gather_logits ? m.model.config.vocab_size : m.head_slice.count;
+    return {m.logits_host.data() + std::size_t{row} * n, n};
+}
+
+void BatchForward::Impl::gather_sampled_logits(prefill_xport::Communicator& wire, std::span<const std::uint32_t> indices) {
+    if (!distributed()) return;
+    const auto vocab = model.config.vocab_size;
+    const auto other = ds41::vocab_slice(vocab, 2U, 1U - options.rank);
+    const auto pitch = std::max(head_slice.count, other.count);
+    const dist::Tag tag{static_cast<std::uint32_t>(dist::TagKind::argmax), 2U, 0U};
+    if (indices.size() == 1U && head_slice.count == other.count) {
+        auto* row = logits.p + std::size_t{indices.front()} * vocab;
+        wire.exchange(stream, row + head_slice.first, row + other.first, std::size_t{pitch} * sizeof(float), tag);
+        return;
+    }
+    if (head_slice.count != pitch)
+        check(hipMemsetAsync(sample_tx.p, 0, indices.size() * pitch * sizeof(float), stream), "sample slice padding");
+    for (std::size_t i = 0; i < indices.size(); ++i)
+        check(hipMemcpyAsync(sample_tx.p + i * pitch, logits.p + std::size_t{indices[i]} * vocab + head_slice.first,
+                             std::size_t{head_slice.count} * sizeof(float), hipMemcpyDeviceToDevice, stream), "pack sampled logits");
+    wire.exchange(stream, sample_tx.p, sample_rx.p, indices.size() * pitch * sizeof(float), tag);
+    for (std::size_t i = 0; i < indices.size(); ++i)
+        check(hipMemcpyAsync(logits.p + std::size_t{indices[i]} * vocab + other.first, sample_rx.p + i * pitch,
+                             std::size_t{other.count} * sizeof(float), hipMemcpyDeviceToDevice, stream), "unpack sampled logits");
+}
+
+void BatchForward::Impl::decide_sampled_logits(TokenSampler& sampler, std::span<const DeviceSampleRow> rows,
+                                              std::span<std::uint32_t> tokens) {
+    if (device_token_sampling_enabled(sampler.policy())) {
+        const auto decisions = device_sampler->decide(sampler, rows, stream);
+        for (std::size_t i = 0; i < rows.size(); ++i) tokens[i] = decisions[i].token;
+    } else {
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            read_hip_logits_row(rows[i].logits, model.config.vocab_size, stream, sample_host);
+            // The plain (undrafted) decision without counting: the drafts are judged by the keep loop after the step.
+            tokens[i] = sampler.decide_uncounted(sample_host, rows[i].position, nullptr).token;
+        }
+    }
+}
+
+void BatchForward::Impl::publish_sampled_tokens(std::span<std::uint32_t> tokens, std::uint32_t tag) {
+    if (distributed()) {
+        std::array<std::uint32_t, extended_max_rows> peer{};
+        options.communicator->exchange_host(std::as_bytes(tokens), std::as_writable_bytes(std::span(peer).first(tokens.size())),
+                                            {static_cast<std::uint32_t>(dist::TagKind::argmax), tag, 0U});
+        if (options.rank != 0U) std::copy_n(peer.begin(), tokens.size(), tokens.begin());
+    }
+}
+
+std::uint32_t BatchForward::sample_prefill_token(std::span<const float> logits, std::uint64_t position, TokenSampler* sampler) {
+    auto& m = *impl_;
+    const auto vocab = m.model.config.vocab_size;
+    if (!m.options.sampling || logits.size() != vocab || (m.options.rank == 0U) != (sampler != nullptr))
+        throw std::invalid_argument("deepseek41 batch forward: invalid prefill sampling input");
+    const auto sl = m.head_slice;
+    check(hipMemcpyAsync(m.logits.p + sl.first, logits.data() + sl.first, std::size_t{sl.count} * sizeof(float),
+                         hipMemcpyHostToDevice, m.stream), "upload prefill sampled logits");
+    return sample_resident_token(0U, position, sampler);
+}
+
+std::uint32_t BatchForward::sample_decode_token(std::uint32_t row, std::uint64_t position, TokenSampler* sampler) {
+    auto& m = *impl_;
+    if (!m.options.sampling || row >= stats_.rows || (m.options.rank == 0U) != (sampler != nullptr))
+        throw std::invalid_argument("deepseek41 batch forward: invalid decode sampling input");
+    const auto vocab = m.model.config.vocab_size;
+    if (m.head_rows_valid) {  // Projected HEADOUT slices already contain this row.
+        const auto sl = m.head_slice;
+        const auto [logits, pitch] = m.logits_rows(sl.first, vocab);
+        check(hipMemcpyAsync(m.logits.p + std::size_t{row} * vocab + sl.first, logits + std::size_t{row} * pitch,
+                             std::size_t{sl.count} * sizeof(float), hipMemcpyDeviceToDevice, m.stream),
+              "sample HEADOUT row");
+    }
+    return sample_resident_token(row, position, sampler);
+}
+
+std::uint32_t BatchForward::sample_resident_token(std::uint32_t index, std::uint64_t position, TokenSampler* sampler) {
+    auto& m = *impl_;
+    const auto vocab = m.model.config.vocab_size;
+    prefill_xport::Communicator wire(m.options.communicator, nullptr, m.decode_runtime);
+    m.gather_sampled_logits(wire, std::span(&index, 1U));
+    check(hipStreamSynchronize(m.stream), "gather sampled logits");
+    const auto address = reinterpret_cast<std::uintptr_t>(m.logits.p + std::size_t{index} * vocab);
+    const DeviceSampleRow row{{{}, address, std::uint64_t{vocab} * sizeof(float), 0U}, position};
+    std::uint32_t token = vocab;
+    std::exception_ptr error;
+    if (sampler) {
+        try { m.decide_sampled_logits(*sampler, std::span(&row, 1U), std::span(&token, 1U)); }
+        catch (...) { error = std::current_exception(); }
+    }
+    m.publish_sampled_tokens(std::span(&token, 1U), 4U);
+    if (error) std::rethrow_exception(error);
+    if (token >= vocab) throw std::runtime_error("deepseek41 batch forward: rank 0 could not sample the row");
+    if (sampler) sampler->count(TokenDecision{token});
+    return token;
+}
+
+}  // namespace strix::deepseek41

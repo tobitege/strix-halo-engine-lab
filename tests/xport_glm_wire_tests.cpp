@@ -1,7 +1,9 @@
 // Compare the original GLM progress serializer with the production shared serializer.
 // Transport::exchange sees payload + trailer: GLM adds no separate wire header.
 #include "glm/xfer/glm_traits.hpp"
+#include "xport/busy_telemetry.hpp"
 #include "xport/wire.hpp"
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <deque>
@@ -134,6 +136,153 @@ void run(unsigned rows, bool prefill, unsigned crc_mode) {
     require(old_transport.messages == new_transport.messages && old_transport.bytes == new_transport.bytes);
     require(compared == (prefill && crc_mode != 2 ? 180U : 182U));
 }
+
+// ---- Busy telemetry in the trailer (xport/busy_telemetry.hpp) ----
+// Both ranks run the progress thread's message sequence (BusyLink) over whole decode steps on a virtual clock. Rank r
+// needs work_us[r] of device time between two joins; a join releases both ranks when the slower producer and the link
+// are done.
+struct TelemetryResult {
+    std::array<strix::xport::BusyTelemetry, 2> rank;
+    bool identity = true;          // every trailer pair passed the channel's identity comparison
+    bool legacy_bytes = true;      // every trailer without the busy flag is byte for byte the plain make_trailer one
+    std::uint64_t carried = 0, frames = 0;
+};
+TelemetryResult telemetry(unsigned crc_mode, std::array<bool, 2> enabled, std::array<std::uint64_t, 2> work_us, unsigned steps) {
+    namespace x = strix::xport;
+    constexpr unsigned rows = 4;
+    constexpr std::uint64_t wire_ns = 12500;
+    std::array<x::BusyLink, 2> link{x::BusyLink(enabled[0]), x::BusyLink(enabled[1])};
+    std::array<bool, 2> previous{};
+    TelemetryResult result;
+    std::uint64_t now_ns = 1000000, sequence = 0;
+    for (unsigned step = 1; step <= steps; ++step) {
+        for (unsigned site = 0; site < GlmTraits::Schedule::kPerStep; ++site) {
+            ++sequence;
+            const Tag tag = GlmTraits::tag_at(site, step);
+            const std::size_t bytes = GlmTraits::payload_bytes(site, rows);
+            const bool deferred = crc_mode == 2 && bytes > kInlineCrcMax;
+            std::array<Trailer, 2> t;
+            std::uint64_t produced_ns = 0;
+            for (std::uint32_t rank = 0; rank < 2; ++rank) {
+                const std::uint64_t seen = now_ns + work_us[rank] * 1000U;
+                produced_ns = std::max(produced_ns, seen);
+                link[rank].producer_seen(tag.step, seen);
+                const auto plain = strix::xport::make_trailer<GlmTraits>(tag, 7, GlmTraits::kPlan, sequence, bytes, rank, deferred,
+                    crc_mode != 0 ? 0x1234U + rank : 0U, previous[rank], 0x77U);
+                t[rank] = plain;
+                const bool carries = link[rank].stamp(t[rank], crc_mode != 0, deferred);
+                require(carries == x::has_busy(t[rank]));
+                if (carries) {
+                    ++result.carried;
+                    Trailer cleared = t[rank];  // only the flag and the unused CRC word differ from the plain trailer
+                    cleared.flags = static_cast<std::uint16_t>(cleared.flags & ~x::kTrailerBusy);
+                    cleared.crc32c = plain.crc32c;
+                    require(std::memcmp(&cleared, &plain, sizeof(plain)) == 0);
+                    require(deferred || crc_mode == 0);  // never a frame whose CRC word is in use
+                } else if (std::memcmp(&t[rank], &plain, sizeof(plain)) != 0) {
+                    result.legacy_bytes = false;
+                }
+                previous[rank] = deferred;
+            }
+            ++result.frames;
+            // Channel::process identity comparison (rank is the peer's; the flags must be equal).
+            const bool same = t[0].magic == t[1].magic && t[0].epoch == t[1].epoch && t[0].plan == t[1].plan &&
+                              t[0].sequence == t[1].sequence && t[0].step == t[1].step && t[0].bytes == t[1].bytes &&
+                              t[0].kind == t[1].kind && t[0].layer == t[1].layer && t[0].rank == 1U - t[1].rank &&
+                              t[0].flags == t[1].flags;
+            if (!same) {
+                result.identity = false;
+                break;
+            }
+            now_ns = produced_ns + wire_ns;
+            for (std::uint32_t rank = 0; rank < 2; ++rank) {
+                link[rank].received(t[rank], t[1U - rank], rank, tag.step);
+                link[rank].consumer_released(now_ns);
+            }
+        }
+        if (!result.identity) break;
+    }
+    result.rank = {link[0].telemetry(), link[1].telemetry()};
+    return result;
+}
+
+void busy_telemetry() {
+    namespace x = strix::xport;
+    using Share = x::BusyShare;
+    static_assert((x::kTrailerBusy & (GlmTraits::kDeferred | GlmTraits::kPrevious | 0x8000U)) == 0);
+    static_assert(x::trailer_carries_busy(true, true, true) && x::trailer_carries_busy(true, false, false));
+    static_assert(!x::trailer_carries_busy(true, true, false) && !x::trailer_carries_busy(false, false, false));
+    constexpr unsigned gaps = GlmTraits::Schedule::kPerStep - 1U;  // intervals between two joins of one step
+
+    // Off (the default): no frame changes, in every CRC mode.
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        const auto off = telemetry(mode, {false, false}, {100, 80}, 3);
+        require(off.identity && off.legacy_bytes && off.carried == 0 && off.rank[0].frames == 0 && !off.rank[0].enabled);
+        require(off.rank[0].share.samples() == 0 && off.rank[0].share.rank0_share() == Share::kHalf);
+    }
+    // Inline CRC on every frame: the CRC word is in use, nothing is carried, no byte changes.
+    {
+        const auto inline_crc = telemetry(1, {true, true}, {100, 80}, 3);
+        require(inline_crc.identity && inline_crc.legacy_bytes && inline_crc.carried == 0 && inline_crc.rank[1].frames == 0);
+    }
+    // Deferred CRC (the decode default): the 90 partial sums of a step carry, the inline-CRC argmax frame does not.
+    // Rank 0 needs 100 us per interval, rank 1 80 us: both ranks hold the same share, rank 0's = 80 / 180.
+    for (const unsigned mode : {2U, 0U}) {
+        constexpr unsigned steps = 2U * Share::kWindow + 2U;
+        const auto on = telemetry(mode, {true, true}, {100, 80}, steps);
+        const std::uint64_t per_step = mode == 2 ? gaps : gaps + 1U;
+        require(on.identity && on.legacy_bytes && on.carried == 2U * per_step * steps);
+        for (unsigned rank = 0; rank < 2; ++rank) {
+            require(on.rank[rank].enabled && on.rank[rank].frames == per_step * steps);
+            require(on.rank[rank].share.samples() == steps && on.rank[rank].share.updates() == 2);
+        }
+        require(on.rank[0].share == on.rank[1].share);  // bit for bit: same pairs, same order, integer filter
+        require(on.rank[0].local_us == 100U * gaps && on.rank[0].peer_us == 80U * gaps);
+        require(on.rank[1].local_us == 80U * gaps && on.rank[1].peer_us == 100U * gaps);
+        const auto& share = on.rank[0].share;
+        // The first step has no completed predecessor (0 us) and step 2 reports step 1: 63 of the first window's 64
+        // samples hold a step; from the second window on every sample does.
+        require(share.rank0_share() == (std::uint64_t{80} << 16U) / 180U && share.share(1) == Share::kOne - share.rank0_share());
+        require(share.rank0_rows(8192) == 3641 && share.rank0_rows(0) == 0);
+    }
+    // The share stays inside its bounds, and without a signal it is one half.
+    {
+        const auto skewed = telemetry(2, {true, true}, {900, 100}, Share::kWindow);
+        require(skewed.identity && skewed.rank[0].share == skewed.rank[1].share);
+        require(skewed.rank[0].share.rank0_share() == Share::kMinShare && skewed.rank[0].share.share(1) == Share::kOne - Share::kMinShare);
+        const auto other = telemetry(2, {true, true}, {100, 900}, Share::kWindow);
+        require(other.rank[1].share.rank0_share() == Share::kMaxShare);
+        const auto early = telemetry(2, {true, true}, {100, 80}, Share::kWindow - 1U);
+        require(early.rank[0].share.updates() == 0 && early.rank[0].share.rank0_share() == Share::kHalf);
+        static_assert(Share::kMinShare == 22938U && Share::kMaxShare == 42598U);  // 0.35 and 0.65 in Q16.16
+    }
+    // One rank without the switch: the first carrying frame fails the identity comparison (flags differ).
+    {
+        const auto mixed = telemetry(2, {true, false}, {100, 80}, 2);
+        require(!mixed.identity && mixed.frames == 1);
+    }
+    // The meter: a step is the run of messages with one tag step; a one-message step reports nothing.
+    {
+        x::BusyMeter meter;
+        meter.producer_seen(5, 1000);         // first message of step 5: no interval yet
+        meter.consumer_released(2000);
+        meter.producer_seen(5, 2000 + 250000);
+        meter.consumer_released(300000);
+        meter.producer_seen(5, 300000 + 750499);
+        require(meter.last_us() == 0);        // step 5 is still open
+        meter.consumer_released(2000000);
+        meter.producer_seen(6, 2100000);      // step 6 opens: step 5 = 250.000 + 750.499 us, rounded
+        require(meter.last_us() == 1000);
+        meter.consumer_released(2200000);
+        meter.producer_seen(9, 2300000);      // step 6 had one message: the last complete value stays
+        require(meter.last_us() == 1000);
+        meter.consumer_released(2400000);
+        meter.producer_seen(9, 2400000 + 5000000000000ULL);
+        meter.consumer_released(5000002500000ULL);
+        meter.producer_seen(10, 5000002600000ULL);
+        require(meter.last_us() == 0xFFFFFFFFU);  // saturates
+    }
+}
 }
 int main() {
     try {
@@ -143,6 +292,8 @@ int main() {
             run(1, false, mode); run(8, false, mode); run(32, true, mode);
         }
         std::cout << "PASS: GLM decode R=1/R=8, prefill block R=32; both ranks; N=8; CRC off/inline/deferred; all bytes/counts equal\n";
+        busy_telemetry();
+        std::cout << "PASS: trailer busy telemetry: off keeps every byte, deferred/CRC-off frames carry, both ranks hold the same share\n";
         return 0;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

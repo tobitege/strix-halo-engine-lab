@@ -1,8 +1,14 @@
 #include "strix/serve/replica_router.hpp"
 
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _MSC_VER
@@ -62,6 +68,78 @@ void least_load() {
     router.finished(1, request("d"));
 }
 
+// A front end that probes through the router records its own in-flight count at the probe (routed_at_probe): the
+// reported load then counts only work placed elsewhere, and the router's own requests are counted live.
+void probe_snapshot() {
+    ReplicaRouter router(2, 256, 64);
+    std::vector<ReplicaState> states{replica(0), replica(0)};
+    states[0].routed_at_probe = 0; states[1].routed_at_probe = 0;
+    std::size_t placed[2] = {0, 0};
+    for (int i = 0; i < 16; ++i) ++placed[router.place(request("burst"), states)];
+    require(placed[0] == 8 && placed[1] == 8, "a burst of 16 on idle replicas splits 8 / 8");
+    // The probe saw 8 busy on each, all placed by this router; then replica 0 finished all of its requests.
+    states = {replica(8), replica(8)};
+    states[0].routed_at_probe = 8; states[1].routed_at_probe = 8;
+    for (int i = 0; i < 8; ++i) router.finished(0, request("burst"));
+    placed[0] = placed[1] = 0;
+    for (int i = 0; i < 8; ++i) ++placed[router.place(request("next"), states)];
+    require(placed[0] == 8 && placed[1] == 0, "a stale report of the router's own finished requests does not hold a replica back");
+    for (int i = 0; i < 8; ++i) { router.finished(0, request("next")); router.finished(1, request("burst")); }
+    // Work placed outside the router (a direct client) still counts until the next probe.
+    states = {replica(6), replica(0)};
+    states[0].routed_at_probe = 0; states[1].routed_at_probe = 0;
+    placed[0] = placed[1] = 0;
+    for (int i = 0; i < 6; ++i) ++placed[router.place(request("ext"), states)];
+    require(placed[0] == 0 && placed[1] == 6, "untracked work at the probe is counted");
+    for (int i = 0; i < 6; ++i) router.finished(1, request("ext"));
+    // Without a snapshot the previous rule (maximum of reported and own) applies.
+    states = {replica(8), replica(8)};
+    require(router.place(request("old"), states) == 0 && router.place(request("old"), states) == 0,
+        "unset snapshot keeps the maximum rule (own placements hidden under the report until the next probe)");
+    router.finished(0, request("old")); router.finished(0, request("old"));
+    // The overflow sentinel of a report stays the largest load.
+    states = {replica(~0ULL, 1), replica(3)};
+    states[0].routed_at_probe = 0; states[1].routed_at_probe = 0;
+    require(router.place(request("ovf"), states) == 1, "an overflowing report is never preferred");
+    router.finished(1, request("ovf"));
+}
+
+void test_pair_capacity() {
+    ReplicaRouter router(2, 256, 64, false, true);
+    std::array<ReplicaState, 2> states{};
+    states[0].healthy = states[1].healthy = true;
+    states[0].capacity = fixed_slot_capacity(4, 1, 0, 100);
+    states[1].capacity = fixed_slot_capacity(4, 1, 0, 200);
+    require(router.place(request("more KV"), states) == 1, "equal load favors greater free KV");
+    router.finished(1, request("more KV"));
+    states[1].capacity.queue_depth = 1;
+    require(router.place(request("less queued"), states) == 0, "queued requests outweigh free KV");
+    router.finished(0, request("less queued"));
+    states[1].capacity = fixed_slot_capacity(5, 1, 0, {});
+    require(router.place(request("more slots"), states) == 1, "unknown KV uses materialized lane capacity");
+    require(fixed_slot_capacity(2, 3, 0, 500).kv_bytes_free == 0, "overbooked lanes have no free credit");
+    require(!fixed_slot_capacity(2, 0, 0, UINT64_MAX).kv_bytes_free, "overflow does not advertise credit");
+}
+
+void work_aware_placement() {
+    ReplicaRouter router(2, 256, 64, true);
+    std::vector<ReplicaState> states{replica(0), replica(0)};
+    const std::string common = prompt('p', 2, 'a', 2);
+    const RouteRequest long_job{"session", common, 8192}, short_job{{}, common, 16};
+    require(router.place(long_job, states) == 0, "initial work tie");
+    require(router.place(short_job, states) == 1, "short request avoids the long request despite prefix affinity");
+    require(router.place(short_job, states) == 1, "outstanding work separates equal request counts");
+    require(router.place(long_job, states) == 0, "work-aware routing preserves named session affinity");
+    router.finished(0, long_job);
+    router.finished(0, long_job);
+    require(router.place(short_job, states, 1U) == 1, "work-aware routing honors connection exclusion");
+    require(router.place(short_job, states) == 0 && router.last_reason() == RouteReason::prefix,
+            "releasing requests returns capacity and the hot prefix");
+    router.finished(0, short_job);
+    states[0] = replica(0, 10);
+    require(router.place(short_job, states) == 1, "externally queued work is included");
+}
+
 void session_stickiness() {
     ReplicaRouter router(2, 256, 64);
     std::vector<ReplicaState> states{replica(5), replica(0)};
@@ -82,6 +160,157 @@ void session_stickiness() {
     states = {replica(6), replica(0)};
     require(router.place(request("y", "conv-1"), states) == 0, "session is re-bound to the new replica");
     router.finished(0, request("y", "conv-1"));
+}
+
+// Two session ids that share a table slot must not replace each other, a control request never writes a binding
+// and a deleted session is forgotten.
+void session_table() {
+    // A table of 8 slots holds 8 sessions, whatever their hashes (direct-mapped, 8 ids in 8 slots collide).
+    ReplicaRouter router(2, 8, 64);
+    std::vector<std::string> ids;
+    for (int i = 0; i < 8; ++i) ids.push_back("conversation-" + std::to_string(i));
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        // Steer session i to replica i % 2 by load.
+        const std::vector<ReplicaState> steer{replica(i % 2 ? 4 : 0), replica(i % 2 ? 0 : 4)};
+        require(router.place(request("turn 1", ids[i]), steer) == i % 2, "a new session is placed by load");
+        router.finished(i % 2, request("turn 1", ids[i]));
+    }
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        // The load now points the other way: only the binding can return the session to its replica.
+        const std::vector<ReplicaState> opposite{replica(i % 2 ? 0 : 4), replica(i % 2 ? 4 : 0)};
+        require(router.place(request("turn 2", ids[i]), opposite) == i % 2 && router.last_reason() == RouteReason::session,
+            "every session of a full table still returns to its replica");
+        router.finished(i % 2, request("turn 2", ids[i]));
+        require(router.session_replica(ids[i]) == i % 2, "the binding is readable");
+    }
+    // A ninth session takes the place of the least recently used one, not of an arbitrary hash neighbour.
+    const std::vector<ReplicaState> idle{replica(0), replica(0)};
+    require(router.place(request("turn 3", ids[0]), idle) == 0, "session 0 is used again");
+    router.finished(0, request("turn 3", ids[0]));
+    require(router.place(request("new", "conversation-8"), idle) == 0, "a ninth session");
+    router.finished(0, request("new", "conversation-8"));
+    require(router.session_replica(ids[1]) == kNoReplica && router.session_replica(ids[0]) == 0 &&
+            router.session_replica("conversation-8") == 0, "the least recently used binding gives way");
+    for (std::size_t i = 2; i < ids.size(); ++i)
+        require(router.session_replica(ids[i]) == i % 2, "the other bindings are untouched");
+
+    // A control request follows a binding and never writes or moves one.
+    ReplicaRouter control_router(2, 64, 64);
+    auto command = request("", "ghost");
+    command.holds_slot = false;
+    require(control_router.place(command, idle) == 0 && control_router.last_reason() == RouteReason::load,
+        "a command for an unknown session is placed by load");
+    require(control_router.session_replica("ghost") == kNoReplica, "and leaves no binding (the worker may answer 404)");
+    std::vector<ReplicaState> states{replica(3), replica(0)};
+    require(control_router.place(request("hello", "ghost"), states) == 1, "the session's first generation is placed by load");
+    control_router.finished(1, request("hello", "ghost"));
+    states = {replica(0), replica(3)};
+    require(control_router.place(command, states) == 1 && control_router.last_reason() == RouteReason::session,
+        "a command follows the binding a generation made");
+    require(control_router.place(command, states, 0b10) == 0 && control_router.session_replica("ghost") == 1,
+        "a command that had to go elsewhere does not move the binding");
+    // Nor does a control request record its body as a cached prompt.
+    const auto body = prompt('T', 4, 'T', 4);
+    auto tokenize = request(body);
+    tokenize.holds_slot = false;
+    const auto at = control_router.place(tokenize, states);
+    require(at < 2 && control_router.matching_blocks(body, at) == 0, "a control request leaves no prefix behind");
+
+    // Front-end bindings: a session command that succeeded binds, a delete releases.
+    control_router.bind_session("restored", 1);
+    require(control_router.place(request("r", "restored"), states) == 1 && control_router.last_reason() == RouteReason::session,
+        "a bound session is followed");
+    control_router.finished(1, request("r", "restored"));
+    control_router.release_session("restored");
+    require(control_router.session_replica("restored") == kNoReplica &&
+            control_router.place(request("r", "restored"), states) == 0 && control_router.last_reason() == RouteReason::load,
+        "a released session is placed like a new one");
+    control_router.finished(0, request("r", "restored"));
+    control_router.bind_session("out of range", 7);
+    control_router.bind_session("", 0);
+    require(control_router.session_replica("out of range") == kNoReplica && control_router.session_replica("") == kNoReplica,
+        "invalid bindings are ignored");
+    // forget() drops the bindings of one replica only.
+    control_router.forget(1);
+    require(control_router.session_replica("ghost") == kNoReplica && control_router.session_replica("restored") == 0,
+        "a restarted replica loses its sessions, the other keeps its own");
+}
+
+// One conversation: `blocks` full 64-byte blocks, every one unique to (id, block).
+std::string conversation(std::size_t id, std::size_t blocks) {
+    std::string out;
+    for (std::size_t b = 0; b < blocks; ++b) {
+        std::string block = "conv " + std::to_string(id) + " block " + std::to_string(b) + " ";
+        block.resize(64, static_cast<char>('a' + (id + b) % 26));
+        out += block;
+    }
+    return out;
+}
+
+// The prefix table is direct-mapped and every request writes all its blocks, so under concurrent traffic some
+// blocks of a long conversation are always replaced by other prompts. The deepest recorded block proves the whole
+// prefix; a replaced block in front of it must not end the match.
+void chain_survives_overwritten_blocks() {
+    {
+        // One conversation, and unrelated traffic until its first block is gone while a deeper one is still there.
+        ReplicaRouter router(2, 64, 64);
+        const auto base = conversation(1000, 24);
+        std::vector<ReplicaState> states{replica(1), replica(0)};
+        require(router.place(request(base), states) == 1, "the conversation starts on replica 1");
+        router.finished(1, request(base));
+        require(router.matching_blocks(base, 1) == 24, "every block recorded");
+        states = {replica(0), replica(4)};
+        // A hole: a block whose slot another prompt took, in front of a block that is still recorded.
+        const auto hole = [&] {
+            const std::size_t deepest = router.matching_blocks(base, 1);
+            for (std::size_t d = 1; d < deepest; ++d)
+                if (router.matching_blocks(base.substr(0, d * 64), 1) != d) return deepest >= 12;
+            return false;
+        };
+        bool punched = false;
+        for (std::size_t other = 0; other < 64 && !punched; ++other) {
+            const auto noise = conversation(2000 + other, 1);
+            require(router.place(request(noise), states) == 0, "unrelated traffic goes to replica 0");
+            router.finished(0, request(noise));
+            punched = hole();
+        }
+        require(punched, "unrelated prompts replaced a block of the conversation and left a deeper one");
+        // The next turn: the same conversation plus two new blocks, both replicas equally loaded.
+        const auto next = base + conversation(1001, 2);
+        states = {replica(0), replica(0)};
+        require(router.place(request(next), states) == 1 && router.last_reason() == RouteReason::prefix,
+            "the turn returns to the replica that holds the conversation although a block in front of its deepest one was replaced");
+        router.finished(1, request(next));
+        require(router.matching_blocks(next, 1) == 26 && router.matching_blocks(next, 0) == 0, "and the chain is whole again");
+    }
+    // 64 interleaved conversations of 200 blocks each in the default 4096-slot table (12800 blocks for 4096 slots):
+    // every follow-up turn returns to the replica of its previous turn.
+    for (const WorkPolicy policy : {WorkPolicy::count, WorkPolicy::tokens, WorkPolicy::priced}) {
+        ReplicaRouterOptions options;
+        options.block_bytes = 64;
+        options.work = policy;
+        ReplicaRouter router(2, options);
+        constexpr std::size_t conversations = 64, blocks = 200;
+        std::vector<std::string> text(conversations);
+        const std::vector<ReplicaState> idle{replica(0), replica(0)};
+        for (std::size_t c = 0; c < conversations; ++c) {
+            text[c] = conversation(c, blocks);
+            const std::vector<ReplicaState> steer{replica(c % 2 ? 2 : 0), replica(c % 2 ? 0 : 2)};
+            require(router.place(request(text[c]), steer) == c % 2, "first turn placed by load");
+            router.finished(c % 2, request(text[c]));
+        }
+        std::size_t replaced = 0;
+        for (std::size_t c = 0; c < conversations; ++c)
+            replaced += router.matching_blocks(text[c].substr(0, 64), c % 2) == 0 ? 1U : 0U;
+        require(replaced >= conversations / 4, "the table is under pressure: many first blocks were replaced");
+        for (std::size_t turn = 1; turn <= 3; ++turn)
+            for (std::size_t c = 0; c < conversations; ++c) {
+                text[c] += conversation(1000 * turn + c, 2);
+                require(router.place(request(text[c]), idle) == c % 2 && router.last_reason() == RouteReason::prefix,
+                    "a long conversation keeps its replica under concurrent traffic");
+                router.finished(c % 2, request(text[c]));
+            }
+    }
 }
 
 void prefix_affinity() {
@@ -186,6 +415,8 @@ void status_and_request_parsing() {
     require(rb.prompt_bytes.substr(0, ra.prompt_bytes.size() - 1) == ra.prompt_bytes.substr(0, ra.prompt_bytes.size() - 1),
         "conversation prefix is a byte prefix");
     require(ra.estimated_tokens == ra.prompt_bytes.size() / 4, "token estimate");
+    auto bounded = route_request_from_http("/v1/responses", "", R"({"input":"ABCD","max_output_tokens":512})", c);
+    require(bounded.estimated_tokens == bounded.prompt_bytes.size() / 4 + 512, "estimate includes explicit generation budget");
 
     auto rc = route_request_from_http("/v1/sessions/alpha/generate", "hdr", R"({"prompt":"p"})", c);
     require(rc.session_key == "alpha", "session id from the path");
@@ -199,6 +430,853 @@ void status_and_request_parsing() {
     require(rc.session_key.empty() && rc.prompt_bytes.empty(), "empty request");
 }
 
+void kv_reservation() {
+    ReplicaRouter router(2);
+    std::vector<ReplicaState> states{replica(0), replica(0)};
+    states[0].capacity.kv_bytes_free = 64U;
+    states[1].capacity.kv_bytes_free = 128U;
+    const RouteRequest request{"", "", 0U, 80U};
+    require(router.place(request, states) == 1U, "placement accounts for landing KV");
+    require(router.place(request, states) == kNoReplica, "in-flight credit prevents stale capacity oversubscription");
+    router.finished(1U, request);
+    require(router.place(request, states) == 1U, "release permits retry");
+    router.finished(1U, request);
+    states[1].capacity.kv_bytes_free.reset();
+    require(router.place(request, states) == kNoReplica, "unknown capacity cannot commit a landing credit");
+}
+
+// ---- Work-aware policy (ReplicaRouterOptions): dual-phase ledgers, live estimators, guard, slot cap, queue ----
+
+// Every opt-in policy on, with a declared cohort term, and the estimators taken verbatim (no warm-up, no aging) so
+// the arithmetic cases below see every sample. estimator_recovery() covers the two estimator defaults.
+ReplicaRouterOptions smart(std::size_t block_bytes = 64) {
+    ReplicaRouterOptions options;
+    options.affinity_entries = 1024;
+    options.block_bytes = block_bytes;
+    options.work = WorkPolicy::priced;
+    options.idle_peer_guard = true;
+    options.slot_cap = true;
+    options.cohort_dilation = 0.045;
+    options.estimator_warmup_samples = 0;
+    options.estimator_stale_placements = 0;
+    return options;
+}
+
+ReplicaState worker(std::uint64_t slots, std::uint64_t busy = 0) {
+    ReplicaState s;
+    s.capacity.slots_total = slots;
+    s.capacity.slots_busy = busy;
+    s.healthy = true;
+    s.routed_at_probe = 0;
+    return s;
+}
+
+// prompt_bytes / 4 prompt tokens and `output` requested tokens, as route_request_from_http prices a request.
+RouteRequest job(std::string_view prompt_bytes, std::uint64_t output = 256, std::string_view session = {}) {
+    RouteRequest r;
+    r.session_key = session;
+    r.prompt_bytes = prompt_bytes;
+    r.prompt_tokens = prompt_bytes.size() / 4;
+    r.estimated_tokens = r.prompt_tokens + output;
+    return r;
+}
+
+bool near(double a, double b) { return std::abs(a - b) <= 1e-9 * std::max(1.0, std::abs(b)); }
+
+void dual_phase_ledger() {
+    ReplicaRouter router(2, smart());
+    std::vector<ReplicaState> states{worker(16), worker(16)};
+    const std::string text(32000, 'q');
+    const auto request = job(text);   // 8000 prompt tokens
+    require(router.place(request, states) == 0, "first placement");
+    require(router.prefill_tokens_inflight(0) == 8000 && router.decode_slots_inflight(0) == 1,
+        "placement enters both ledgers: its prompt in prefill, one decode slot");
+    router.first_token(0, request, 2000.0);
+    require(router.prefill_tokens_inflight(0) == 0 && router.decode_slots_inflight(0) == 1,
+        "the first output moves the request from prefill to decode");
+    require(near(router.ewma_prefill_ms_per_ktok(0), 250.0), "time to first token per 1000 prompt tokens");
+    router.first_token(0, request, 0.0);
+    require(router.prefill_tokens_inflight(0) == 0, "a repeated transition never underflows the ledger");
+    router.finished(0, request, {true, 990.0, 100});
+    require(router.decode_slots_inflight(0) == 0 && near(router.ewma_ms_per_token(0), 10.0),
+        "completion frees the slot and records first-to-last output over tokens - 1");
+
+    // alpha = 0.15: 10 + 0.15 * (20 - 10).
+    require(router.place(request, states, 2U) == 0, "excluded peer");
+    router.first_token(0, request, 4000.0);
+    router.finished(0, request, {true, 1980.0, 100});
+    require(near(router.ewma_ms_per_token(0), 11.5) && near(router.ewma_prefill_ms_per_ktok(0), 250.0 + 0.15 * 250.0),
+        "both estimators are exponential averages of their samples");
+
+    // A request that ends before any output (refused, failed, cancelled) leaves no prefill behind and no sample.
+    require(router.place(request, states, 2U) == 0, "third placement");
+    router.finished(0, request);
+    require(router.prefill_tokens_inflight(0) == 0 && router.decode_slots_inflight(0) == 0 &&
+            near(router.ewma_ms_per_token(0), 11.5), "an unanswered request returns its prompt and gives no sample");
+    router.finished(0, request, {true, 5.0, 1});
+    router.finished(1, request, {true, 0.0, 50});
+    require(near(router.ewma_ms_per_token(0), 11.5) && router.ewma_ms_per_token(1) == 0.0,
+        "one output, a zero span or an unplaced replica is not a sample");
+
+    // A short prompt is priced at the quarter-kilotoken floor, so one slow tiny request cannot dominate.
+    const auto tiny = job("tiny");
+    require(router.place(tiny, states, 1U) == 1, "tiny request");
+    router.first_token(1, tiny, 50.0);
+    require(near(router.ewma_prefill_ms_per_ktok(1), 200.0), "prefill sample floor of 250 tokens");
+    router.finished(1, tiny, {true, 0.0, 0});
+
+    router.forget(0);
+    require(router.ewma_ms_per_token(0) == 0.0 && router.ewma_prefill_ms_per_ktok(0) == 0.0,
+        "a replaced worker starts unmeasured");
+}
+
+void burst_alternates() {
+    // The incumbent rule lets request 2 of a shared-prefix burst join request 1 while the peer is idle.
+    const auto shared = prompt('S', 8, 'S', 8);
+    {
+        ReplicaRouter counting(2, 1024, 64);
+        std::vector<ReplicaState> states{replica(0), replica(0)};
+        require(counting.place(request(shared), states) == 0 && counting.place(request(shared), states) == 0,
+            "counting policy: 2-vs-0 on a shared prefix (the defect the guard removes)");
+    }
+    ReplicaRouter router(2, smart());
+    std::vector<ReplicaState> states{worker(16), worker(16)};
+    std::array<std::size_t, 2> on{};
+    std::vector<std::size_t> placed;
+    for (std::size_t i = 0; i < 32; ++i) {
+        const auto r = router.place(job(shared), states);
+        require(r < 2, "burst request placed");
+        placed.push_back(r);
+        ++on[r];
+        const auto gap = on[0] > on[1] ? on[0] - on[1] : on[1] - on[0];
+        require(gap <= 1, "a shared-prefix burst never leaves one replica two requests ahead (1-vs-1 ... 16-vs-16)");
+    }
+    require(on[0] == 16 && on[1] == 16, "C32 burst fills both replicas to their caps");
+    require(router.place(job(shared), states) == kNoReplica && router.last_reason() == RouteReason::saturated,
+        "request 33 is not pushed past slots_total: it waits");
+    for (const auto r : placed) router.finished(r, job(shared));
+
+    // The same burst with every earlier request already decoding (prefix cached on both): still alternating.
+    on = {};
+    for (std::size_t i = 0; i < 8; ++i) {
+        const auto r = router.place(job(shared), states);
+        router.first_token(r, job(shared), 10.0);
+        ++on[r];
+        const auto gap = on[0] > on[1] ? on[0] - on[1] : on[1] - on[0];
+        require(gap <= 1, "decoding requests keep the burst balanced");
+    }
+}
+
+void idle_peer_guard() {
+    auto options = smart(1024);
+    ReplicaRouter router(2, options);
+    std::vector<ReplicaState> states{worker(16), worker(16)};
+    // 33 blocks of 1024 bytes: 32 shared (8192 prompt tokens matched), the last one differs.
+    const auto conversation = [](char tail) { return std::string(32 * 1024, 'c') + std::string(1024, tail); };
+    const std::string first = conversation('1'), second = conversation('2'), third = conversation('3');
+    require(router.place(job(first), states) == 0, "conversation starts on replica 0");
+
+    // Replica 0 is still prefilling that prompt: nothing is cached yet, the idle peer is cheaper.
+    require(router.place(job(second), states) == 1 && router.last_reason() == RouteReason::load,
+        "a long prefix does not hold a request behind an unfinished prefill while the peer is idle");
+    router.finished(1, job(second));
+    router.forget(1);   // replica 1 restarted: it holds no prefix again
+
+    // Replica 0 now decodes (prefix cached) and replica 1 is idle: 8192 matched tokens keep the request.
+    router.first_token(0, job(first), 0.0);
+    require(router.place(job(third), states) == 0 && router.last_reason() == RouteReason::prefix,
+        "a long cached prefix on a decoding replica beats an idle peer");
+    router.finished(0, job(third));
+
+    // A short conversation (512 of its 768 prompt tokens cached) on a decoding replica stays warm too: the busy
+    // replica prefills 256 tokens, the idle one all 768. No fixed token count decides this any more.
+    const std::string small_a = std::string(2 * 1024, 's') + std::string(1024, 'a');
+    const std::string small_b = std::string(2 * 1024, 's') + std::string(1024, 'b');
+    {
+        ReplicaRouter warm(2, options);
+        require(warm.place(job(small_a), states) == 0, "short conversation starts on replica 0");
+        // Still prefilling: its prompt is not cached yet, the idle peer takes the next request of the burst.
+        require(warm.place(job(small_b), states) == 1 && warm.last_reason() == RouteReason::load,
+            "a short shared prefix behind an unfinished prefill goes to the idle peer (no 2-vs-0)");
+        warm.finished(1, job(small_b));
+        warm.forget(1);
+        warm.first_token(0, job(small_a), 0.0);
+        require(warm.place(job(small_b), states) == 0 && warm.last_reason() == RouteReason::prefix,
+            "a short cached conversation is not thrown away for an idle peer");
+    }
+    // A prefix that is a small part of the prompt (a shared system prompt: 2 of 20 blocks) saves little: idle peer.
+    {
+        const std::string system_a = std::string(2 * 1024, 's') + std::string(18 * 1024, 'a');
+        const std::string system_b = std::string(2 * 1024, 's') + std::string(18 * 1024, 'b');
+        ReplicaRouter shared(2, options);
+        require(shared.place(job(system_a), states) == 0, "first request with the shared system prompt");
+        shared.first_token(0, job(system_a), 0.0);
+        require(shared.place(job(system_b), states) == 1 && shared.last_reason() == RouteReason::load,
+            "a short shared system prompt is not worth a 2-vs-0 split");
+    }
+    // A deployment may still state a minimum (--guard-min-prefix-tokens): below it the idle peer takes the request.
+    auto floor = options;
+    floor.guard_min_prefix_tokens = 4096;
+    ReplicaRouter second_router(2, floor);
+    require(second_router.place(job(small_a), states) == 0, "short conversation starts on replica 0");
+    second_router.first_token(0, job(small_a), 0.0);
+    require(second_router.place(job(small_b), states) == 1 && second_router.last_reason() == RouteReason::load,
+        "below a stated prefix minimum the idle peer takes the request");
+    // With both busy the guard is silent and the ordinary affinity rule applies again.
+    require(second_router.place(job(small_b), states) == 1 && second_router.last_reason() == RouteReason::prefix,
+        "no idle peer: prefix affinity as before");
+
+    // A warm 30k-token conversation with max_tokens 8192, at speeds where decode dominates the request (prefill
+    // 0.5 ms per token, decode 20 ms per token: 15 s of prefill against 164 s of decode). Replica 0 holds the
+    // conversation and decodes another request; replica 1 is idle. The decode is paid on either replica, so only
+    // the prefill decides: the warm replica keeps the turn. Priced as a whole request the ratio was 0.96 and the
+    // conversation moved to the idle peer on every turn, re-prefilling 30k tokens each time.
+    for (const double dilation : {0.0, 0.045}) {
+        auto priced = options;
+        priced.cohort_dilation = dilation;
+        ReplicaRouter long_router(2, priced);
+        std::vector<ReplicaState> measured{worker(16), worker(16)};
+        for (auto& state : measured) { state.ewma_prefill_ms_per_ktok = 500.0; state.ewma_ms_per_token = 20.0; }
+        const std::string history(30000 * 4, 'h');
+        const auto turn = [&](char tail) { return history + std::string(1024, tail); };
+        const std::string turn1 = turn('1'), turn2 = turn('2'), turn3 = turn('3'), unrelated(8 * 1024, 'u');
+        require(long_router.place(job(turn1, 8192), measured) == 0, "the conversation starts on replica 0");
+        long_router.first_token(0, job(turn1, 8192));
+        long_router.finished(0, job(turn1, 8192));
+        require(long_router.place(job(unrelated, 8192), measured, 0b10) == 0, "another request decodes on replica 0");
+        long_router.first_token(0, job(unrelated, 8192));
+        require(long_router.place(job(turn2, 8192), measured) == 0 && long_router.last_reason() == RouteReason::prefix,
+            "a warm conversation with a large max_tokens stays on its replica despite an idle peer");
+        long_router.first_token(0, job(turn2, 8192));
+        long_router.finished(0, job(unrelated, 8192));   // replica 0 now decodes the conversation's own last turn
+        require(long_router.place(job(turn3, 8192), measured) == 0 && long_router.last_reason() == RouteReason::prefix,
+            "and so does its next turn");
+        require(long_router.matching_blocks(turn3, 1) == 0, "the idle peer never re-prefilled the conversation");
+    }
+    // What differs still decides: a holder whose decode is much slower than the idle peer's loses the turn.
+    {
+        ReplicaRouter slow(2, options);
+        std::vector<ReplicaState> measured{worker(16), worker(16)};
+        measured[0].ewma_prefill_ms_per_ktok = measured[1].ewma_prefill_ms_per_ktok = 500.0;
+        measured[0].ewma_ms_per_token = 40.0;
+        measured[1].ewma_ms_per_token = 20.0;
+        const std::string history(8 * 1024, 'h');
+        const std::string turn1 = history + std::string(1024, '1'), turn2 = history + std::string(1024, '2');
+        require(slow.place(job(turn1, 8192), measured, 0b10) == 0, "the conversation starts on the slow replica");
+        slow.first_token(0, job(turn1, 8192));
+        require(slow.place(job(turn2, 8192), measured) == 1 && slow.last_reason() == RouteReason::load,
+            "a cached prompt does not hold a long generation on a replica that decodes at half the speed");
+    }
+
+    // Guard off: the incumbent choice (affinity to the busy holder).
+    options.idle_peer_guard = false;
+    ReplicaRouter unguarded(2, options);
+    require(unguarded.place(job(small_a), states) == 0, "unguarded start");
+    unguarded.first_token(0, job(small_a), 0.0);
+    require(unguarded.place(job(small_b), states) == 0 && unguarded.last_reason() == RouteReason::prefix,
+        "the guard has its own switch");
+
+    // The counting policy takes the guard as an option too. It sees no phase and prices nothing, so a matched
+    // prefix minimum is its whole test: 16 blocks unless the deployment states one.
+    options.work = WorkPolicy::count;
+    options.idle_peer_guard = true;
+    ReplicaRouter counted(2, options);
+    require(counted.place(job(small_a), states) == 0 && counted.place(job(small_b), states) == 1,
+        "guard with the counting policy: 2 matched blocks are below its 16-block minimum");
+    ReplicaRouter counted_long(2, options);
+    require(counted_long.place(job(first), states) == 0 && counted_long.place(job(third), states) == 0 &&
+            counted_long.last_reason() == RouteReason::prefix, "32 matched blocks are above it");
+    options.guard_min_prefix_tokens = 256;
+    ReplicaRouter counted_low(2, options);
+    require(counted_low.place(job(small_a), states) == 0 && counted_low.place(job(small_b), states) == 0,
+        "a stated minimum replaces the default of the counting policy");
+}
+
+void slot_cap() {
+    ReplicaRouter router(2, smart());
+    std::vector<ReplicaState> states{worker(2), worker(2)};
+    const auto request = job("x", 64, "conversation");
+    const auto other = job("y", 64);
+    require(router.place(request, states) == 0, "session lands on replica 0");
+    require(router.place(other, states) == 1 && router.place(other, states) == 0 && router.place(other, states) == 1,
+        "four requests fill 2 + 2 slots");
+    require(router.place(other, states) == kNoReplica && router.last_reason() == RouteReason::saturated,
+        "a fifth request is never placed above slots_total");
+    router.finished(1, other);
+    require(router.place(request, states) == kNoReplica && router.last_reason() == RouteReason::saturated,
+        "a session whose replica is full waits for that replica");
+    require(router.place(other, states) == 1, "the freed slot is placeable at once");
+    router.finished(0, other);
+    require(router.place(request, states) == 0 && router.last_reason() == RouteReason::session, "session resumes on its replica");
+
+    // Work the router did not place (reported by the worker) counts against the cap too.
+    ReplicaRouter fresh(2, smart());
+    states = {worker(2, 2), worker(2, 1)};
+    require(fresh.place(other, states) == 1 && fresh.place(other, states) == kNoReplica &&
+            fresh.last_reason() == RouteReason::saturated, "externally busy slots are not overbooked");
+    // Nothing healthy is not saturation: there is nothing to wait for.
+    states[0].healthy = states[1].healthy = false;
+    require(fresh.place(other, states) == kNoReplica && fresh.last_reason() == RouteReason::none, "no healthy replica");
+    // A replica that just refused the connection is not waited for either.
+    states = {worker(2, 2), worker(2)};
+    require(fresh.place(other, states, 2U) == kNoReplica && fresh.last_reason() == RouteReason::saturated,
+        "the remaining replica is full");
+    states = {worker(2), worker(2)};
+    states[0].healthy = false;
+    require(fresh.place(other, states, 2U) == kNoReplica && fresh.last_reason() == RouteReason::none,
+        "an excluded replica is not capacity");
+
+    // KV held by this router's own placements frees with them: wait. KV the worker does not have: refuse.
+    ReplicaRouter kv(1, smart());
+    std::vector<ReplicaState> one{worker(4)};
+    one[0].capacity.kv_bytes_free = 100;
+    auto landing = other;
+    landing.kv_bytes_required = 80;
+    require(kv.place(landing, one) == 0 && kv.place(landing, one) == kNoReplica &&
+            kv.last_reason() == RouteReason::saturated, "KV reserved by an in-flight request is waited for");
+    landing.kv_bytes_required = 200;
+    require(kv.place(landing, one) == kNoReplica && kv.last_reason() == RouteReason::none,
+        "a request larger than the worker's free KV is refused, not queued");
+
+    auto uncapped = smart();
+    uncapped.slot_cap = false;
+    ReplicaRouter open(2, uncapped);
+    states = {worker(1), worker(1)};
+    for (int i = 0; i < 6; ++i) require(open.place(other, states) != kNoReplica, "slot cap off: the previous behaviour");
+}
+
+void kv_bucket_tie() {
+    auto options = smart();
+    options.prefer_capacity = true;
+    const auto request = job("k", 64);
+    // A few bytes of difference between two status reads sit in one 5 % bucket: round robin, not a funnel.
+    ReplicaRouter router(2, options);
+    std::vector<ReplicaState> states{worker(8), worker(8)};
+    states[0].capacity.kv_bytes_free = 1000;
+    states[1].capacity.kv_bytes_free = 1010;
+    states[0].kv_bytes_total = states[1].kv_bytes_total = 2000;
+    std::array<int, 2> on{};
+    for (int i = 0; i < 6; ++i) {
+        const auto r = router.place(request, states);
+        ++on[r];
+        router.finished(r, request);
+    }
+    require(on[0] == 3 && on[1] == 3, "sequential requests alternate inside one KV bucket");
+    // A real difference decides.
+    states[1].capacity.kv_bytes_free = 1500;
+    for (int i = 0; i < 4; ++i) {
+        require(router.place(request, states) == 1, "a higher KV bucket wins the tie");
+        router.finished(1, request);
+    }
+    // Unpublished totals: the largest free amount is the reference.
+    states[0].kv_bytes_total = states[1].kv_bytes_total = 0;
+    require(router.place(request, states) == 1, "bucket against the largest free amount");
+    router.finished(1, request);
+    // One worker does not publish KV: only the slot count separates them.
+    states[1].capacity.kv_bytes_free.reset();
+    states[0].capacity.slots_total = 9;
+    require(router.place(request, states) == 0, "unknown KV falls back to slots");
+}
+
+// A closed loop of 8 clients on two nodes whose aggregate token rate is fixed (a full cohort); rank 0 runs 20 %
+// slower. The router sees only what the front end reports: first output and completion times.
+void speed_asymmetry() {
+    ReplicaRouter router(2, smart());
+    const std::vector<ReplicaState> states{worker(16), worker(16)};
+    const std::array<double, 2> ms_per_token{1.25, 1.0};
+    constexpr std::uint64_t kTokens = 64;
+    const std::string text(1024, 'p');
+    const auto request = job(text, kTokens);
+    struct Running { std::size_t replica; double left, began; };
+    std::vector<Running> running;
+    std::array<std::size_t, 2> count{}, late{};
+    std::size_t started = 0;
+    double now = 0.0;
+    const auto start = [&] {
+        const auto r = router.place(request, states);
+        require(r < 2, "closed loop placement");
+        router.first_token(r, request, 256.0 * 0.25 * ms_per_token[r]);
+        running.push_back({r, static_cast<double>(kTokens), now});
+        ++count[r];
+        if (started++ >= 32) ++late[r];
+    };
+    for (int i = 0; i < 8; ++i) start();
+    while (started < 432) {
+        now += 0.25;
+        std::array<std::size_t, 2> active{};
+        for (const auto& j : running) ++active[j.replica];
+        std::size_t done = 0;
+        for (std::size_t i = 0; i < running.size();) {
+            auto& j = running[i];
+            j.left -= 0.25 / (ms_per_token[j.replica] * static_cast<double>(active[j.replica]));
+            if (j.left > 0.0) { ++i; continue; }
+            router.finished(j.replica, request, {true, now - j.began, kTokens});
+            running[i] = running.back();
+            running.pop_back();
+            ++done;
+        }
+        for (; done; --done) start();
+    }
+    const double fast_share = static_cast<double>(late[1]) / static_cast<double>(late[0] + late[1]);
+    require(router.ewma_ms_per_token(0) > 0.0 && router.ewma_ms_per_token(1) > 0.0, "both estimators are live");
+    if (!(fast_share > 0.51 && fast_share < 0.62))
+        throw std::runtime_error("after 32 requests the faster node should take about 56 % of the traffic, took " +
+                                 std::to_string(fast_share));
+    require(count[0] + count[1] == started, "every request was placed");
+    if (std::getenv("STRIX_ROUTER_TEST_VERBOSE"))
+        std::cout << "speed asymmetry: fast share " << fast_share << " after warm-up" << std::endl;
+}
+
+// R1 of the review: one bad sample must not keep a replica out of rotation.
+void estimator_recovery() {
+    const std::vector<ReplicaState> states{worker(16), worker(16)};
+    const auto request = job(std::string(40, 'e'), 64);   // 10 prompt tokens, no full prefix block
+    // One request at a time on two equal replicas (true speed: 100 ms to the first token, 10 ms per token).
+    const auto serve = [&](ReplicaRouter& router, std::size_t count, std::array<std::size_t, 2>& on) {
+        std::size_t first_on_0 = kNoReplica;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto r = router.place(request, states);
+            require(r < 2, "closed loop placement");
+            if (r == 0 && first_on_0 == kNoReplica) first_on_0 = i;
+            ++on[r];
+            router.first_token(r, request, 100.0);
+            router.finished(r, request, {true, 630.0, 64});
+        }
+        return first_on_0;
+    };
+    const auto poison = [&](ReplicaRouter& router) {
+        // Replica 0 answers one request ten times slower than it really is (a cold start, a page-cache miss).
+        require(router.place(request, states, 2U) == 0, "the outlier request runs on replica 0");
+        router.first_token(0, request, 1000.0);
+        router.finished(0, request, {true, 6300.0, 64});
+        require(router.place(request, states, 1U) == 1, "replica 1 is measured at its real speed");
+        router.first_token(1, request, 100.0);
+        router.finished(1, request, {true, 630.0, 64});
+        require(near(router.ewma_ms_per_token(0), 100.0) && near(router.ewma_ms_per_token(1), 10.0), "a 10x outlier");
+    };
+
+    // The default aging (estimator_stale_placements = 32): replica 0 is retried within 32 placements, its next
+    // sample replaces the outlier, and the traffic is even again.
+    auto options = smart();
+    options.estimator_stale_placements = ReplicaRouterOptions{}.estimator_stale_placements;
+    require(options.estimator_stale_placements == 32U, "the documented default");
+    {
+        ReplicaRouter router(2, options);
+        poison(router);
+        std::array<std::size_t, 2> early{}, late{};
+        const auto first_on_0 = serve(router, 40, early);
+        if (first_on_0 == kNoReplica || first_on_0 > 32)
+            throw std::runtime_error("a replica with one bad sample was not retried within 32 placements (first at " +
+                                     std::to_string(first_on_0) + ")");
+        require(near(router.ewma_ms_per_token(0), 10.0) && near(router.ewma_prefill_ms_per_ktok(0), 400.0),
+            "the sample of the retry replaces the stale estimate");
+        (void)serve(router, 40, late);
+        if (late[0] < 16 || late[0] > 24)
+            throw std::runtime_error("after the retry the traffic should be even again, replica 0 took " +
+                                     std::to_string(late[0]) + " of 40");
+    }
+    // A replica that really is slower is still avoided: it is retried once per window, not preferred.
+    {
+        ReplicaRouter router(2, options);
+        poison(router);
+        std::array<std::size_t, 2> on{};
+        for (std::size_t i = 0; i < 200; ++i) {
+            const auto r = router.place(request, states);
+            ++on[r];
+            router.first_token(r, request, r == 0 ? 1000.0 : 100.0);
+            router.finished(r, request, {true, r == 0 ? 6300.0 : 630.0, 64});
+        }
+        if (on[0] < 4 || on[0] > 8)
+            throw std::runtime_error("a truly slow replica should be retried about once in 33 placements, took " +
+                                     std::to_string(on[0]) + " of 200");
+    }
+    // Aging off (0): the estimate is kept as measured; this is the behaviour the default removes.
+    {
+        options.estimator_stale_placements = 0;
+        ReplicaRouter router(2, options);
+        poison(router);
+        std::array<std::size_t, 2> on{};
+        require(serve(router, 80, on) == kNoReplica && on[1] == 80, "without aging one bad sample pins the replica out");
+    }
+    // An estimate does not age while its replica is working: only a replica that is passed over while idle does.
+    {
+        options.estimator_stale_placements = 4;
+        ReplicaRouter router(2, options);
+        poison(router);
+        require(router.place(request, states, 2U) == 0, "replica 0 holds a request");
+        for (int i = 0; i < 16; ++i) {
+            require(router.place(request, states) == 1, "a busy replica's estimate stands");
+            router.finished(1, request);
+        }
+        router.finished(0, request);
+    }
+    // Warm-up: the first sample of each estimator after construction and after forget() is discarded.
+    {
+        auto warm = smart();
+        warm.estimator_warmup_samples = ReplicaRouterOptions{}.estimator_warmup_samples;
+        require(warm.estimator_warmup_samples == 1U, "the documented default");
+        ReplicaRouter router(2, warm);
+        const auto once = [&](double ttft, double decode) {
+            require(router.place(request, states, 2U) == 0, "warm-up placement");
+            router.first_token(0, request, ttft);
+            router.finished(0, request, {true, decode, 64});
+        };
+        once(5000.0, 63000.0);
+        require(router.ewma_ms_per_token(0) == 0.0 && router.ewma_prefill_ms_per_ktok(0) == 0.0,
+            "the first request after a load is not a speed");
+        once(100.0, 630.0);
+        require(near(router.ewma_ms_per_token(0), 10.0) && near(router.ewma_prefill_ms_per_ktok(0), 400.0),
+            "the second sample is the first estimate");
+        router.forget(0);
+        once(5000.0, 63000.0);
+        require(router.ewma_ms_per_token(0) == 0.0, "a replaced worker warms up again");
+        once(100.0, 630.0);
+        require(near(router.ewma_ms_per_token(0), 10.0), "and is measured from its second request");
+    }
+}
+
+// R3 of the review: no device constant is compiled in. With the neutral cohort term (0) decoding requests are still
+// spread: equal cost goes to the replica with fewer requests in flight.
+void neutral_cohort_term() {
+    const ReplicaRouterOptions defaults;
+    require(defaults.cohort_dilation == 0.0 && defaults.work == WorkPolicy::count && !defaults.idle_peer_guard &&
+            !defaults.slot_cap, "defaults: the incumbent policy, no device constant");
+    require(work_policy_name(WorkPolicy::count) == "count" && work_policy_name(WorkPolicy::tokens) == "tokens" &&
+            work_policy_name(WorkPolicy::priced) == "priced", "policy names");
+    auto options = smart();
+    options.cohort_dilation = 0.0;
+    ReplicaRouter router(2, options);
+    const std::vector<ReplicaState> states{worker(16), worker(16)};
+    const auto request = job(std::string(40, 'n'), 64);
+    std::array<std::size_t, 2> on{};
+    for (int i = 0; i < 8; ++i) {
+        const auto r = router.place(request, states);
+        router.first_token(r, request, 0.0);   // decoding: its prompt left the prefill ledger
+        ++on[r];
+        const auto gap = on[0] > on[1] ? on[0] - on[1] : on[1] - on[0];
+        require(gap <= 1, "without a cohort term decoding requests still alternate");
+    }
+    // Three more decoders finish on replica 1: the next three requests go there.
+    for (int i = 0; i < 3; ++i) router.finished(1, request, {true, 0.0, 0});
+    for (int i = 0; i < 3; ++i) {
+        require(router.place(request, states) == 1, "equal cost: the replica with fewer requests in flight");
+        router.first_token(1, request, 0.0);
+    }
+    // A declared cohort term prices the same choice.
+    options.cohort_dilation = 0.2;
+    ReplicaRouter declared(2, options);
+    require(declared.place(request, states) == 0, "declared term: first");
+    declared.first_token(0, request, 0.0);
+    require(declared.place(request, states) == 1, "declared term: the emptier cohort is cheaper");
+    auto bad = smart();
+    bad.cohort_dilation = -0.1;
+    bool refused = false;
+    try { ReplicaRouter invalid(2, bad); } catch (const std::invalid_argument&) { refused = true; }
+    require(refused, "a negative cohort term is refused");
+}
+
+// P2 of the review: a request that holds no slot is outside the cap, the KV credit and every ledger.
+void control_requests() {
+    ReplicaRouter router(2, smart());
+    std::vector<ReplicaState> states{worker(1), worker(1)};
+    const auto generation = job("g", 64, "conversation");
+    const auto other = job("h", 64);
+    require(router.place(generation, states) == 0 && router.place(other, states) == 1, "both slots taken");
+    require(router.place(other, states) == kNoReplica && router.last_reason() == RouteReason::saturated,
+        "a generation waits");
+    auto control = job("", 0);
+    control.holds_slot = false;
+    const std::array<std::uint64_t, 2> prefilling{router.prefill_tokens_inflight(0), router.prefill_tokens_inflight(1)};
+    const auto placed = router.place(control, states);
+    require(placed < 2 && router.last_reason() == RouteReason::load, "a control request is placed on a full replica");
+    require(router.inflight(0) == 1 && router.inflight(1) == 1 && router.prefill_tokens_inflight(0) == prefilling[0] &&
+            router.prefill_tokens_inflight(1) == prefilling[1], "it enters no ledger");
+    router.first_token(placed, control, 5.0);
+    router.finished(placed, control, {true, 100.0, 50});
+    require(router.inflight(0) == 1 && router.inflight(1) == 1 && router.ewma_ms_per_token(placed) == 0.0 &&
+            router.ewma_prefill_ms_per_ktok(placed) == 0.0, "its completion releases nothing and is not a sample");
+    // A session command follows its session to the holder, full or not.
+    auto command = job("", 0, "conversation");
+    command.holds_slot = false;
+    require(router.place(command, states) == 0 && router.last_reason() == RouteReason::session,
+        "a session command reaches the replica that holds the session");
+    router.finished(0, command);
+    // It reserves no KV either.
+    std::vector<ReplicaState> one{worker(4)};
+    one[0].capacity.kv_bytes_free = 100;
+    ReplicaRouter kv(1, smart());
+    control.kv_bytes_required = 500;
+    require(kv.place(control, one) == 0, "a control request is not refused for KV");
+    auto landing = other;
+    landing.kv_bytes_required = 80;
+    require(kv.place(landing, one) == 0, "and it reserved none");
+    // Unhealthy replicas are still never chosen.
+    states[0].healthy = states[1].healthy = false;
+    require(router.place(control, states) == kNoReplica && router.last_reason() == RouteReason::none,
+        "no healthy replica: a control request is not placed");
+}
+
+// R2 of the review: a very long prompt is overtaken only for a bounded part of its timeout.
+void queue_bounds_overtaking() {
+    using Try = AdmissionQueue::Try;
+    using Result = AdmissionQueue::Result;
+    using namespace std::chrono_literals;
+    const auto never = [] { return false; };
+    for (const bool bounded : {true, false}) {
+        // 8 tokens per ms. Bounded: the long prompt waits with a 1.2 s timeout, so short prompts overtake it for at
+        // most 0.6 s. The other arm shows the starvation the bound removes: with a timeout of 80 s the head start
+        // of a short prompt covers 300000 tokens / 8 = 37.5 s, far longer than this run.
+        AdmissionQueue queue(8.0);
+        std::atomic<int> slots{0};
+        std::atomic<bool> stop{false}, long_admitted{false};
+        std::atomic<int> shorts_admitted{0};
+        const auto take = [&] {
+            int have = slots.load();
+            while (have > 0 && !slots.compare_exchange_weak(have, have - 1)) {}
+            return have > 0 ? Try::placed : Try::saturated;
+        };
+        std::vector<std::thread> shorts;
+        for (int i = 0; i < 3; ++i)
+            shorts.emplace_back([&] {
+                while (!stop.load())
+                    if (queue.wait(10, 64, 30s, take, [&] { return stop.load(); }, 2ms) == Result::admitted) ++shorts_admitted;
+            });
+        while (queue.queued() != 3) std::this_thread::sleep_for(1ms);
+        // One slot every 5 ms: never enough for the three short clients, which come straight back.
+        std::thread server([&] {
+            while (!stop.load()) {
+                std::this_thread::sleep_for(5ms);
+                slots = 1;
+                queue.wake();
+            }
+        });
+        const auto began = std::chrono::steady_clock::now();
+        Result long_result{};
+        std::thread long_prompt([&] {
+            long_result = queue.wait(300000, 64, bounded ? 1200ms : 80000ms,
+                [&] { const auto got = take(); if (got == Try::placed) long_admitted = true; return got; },
+                [&] { return stop.load(); }, 2ms);
+        });
+        if (bounded) {
+            long_prompt.join();
+            const auto waited = std::chrono::steady_clock::now() - began;
+            stop = true;
+            if (long_result != Result::admitted)
+                throw std::runtime_error("a 300000-token prompt starved behind short prompts until its timeout");
+            require(waited < 1200ms && shorts_admitted > 0, "admitted inside its timeout while short prompts kept arriving");
+        } else {
+            std::this_thread::sleep_for(900ms);
+            const bool starved = !long_admitted.load();
+            stop = true;
+            long_prompt.join();
+            require(starved && long_result == Result::cancelled && shorts_admitted > 50,
+                "without the bound the long prompt is overtaken for tokens / aging milliseconds");
+        }
+        server.join();
+        for (auto& t : shorts) t.join();
+        require(queue.queued() == 0, "every waiter left");
+    }
+    // Aging 0 is plain shortest-first (no bound: a stated choice); a zero timeout never waits.
+    AdmissionQueue plain(0.0);
+    require(plain.wait(10, 4, 0ms, [] { return Try::saturated; }, never) == Result::timeout, "zero timeout");
+}
+
+// P4 of the review, at the queue: a slot that frees while a later waiter is in the middle of its try belongs to the
+// first waiter in order. The caller's lock orders capacity changes (with wake()) against placements.
+void queue_turn_order() {
+    using Try = AdmissionQueue::Try;
+    using Result = AdmissionQueue::Result;
+    using namespace std::chrono_literals;
+    const auto never = [] { return false; };
+    AdmissionQueue queue;
+    std::mutex capacity;   // the caller's lock
+    int slots = 0;
+    std::vector<char> order;
+    std::atomic<bool> late_trying{false}, gate{false};
+    std::atomic<int> stale_turns{0};
+    const auto take = [&](char name, std::uint64_t turn) {
+        const std::lock_guard lock(capacity);
+        if (!queue.current(turn)) { ++stale_turns; return Try::stale; }
+        if (slots == 0) return Try::saturated;
+        --slots;
+        order.push_back(name);
+        return Try::placed;
+    };
+    const auto free_slot = [&] {
+        const std::lock_guard lock(capacity);
+        ++slots;
+        queue.wake();
+    };
+    Result early_result{}, late_result{};
+    std::thread early([&] {
+        early_result = queue.wait(100, 8, 20s, [&](std::uint64_t turn) { return take('E', turn); }, never, 2ms);
+    });
+    while (queue.queued() != 1) std::this_thread::sleep_for(1ms);
+    std::this_thread::sleep_for(20ms);   // E has tried and waits for a completion
+    std::thread late([&] {
+        bool first = true;
+        late_result = queue.wait(100, 8, 20s, [&](std::uint64_t turn) {
+            if (first) {
+                // L is in the middle of its try (it has not reached the caller's lock) when a slot frees.
+                first = false;
+                late_trying = true;
+                while (!gate.load()) std::this_thread::sleep_for(1ms);
+            }
+            return take('L', turn);
+        }, never, 2ms);
+    });
+    while (!late_trying.load()) std::this_thread::sleep_for(1ms);
+    free_slot();
+    gate = true;
+    early.join();
+    require(early_result == Result::admitted && stale_turns == 1, "the try that straddled the wake gave its turn back");
+    {
+        const std::lock_guard lock(capacity);
+        require(order == std::vector<char>{'E'} && slots == 0, "the freed slot went to the first waiter in order");
+    }
+    require(queue.queued() == 1, "the later waiter still waits");
+    free_slot();
+    late.join();
+    const std::lock_guard lock(capacity);
+    require(late_result == Result::admitted && order == (std::vector<char>{'E', 'L'}), "and is admitted by the next slot");
+}
+
+// R4 of the review: an exception out of cancelled() or attempt() leaves no waiter behind.
+void queue_exception_safety() {
+    using Try = AdmissionQueue::Try;
+    using Result = AdmissionQueue::Result;
+    using namespace std::chrono_literals;
+    AdmissionQueue queue;
+    const auto throws = [&](auto&& attempt, auto&& cancelled) {
+        try { (void)queue.wait(10, 4, 10s, attempt, cancelled, 2ms); } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    require(throws([] { return Try::saturated; }, []() -> bool { throw std::runtime_error("client probe failed"); }),
+        "an exception of cancelled() propagates");
+    require(queue.queued() == 0, "and its waiter is gone");
+    require(throws([]() -> Try { throw std::runtime_error("placement failed"); }, [] { return false; }),
+        "an exception of attempt() propagates");
+    require(queue.queued() == 0, "and its waiter is gone");
+    // The queue still works: nothing was left marked as attempting.
+    require(queue.wait(10, 4, 1s, [] { return Try::placed; }, [] { return false; }) == Result::admitted,
+        "the queue admits after both exceptions");
+}
+
+void admission_queue() {
+    using Try = AdmissionQueue::Try;
+    using Result = AdmissionQueue::Result;
+    using namespace std::chrono_literals;
+    const auto never = [] { return false; };
+    {
+        AdmissionQueue queue;
+        int tries = 0;
+        require(queue.wait(10, 0, 1s, [&] { ++tries; return Try::placed; }, never) == Result::full && tries == 0,
+            "a full queue refuses without trying");
+        require(queue.wait(10, 4, 1s, [&] { ++tries; return Try::placed; }, never) == Result::admitted && tries == 1,
+            "free capacity admits at once");
+        require(queue.wait(10, 4, 1s, [] { return Try::unplaceable; }, never) == Result::unplaceable,
+            "nothing to wait for ends the wait");
+        const auto began = std::chrono::steady_clock::now();
+        require(queue.wait(10, 4, 60ms, [&] { ++tries; return Try::saturated; }, never, 5ms) == Result::timeout &&
+                tries == 2 && std::chrono::steady_clock::now() - began >= 60ms, "the wait is bounded");
+        std::atomic<bool> gone{false};
+        std::thread leaver([&] { std::this_thread::sleep_for(30ms); gone = true; });
+        require(queue.wait(10, 4, 10s, [] { return Try::saturated; }, [&] { return gone.load(); }, 5ms) == Result::cancelled,
+            "a client that left stops waiting");
+        leaver.join();
+        require(queue.queued() == 0, "every exit leaves the queue");
+    }
+    // Order: fewest prompt tokens first; with strong aging, arrival order.
+    for (const bool fifo : {false, true}) {
+        AdmissionQueue queue(fifo ? 1e9 : 0.0);
+        std::atomic<int> slots{0};
+        std::mutex order_mutex;
+        std::vector<char> order;
+        const auto waiter = [&](char name, std::uint64_t tokens) {
+            const auto result = queue.wait(tokens, 8, 20s, [&] {
+                int have = slots.load();
+                while (have > 0 && !slots.compare_exchange_weak(have, have - 1)) {}
+                if (have <= 0) return Try::saturated;
+                const std::lock_guard lock(order_mutex);
+                order.push_back(name);
+                return Try::placed;
+            }, never, 5ms);
+            require(result == Result::admitted, "queued request admitted");
+        };
+        std::thread long_prompt(waiter, 'L', 30000);
+        while (queue.queued() != 1) std::this_thread::sleep_for(1ms);
+        std::this_thread::sleep_for(5ms);
+        std::thread short_prompt(waiter, 'S', 10);
+        while (queue.queued() != 2) std::this_thread::sleep_for(1ms);
+        std::this_thread::sleep_for(20ms);   // both have tried and wait for a completion
+        slots = 1;
+        queue.wake();
+        while (queue.queued() != 1) std::this_thread::sleep_for(1ms);
+        slots = 1;
+        queue.wake();
+        long_prompt.join();
+        short_prompt.join();
+        require(order == (fifo ? std::vector<char>{'L', 'S'} : std::vector<char>{'S', 'L'}),
+            fifo ? "aging restores arrival order" : "shortest prompt first");
+    }
+    // A waiter that cannot use the freed slot (its session's replica is still full) passes its turn.
+    {
+        AdmissionQueue queue(0.0);
+        std::atomic<bool> release_bound{false}, free_slot{false};
+        Result bound_result{}, other_result{};
+        std::thread bound([&] {
+            bound_result = queue.wait(1, 8, 20s, [&] { return release_bound ? Try::placed : Try::saturated; }, never, 5ms);
+        });
+        while (queue.queued() != 1) std::this_thread::sleep_for(1ms);
+        std::thread other([&] {
+            other_result = queue.wait(1000, 8, 20s, [&] { return free_slot ? Try::placed : Try::saturated; }, never, 5ms);
+        });
+        while (queue.queued() != 2) std::this_thread::sleep_for(1ms);
+        std::this_thread::sleep_for(20ms);
+        free_slot = true;
+        queue.wake();
+        other.join();
+        require(other_result == Result::admitted && queue.queued() == 1,
+            "a request behind a blocked one is admitted by the same wake");
+        release_bound = true;
+        queue.wake();
+        bound.join();
+        require(bound_result == Result::admitted, "the blocked request is admitted when its replica frees");
+    }
+}
+
+void published_capacity() {
+    const auto status = replica_state_from_status(
+        R"({"state":"ready","capacity":{"slots_total":16,"slots_busy":3,"kv_bytes_free":900,"queue_depth":0,)"
+        R"("kv_bytes_per_token":11040,"kv_bytes_total":4096}})");
+    require(status && status->kv_bytes_per_token == 11040 && status->kv_bytes_total == 4096,
+        "worker-published KV layout is read from the status capacity");
+    const auto legacy = replica_state_from_status(R"({"capacity":{"slots_total":2}})");
+    require(legacy && legacy->kv_bytes_per_token == 0 && legacy->kv_bytes_total == 0, "unpublished stays unknown");
+    RouteKeyStorage storage;
+    const std::string body = R"({"messages":[{"role":"user","content":")" + std::string(400, 'm') + R"("}],"max_tokens":100})";
+    const auto route = route_request_from_http("/v1/chat/completions", "", body, storage);
+    require(route.prompt_tokens == storage.prompt.size() / 4 && route.prompt_tokens >= 100 &&
+            route.estimated_tokens == route.prompt_tokens + 100, "a request is split into its prompt and its output");
+    require(route_reason_name(RouteReason::saturated) == "saturated", "reason name");
+}
+
+void option_validation() {
+    const auto refuses = [](ReplicaRouterOptions options, std::size_t replicas = 2) {
+        try { ReplicaRouter router(replicas, options); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    auto bad = smart();
+    bad.ewma_alpha = 0.0;
+    require(refuses(bad), "alpha must be in (0, 1]");
+    bad = smart(); bad.guard_cost_ratio = 0.0;
+    require(refuses(bad), "guard ratio must be positive");
+    bad = smart(); bad.default_generation_tokens = 0;
+    require(refuses(bad), "output default must be positive");
+    bad = smart(); bad.block_bytes = 0;
+    require(refuses(bad) && refuses(smart(), 0) && refuses(smart(), 65) && !refuses(smart(), 64), "geometry limits");
+}
+
 } // namespace
 
 int main() {
@@ -209,10 +1287,31 @@ int main() {
 #endif
     try {
         least_load();
+        probe_snapshot();
+        work_aware_placement();
+        test_pair_capacity();
         session_stickiness();
+        session_table();
+        chain_survives_overwritten_blocks();
         prefix_affinity();
         unhealthy_and_excluded();
         status_and_request_parsing();
+        kv_reservation();
+        dual_phase_ledger();
+        burst_alternates();
+        idle_peer_guard();
+        slot_cap();
+        kv_bucket_tie();
+        speed_asymmetry();
+        estimator_recovery();
+        neutral_cohort_term();
+        control_requests();
+        admission_queue();
+        queue_bounds_overtaking();
+        queue_turn_order();
+        queue_exception_safety();
+        published_capacity();
+        option_validation();
     } catch (const std::exception& e) {
         std::cerr << "replica_router_tests: " << e.what() << "\n";
         return 1;

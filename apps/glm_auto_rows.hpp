@@ -3,7 +3,7 @@
 // strix-glm5-serve, so both entry points size the exchange and the prefill chunk the same way for the same memory:
 // a dry run of the load and prefill admissions at 8192 rows over every capacity-layout candidate, one vote per probe
 // with the peer, then the entry point's row agreement (the CLI's decode handshake, the server's row merge).
-#include "glm_rank_defaults.hpp"
+#include "glm/load/glm_rank_defaults.hpp"
 #include "glm/engine/glm_mem.hpp"
 #include "glm/prefill/glm_pf_capacity_policy.hpp"
 #include "glm/prefill/glm_pf_load_admission.hpp"
@@ -23,6 +23,7 @@ struct AutoRowsPlan {
     bool mtp = false;
     bool reference = false;  // prefill_mode == "ref"
     strix::glm::pf::TierB tier = strix::glm::pf::TierB::gemv;
+    bool prefill_iu4 = false;
 };
 
 // Row probing deliberately restores the layout. Always give Engine::load both
@@ -39,7 +40,7 @@ struct PrefillLoad {
         std::uint64_t first_forward = 0;
         const auto make = [&](bool sharded) {
             return pf::make_prefill_path(64 / plan.world, 64 / plan.world, plan.capacity, opt.max_rows,
-                                         plan.tier, margin, sharded, first_forward);
+                                         plan.tier, margin, sharded, first_forward, plan.prefill_iu4);
         };
         return eng.load(std::forward<SelectRows>(select_rows), [&](const mem::LoadAdmission& admission) {
             first_forward = admission.first_forward_reserve;
@@ -47,7 +48,7 @@ struct PrefillLoad {
             // see the agreed rows and actual communication pools.
             if (!plan.reference && (!opt.auto_rows || admission.recheck)) {
                 const auto b = pf::prefill_budget(64 / plan.world, 64 / plan.world, plan.capacity,
-                                                  opt.max_rows, plan.mtp, plan.tier, admission.kv_shard);
+                                                  opt.max_rows, plan.mtp, plan.tier, admission.kv_shard, plan.prefill_iu4);
                 admitted_path = b.path;
                 const auto comm_bytes = plan.world > 1 && !admission.recheck
                     ? std::uint64_t{opt.max_rows} * (3 * 4096 * 4 + 16) + 16384 : 0;
@@ -79,9 +80,11 @@ unsigned admit_auto_rows(Effective& e, const strix::glm::engine::mem::LoadAdmiss
     namespace pf = strix::glm::pf;
     namespace mem = strix::glm::engine::mem;
     const unsigned heads = 64 / p.world;
-    auto b = pf::prefill_budget(heads, heads, p.capacity, kAutoMaxRows, p.mtp, p.tier, admission.kv_shard);
-    const auto comm_bytes = p.world > 1 && !admission.recheck ? std::uint64_t{kAutoMaxRows} * (3 * 4096 * 4 + 16) + 16384 : 0;
-    select_max_rows(e, [&] {
+    auto b = pf::prefill_budget(heads, heads, p.capacity, kAutoMaxRows, p.mtp, p.tier, admission.kv_shard, p.prefill_iu4);
+    // One probe per ladder rung (8192 = the record, then 4096, 2048, ... while the measured memory refuses), the same
+    // rungs on both ranks: a rung is taken only when BOTH ranks admit it.
+    select_max_rows(e, [&](unsigned rows) {
+        const auto comm_bytes = p.world > 1 && !admission.recheck ? std::uint64_t{rows} * (3 * 4096 * 4 + 16) + 16384 : 0;
         if (p.reference) {
             auto terms = admission.terms;
             terms.push_back({"communication growth and chunk staging", 3 * comm_bytes, 0});
@@ -96,7 +99,7 @@ unsigned admit_auto_rows(Effective& e, const strix::glm::engine::mem::LoadAdmiss
             for (const auto layout : pf::capacity_candidates(pf::capacity_policy(), admission.kv_shard)) {
                 try {
                     pf::capacity_layout() = layout;
-                    b = pf::prefill_budget(heads, heads, p.capacity, kAutoMaxRows, p.mtp, p.tier, admission.kv_shard);
+                    b = pf::prefill_budget(heads, heads, p.capacity, rows, p.mtp, p.tier, admission.kv_shard, p.prefill_iu4);
                     pf::capacity_layout() = saved;
                     pf::admit_prefill_load(admission, b.path, b.workspace, prefill_margin, 3 * comm_bytes);
                     fits = 1;
@@ -115,12 +118,14 @@ unsigned admit_auto_rows(Effective& e, const strix::glm::engine::mem::LoadAdmiss
         if (peer_fits > 2U) throw std::runtime_error("glm capacity: invalid row probe vote");
         if (install_error) std::rethrow_exception(install_error);
         if (peer_fits == 2U) throw std::runtime_error("peer install failed");
-        return fits == 1U;
+        return fits == 1U && peer_fits == 1U;
     });
     std::fprintf(stderr, "rank %u max-rows admission: %s; candidate %s, path %.2f GiB, workspace %.2f GiB, install %.2f GiB\n",
                  p.rank, mem::describe(admission.snapshot).c_str(), e.max_rows.value.c_str(),
                  mem::gib(b.path), mem::gib(b.workspace), mem::gib(admission.prefill_install));
     agree_max_rows(e, agree(static_cast<unsigned>(std::stoul(e.max_rows.value))));
+    std::fprintf(stderr, "rank %u max-rows: %s (%s; record %u, sized from the measured free memory)\n", p.rank,
+                 e.max_rows.value.c_str(), e.max_rows.source.c_str(), kAutoMaxRows);
     return static_cast<unsigned>(std::stoul(e.max_rows.value));
 }
 

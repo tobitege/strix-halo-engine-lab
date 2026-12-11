@@ -100,11 +100,11 @@ def finite_positive(result: dict[str, Any], key: str, mode: str) -> float:
 
 def validate_result(result: dict[str, Any], mode: str) -> None:
     expected_lookup = "planned-pread" if mode == "planned" else "mapped"
-    if result.get("ple_lookup") != expected_lookup:
+    if result.get("ple_embedding_lookup") != expected_lookup:
         raise QualificationError(
-            f"{mode} reported ple_lookup={result.get('ple_lookup')!r}"
+            f"{mode} reported ple_embedding_lookup={result.get('ple_embedding_lookup')!r}"
         )
-    if int(result.get("ple_lookup_identity", 0)) == 0:
+    if int(result.get("ple_embedding_lookup_identity", 0)) == 0:
         raise QualificationError(f"{mode} reported zero PLE backend identity")
     if int(result.get("committed_tokens", 0)) <= 0:
         raise QualificationError(f"{mode} committed no tokens")
@@ -172,13 +172,13 @@ def summarize(samples: list[dict[str, Any]], mode: str) -> dict[str, Any]:
             raise QualificationError(f"{mode} model identity changed across repetitions")
         if sample.get("execution_identity") != first.get("execution_identity"):
             raise QualificationError(f"{mode} execution identity changed across repetitions")
-        if sample.get("ple_lookup_identity") != first.get("ple_lookup_identity"):
+        if sample.get("ple_embedding_lookup_identity") != first.get("ple_embedding_lookup_identity"):
             raise QualificationError(f"{mode} PLE backend identity changed across repetitions")
         if token_signature(sample) != signature:
             raise QualificationError(f"{mode} token signature changed across repetitions")
 
     return {
-        "ple_lookup_identity": int(first["ple_lookup_identity"]),
+        "ple_embedding_lookup_identity": int(first["ple_embedding_lookup_identity"]),
         "decode_ms_total_median": statistics.median(totals),
         "decode_ms_per_token_median": statistics.median(per_token),
         "decode_ms_total_samples": totals,

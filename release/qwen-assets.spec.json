@@ -220,7 +220,7 @@
     },
     {
       "type": "https",
-      "value": "https://github.com/hyukudan/strix-halo-engine-lab/blob/9288c1b4b7a821f33c0c956ea98e9f568a080bd8/include/strix/mtp_draft_profiles.hpp"
+      "value": "https://github.com/hyukudan/strix-halo-engine-lab/blob/9288c1b4b7a821f33c0c956ea98e9f568a080bd8/include/strix/qwen35/mtp/mtp_draft_profiles.hpp"
     },
     {
       "type": "member",

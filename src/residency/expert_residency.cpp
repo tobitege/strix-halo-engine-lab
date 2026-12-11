@@ -1,18 +1,25 @@
 #include "strix/residency/expert_residency.hpp"
 
 #include "strix/env_flags.hpp"
+#include "strix/residency/async_refill.hpp"
+#include "strix/residency/hybrid_budget.hpp"
+#include "strix/residency/replacement.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <numeric>
 #include <limits>
+#include <ranges>
 #include <stdexcept>
+#include <utility>
 
 namespace strix::residency {
 namespace {
 constexpr std::uint64_t kGiB = 1ull << 30;
+constexpr std::uint64_t kMiB = 1ull << 20;
 
 double parse_gib(const char* what, const std::string& s) {
     char* end = nullptr;
@@ -22,6 +29,15 @@ double parse_gib(const char* what, const std::string& s) {
     return v;
 }
 std::uint64_t gib_to_bytes(double g) { return static_cast<std::uint64_t>(g * double(kGiB)); }
+
+std::uint64_t parse_promotion_bytes(std::string_view what, const std::string& s) {
+    std::uint64_t mib = 0;
+    const auto end = s.data() + s.size();
+    const auto parsed = std::from_chars(s.data(), end, mib);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || mib > std::numeric_limits<std::uint64_t>::max() / kMiB)
+        throw std::invalid_argument(std::string(what) + ": expected a nonnegative integer MiB count that fits in bytes");
+    return mib * kMiB;
+}
 
 bool parse_mode(std::string_view s, Mode& m) {
     if (s == "auto") m = Mode::automatic;
@@ -39,7 +55,8 @@ std::string gib(std::uint64_t b) {
 }
 std::string json_str(const std::string& s) {
     std::string o = "\"";
-    for (unsigned char c : s) {
+    for (const char ch : s) {
+        const auto c = static_cast<unsigned char>(ch);
         if (c == '"' || c == '\\') { o += '\\'; o += char(c); }
         else if (c == '\n') o += "\\n";
         else if (c < 0x20) { char b[8]; std::snprintf(b, sizeof b, "\\u%04x", c); o += b; }
@@ -99,6 +116,10 @@ bool parse_flag(std::string_view arg, const std::function<std::string()>& next, 
         if (out.vram_budget == 0) throw std::invalid_argument("--vram-budget-gib: too small");
         return true;
     }
+    if (arg == "--expert-promotion-mib") {
+        out.promotion_budget_bytes = parse_promotion_bytes(arg, next());
+        return true;
+    }
     return false;
 }
 
@@ -114,6 +135,15 @@ Options with_environment(Options in) {
         if (const char* v = envcfg::text("STRIX_VRAM_BUDGET_GIB"); v && *v)
             in.vram_budget = gib_to_bytes(parse_gib("STRIX_VRAM_BUDGET_GIB", v));
     }
+    if (!in.promotion_budget_bytes) {
+        if (const char* v = envcfg::text("STRIX_EXPERT_PROMOTION_MIB"); v && *v)
+            in.promotion_budget_bytes = parse_promotion_bytes("STRIX_EXPERT_PROMOTION_MIB", v);
+    }
+    if (const char* v = envcfg::text("STRIX_TIER_ASYNC_PROMOTION_MIB"); v && *v)
+        in.async_buffer_bytes = parse_promotion_bytes("STRIX_TIER_ASYNC_PROMOTION_MIB", v);
+    if (const char* v = envcfg::text("STRIX_TIER_COLD_STORAGE_MIB"); v && *v)
+        in.cold_storage_budget = parse_promotion_bytes("STRIX_TIER_COLD_STORAGE_MIB", v);
+    if (envcfg::flag("STRIX_TIER_PROTECT_DRAFT_RESIDENCY", false)) in.protect_draft_residency = true;
     return in;
 }
 
@@ -153,6 +183,7 @@ CardBytes live_budget_view(const CardBytes& physical, std::uint64_t device_cap,
 Decision resolve(const Options& opt, const ModelBytes& m, const CardBytes& card, const SessionBytes& s,
                  const HostBytes& host) {
     Decision d;
+    d.promotion_budget_bytes = opt.promotion_budget_bytes;
     d.positions_requested = s.positions;
     d.positions = s.positions;
     const BudgetCap applied = budget_cap(opt, card);
@@ -160,8 +191,9 @@ Decision resolve(const Options& opt, const ModelBytes& m, const CardBytes& card,
     d.cap = cap;
     d.cap_source = applied.source;
     d.budget = applied.available;
-    if (m.expert_bytes.size() != m.layers || m.layers == 0 || m.experts == 0) {
-        d.error = "residency: model bytes inconsistent (expert_bytes size != layers, or empty)";
+    if (m.expert_bytes.size() != m.layers || m.layers == 0 || m.experts == 0 ||
+        std::ranges::any_of(m.expert_bytes, [](std::uint64_t bytes) { return bytes == 0; })) {
+        d.error = "residency: model bytes inconsistent (missing expert layer or byte count)";
         d.reason = d.error;
         return d;
     }
@@ -176,7 +208,7 @@ Decision resolve(const Options& opt, const ModelBytes& m, const CardBytes& card,
     d.session_total = sessions(s.positions);
 
     const bool fits = need_full <= d.budget;
-    if (opt.mode == Mode::full || (opt.mode == Mode::automatic && fits)) {
+    if (opt.unified_memory || opt.mode == Mode::full || (opt.mode == Mode::automatic && fits)) {
         d.mode = Mode::full;
         d.slots_per_layer = m.experts;
         d.host_expert_bytes = 0;
@@ -220,6 +252,24 @@ Decision resolve(const Options& opt, const ModelBytes& m, const CardBytes& card,
         d.reason = d.error;
         return d;
     }
+    // Admission never contracts the context to fund speculative transfers.
+    // Charge both work buffers in VRAM and pinned RAM before exposing a plan.
+    const auto largest = *std::ranges::max_element(m.expert_bytes);
+    const auto host_fixed = m.host_tables + 4 * kGiB;
+    const auto async = opt.async_buffer_bytes;
+    const auto host_room = host.available > host_fixed ? host.available - host_fixed : 0;
+    if (async != 0 && async >= largest && opt.promotion_budget_bytes.value_or(1) != 0 &&
+        async <= (d.expert_pool - zero_all) / kPromotionBuffers &&
+        async <= host_room / kPromotionBuffers) {
+        const auto pool = d.expert_pool - async * kPromotionBuffers;
+        const auto slots = std::min<std::uint64_t>(pool / zero_all, m.experts);
+        const auto cold = place_cold_weights(experts_all - slots * zero_all, host, host_fixed,
+                                             async * kPromotionBuffers, false);
+        if (cold.fits || !opt.host_check) {
+            d.async_buffer_bytes = async;
+            d.expert_pool = pool;
+        }
+    }
     d.slots_per_layer = static_cast<std::uint32_t>(std::min<std::uint64_t>(d.expert_pool / zero_all, m.experts));
     d.reason = "tiered: " + gib(need_full) + " GiB needed, budget " + gib(d.budget) + " GiB, " +
                std::to_string(d.slots_per_layer) + "/" + std::to_string(m.experts) + " slots per layer";
@@ -228,8 +278,12 @@ Decision resolve(const Options& opt, const ModelBytes& m, const CardBytes& card,
     // the CPU only reads experts that are not resident (promotions re-read the mapped model file)
     std::uint64_t resident = 0;
     for (const auto b : m.expert_bytes) resident += std::uint64_t{d.slots_per_layer} * b;
-    const std::uint64_t host_need = experts_all - std::min(resident, experts_all) + m.host_tables + 4 * kGiB;
-    if (host.available < host_need) {
+    const auto nonresident = experts_all - std::min(resident, experts_all);
+    const auto pinned = d.async_buffer_bytes * kPromotionBuffers;
+    const auto cold = place_cold_weights(nonresident, host, host_fixed, pinned, false);
+    d.cold_storage_bytes = cold.storage;
+    const auto host_need = nonresident + host_fixed + pinned;
+    if (!cold.fits) {
         const std::string shortfall = "host RAM short for tiered experts: need " + gib(host_need) +
                                       " GiB (non-resident experts + tables + 4 GiB), available " + gib(host.available) + " GiB";
         if (opt.host_check) {
@@ -254,8 +308,18 @@ std::string decision_json(const Decision& d) {
     o += ",\"slots_per_layer\":" + std::to_string(d.slots_per_layer);
     o += ",\"positions\":" + std::to_string(d.positions);
     o += ",\"positions_requested\":" + std::to_string(d.positions_requested);
-    o += ",\"host_expert_bytes\":" + std::to_string(d.host_expert_bytes) + "}";
-    return o;
+    o += ",\"host_expert_bytes\":" + std::to_string(d.host_expert_bytes);
+    if (d.async_buffer_bytes)
+        o += ",\"expert_async_buffer_bytes\":" + std::to_string(d.async_buffer_bytes);
+    if (d.cold_storage_bytes)
+        o += ",\"expert_cold_storage_bytes\":" + std::to_string(d.cold_storage_bytes);
+    if (!d.draft_veto.empty()) o += ",\"draft_residency_veto\":" + json_str(d.draft_veto);
+    if (d.promotion_budget_bytes) {
+        o += ",\"expert_promotion_budget_bytes\":" + std::to_string(*d.promotion_budget_bytes);
+        o += ",\"expert_promotion_budget_active\":";
+        o += d.ok && d.mode == Mode::tiered ? "true" : "false";
+    }
+    return o + "}";
 }
 
 std::string receipt_json(const Receipt& r) {
@@ -270,8 +334,10 @@ std::string receipt_json(const Receipt& r) {
     o += ",\"upload_ms\":" + num(r.upload_ms);
     o += ",\"exchange_ms\":" + num(r.exchange_ms);
     o += ",\"resident_bytes\":" + std::to_string(r.resident_bytes);
-    o += ",\"context_filled\":" + std::to_string(r.context_filled) + "}";
-    return o;
+    o += ",\"context_filled\":" + std::to_string(r.context_filled);
+    if (r.promotion_budget_bytes)
+        o += ",\"expert_promotion_budget_bytes\":" + std::to_string(*r.promotion_budget_bytes);
+    return o + "}";
 }
 
 Planner::Planner(const ModelBytes& m, std::uint32_t slots_per_layer, PlannerConfig cfg)
@@ -281,7 +347,8 @@ Planner::Planner(const ModelBytes& m, std::uint32_t slots_per_layer, PlannerConf
     score_.assign(layers_, std::vector<double>(experts_, 0.0));
     table_.assign(layers_, std::vector<std::int32_t>(experts_, -1));
     slot_expert_.assign(layers_, std::vector<std::int32_t>(slots_, -1));
-    used_.assign(layers_, std::vector<std::uint8_t>(experts_, 0));
+    used_.assign(layers_, std::vector<double>(experts_, 0.0));
+    if (cfg_.multirow_first) current_counts_.assign(layers_, std::vector<std::uint32_t>(experts_, 0U));
 }
 
 void Planner::seed(std::uint32_t layer, const std::uint32_t* counts) {
@@ -294,20 +361,42 @@ void Planner::seed(std::uint32_t layer, const std::uint32_t* counts) {
     for (std::uint32_t e = 0; e < experts_; ++e) score_[layer][e] = std::min(1.0, counts[e] / total * k) * scale;
 }
 
+void Planner::begin_observation() {
+    if (!ended_) return;
+    for (auto& u : used_) std::fill(u.begin(), u.end(), 0.0);
+    for (auto& c : current_counts_) std::fill(c.begin(), c.end(), 0U);
+    ended_ = false;
+}
+
 void Planner::observe(std::uint32_t layer, const std::uint32_t* ids, std::uint32_t n) {
-    if (ended_) {
-        for (auto& u : used_) std::fill(u.begin(), u.end(), std::uint8_t{0});
-        ended_ = false;
-    }
+    begin_observation();
     for (std::uint32_t i = 0; i < n; ++i)
-        if (ids[i] < experts_) used_[layer][ids[i]] = 1;
+        if (ids[i] < experts_) used_[layer][ids[i]] = 1.0;
+}
+
+void Planner::observe_counts(std::uint32_t layer, std::span<const std::uint32_t> counts, bool weighted) {
+    if (layer >= layers_ || counts.size() != experts_) throw std::invalid_argument("Planner: invalid expert histogram");
+    begin_observation();
+    double total = 0.0;
+    if (weighted)
+        for (const auto count : counts) total += count;
+    const double rows = total / std::max(1U, top_k_);
+    auto& use = used_[layer];
+    if (cfg_.multirow_first)
+        for (std::uint32_t e = 0; e < experts_; ++e)
+            current_counts_[layer][e] = std::max(current_counts_[layer][e], counts[e]);
+    for (std::uint32_t e = 0; e < experts_; ++e) {
+        if (counts[e] == 0U) continue;
+        const double rate = weighted ? std::min(1.0, counts[e] / rows) : 1.0;
+        use[e] = std::max(use[e], rate);
+    }
 }
 
 void Planner::end_step() {
     for (std::uint32_t l = 0; l < layers_; ++l)
         for (std::uint32_t e = 0; e < experts_; ++e) {
-            score_[l][e] = score_[l][e] * cfg_.decay + (used_[l][e] ? 1.0 : 0.0);
-            if (used_[l][e]) {
+            score_[l][e] = score_[l][e] * cfg_.decay + used_[l][e];
+            if (used_[l][e] != 0.0) {
                 rc_.active_bytes += bytes_[l];
                 if (table_[l][e] >= 0) rc_.hit_bytes += bytes_[l];
             }
@@ -317,10 +406,17 @@ void Planner::end_step() {
 }
 
 std::vector<Move> Planner::plan() const {
+    const auto budget = cfg_.promotion_budget_bytes.value_or(cfg_.upload_bytes_per_step);
+    if (cfg_.promotion_budget_bytes && budget == 0) return {};
     struct Cand {
         Move mv;
         double gain;
         bool free_slot;
+    };
+    const auto current_count = [&](std::uint32_t l, std::uint32_t e) {
+        if (!cfg_.multirow_first) return 0U;
+        const auto n = current_counts_[l][e];
+        return n > 1U ? n : 0U;
     };
     std::vector<Cand> all;
     for (std::uint32_t l = 0; l < layers_; ++l) {
@@ -330,9 +426,11 @@ std::vector<Move> Planner::plan() const {
         for (std::uint32_t s = 0; s < slots_; ++s) {
             const std::int32_t e = slot_expert_[l][s];
             if (e < 0) free_slots.push_back(s);
-            else if (!used_[l][std::uint32_t(e)]) victims.push_back(std::uint32_t(e));
+            else if (used_[l][std::uint32_t(e)] == 0.0) victims.push_back(std::uint32_t(e));
         }
         std::sort(cands.begin(), cands.end(), [&](std::uint32_t a, std::uint32_t b) {
+            const auto ca = current_count(l, a), cb = current_count(l, b);
+            if (ca != cb) return ca > cb;
             return score_[l][a] != score_[l][b] ? score_[l][a] > score_[l][b] : a < b;
         });
         std::sort(victims.begin(), victims.end(), [&](std::uint32_t a, std::uint32_t b) {
@@ -347,19 +445,25 @@ std::vector<Move> Planner::plan() const {
             mv.expert = cands[ci++];
             all.push_back({mv, score_[l][mv.expert], true});
         }
-        for (std::size_t vi = 0; vi < victims.size() && ci < cands.size(); ++vi, ++ci) {
+        for (std::size_t vi = 0; vi < victims.size() && ci < cands.size(); ++ci) {
             const double gain = score_[l][cands[ci]] - score_[l][victims[vi]];  // uniform bytes within a layer
-            if (!(gain > cfg_.margin_reuses)) break;
+            if (!(gain > cfg_.margin_reuses)) {
+                if (!cfg_.multirow_first) break;
+                continue;
+            }
             Move mv;
             mv.layer = l;
             mv.slot = std::uint32_t(table_[l][victims[vi]]);
             mv.evict = victims[vi];
             mv.expert = cands[ci];
             all.push_back({mv, gain, false});
+            ++vi;
         }
     }
-    std::stable_sort(all.begin(), all.end(), [](const Cand& a, const Cand& b) {
+    std::stable_sort(all.begin(), all.end(), [&](const Cand& a, const Cand& b) {
         if (a.free_slot != b.free_slot) return a.free_slot;
+        const auto ca = current_count(a.mv.layer, a.mv.expert), cb = current_count(b.mv.layer, b.mv.expert);
+        if (ca != cb) return ca > cb;
         if (a.gain != b.gain) return a.gain > b.gain;
         if (a.mv.layer != b.mv.layer) return a.mv.layer < b.mv.layer;
         return a.mv.expert < b.mv.expert;
@@ -368,7 +472,9 @@ std::vector<Move> Planner::plan() const {
     std::uint64_t spent = 0;
     for (const Cand& c : all) {
         const std::uint64_t b = bytes_[c.mv.layer];
-        if (spent + b > cfg_.upload_bytes_per_step && !(out.empty() && b > cfg_.upload_bytes_per_step)) continue;
+        const bool fits = spent <= budget && b <= budget - spent;
+        const bool allow_single = !cfg_.promotion_budget_bytes && out.empty() && b > budget;
+        if (!fits && !allow_single) continue;
         spent += b;
         out.push_back(c.mv);
     }
@@ -402,11 +508,88 @@ void Planner::fill_from_seed() {
 
 Receipt Planner::receipt() const {
     Receipt r = rc_;
+    r.promotion_budget_bytes = cfg_.promotion_budget_bytes;
     r.resident_bytes = 0;
     for (std::uint32_t l = 0; l < layers_; ++l)
         for (std::uint32_t s = 0; s < slots_; ++s)
             if (slot_expert_[l][s] >= 0) r.resident_bytes += bytes_[l];
     return r;
+}
+
+void ExpertRefill::begin_token(std::uint32_t copy_budget) noexcept {
+    ++token_;
+    stats_ = {};
+    copies_left_ = copy_budget;
+}
+
+bool ExpertRefill::apply(RefillLayer layer, std::span<const std::uint32_t> ids,
+                         const std::function<void()>& wait,
+                         const std::function<void(std::size_t, const std::uint8_t*)>& copy, std::uint32_t top_k) {
+    if (top_k != 0U && (ids.size() % top_k != 0U ||
+        std::ranges::any_of(ids, [&](auto expert) { return expert >= layer.slot_of.size(); })))
+        throw std::invalid_argument("expert refill: invalid routes");
+
+    struct Use {
+        std::size_t rows = 0U;
+        std::size_t last_row = 0U;
+    };
+    std::vector<std::uint32_t> misses;
+    std::vector<Use> uses;
+    if (top_k != 0U) uses.resize(layer.slot_of.size());
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto expert = ids[i];
+        const auto slot = layer.slot_of[expert];
+        if (slot >= static_cast<std::int32_t>(layer.static_slots)) {
+            ++stats_.dynamic_hits;
+            layer.last_used[static_cast<std::size_t>(slot) - layer.static_slots] = token_;
+        } else if (slot < 0) {
+            ++stats_.remote;
+            if (top_k == 0U) {
+                misses.push_back(expert);
+                continue;
+            }
+            const auto row = i / top_k;
+            auto& use = uses[expert];
+            if (use.rows == 0U) misses.push_back(expert);
+            else if (use.last_row == row) continue;
+            ++use.rows;
+            use.last_row = row;
+        }
+    }
+    if (misses.empty() || layer.occupants.empty()) return false;
+    if (top_k != 0U)
+        std::stable_sort(misses.begin(), misses.end(), [&](auto a, auto b) { return uses[a].rows > uses[b].rows; });
+
+    using Rank = std::pair<bool, std::uint64_t>; // empty before occupied; then oldest
+    constexpr Rank empty{false, 0};
+    const auto slots = std::views::iota(std::size_t{0}, layer.occupants.size());
+    bool copied = false;
+    for (const auto expert : misses) {
+        const auto* source = layer.sources[expert];
+        if (!source) { ++stats_.not_in_source; continue; }
+        if (!copies_left_) { ++stats_.over_budget; continue; }
+        const auto candidate = select_victim(slots.begin(), slots.end(), empty, [&](std::size_t slot) -> std::optional<Rank> {
+            if (layer.occupants[slot] < 0) return empty;
+            if (layer.last_used[slot] < token_) return Rank{true, layer.last_used[slot]};
+            return std::nullopt;
+        });
+        if (candidate == slots.end()) { ++stats_.no_slot; continue; }
+        if (!copied) wait();
+        const auto victim = *candidate;
+        const auto old_expert = layer.occupants[victim];
+        if (old_expert >= 0) layer.slot_of[static_cast<std::size_t>(old_expert)] = -1;
+        const auto slot = layer.static_slots + victim;
+        copy(slot, source);
+        layer.occupants[victim] = static_cast<std::int32_t>(expert);
+        layer.last_used[victim] = token_;
+        layer.slot_of[expert] = static_cast<std::int32_t>(slot);
+        ++stats_.copies;
+        stats_.copied_bytes += layer.expert_bytes;
+        if (old_expert >= 0) ++stats_.evictions;
+        --copies_left_;
+        copied = true;
+    }
+    return copied;
 }
 
 }  // namespace strix::residency

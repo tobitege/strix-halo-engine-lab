@@ -4,7 +4,7 @@
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
 #include "strix/ds41_expert_tp.hpp"
-#include "strix/dist/communicator.hpp"
+#include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/open_transport.hpp"
 
 #include <algorithm>
@@ -181,12 +181,14 @@ public:
         }
     }
 
-    // The prompt prefilled fresh: one run of max_rows pieces (extend), no cache.
-    Outcome fresh(const std::vector<std::uint32_t>& prompt) {
+    // The prompt prefilled fresh: one run of max_rows pieces (extend), no cache. prompt_rows (0: the prompt's own): the
+    // whole prompt whose route pin the run takes (an in-run snapshot's check runs its tokens under its prompt's pin).
+    Outcome fresh(const std::vector<std::uint32_t>& prompt, std::uint64_t prompt_rows = 0) {
         Outcome o;
         const auto t0 = Clock::now();
         ds::PrefillResult r;
         std::uint32_t at = 0;
+        prefill_->set_prompt_rows(prompt_rows != 0U ? prompt_rows : prompt.size());
         for (const auto end : ds::plan_prefill_pieces(0U, 0U, static_cast<std::uint32_t>(prompt.size()), a_.max_rows, a_.max_rows, min_rows_)) {
             const std::span<const std::uint32_t> piece(prompt.data() + at, end - at);
             r = at == 0U ? prefill_->run(piece) : prefill_->extend(piece);
@@ -211,18 +213,20 @@ public:
         Outcome o;
         const auto t0 = Clock::now();
         const auto N = static_cast<std::uint32_t>(prompt.size());
-        auto hit = cache_->lookup(prompt, min_rows_);
+        // the whole prompt's route pin: the chain its states are looked up in and filed under, and the route of every piece
+        const std::uint8_t route = prefill_->prompt_route(N);
+        auto hit = cache_->lookup(prompt, min_rows_, false, route);
         ds::AttentionState loaded;
         if (hit.resume > 0U) {
             try {
-                loaded = cache_->load(prompt, hit.resume, hit.key);
+                loaded = cache_->load(prompt, hit.resume, hit.key, route);
                 o.disk_bytes = cache_->last_load().disk_bytes;
                 o.disk_seconds = cache_->last_load().disk_seconds;
                 cache_->use(loaded, hit.key);
             } catch (const ds::PrefixCacheReadError& e) {  // the path goes, the prompt runs as a miss
                 std::printf("  disk read failed (%s): forget, miss\n", e.what());
                 o.read_failed = true;
-                cache_->forget(prompt, hit.resume);
+                cache_->forget(prompt, hit.resume, route);
                 hit = ds::PrefixLookup{};
             }
         }
@@ -246,6 +250,7 @@ public:
         } else {
             o.lookup_seconds = since(t0);
         }
+        prefill_->set_prompt_rows(N);
         std::vector<std::uint32_t> points;
         if (a_.inrun) {
             auto plan = ds::plan_prefill_runs(hit.resume, hit.shared, N, a_.block, a_.max_rows, min_rows_, a_.before_tail);
@@ -271,8 +276,10 @@ public:
                 s.next_token = ds::kPrefixUnknownNextToken;
                 (void)cache_->insert(s, 0U);
                 o.export_seconds += since(t1);
-                if (a_.inrun_check && std::none_of(inrun_.begin(), inrun_.end(), [&](const auto& x) { return x.tokens == s.tokens; }))
+                if (a_.inrun_check && std::none_of(inrun_.begin(), inrun_.end(), [&](const auto& x) { return x.tokens == s.tokens; })) {
                     inrun_.push_back(std::move(s));
+                    inrun_rows_.push_back(N);
+                }
             }
             if (end % a_.block == 0U) {
                 const auto t1 = Clock::now();
@@ -335,8 +342,9 @@ public:
             const std::uint32_t p = f.position(0U);
             if (p % a_.block != 0U) continue;
             const auto t0 = Clock::now();
-            const std::uint32_t from = cache_->covered(hist, p);
+            const std::uint32_t from = cache_->covered(hist, p, x.state.prompt_route);
             auto s = f.export_state(0U, from);
+            s.prompt_route = x.state.prompt_route;  // filed under the prompt's pin (its prefill rows), never another chain
             s.tokens.assign(hist.begin(), hist.begin() + p);
             s.next_token = next;
             const bool ok = cache_->insert(s, 0U, from);
@@ -349,6 +357,7 @@ public:
     ds::PrefixCache& cache() { return *cache_; }
     // --inrun-check: the in-run snapshots taken so far (one per distinct token prefix)
     [[nodiscard]] const std::vector<ds::AttentionState>& inrun_states() const { return inrun_; }
+    [[nodiscard]] const std::vector<std::uint32_t>& inrun_prompt_rows() const { return inrun_rows_; }
     [[nodiscard]] bool has_batch() const { return batch_ != nullptr; }
 
 private:
@@ -368,6 +377,7 @@ private:
     std::unique_ptr<ds::DevicePrefill> prefill_;
     std::unique_ptr<ds::PrefixCache> cache_;
     std::vector<ds::AttentionState> inrun_;
+    std::vector<std::uint32_t> inrun_rows_;  // the whole prompt of each in-run snapshot (its route pin)
 };
 
 std::string list(const std::vector<std::uint32_t>& v) {
@@ -446,9 +456,12 @@ int run(const Args& a, const std::vector<std::uint32_t>& prompt, std::uint32_t r
                     static_cast<unsigned long long>(st.bytes), static_cast<unsigned long long>(st.blocks), static_cast<unsigned long long>(st.snapshots),
                     static_cast<double>(st.bytes) / static_cast<double>(W / a.block * a.block));
     }
-    // every in-run snapshot against a fresh prefill of its tokens (the state a run ending there exports)
+    // every in-run snapshot against a fresh prefill of its tokens (the state a run ending there exports), under the
+    // route pin of the prompt whose run took it
+    const auto inrun_rows = g.inrun_prompt_rows();
+    std::size_t inrun_at = 0;
     for (const auto& s : std::vector<ds::AttentionState>(g.inrun_states())) {
-        const auto f = g.fresh(s.tokens);
+        const auto f = g.fresh(s.tokens, inrun_rows.at(inrun_at++));
         auto x = s, y = f.state;
         x.next_token = y.next_token = 0;  // the in-run snapshot does not know it
         Outcome ox, oy;

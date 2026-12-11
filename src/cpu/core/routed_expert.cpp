@@ -17,6 +17,12 @@
 #include <vector>
 
 #include "cpu/arch/avx2/routed_expert_avx2.hpp"
+#include "core/host_lane.hpp"
+#include "strix/env_flags.hpp"
+#if defined(__linux__)
+#include <filesystem>
+#include <fstream>
+#endif
 #include "cpu/core/backend.hpp"
 #include "cpu/core/routed_expert_kernels.hpp"
 
@@ -173,13 +179,22 @@ void or_status(u32* status, u32 bits) {
     std::atomic_ref<u32>(*status).fetch_or(bits, std::memory_order_relaxed);
 }
 
+void validate_formats(const LayerWeights& weights) {
+    if ((weights.gate_format != GateFormat::q4_k && weights.gate_format != GateFormat::q5_k) ||
+        (weights.down_format != DownFormat::q5_1 && weights.down_format != DownFormat::q8_0))
+        throw std::invalid_argument("unsupported routed-expert weight format");
+}
+
+unsigned gate_index(GateFormat format) { return format == GateFormat::q5_k ? 1U : 0U; }
+unsigned down_index(DownFormat format) { return format == DownFormat::q8_0 ? 1U : 0U; }
+
 std::size_t gate_row_offset(const LayerWeights& w, u32 expert, u32 o) {
     const u32 blocks = w.shape.hidden / 256;
-    return (static_cast<std::size_t>(expert) * w.shape.ffn + o) * blocks * detail::kGateBlockBytes[static_cast<int>(w.gate_format)];
+    return (static_cast<std::size_t>(expert) * w.shape.ffn + o) * blocks * detail::kGateBlockBytes[gate_index(w.gate_format)];
 }
 std::size_t down_row_offset(const LayerWeights& w, u32 expert, u32 o) {
     const u32 groups = w.shape.ffn / 32;
-    return (static_cast<std::size_t>(expert) * w.shape.hidden + o) * groups * detail::kDownBlockBytes[static_cast<int>(w.down_format)];
+    return (static_cast<std::size_t>(expert) * w.shape.hidden + o) * groups * detail::kDownBlockBytes[down_index(w.down_format)];
 }
 
 }  // namespace
@@ -204,31 +219,19 @@ const Kernels& scalar_kernels() noexcept {
 }
 }  // namespace detail
 
-// ---- Gfx1151Exp (host twin of amd_expf, tests/cuda/qwen_moe_tests.cu HostExp) -----------------------------------------
+// ---- Gfx1151Exp probe table owner ------------------------------------------------------------------------------------
 struct Gfx1151Exp::Data {
     std::vector<u32> bits, hard_in;
     std::vector<float> hard_out;
-
-    float v_exp(float x) const noexcept {
-        const u32 b = b_of(x), mag = b & 0x7fffffffU;
-        const double r = std::exp2(static_cast<double>(x));
-        const float f = static_cast<float>(r);
-        if (mag < (102U << 23)) return f;
-        const auto it = std::lower_bound(hard_in.begin(), hard_in.end(), b);
-        if (it != hard_in.end() && *it == b) return hard_out[static_cast<std::size_t>(it - hard_in.begin())];
-        const u32 index = (b >> 31) * (25U << 23) + (mag - (102U << 23));
-        // a table shorter than the full probe table (synthetic test tables) reads as "no correction" past its end
-        if ((index >> 5) < bits.size() && ((bits[index >> 5] >> (index & 31U)) & 1U)) {
-            const bool up = r > static_cast<double>(f);
-            const bool away = (b_of(f) >> 31) ? !up : up;
-            return f_of(away ? b_of(f) + 1U : b_of(f) - 1U);
-        }
-        return f;
-    }
+    numeric::gfx1151::Tables tables{};
 };
 
 Gfx1151Exp::Gfx1151Exp(const std::string& dir) : d_(std::make_unique<Data>()) {
     d_->bits = read_u32_file(dir + "/tbl_exp_pm.bin");
+    // The shared view expects both signs' full bitmaps. Missing words in a short file mean no correction.
+    constexpr std::size_t exp_bitmap_words = (2U * (25U << 23)) / 32U;
+    if (d_->bits.size() < exp_bitmap_words) d_->bits.resize(exp_bitmap_words);
+
     const auto raw = read_u32_file(dir + "/hard_v_exp_f32.bin");
     const std::size_t n = raw.size() / 2;
     std::vector<std::pair<u32, u32>> v;
@@ -242,27 +245,22 @@ Gfx1151Exp::Gfx1151Exp(const std::string& dir) : d_(std::make_unique<Data>()) {
         d_->hard_in.push_back(p.first);
         d_->hard_out.push_back(f_of(p.second));
     }
+    d_->tables.exp_bits = d_->bits.data();
+    d_->tables.exp_hard_in = d_->hard_in.data();
+    d_->tables.exp_hard_out = d_->hard_out.data();
+    d_->tables.exp_hard_n = static_cast<int>(d_->hard_in.size());
 }
 Gfx1151Exp::~Gfx1151Exp() = default;
 
 float Gfx1151Exp::expf(float x) const noexcept {
-    const float kLog2e = f_of(0x3fb8aa3bU), kLog2eLo = f_of(0x32a5705fU);
-    const float ph = x * kLog2e;
-    const float e = std::nearbyint(ph);
-    float pl = std::fmaf(x, kLog2e, -ph);
-    pl = std::fmaf(x, kLog2eLo, pl);
-    const float a = (ph - e) + pl;
-    float y;
-    if (std::fabs(a) < 1.0F) y = std::scalbn(d_->v_exp(a), static_cast<int>(e));
-    else y = a != a ? a : 0.0F;
-    if (f_of(0xc2ce8ed0U) > x) y = 0.0F;
-    if (f_of(0x42b17218U) < x) y = f_of(0x7f800000U);
-    return y;
+    return numeric::gfx1151::amd_expf(d_->tables, x);
 }
 
 // ---- reference_run ---------------------------------------------------------------------------------------------------
 void reference_run(const Job& job, const Gfx1151Exp& exp) {
+    if (job.count == 0) return;
     const LayerWeights& w = job.weights;
+    validate_formats(w);
     const u32 hidden = w.shape.hidden, ffn = w.shape.ffn, blocks = hidden / 256, groups = ffn / 32;
     const detail::Kernels& k = detail::scalar_kernels();
     std::vector<i8> hc(static_cast<std::size_t>(job.count) * ffn);
@@ -276,8 +274,8 @@ void reference_run(const Job& job, const Gfx1151Exp& exp) {
             float g[32], u[32];
             for (u32 l = 0; l < 32; ++l) {
                 const u32 o = grp * 32 + l;
-                k.gate[static_cast<int>(w.gate_format)](w.gate + gate_row_offset(w, as.expert, o), blocks, &row, 1, &g[l]);
-                k.gate[static_cast<int>(w.gate_format)](w.up + gate_row_offset(w, as.expert, o), blocks, &row, 1, &u[l]);
+                k.gate[gate_index(w.gate_format)](w.gate + gate_row_offset(w, as.expert, o), blocks, &row, 1, &g[l]);
+                k.gate[gate_index(w.gate_format)](w.up + gate_row_offset(w, as.expert, o), blocks, &row, 1, &u[l]);
             }
             if (!swiglu_quantize(exp, g, u, hc.data() + static_cast<std::size_t>(a) * ffn + grp * 32,
                                  hd.data() + static_cast<std::size_t>(a) * groups + grp,
@@ -295,16 +293,79 @@ void reference_run(const Job& job, const Gfx1151Exp& exp) {
         const i32* s = hs.data() + static_cast<std::size_t>(a) * groups;
         float* out = job.rawdots + static_cast<std::size_t>(as.row) * job.rawdot_row_stride + static_cast<std::size_t>(as.slot) * hidden;
         for (u32 o = 0; o < hidden; ++o)
-            k.down[static_cast<int>(w.down_format)](w.down + down_row_offset(w, as.expert, o), groups, &c, &d, &s, 1, &out[o]);
+            k.down[down_index(w.down_format)](w.down + down_row_offset(w, as.expert, o), groups, &c, &d, &s, 1, &out[o]);
     }
 }
+
+#if defined(__linux__)
+namespace {
+
+std::vector<std::vector<int>> expert_l3_domains() {
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return {};
+
+    std::vector<std::vector<int>> domains;
+    cpu_set_t seen;
+    CPU_ZERO(&seen);
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &seen) || !CPU_ISSET(cpu, &allowed)) continue;
+        const auto directory = std::filesystem::path{"/sys/devices/system/cpu"} /
+                               ("cpu" + std::to_string(cpu)) / "cache";
+        std::error_code error;
+        auto entry = std::filesystem::directory_iterator(directory, error);
+        for (const auto end = std::filesystem::directory_iterator{}; !error && entry != end; entry.increment(error)) {
+            unsigned level = 0;
+            if (!(std::ifstream(entry->path() / "level") >> level) || level != 3U) continue;
+            std::string list;
+            if (!(std::ifstream(entry->path() / "shared_cpu_list") >> list)) continue;
+            std::vector<int> domain;
+            try {
+                domain = core::parse_core_list(list);
+            } catch (const std::invalid_argument&) {
+                continue;
+            }
+            std::erase_if(domain, [&](int member) {
+                return member >= CPU_SETSIZE || !CPU_ISSET(member, &allowed) || CPU_ISSET(member, &seen);
+            });
+            if (std::find(domain.begin(), domain.end(), cpu) == domain.end()) continue;
+            for (const int member : domain) CPU_SET(member, &seen);
+            domains.push_back(std::move(domain));
+            break;
+        }
+    }
+    // Topology may be missing or incomplete in containers. Inherit affinity in that case.
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+        if (CPU_ISSET(cpu, &allowed) && !CPU_ISSET(cpu, &seen)) return {};
+    return domains;
+}
+
+std::vector<std::vector<int>> requested_expert_l3_domains(unsigned threads) {
+    if (threads <= 1U || !strix::env_flag_default_off("STRIX_CPU_EXPERT_L3")) return {};
+    return expert_l3_domains();
+}
+
+unsigned pin_expert_workers(std::vector<std::thread>& workers, const std::vector<std::vector<int>>& domains) {
+    if (domains.size() < 2U) return 0U;
+    unsigned pinned = 0U;
+    for (std::size_t i = 0; i < workers.size(); ++i) {
+        const auto& domain = domains[i % domains.size()];
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (const int member : domain) CPU_SET(member, &set);
+        if (pthread_setaffinity_np(workers[i].native_handle(), sizeof(set), &set) == 0) ++pinned;
+    }
+    return pinned;
+}
+
+}  // namespace
+#endif
 
 // ---- Executor --------------------------------------------------------------------------------------------------------
 #if defined(_MSC_VER)
 #pragma warning(disable : 4324)  // cache-line aligned counters pad the struct on purpose
 #endif
 struct Executor::Impl {
-    unsigned nthreads = 1;
+    unsigned nthreads = 1, l3_workers = 0;
     const Gfx1151Exp& exp;
     const detail::Kernels* kern = nullptr;
     std::vector<std::thread> workers;
@@ -312,6 +373,7 @@ struct Executor::Impl {
     std::mutex m;
     std::condition_variable cv_wake, cv_idle;
     std::atomic<std::uint64_t> gen{0};
+    const bool atomic_doorbell = strix::env_flag_default_off("STRIX_CPU_EXPERT_ATOMIC_DOORBELL");
     bool stop = false, job_active = false;
     unsigned inside = 0;
 
@@ -334,17 +396,34 @@ struct Executor::Impl {
 
     Impl(unsigned t, const Gfx1151Exp& e, bool simd) : nthreads(t ? t : 1), exp(e) {
         kern = &detail::scalar_kernels();
-        if (simd && caps().avx2) {
+        const auto usable = caps();
+        if (select_isa(usable, {simd && usable.f16c, false}) == Isa::avx2) {
             if (const detail::Kernels* k = arch::avx2::expert_kernels()) kern = k;
         }
-        for (unsigned i = 1; i < nthreads; ++i) workers.emplace_back([this] { worker(); });
+        // Read topology before starting joinable threads. A failure here can then unwind normally.
+#if defined(__linux__)
+        const auto domains = requested_expert_l3_domains(nthreads);
+#endif
+        try {
+            for (unsigned i = 1; i < nthreads; ++i) workers.emplace_back([this] { worker(); });
+        } catch (...) {
+            stop_workers();
+            throw;
+        }
+#if defined(__linux__)
+        l3_workers = pin_expert_workers(workers, domains);
+#endif
     }
-    ~Impl() {
+    ~Impl() { stop_workers(); }
+
+    void stop_workers() {
         {
             std::lock_guard<std::mutex> lk(m);
             stop = true;
+            if (atomic_doorbell) gen.fetch_add(1, std::memory_order_release);
         }
-        cv_wake.notify_all();
+        if (atomic_doorbell) gen.notify_all();
+        else cv_wake.notify_all();
         for (auto& t : workers) t.join();
     }
 
@@ -356,8 +435,12 @@ struct Executor::Impl {
                 if (gen.load(std::memory_order_acquire) != seen) { woke = true; break; }
                 STRIX_PAUSE();
             }
+            // Only the pool's CPU publisher notifies this word. GPU-produced
+            // mapped doorbells still use the service thread's acquire polling.
+            if (!woke && atomic_doorbell) gen.wait(seen, std::memory_order_acquire);
             std::unique_lock<std::mutex> lk(m);
-            if (!woke) cv_wake.wait(lk, [&] { return stop || gen.load(std::memory_order_acquire) != seen; });
+            if (!woke && !atomic_doorbell)
+                cv_wake.wait(lk, [&] { return stop || gen.load(std::memory_order_acquire) != seen; });
             if (stop) return;
             seen = gen.load(std::memory_order_acquire);
             if (!job_active) continue;
@@ -404,7 +487,7 @@ struct Executor::Impl {
         const LayerWeights& w = job->weights;
         const u32 e = item / groups, grp = item % groups, expert = ex_id[e];
         const u32 begin = ex_begin[e], count = ex_begin[e + 1] - begin;
-        const int gf = static_cast<int>(w.gate_format);
+        const unsigned gf = gate_index(w.gate_format);
         float g[detail::kMaxAssign][kGateItemOutputs], u[detail::kMaxAssign][kGateItemOutputs];
         for (u32 c0 = 0; c0 < count; c0 += detail::kMaxAssign) {
             const u32 na = std::min(detail::kMaxAssign, count - c0), first = begin + c0;
@@ -431,7 +514,7 @@ struct Executor::Impl {
         const u32 per = hidden / kDownItemOutputs;
         const u32 e = item / per, o0 = (item % per) * kDownItemOutputs, expert = ex_id[e];
         const u32 begin = ex_begin[e], count = ex_begin[e + 1] - begin;
-        const int df = static_cast<int>(w.down_format);
+        const unsigned df = down_index(w.down_format);
         for (u32 c0 = 0; c0 < count; c0 += detail::kMaxAssign) {
             const u32 na = std::min(detail::kMaxAssign, count - c0), first = begin + c0;
             for (u32 l = 0; l < kDownItemOutputs; ++l) {
@@ -469,13 +552,17 @@ struct Executor::Impl {
 
     void run(const Job& j) {
         if (j.count == 0) return;
+        validate_formats(j.weights);
         prepare(j);
         {
             std::lock_guard<std::mutex> lk(m);
             job_active = true;
             gen.fetch_add(1, std::memory_order_release);
         }
-        if (!workers.empty()) cv_wake.notify_all();
+        if (!workers.empty()) {
+            if (atomic_doorbell) gen.notify_all();
+            else cv_wake.notify_all();
+        }
         participate();
         unsigned spins = 0;
         while (!bad.load(std::memory_order_relaxed) && done2.load(std::memory_order_acquire) < n2) {
@@ -491,6 +578,25 @@ struct Executor::Impl {
 Executor::Executor(unsigned threads, const Gfx1151Exp& exp, bool allow_simd) : impl_(std::make_unique<Impl>(threads, exp, allow_simd)) {}
 Executor::~Executor() = default;
 void Executor::run(const Job& job) { impl_->run(job); }
+void prefetch_gate_up(const LayerWeights& weights, std::uint32_t expert) noexcept {
+    if (!weights.gate || !weights.up) return;
+    // One cache line per output of the first tile. Touching a whole expert
+    // here can displace the current job and compete with its resident copies.
+    const auto lines = std::min(weights.shape.ffn, kGateItemOutputs);
+    for (std::uint32_t output = 0; output < lines; ++output) {
+        [[maybe_unused]] const auto offset = gate_row_offset(weights, expert, output);
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        _mm_prefetch(reinterpret_cast<const char*>(weights.gate + offset), _MM_HINT_T1);
+        _mm_prefetch(reinterpret_cast<const char*>(weights.up + offset), _MM_HINT_T1);
+#elif defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(weights.gate + offset, 0, 2);
+        __builtin_prefetch(weights.up + offset, 0, 2);
+#endif
+    }
+}
+
+bool Executor::atomic_doorbell() const noexcept { return impl_->atomic_doorbell; }
+unsigned Executor::l3_workers() const noexcept { return impl_->l3_workers; }
 unsigned Executor::threads() const noexcept { return impl_->nthreads; }
 const char* Executor::isa() const noexcept { return impl_->kern->name; }
 

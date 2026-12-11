@@ -1,4 +1,4 @@
-#include "strix/mtp_frame_draft.hpp"
+#include "strix/spec/lookup/mtp_frame_draft.hpp"
 
 #include <cstdio>
 #include <string>
@@ -22,6 +22,22 @@ int main() {
     config.open = O; config.close = C;
     const V call_bash{O, 10, 11, 20, 12, 10, 13, 30, 12, 10, 50, 51, 10, 14, 10, 15, 10, C};
     const V call_edit{O, 10, 11, 21, 12, 10, 13, 30, 12, 10, 60, 10, 14, 10, 13, 31, 12, 10, 61, 62, 10, 14, 10, 15, 10, C};
+    {
+        MtpFrameDraft unrestricted(config);
+        unrestricted.reset(call_bash);
+        check(unrestricted.may_preempt_history_copy(9U), "hypothetical opener can preempt without a prefix gate");
+        auto gated = config;
+        gated.prefix_gate = 4;
+        MtpFrameDraft restricted(gated);
+        restricted.reset(call_bash);
+        check(!restricted.may_preempt_history_copy(9U) && restricted.may_preempt_history_copy(O),
+            "copy may run between committed-prefix frames but yields to a pending opener");
+        std::vector<double> unused;
+        (void)restricted.begin_cycle(O, {}, 0U, 0U, unused);
+        check(restricted.may_preempt_history_copy(10U), "copy yields within a frame");
+        restricted.finish_cycle(V{C});
+        check(!restricted.may_preempt_history_copy(9U), "copy becomes eligible after the frame closes");
+    }
     {
         MtpFrameDraft d(config);
         V prompt{1, 2, 3};

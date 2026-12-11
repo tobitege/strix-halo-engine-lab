@@ -1,5 +1,7 @@
 #pragma once
+#include "strix/model_data/minimax_m3_1_flash.hpp"
 // Host-only frozen admission prior. Structural cells are pending native qualification.
+#include <charconv>
 #include <cstdint>
 #include <cstddef>
 #include <stdexcept>
@@ -89,11 +91,20 @@ inline const char* mode_name(Mode mode) {
     return mode == Mode::off ? "off" : mode == Mode::on ? "on" : "auto";
 }
 inline std::uint32_t parse_inflight(const char* value) {
-    if (value == nullptr) return 1;
+    if (value == nullptr) return static_cast<std::uint32_t>(model_data::minimax_m3_1_flash::drafter::inflight);
     const std::string_view v(value);
     if (v.size() != 1 || v[0] < '0' || v[0] > '8')
         throw std::invalid_argument("STRIX_MM_SERVE_DSPARK_INFLIGHT: 0..8");
     return static_cast<std::uint32_t>(v[0] - '0');
+}
+inline std::uint32_t parse_inflight(const char* value, std::uint32_t limit, std::uint32_t fallback) {
+    if (!value) return fallback;
+    const std::string_view text(value);
+    std::uint32_t slots = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), slots);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || slots > limit)
+        throw std::invalid_argument("STRIX_MM_SERVE_DSPARK_INFLIGHT: 0.." + std::to_string(limit));
+    return slots;
 }
 struct AutoAdmission {
     Mode mode = Mode::automatic;

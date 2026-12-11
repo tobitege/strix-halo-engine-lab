@@ -97,6 +97,7 @@ Main options:
 | `--full-card` | Whole-card mode: one 96 GB card, with host RAM minus a margin. Runs the 1K/8K qualification, TTFT at 1K/8K/32K, and cold/warm decode. The planner sizes the expert arena from the remaining memory. |
 | `--vram-total-gib G`, `--ram-total-gib G` | Whole-device caps for smaller configurations. The shared budget planner splits experts across device, pinned RAM and file to fit them, and refuses plans that do not fit. |
 | `--profile default\|fast\|quality` | Selects every performance option at once. `default` turns on all exact options. `fast` adds options that change bits only once they have passed qualification (none yet). `quality` is the same as `default`. Also `STRIX_GLM_RTX_PROFILE`. |
+| `--hc-projection serial\|packed` | Exact, default `packed` in every profile: the HC pre sites run the shared CUDA packed projection in the node engine's R1b order (identity v2); `serial` keeps one ascending FMA chain per mix (v1). Prefill, verify and decode run the same form, so decode equals a fresh prefill. Full card, one-load ABAB: warm decode 1K 15.4 -> 17.0 tok/s, 8K 14.6 -> 15.5-16.0 tok/s, tokens equal. Also `"hc_projection": "serial"\|"packed"` on every work command. |
 | `--dsa-short-skip 0\|1` | Exact, default on (`1`): one-row decode and MTP omit dead index-query weight decode/projection, index head-weight projection and scoring when complete pools fit the selection budget (through absolute position 2050). `0` restores the work; prefill and persistent state are unchanged. Tokens, every logits digest, the final state and replay digests equal with it off across the 2050 -> 2051 boundary; full card 1K decode 14.30 -> 15.00 tok/s warm, 6.77 -> 6.91 cold. |
 | `--print-effective-config` | Prints each option's value, source and status for the chosen profile, then exits without loading the model. |
 | `--allow-pending` | Also runs profile rows that are still pending (benchmarks only; receipts stay unqualified). |
@@ -136,13 +137,9 @@ Main options:
   73.7 s with `--prefill-overlap 0`), decode 0.67 tokens/s warm.
 - Tested on an RTX PRO 6000 Blackwell Workstation Edition, driver 617.14,
   CUDA 13.0 (Windows 11).
-- Self-speculation (`mtp_self_spec`, opt-in with `--mtp-self-spec 1` and the
-  tierstream expert cache): the MTP layer drafts the next token and one verify
-  step checks it with the plain step's kernels, so each step emits one to four
-  tokens that are the plain greedy tokens. Tokens, every logits digest and the
-  final state equal plain decode in every measured arm. Full card, 24-step
-  benchmarks: +27 % warm and +15 % cold decode at 8K, +16 % on a cold 48-token
-  generate, about equal warm and -6 % cold at 1K. It stays pending (off by default)
-  because it is not faster at every length.
+- Self-speculation defaults on for tierstream decode in CLI and HTTP generation.
+  The shared selector measures the bundled MTP head, context lookup and copy,
+  and one-row decode. The target's greedy verification decides emitted tokens.
+  Use `--no-mtp` for the one-row control.
 - In 24 GiB VRAM + 32 GiB RAM most experts are read from the unit file, so decode
   there is bound by those reads and the kernels above barely change it.

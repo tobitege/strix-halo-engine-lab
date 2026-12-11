@@ -18,16 +18,26 @@
 #include "strix/cuda/qwen_route_bf16.hpp"
 #include "strix/cuda/qwen_mtp_diagnostic.hpp"
 #include "strix/qwen_weight_packs.hpp"
+#include "strix/lever.hpp"
+#include "strix/cuda/image_rows.hpp"
+#include "strix/serve/prefill_group.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string_view>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
+namespace strix::weight { class PrefillAllocation; }
+
 namespace strix::cuda::qwen_prefill {
+
+inline constexpr std::uint32_t kFixedPrefillGroupRows = 16U;
 
 struct Config {
     std::string model_gguf;            // production UD-Q4_K_XL merged GGUF
@@ -47,6 +57,11 @@ struct Config {
     // maximum before the decode buffers and refuse when anything later does not fit (the pre-fit behaviour).
     bool block_fit = false;
     std::uint32_t block_fit_reserve_mib = 512;
+    // Routed-MoE rows of a 9..15-row decode window (lever qwen_cuda_moe_real_rows, resolved by qwen_options): true = route
+    // and run the routed experts on the window's real rows only; false = the padded 16-row block (the old form). Read once
+    // when the engine is built (a change needs a new engine / process). Prefill blocks and tiered engines keep the padded
+    // rows either way (moe_rows_policy below); the engine reports what it applied in moe_rows_receipt_json().
+    bool moe_real_rows = true;
     int device = 0;
     bool ple_host_pinned = true;       // per_layer_token_embd (28.8 GB) in pinned host memory, gathered on the host
     // Release per layer: every block's KV/index rows of layer l, and in the last block each GDN layer's recurrent/conv
@@ -69,6 +84,20 @@ struct Config {
     strix::residency::Options residency;
     // false: run() keeps the state on the device only (no D2H staging, no pieces): a decode session that never hands off.
     bool export_state = true;
+    bool qsa_kv_fp16 = false;  // resident target K/V; raw index rows and draft K/V retain their encoding
+    // prefill_chunk (decode sessions): the MTP predictor rows of the block that completes the prompt are not computed
+    // before the chunk returns but later, as the identical single call on the engine stream (see mtp_deferred()), so
+    // the first verify window does not wait for draft-only work. Same bits in every row; off = computed in the chunk.
+    bool defer_prompt_mtp = false;
+    // Tensor-core GSQ experts (gsq_bf16_mma) in steps of <= 16 rows run the decode tile form (bitwise the tile form);
+    // false = the tile form at every row count (lever row expert_decode_tile).
+    bool expert_decode_tile = true;
+    // Tensor-core GSQ experts: launches averaging >= native_mma::kWideMinAvgRows rows per expert run the wide 128-row tile
+    // form (bitwise the tile form; lever row expert_wide_tile, opt-in until its timing receipt).
+    bool expert_wide_tile = false;
+    // Its planner parameter: minimum average rows per expert of a launch for the wide form (0 = native_mma::kWideMinAvgRows);
+    // the lever value `--expert-wide-tile N`, measured per device by the no-model tile bench (TILEWIDE line).
+    std::uint32_t expert_wide_min_rows = 0;
     // Explicit unqualified CUDA A8 route-storage candidate. Omitted: environment;
     // false: individual OFF. Baseline/defaults/exact masters always suppress it.
     std::optional<bool> moe_route_bf16;
@@ -80,6 +109,14 @@ struct Config {
     // dense Q8_0 roles to NVFP4 once at load (onfly-nvfp4-rtn-g16, nvfp4-a8-v1) and read them in decode windows.
     // false (default, exact, FAST): nothing converted, every route and byte unchanged.
     bool turbo_onfly_nvfp4 = false;
+    // TURBO converted (--turbo-weights converted --turbo-weights-pack PATH): the same images read from an nvfp4-a8 pack
+    // (strix/weight/formats/nvfp4_a8_pack.hpp) instead of converted at load; refused when the pack's source identity does
+    // not match this model. Empty: convert at load.
+    std::string turbo_pack;
+    // Writes the images this load built (onfly or prefill low-bit) to an nvfp4-a8 pack at this path after the load
+    // (strix-cuda-qwen-logits --turbo-save-pack PATH). Empty: nothing written.
+    std::string turbo_save_pack;
+    std::shared_ptr<const weight::PrefillAllocation> prefill_allocation;  // explicit FAST/TURBO measurement
     // TURBO cache namespace (strix::profile::turbo::cache_namespace); empty outside turbo. Part of the prefix identity.
     std::string turbo_namespace;
     // Prefill arithmetic forms of the FAST profile (CUDA numerical identities, include/strix/profiles/qwen_cuda.hpp).
@@ -89,9 +126,24 @@ struct Config {
         bool mtp_mma = false;  // MTP fused projection on FP16 tensor cores, FP32 accumulation
         bool qsa_mma = false;  // QSA prefill attention (scores and output) on FP16 tensor cores, FP32 accumulation
         bool moe_mma = false;  // routed-MoE prefill project/down: int8 IMMA block dots, ONE FP32 FMA chain per output (not the HIP four)
+        bool ple_a8 = false;   // PLE key/value projections on the shared dense A8 projection (qwen_dense, int8 tensor cores)
     } forms;
+    bool decode_f32_residual = false;  // FAST/TURBO opt-in for resident target decode and verify windows
     qwen_packs::ExpertArithmetic expert_arithmetic=qwen_packs::ExpertArithmetic::incumbent;
+    // Per-regime experts (TURBO, profile rows expert_turbo + expert_turbo_rows): when set, expert_arithmetic runs only on
+    // prefill blocks of at least expert_regime_min_rows rows; every other MoE call (step/verify windows, smaller blocks)
+    // runs *expert_narrow. Unset: expert_arithmetic everywhere. See expert_arithmetic_for.
+    std::optional<qwen_packs::ExpertArithmetic> expert_narrow;
+    std::uint32_t expert_regime_min_rows = 0;
 };
+
+// The expert arithmetic of one routed-MoE call. `window`: a step/verify window (decode regime); `rows`: the block's rows.
+// A prefill block is one session (run_block(&seg, 1, ...)), so the choice depends only on that session's own prompt and
+// block schedule, never on its cohort.
+inline qwen_packs::ExpertArithmetic expert_arithmetic_for(const Config& c, bool window, std::uint32_t rows) {
+    if (!c.expert_narrow || (!window && rows >= c.expert_regime_min_rows)) return c.expert_arithmetic;
+    return *c.expert_narrow;
+}
 
 // Diagnostic snapshot, not the node wire or a portable session/cache format.
 // Same engine instance and target only. Default snapshots invalidate derived pools;
@@ -148,6 +200,16 @@ struct StepResult {
     std::string error;
     std::uint32_t moe_status = 0;       // MoE row status bits of this entry's rows (diagnostics)
 };
+using SessionId = std::uint32_t;
+
+struct PrefillMember {
+    SessionId session;
+    std::span<const std::uint32_t> tokens;
+    std::uint64_t end;  // exclusive prompt boundary (decode holds back the next token)
+    std::uint64_t from;
+    std::uint32_t rows;
+};
+
 struct PrefillChunk {
     std::uint64_t length = 0;           // the session length after the chunk
     double gpu_ms = 0;                  // the chunk's time on its stream (events)
@@ -157,11 +219,38 @@ struct GraphCounters {
     std::uint64_t captures = 0, replays = 0, evictions = 0, eager_windows = 0;
 };
 
+// Routed-MoE rows of a 9..15-row decode window (moe_rows_policy below). ON: the window routes and runs the routed experts on
+// its real rows instead of the padded 16-row block, so the padding rows (token 0 over stale core rows, never read back) no
+// longer stream their experts' bytes nor raise the window-wide CSR failure word. Organizational: real-row bits unchanged
+// (native window gate T=2..16 + partial-accept rollback, bit-identical), so no new numerical identity. Every entry
+// (CLI = serve); only decode windows change; prefill blocks and tiered engines keep the padded rows. ON by default; STRIX_QRTX_MOE_REAL_ROWS=0 restores the padded form.
+// Read once when the engine is built: an A/B needs two processes.
+inline constexpr ::strix::lever::Decl moe_real_rows_lever{
+    .name = "qwen_cuda_moe_real_rows", .env = "STRIX_QRTX_MOE_REAL_ROWS", .exactness = ::strix::lever::Exactness::bitwise,
+    .default_on = true, .source = "native window/rollback and poisoned-padding gates; paired T9/T12 window timing with T8/T16 controls"};
+
+// Routed-MoE rows of a decode window: requested (Config::moe_real_rows) -> effective for this engine, with the reason.
+// One rule for the engine and the host tests. Organizational only: each row's routed chain does not depend on the other
+// rows, so real-row bits and the numerical identity are unchanged; only the expert bytes streamed for padding rows change.
+struct MoeRowsPolicy {
+    bool requested = false;
+    bool effective = false;
+    const char* reason = "";
+};
+[[nodiscard]] inline MoeRowsPolicy moe_rows_policy(bool requested, bool tiered) {
+    if (!requested) return {false, false, "padded: 9..15-row windows route all 16 block rows (explicit off)"};
+    if (tiered) return {true, false, "padded: tiered expert residency keeps the 16-row block (slot publish/gather unchanged)"};
+    return {true, true, "real rows: 9..15-row windows route their real rows; prefill blocks stay padded"};
+}
+// Rows that reach route_logits/route_select, the routed experts and the sticky status scan of one run_block.
+[[nodiscard]] inline std::uint32_t moe_block_rows(const MoeRowsPolicy& p, bool window, std::uint32_t rows, std::uint32_t pad) {
+    return window && p.effective ? rows : pad;
+}
+
 // Multi-session decode. A session is the per-request state: QSA KV / raw index / pooled keys per layer, the GDN recurrent
 // double buffer and conv histories, PLE conv + n-gram word, the MTP predictor cache and held row, the length and the
 // window bookkeeping. Weights and the activation scratch are shared. Session 0 is the implicit session of the
 // single-session API (run/step/verify/commit/draft without an id), created with the engine.
-using SessionId = std::uint32_t;
 struct RowSegment {
     std::uint64_t first = 0, count = 0;
     const void* data = nullptr;
@@ -208,6 +297,34 @@ public:
     // fixed pieces come last. Returns after every piece was handed over.
     Timing run(const std::vector<std::uint32_t>& tokens, std::uint64_t position, const Sink& sink, const RunOptions& options = {});
 
+    // Image prompts, bound to the shared CUDA hooks (strix/cuda/image_rows.hpp) from a vision::ImagePromptPlan, per
+    // session (the forms without a SessionId bind session 0, the engine's own session):
+    // set_rotary_rows: the QSA rotary sites (and the pooled index keys, rotated at each group's first row) of every block
+    // of the session with a row below `until` (vision::ImagePromptPlan::override_until) read the per-row positions
+    // (gather_rotary_rows on the native table); such blocks and decode windows run eager. Later rows are native bit for
+    // bit and keep the native table and graphs. An empty span restores the native table. set_image_rows: positions
+    // inside the spans take the provided rows (host BF16 [total_rows][hidden]) in place of the token embedding; each must
+    // carry `token`. No spans clears them. A prefill block or verify window with rows of a session below its
+    // image_boundary() holds no other session: prefill_group and multi-session verify_cohort refuse such members (the
+    // scheduler runs them alone). Text sessions are unchanged. Not while the session has an open window or a chunk in
+    // flight; destroy_session drops them.
+    void set_rotary_rows(std::span<const std::array<std::int64_t, 3>> positions, const std::array<std::uint8_t, 32>& axis,
+                         std::uint64_t until);
+    void set_image_rows(const std::uint16_t* rows, std::uint64_t total_rows, std::uint32_t width,
+                        std::span<const cuda_core::ImageRowSplice::Span> spans, std::uint32_t token);
+    void set_rotary_rows(SessionId session, std::span<const std::array<std::int64_t, 3>> positions,
+                         const std::array<std::uint8_t, 32>& axis, std::uint64_t until);
+    void set_image_rows(SessionId session, const std::uint16_t* rows, std::uint64_t total_rows, std::uint32_t width,
+                        std::span<const cuda_core::ImageRowSplice::Span> spans, std::uint32_t token);
+    // One past the last KV row of the session under image prompt overrides (0: none bound): rows from here are native.
+    [[nodiscard]] std::uint64_t image_boundary(SessionId session) const;
+    // Drops the session's image state whatever its window state (after a stream sync); the fallback of a failed clear,
+    // so a reused session never inherits image rows or a gathered table.
+    void drop_image(SessionId session) noexcept;
+    // Device bytes the image hooks of one session allocate: `image_rows` provided rows, plus the gathered rotary table
+    // when `rotary` (a multi-axis plan). Admission counts them on top of the session's own bytes.
+    [[nodiscard]] std::uint64_t image_bytes(std::uint64_t image_rows, bool rotary) const;
+
     // Decode step (Config::decode): computes rows [position, position + rows) of the session, 1 <= rows <= 8,
     // and their next-token logits. position must equal the session length (run()'s position plus the
     // rows of earlier steps); MTP cache rows are not advanced by step().
@@ -253,7 +370,8 @@ public:
     void export_segments(SessionId session, const std::vector<RowSegment>& segments, void* fixed_dst);
     // Segments must cover [0,length) in order. Resume prefill with at least one row;
     // the caller must ensure the MTP boundary pair belongs to the resumed prompt.
-    void import_state(SessionId session, std::uint64_t length, const std::vector<RowSegment>& segments, const void* fixed);
+    void import_state(SessionId session, std::uint64_t length, const std::vector<RowSegment>& segments, const void* fixed,
+                      std::uint64_t source_target = 0);
     // run() into a session (the same computation; the implicit-session run() is run(0, ...)).
     Timing run(SessionId session, const std::vector<std::uint32_t>& tokens, std::uint64_t position, const Sink& sink,
                const RunOptions& options = {});
@@ -264,6 +382,10 @@ public:
     // Returns the new length.
     std::uint64_t prefill_chunk(SessionId session, const std::vector<std::uint32_t>& tokens, std::uint64_t position,
                                 std::uint64_t from, std::uint32_t max_rows);
+    // Independent prompt chunks using the same prefill kernel form as their solo calls.
+    [[nodiscard]] serve::PrefillGroupCapacity prefill_group_capacity(std::uint32_t member_rows) const noexcept;
+    [[nodiscard]] std::uint32_t prefill_group_rows(std::uint32_t member_rows = 1U) const noexcept;
+    void prefill_group(std::span<const PrefillMember> members);
     // Prefill overlap (decode-first serving): a second set of block buffers and its own stream, so a prefill chunk of a
     // session that is in no window computes concurrently with the decode windows of the others (nothing is shared:
     // exactness holds). max_rows: the largest overlapped chunk. prefill_chunk_async enqueues one chunk (as
@@ -298,6 +420,13 @@ public:
     // draft attention (each session's MTP KV/index/pooled cache and position), routed Q8 experts and the selection run per
     // session. Every chain equals draft(session, ...) bit for bit (tokens and probabilities). Results in request order.
     std::vector<Draft> draft_cohort(const std::vector<DraftRequest>& requests);
+    // Config::defer_prompt_mtp: true while the session's prompt MTP rows are still to be computed. They only feed draft
+    // chains, so a caller may verify the pending token alone (no draft) first. Every reader of those rows (draft,
+    // draft_cohort, row export, snapshots) and every prefill that reuses the block buffers computes them first;
+    // a fresh prefill, an import, a resize or a destroy of the session discards them.
+    bool mtp_deferred(SessionId session) const;
+    // Enqueues the session's deferred MTP rows on the engine stream (no host wait); no-op when none are deferred.
+    void mtp_settle(SessionId session);
     // CUDA graphs of the verify windows (default: on unless STRIX_QRTX_GRAPHS=0). Graphs are keyed by the cohort layout
     // (session, rows, GDN buffer parity per entry), one eager warm-up per key first, LRU-capped (STRIX_QRTX_GRAPH_CACHE).
     void set_graphs(bool on);
@@ -310,8 +439,14 @@ public:
     void set_multiseg(bool on);
     void set_graph_cap(std::size_t cap);            // LRU cap (>= 1); evicts down to it now
     [[nodiscard]] std::string graph_stats() const;
+    // Single-session draft() chains since load (JSON): chains, steps launched / kept, host turns ("second": segments after
+    // the first), split chains, host wall ms, graph captures / replays, histogram of kept drafts
+    // (strix/mtp_draft_split.hpp). Receipt counters only.
+    [[nodiscard]] std::string draft_stats() const;
     [[nodiscard]] GraphCounters graph_counters() const;
     [[nodiscard]] std::uint32_t max_positions() const;
+    [[nodiscard]] std::uint32_t hidden_size() const noexcept;  // the language model width of this build's shape
+    [[nodiscard]] bool has_mtp() const;
 
     // Diagnostics for the bitwise gates: the wide residual rows after layer 47 of the last run (BF16 [rows][10240]).
     [[nodiscard]] std::string describe() const;
@@ -320,6 +455,14 @@ public:
     [[nodiscard]] bool tiered() const;
     [[nodiscard]] std::string residency_json() const;
     [[nodiscard]] std::string residency_receipt_json() const;
+    // Routed-MoE window rows: {"requested","effective","reason","real_row_windows","padding_rows_skipped",
+    // "padded_windows"} - windows counted at verify_cohort (eager and graph replays alike), 9..15-row windows only.
+    [[nodiscard]] std::string moe_rows_receipt_json() const;
+    // What the cohort's window cost model keys on (qwen_cohort_plan.hpp WideProfile): the routed-MoE window rows applied,
+    // the declared weight pack id and whether some layer's routed experts run the native MoE path.
+    [[nodiscard]] MoeRowsPolicy moe_rows() const;
+    [[nodiscard]] std::string_view weight_pack_id() const;
+    [[nodiscard]] bool native_experts() const;
     // Resolved card budget (tiered or an explicit cap, including full mode; 0 = full mode without an explicit cap) and the
     // device bytes it holds once loaded (measured): a server admits sessions against budget - engine bytes.
     [[nodiscard]] std::uint64_t card_budget_bytes() const;

@@ -3,12 +3,17 @@
 #include "strix/execution_binding.hpp"
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/launch_dispatch.hpp"
+#include "strix/core/mtp_launchers.hpp"
 
 #include <array>
 #include <cstdint>
 #include <string>
 #include <memory>
 #include <span>
+
+namespace strix::moe_core {
+class SharedRouterGateBinding;
+}
 
 namespace strix {
 class WaveRouterManifestAdmission;
@@ -25,6 +30,8 @@ struct HipMoeRouteLauncherConfig {
     bool ranked_topk = false;
     bool wave_topk = false;
     std::shared_ptr<const WaveRouterManifestAdmission> wave_manifest_admission;
+    // Shared-gate rows of this load's resident router owner (published after registration); null = no extra gate slot.
+    std::shared_ptr<const moe_core::SharedRouterGateBinding> shared_router_gate;
     // fast-prefill-f16wmma-v1, router component: prefill tiles' logits in BF16 WMMA (hip_router_fast_prefill.inc).
     bool router_fast_prefill = false;
 };
@@ -86,20 +93,31 @@ void moe_route_known_prefill_rows_launch(std::span<const ExecutionDispatchContex
 // block-per-row kernel) on generated logits (flavor 0 uniform, 1 ties, 2 NaN payloads, 3 +-Inf/+-0/denormals/max, 4 degenerate
 // rows, 5 exp underflow). Returns {rows, rows differing, old us/call, new us/call} (bench only when bench_reps > 0).
 // Bit-identity self-test + bench of the decode staged router logits with activations staged in LDS (STRIX_ROUTER_STAGE_ACT=1)
-// vs the incumbent staged kernel: E512 x 2560 F32 weights, rows 1/2/4/8 (BF16 activations; float for <= 2 rows), flavor 1 adds
-// NaN/Inf weights and -Inf activations. Returns {logits, logits differing, old us/call, new us/call} (bench when bench_reps > 0).
+// vs the incumbent staged kernel: the F32 router of a staged rows geometry of width hidden_size (the five-argument form: the
+// Qwen3.8 Flash Next E512 x 2560; Qwen4-35B-A3B E256 x 2048 is an opt-in geometry), rows 1/2/4/8 (BF16 activations; float
+// for <= 2 rows), flavor 1 adds NaN/Inf weights and -Inf activations; flavor bit 16 takes the one-row parallel form as the
+// reference instead. Returns {logits, logits differing, old us/call, new us/call} (bench when bench_reps > 0); throws for a
+// width without a staged rows geometry.
+std::array<double, 4> router_staged_logits_selftest(std::uint32_t rows_count, bool float_activation, std::uint32_t flavor,
+    std::uint32_t seed, std::uint32_t bench_reps, std::uint32_t hidden_size);
 std::array<double, 4> router_staged_logits_selftest(std::uint32_t rows_count, bool float_activation, std::uint32_t flavor,
     std::uint32_t seed, std::uint32_t bench_reps);
 std::array<double, 4> router_prefill_select_selftest(std::uint32_t flavor, std::uint32_t tiles, std::uint32_t experts,
     std::uint32_t top_k, bool normalize, std::uint32_t seed, std::uint32_t bench_reps);
 
-// Source-only native MTP entry points; qualification is separate.
-struct MtpNativeContext;
-void preflight_hip_mtp_route(const MtpNativeContext&);
-void launch_hip_mtp_route(const MtpNativeContext&,void* stream);
-// Multi-session draft batch of launch_hip_mtp_route (staged production branch): each context's routes and
-// weights equal its own launch, bit for bit; at most 8 contexts, on `stream` (ordered by the caller).
-[[nodiscard]] bool hip_mtp_route_rows_supported();
-void launch_hip_mtp_route_rows(std::span<const MtpNativeContext> contexts,void* stream);
+// Layer fixture arms use the production staged router and scalar kernel.
+// Compare the incumbent wave selection with its validated serial trait.
+void router_validation_fixture_select(const float* logits, std::uint32_t experts, std::uint32_t top_k,
+    std::uint32_t* ids, float* selected, std::uint32_t* local, std::uint32_t* aggregate, void* stream);
+void router_shared_gate_fixture_step(const std::uint16_t*, const void*, bool bf16, float* logits,
+    std::uint32_t width, std::uint32_t experts, std::uint32_t top_k,
+    std::uint32_t* ids, float* selected, const float* extra_row, float* shared_gate);
+void shared_gate_fixture_scalar(const std::uint16_t*, const float*, std::uint32_t width, float* output);
+// Four-row window arms: rows contiguous BF16 hidden rows; shared_gates[r] (and logits row r) per row.
+void router_shared_gate_rows_fixture_step(const std::uint16_t* hidden, std::uint32_t rows, const void* coefficients,
+    bool bf16, float* logits, std::uint32_t width, std::uint32_t experts, const float* extra_row, float* shared_gates);
+void shared_gate_rows_fixture_scalar(const std::uint16_t* hidden, std::uint32_t rows, const float* gate,
+    std::uint32_t width, float* output);
 
+// Native MTP entry points: declared by the speculation layer (strix/core/mtp_launchers.hpp).
 }  // namespace strix

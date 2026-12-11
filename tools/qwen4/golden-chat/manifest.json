@@ -1,0 +1,67 @@
+{
+ "tool": "tools/qwen4/ref_forward.py",
+ "source": "official BF16 release Qwen/Qwen4-35B-A3B rev 849378c8 (path on the authoring host)",
+ "gen": 64,
+ "arith": "BF16 weights, float32 activations, greedy",
+ "torch": "2.10.0+cpu",
+ "prompts": [
+  {
+   "name": "code-0",
+   "file": "code-0.gen.u32",
+   "sha256": "bdb15bb182764e54591f07cbe7b7e2ce7a841776fcbcce683ab858dfad44c92e",
+   "min_margin": 0.022024154663085938,
+   "seconds": 89.5
+  },
+  {
+   "name": "code-1",
+   "file": "code-1.gen.u32",
+   "sha256": "812e2f1b73d6f881fa4190fc9f368a3ad3da9a544c6c4358276cda2103775a0c",
+   "min_margin": 0.03562355041503906,
+   "seconds": 43.7
+  },
+  {
+   "name": "code-2",
+   "file": "code-2.gen.u32",
+   "sha256": "a162df2a48b5ce8fa0978b8974cc4f9a00bb900a47e88cf7da60a6e3c64bde79",
+   "min_margin": 0.01332855224609375,
+   "seconds": 42.2
+  },
+  {
+   "name": "en-prose",
+   "file": "en-prose.gen.u32",
+   "sha256": "12f04c1eac87e64b121a17156c21b1b5b3d7960b595c00dec720f7b95b8dc9ef",
+   "min_margin": 0.01177978515625,
+   "seconds": 47.5
+  },
+  {
+   "name": "ja-prose",
+   "file": "ja-prose.gen.u32",
+   "sha256": "0e6b255cecbac188b2d8a339f91ea5a3445e1087b8d3663255c30579b1306f40",
+   "min_margin": 0.12337684631347656,
+   "seconds": 44.2
+  },
+  {
+   "name": "json-0",
+   "file": "json-0.gen.u32",
+   "sha256": "f7c920eba296c780d465fa975136ff10a2cc4bb93e49d8c0c09e7fe67993126f",
+   "min_margin": 1.93536376953125,
+   "seconds": 43.7
+  },
+  {
+   "name": "json-1",
+   "file": "json-1.gen.u32",
+   "sha256": "0ac1daf765ccc6228d31ed0926f9571c205f813e8fbf1b83c0255ec36586eaed",
+   "min_margin": 2.855653762817383,
+   "seconds": 43.0
+  },
+  {
+   "name": "think",
+   "file": "think.gen.u32",
+   "sha256": "172dd7cc377b613aa5c00e3e8431c752a41a1dbd5f232f6aef3ae49466bd2a1e",
+   "min_margin": 0.07340812683105469,
+   "seconds": 61.5
+  }
+ ],
+ "ple_context": "the token's own EOS does not cut its n-gram context (ref_forward.py, src/ple_embedding_lookup.cpp)",
+ "prompts_note": "the same 8 prompts closed as chat turns: + <|im_end|>\n<|im_start|>assistant\n<think></think> (think: <think>\n), the release chat template generation prompt"
+}

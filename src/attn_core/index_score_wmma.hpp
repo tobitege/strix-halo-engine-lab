@@ -28,9 +28,13 @@
 //       c[f][e] = dot(query vector wave * 32 + f * 16 + 2 e + lane / 16, key kt * 128 + kf * 16 + lane % 16)
 //   void tile_end(const Args&, const Ctx&, State&, unsigned kt)
 #include <hip/hip_runtime.h>
+#include "strix/hip/legacy_launch.hpp"
+#include "strix/levers.hpp"
 
 #include "attn_core/index_score_mode.hpp"
+#include "attn_core/index_score_tile.hpp"
 #include "attn_core/wmma_frag.hpp"
+#include "core/hip_tile_resources.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -59,7 +63,7 @@ static_assert(static_cast<unsigned>(Operand::bf16) == 1U && static_cast<unsigned
 // Key-tile split of the launch grid (blockIdx.x); STRIX_IDX_WMMA_SPLIT overrides (1..1024, tuning only).
 inline unsigned wmma_split(unsigned tiles, unsigned dflt = 16U) {
     unsigned s = dflt;
-    if (const char* e = std::getenv("STRIX_IDX_WMMA_SPLIT"); e != nullptr && *e != '\0') {
+    if (const char* e = ::strix::levers::raw("STRIX_IDX_WMMA_SPLIT"); e != nullptr && *e != '\0') {
         const unsigned long v = std::strtoul(e, nullptr, 10);
         if (v < 1 || v > 1024) throw std::invalid_argument("STRIX_IDX_WMMA_SPLIT must be 1..1024");
         s = static_cast<unsigned>(v);
@@ -68,7 +72,7 @@ inline unsigned wmma_split(unsigned tiles, unsigned dflt = 16U) {
 }
 
 constexpr unsigned kWaves = 4, kFrags = 2, kThreads = kWaves * 32;
-constexpr unsigned kKeys = 128, kDim = 128, kPieces = kDim / 8;  // 16-byte pieces of a 128-element row
+constexpr unsigned kKeys = kWmmaKeys, kDim = 128, kPieces = kDim / 8;  // 16-byte pieces of a 128-element row
 constexpr unsigned kQueries = kWaves * kFrags * 16;               // 128 query vectors per work-group
 static_assert(kQueries == kKeys, "the query vectors are staged through the key tile");
 constexpr unsigned kTileBytes = kKeys * kDim * 2;                 // 32 KiB
@@ -79,8 +83,59 @@ __host__ __device__ constexpr unsigned slot(unsigned row, unsigned d) { return t
 // tile::pack8 as the uint4 the policies' key_piece returns.
 template <Operand O> __device__ __forceinline__ uint4 pack8(float4 lo, float4 hi) { return __builtin_bit_cast(uint4, tile::pack8<O>(lo, hi)); }
 
-template <class P> __global__ __launch_bounds__(kThreads) void score_kernel(typename P::Args args) {
-    __shared__ __align__(16) tile::U4 lds[kKeys * kPieces];
+// Two 64-key banks reuse the query staging tile. While each 16-key fragment of bank 0
+// runs, issue two raw pieces per lane of bank 1. Convert and publish them after
+// the MMA, so the global loads can overlap it. The policy supplies fetch_key_piece
+// and pack_key_piece in addition to the incumbent's key_piece.
+template <class P>
+__device__ __forceinline__ void score_double_buffered_tile(const typename P::Args& args, const typename P::Ctx& ctx,
+    typename P::State& st, const Frag (&a)[kFrags][kDim / 16U], tile::U4* lds, unsigned kt, unsigned tid, unsigned lane) {
+    constexpr unsigned kBankPieces = kWmmaBankKeys * kPieces;
+    constexpr unsigned kBankFragments = kWmmaBankKeys / 16U;
+    constexpr unsigned kPerFragment = kBankPieces / kThreads / kBankFragments;
+    static_assert(kPerFragment == 2U && 2U * kBankPieces * sizeof(tile::U4) == kTileBytes);
+    for (unsigned e = tid; e < kBankPieces; e += kThreads)
+        lds[piece_slot(e / kPieces, e % kPieces)] =
+            __builtin_bit_cast(tile::U4, P::key_piece(args, ctx, kt, e / kPieces, e % kPieces));
+    __syncthreads();
+    P::tile_begin(args, ctx, st, kt);
+    const auto fragment = [&](unsigned kf) {
+        Acc c[kFrags]{};
+#pragma unroll
+        for (unsigned s = 0; s < kDim / 16U; ++s) {
+            const Frag b = tile::frag_swz(lds, kf * 16U + lane % 16U, s, kPieces);
+#pragma unroll
+            for (unsigned f = 0; f < kFrags; ++f) c[f] = mma<P::kOp>(a[f][s], b, c[f]);
+        }
+        P::fragment(args, ctx, st, kt, kf, c);
+    };
+#pragma unroll 1
+    for (unsigned kf = 0; kf < kBankFragments; ++kf) {
+        typename P::RawKeyPiece next[kPerFragment];
+#pragma unroll
+        for (unsigned i = 0; i < kPerFragment; ++i) {
+            const unsigned e = (kf * kPerFragment + i) * kThreads + tid;
+            next[i] = P::fetch_key_piece(args, ctx, kt, kWmmaBankKeys + e / kPieces, e % kPieces);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+        fragment(kf);
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (unsigned i = 0; i < kPerFragment; ++i) {
+            const unsigned e = (kf * kPerFragment + i) * kThreads + tid;
+            lds[kBankPieces + piece_slot(e / kPieces, e % kPieces)] =
+                __builtin_bit_cast(tile::U4, P::pack_key_piece(args, next[i]));
+        }
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (unsigned kf = kBankFragments; kf < kKeys / 16U; ++kf) fragment(kf);
+    P::tile_end(args, ctx, st, kt);
+    __syncthreads();
+}
+
+template <class P, bool DoubleBuffer>
+__device__ __forceinline__ void score_body(const typename P::Args& args, tile::U4* lds) {
     const unsigned tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U;
     typename P::Ctx ctx;
     if (!P::begin(args, ctx)) return;  // uniform, before any barrier
@@ -97,6 +152,10 @@ template <class P> __global__ __launch_bounds__(kThreads) void score_kernel(type
     const unsigned tiles = P::tiles(args, ctx);
     for (unsigned kt = blockIdx.x; kt < tiles; kt += gridDim.x) {
         if (!P::live(args, ctx, kt)) continue;  // uniform
+        if constexpr (DoubleBuffer) {
+            score_double_buffered_tile<P>(args, ctx, st, a, lds, kt, tid, lane);
+            continue;
+        }
         {
             constexpr unsigned kPer = kKeys * kPieces / kThreads;
             uint4 pre[kPer];
@@ -136,9 +195,21 @@ template <class P> __global__ __launch_bounds__(kThreads) void score_kernel(type
     }
 }
 
-template <class P> inline void launch(const typename P::Args& args, unsigned split, unsigned groups, hipStream_t stream) {
+template <class P> __global__ __launch_bounds__(kThreads) void score_kernel(typename P::Args args) {
+    __shared__ __align__(16) tile::U4 lds[kKeys * kPieces];
+    score_body<P, false>(args, lds);
+}
+template <class P> __global__ __launch_bounds__(kThreads) void score_buffered_kernel(typename P::Args args) {
+    __shared__ __align__(16) tile::U4 lds[kKeys * kPieces];
+    score_body<P, true>(args, lds);
+}
+
+template <class P, bool DoubleBuffer = false> inline void launch(const typename P::Args& args, unsigned split, unsigned groups, hipStream_t stream) {
     if (split == 0 || groups == 0) return;
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(score_kernel<P>), dim3(split, groups), dim3(kThreads), 0, stream, args);
+    if constexpr (DoubleBuffer)
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(score_buffered_kernel<P>), dim3(split, groups), dim3(kThreads), 0, stream, args);
+    else
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(score_kernel<P>), dim3(split, groups), dim3(kThreads), 0, stream, args);
 }
 
 // ------------------------------------------------------------------ selection audit (host, diagnostic only)
@@ -180,7 +251,7 @@ struct Audit {
     }
 };
 inline bool audit_enabled() {
-    const char* e = std::getenv("STRIX_IDX_WMMA_AUDIT");
+    const char* e = ::strix::levers::raw("STRIX_IDX_WMMA_AUDIT");
     return e != nullptr && std::strcmp(e, "1") == 0;
 }
 

@@ -1,8 +1,18 @@
 #include "strix/serve/api.hpp"
+#include "strix/dist/transport.hpp"
+#include "strix/serve/secure_equal.hpp"
+#include "strix/levers.hpp"
+#include "strix/env_flags.hpp"
+
+#include <condition_variable>
 
 #include "strix/serve/chat_template.hpp"
+#include "strix/serve/message_starts.hpp"
+#include "strix/serve/prefix_mark_options.hpp"
+#include "strix/serve/constraint_selection.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/power/sampler.hpp"
+#include "strix/moe/route_file.hpp"
 #include "strix/route_receipt.hpp"
 #include "strix/serve/json_constraint.hpp"
 #include "strix/serve/media.hpp"
@@ -10,6 +20,7 @@
 #include "strix/serve/request_fields.hpp"
 #include "strix/serve/session_api.hpp"
 #include "strix/serve/token_memo.hpp"
+#include "strix/token_sampling.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -29,6 +40,13 @@ namespace strix::serve {
 namespace {
 
 using Headers = std::vector<std::pair<std::string, std::string>>;
+
+void set_declined_levers(Json& output, const std::vector<profile::Decline>& declined) {
+    if (declined.empty()) return;
+    auto rows = parse_json(profile::declines_json(declined));
+    output.set("declined_levers", rows);
+    output.set("declined", std::move(rows));
+}
 
 class ApiError : public std::runtime_error {
 public:
@@ -53,6 +71,13 @@ std::string random_id(std::string_view prefix) {
     std::snprintf(buffer, sizeof(buffer), "%016llx%08llx", static_cast<unsigned long long>(rng()),
         static_cast<unsigned long long>(rng() & 0xffffffffULL));
     return std::string(prefix) + buffer;
+}
+// A fresh seed for a sampled request that named none: in the request field's range [0, INT64_MAX].
+std::uint64_t fresh_request_seed() {
+    static std::mutex mutex;
+    static std::mt19937_64 rng{std::random_device{}()};
+    const std::lock_guard lock(mutex);
+    return rng() & static_cast<std::uint64_t>(INT64_MAX);
 }
 std::int64_t unix_now() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -442,6 +467,8 @@ struct ApiService::Impl {
     std::mutex mutex;
     std::deque<RecentRequest> recent;
     std::string state = "idle";
+    std::condition_variable failed_health;
+    bool failed_health_served = false;
     std::uint64_t requests_total = 0, requests_failed = 0;
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
     // The shared power sampler runs from server start (a device bind has usually started it already).
@@ -608,6 +635,8 @@ struct ApiService::Impl {
         try { expanded = session::expand_embed_rows(prompt.tokens, first, layouts); }
         catch (const std::invalid_argument& e) { throw ApiError(500, "server_error", std::string("media expansion failed: ") + e.what()); }
         prompt.stable_prefix = static_cast<std::uint32_t>(expanded.map_offset(prompt.stable_prefix));
+        prompt.message_starts.clear(); // text-only proof ends when virtual rows are spliced in
+        prompt.session_anchor = 0;
         prompt.tokens = std::move(expanded.tokens);
         prompt.embeds = std::make_shared<const session::EmbedTable>(std::move(leases));
         req.table = prompt.embeds;
@@ -655,6 +684,11 @@ struct ApiService::Impl {
         return out;
     }
 
+    bool sampled_constraints() const { return engine_samples && config.engine_constraints && config.engine_sampled_constraints; }
+    bool sampled_logprobs() const { return engine_samples && config.engine_logprobs && config.engine_sampled_logprobs; }
+    bool sampled_transforms() const { return engine_samples && config.engine_logit_transforms && config.engine_sampled_transforms; }
+    bool sampled_thinking_budget() const { return engine_samples && config.engine_thinking_budget && config.engine_sampled_thinking_budget; }
+
     void build_capabilities() {
         Json out = Json::object();
         out.set("object", Json("strix.capabilities")); out.set("version", Json(1));
@@ -665,15 +699,26 @@ struct ApiService::Impl {
         Json sampling = Json::object();
         sampling.set("policy", Json(config.sampling_policy));
         sampling.set("greedy", Json(true)); sampling.set("sample", Json(engine_samples));
+        sampling.set("sampled_constraints", Json(sampled_constraints()));
+        sampling.set("sampled_logprobs", Json(sampled_logprobs()));
+        sampling.set("sampled_transforms", Json(sampled_transforms()));
+        sampling.set("sampled_thinking_budget", Json(sampled_thinking_budget()));
         sampling.set("positive_temperature", Json(engine_samples ? "sample" : config.sampling_policy == "reject" ? "reject" : "downgrade"));
         Json filters = Json::object();
-        filters.set("temperature", Json(Json::Object{{"min",0},{"max",config.maximum_temperature}}));
-        filters.set("top_p", parse_json("{\"min\":0,\"min_exclusive\":true,\"max\":1}"));
-        filters.set("min_p", parse_json("{\"min\":0,\"max\":1,\"max_exclusive\":true}"));
-        filters.set("top_k", parse_json("{\"min\":0,\"max\":4294967295}"));
+        const auto filter = [&](const char* field, Json range, bool supported) {
+            range.set("supported", Json(engine_samples && supported));
+            filters.set(field, std::move(range));
+        };
+        const auto& support = config.engine_sampling_filters;
+        filter("temperature", Json(Json::Object{{"min",0},{"max",config.maximum_temperature}}), support.temperature);
+        filter("top_p", parse_json("{\"min\":0,\"min_exclusive\":true,\"max\":1}"), support.top_p);
+        filter("min_p", parse_json("{\"min\":0,\"max\":1,\"max_exclusive\":true}"), support.min_p);
+        filter("top_k", parse_json("{\"min\":0,\"max\":4294967295}"), support.top_k);
+        filter("seed", Json(Json::Object{{"min", 0}, {"max", Json(static_cast<std::uint64_t>(INT64_MAX))}}), support.seed);
         sampling.set("filters", std::move(filters));
         sampling.set("defaults", resolve_filters(Json::object()).filters);
-        sampling.set("seed_echo", Json(config.stream_receipts));  // the seed travels in the receipt
+        sampling.set("seed_echo", Json(engine_samples && config.stream_receipts));
+        sampling.set("omitted_seed", Json(config.default_seed ? "server" : random_omitted_seed() ? "random" : "fixed"));
         sampling.set("filters_applied", Json(engine_samples ? "positive_temperature_only" : "unavailable"));
         out.set("sampling", std::move(sampling));
         Json stream = Json::object(); stream.set("sse", Json(true));
@@ -692,10 +737,11 @@ struct ApiService::Impl {
         out.set("prompt_logprobs", Json(config.engine_prompt_logprobs));
         out.set("logprobs", Json(config.engine_logprobs)); out.set("penalties", Json(config.engine_logit_transforms)); out.set("logit_bias", Json(config.engine_logit_transforms));
         Json scoring = Json::object(); scoring.set("max_top_logprobs", Json(20)); scoring.set("basis", Json("target-row-log-softmax")); scoring.set("execution", Json(config.scoring_execution));
+        if (sampled_logprobs()) scoring.set("sampled_basis", Json("sampling-distribution"));
         scoring.set("precision", Json(config.scoring_precision)); scoring.set("values", Json(config.engine_logit_transforms ? "raw, or transformed when logit transforms are active" : "raw"));
         scoring.set("prompt_logprobs", Json(config.engine_prompt_logprobs));
         if (config.engine_logprobs) out.set("scoring", std::move(scoring));
-        if (config.engine_logit_transforms) { Json t = Json::object(); t.set("identity", Json("logit-transform-v1")); t.set("execution", Json("serial-host")); t.set("sampling", Json(false)); out.set("logit_transforms", std::move(t)); }
+        if (config.engine_logit_transforms) { Json t = Json::object(); t.set("identity", Json("logit-transform-v1")); t.set("execution", Json("serial-host")); t.set("sampling", Json(sampled_transforms())); out.set("logit_transforms", std::move(t)); }
         out.set("json_object", Json(config.engine_constraints));
         out.set("json_schema", Json(config.engine_constraints));
         Json constraints = Json::object(), identities = Json::array(), routes = Json::array(), limits = Json::object();
@@ -740,6 +786,8 @@ struct ApiService::Impl {
             m.set("remote_fetch", Json(options.fetch.mode == media::FetchMode::allowlist && options.fetcher ? "allowlist" : "off"));
             out.set(entry.adapter->receipt_name(), std::move(m));
         }
+        // The instance's load-time declines (strix/profile/decline.hpp): absent when nothing was declined.
+        set_declined_levers(out, profile::process_declines().snapshot());
         if (config.capabilities_extra) {
             config.capabilities_extra(out);
             Json canonical = Json::object();
@@ -802,7 +850,7 @@ struct ApiService::Impl {
     static double expiry_from(const std::optional<double>& configured) {
         constexpr double longest = 1e9;  // seconds (a deadline stays representable)
         if (configured) return *configured > 0.0 ? std::min(*configured, longest) : 0.0;
-        if (const char* env = std::getenv("STRIX_SERVE_OBSERVE_EXPIRY_S"); env && *env) {
+        if (const char* env = ::strix::levers::raw("STRIX_SERVE_OBSERVE_EXPIRY_S"); env && *env) {
             char* end = nullptr;
             const double v = std::strtod(env, &end);
             if (end != env && *end == '\0' && v >= 0.0) return std::min(v, longest);
@@ -811,8 +859,10 @@ struct ApiService::Impl {
         return 60.0;
     }
     Impl(ApiConfig c, std::shared_ptr<const ApiTokenizer> t, GenerationQueue& q, std::uint64_t context, bool samples)
-        : config(std::move(c)), tokenizer(std::move(t)), queue(q), context_tokens(context), engine_samples(samples),
+        : config(std::move(c)), tokenizer(std::move(t)), queue(q), context_tokens(context),
+          engine_samples(samples && config.engine_sampling_filters.temperature && config.engine_sampling_filters.seed),
           expiry_seconds(expiry_from(config.observe_expiry_seconds)) {
+        if (!config.prefix_intermediate_limit) config.prefix_intermediate_limit = prefix_intermediate_limit();
         build_media();
         if (config.capabilities) build_capabilities();
     }
@@ -841,10 +891,16 @@ struct ApiService::Impl {
     struct ResolvedSampling : SamplingParameters {
         Json filters = Json::object();
         bool requested_sample = false;
+        const char* seed_source = "request"; // request | server (default_seed) | random | fixed (omitted)
     };
     static std::uint64_t unsigned_integer(const Json& value, const char* field, std::uint64_t maximum) {
         try { return serve::unsigned_integer(value, field, maximum); }
         catch (const RequestFieldError& e) { throw ApiError(400, "invalid_request_error", e.what(), e.param); }
+    }
+    // The omitted seed of a sampled request: fresh per request unless the service or the process pins it.
+    bool random_omitted_seed() const {
+        static const bool process_random = envcfg::flag("STRIX_SERVE_RANDOM_SEED", true, EnvFlagMatch::exact);
+        return config.random_omitted_seed && process_random && !config.default_seed;
     }
     ResolvedSampling resolve_filters(const Json& body) const {
         ResolvedSampling s;
@@ -861,45 +917,54 @@ struct ApiService::Impl {
             try { return finite_number(value, field, low, high, open_low, open_high); }
             catch (const RequestFieldError& e) { throw ApiError(400, "invalid_request_error", e.what(), e.param); }
         };
-        s.temperature = real(resolve("temperature", config.default_temperature, 0.0), "temperature", 0, config.maximum_temperature, false, false);
         s.top_k = static_cast<std::uint32_t>(unsigned_integer(resolve("top_k", config.default_top_k, std::uint64_t{0}), "top_k", UINT32_MAX));
         s.top_p = real(resolve("top_p", config.default_top_p, 1.0), "top_p", 0, 1, true, false);
         s.min_p = real(resolve("min_p", config.default_min_p, 0.0), "min_p", 0, 1, false, true);
+        const double builtin_temperature = config.infer_filter_temperature
+            ? omitted_token_sampling_temperature(s.top_k, static_cast<float>(s.top_p), static_cast<float>(s.min_p))
+            : 0.0;
+        s.temperature = real(resolve("temperature", config.default_temperature, builtin_temperature),
+                             "temperature", 0, config.maximum_temperature, false, false);
+        s.requested_sample = s.temperature > 0.0;
         if (config.float_sampling_parameters) {
             s.temperature=static_cast<float>(s.temperature);s.top_p=static_cast<float>(s.top_p);s.min_p=static_cast<float>(s.min_p);
         }
-        s.requested_sample = s.temperature > 0.0;
         return s;
     }
     ResolvedSampling sampling(const Json& body, std::string& note, bool allow_constraints = false) const {
         refuse_unexecuted(body, allow_constraints);
         auto s = resolve_filters(body);
-        if (config.default_seed) { s.seed = *config.default_seed; s.seeded = true; }
+        if (config.default_seed) { s.seed = *config.default_seed; s.seeded = true; s.seed_source = "server"; }
         if (const auto* seed = body.find("seed"); seed && !seed->is_null()) {
-            s.seed = unsigned_integer(*seed, "seed", INT64_MAX); s.seeded = true;
+            s.seed = unsigned_integer(*seed, "seed", INT64_MAX); s.seeded = true; s.seed_source = "request";
         }
-        if (s.temperature > 0.0 && !engine_samples) {
-            if (config.sampling_policy == "reject")
-                throw ApiError(400, "invalid_request_error", "this server decodes greedy only; send temperature 0", "temperature");
+        if (s.requested_sample && !engine_samples) {
             note = "temperature ignored: this engine decodes greedy (exact)";
-            for (const auto* key : {"presence_penalty", "frequency_penalty", "repetition_penalty", "logit_bias"}) {
-                const auto* v = body.find(key);
-                if (v && ((v->is_number() && v->as_double() != (std::string(key) == "repetition_penalty" ? 1 : 0)) || (v->is_object() && v->size())))
-                    note = "temperature ignored: this engine executes greedy-logit-transform-v1";
-            }
             static_cast<SamplingParameters&>(s) = SamplingParameters{};
         } else if (s.temperature == 0.0 && (s.top_k != 0 || s.top_p != 1.0 || s.min_p != 0.0)) {
             note = "filters ignored at temperature 0 (greedy)";
         }
-        if (s.temperature > 0.0 && engine_samples) {  // the engine samples with float parameters: check those
+        if (s.requested_sample && engine_samples) {  // the engine samples with float parameters: check those
+            const auto& support = config.engine_sampling_filters;
+            const auto require_filter = [](const char* field, bool supported) {
+                if (!supported) throw ApiError(400, "invalid_request_error", std::string(field) + " is not supported by this sampling engine", field);
+            };
+            require_filter("top_k", s.top_k == 0 || support.top_k);
+            require_filter("top_p", s.top_p == 1.0 || support.top_p);
+            require_filter("min_p", s.min_p == 0.0 || support.min_p);
             if (!(static_cast<float>(s.temperature) > 0.0F))
                 throw ApiError(400, "invalid_request_error", "temperature is too small to sample with", "temperature");
             if (!(static_cast<float>(s.top_p) > 0.0F)) throw ApiError(400, "invalid_request_error", "top_p is too small to sample with", "top_p");
             if (!(static_cast<float>(s.min_p) < 1.0F)) throw ApiError(400, "invalid_request_error", "min_p is too close to 1 to sample with", "min_p");
         }
         if (s.temperature > 0.0 && !s.seeded) {
-            std::random_device entropy;
-            s.seed = ((static_cast<std::uint64_t>(entropy()) << 32U) | entropy()) & INT64_MAX;
+            // No seed in the request and none configured: a fresh one per request, so a repeated ("regenerate")
+            // request draws other uniforms. It is echoed (strix.seed, seed_source "random") and replays the request
+            // exactly when sent back. random_omitted_seed = false / STRIX_SERVE_RANDOM_SEED=0 keeps the command
+            // line's omitted seed instead. An explicit seed and temperature 0 never reach this branch.
+            const bool random = random_omitted_seed();
+            s.seed = random ? fresh_request_seed() : TokenSamplingPolicy{}.seed;
+            s.seed_source = random ? "random" : "fixed";
             s.seeded = true;
         }
         return s;
@@ -926,7 +991,8 @@ struct ApiService::Impl {
         double requested = config.default_max_tokens;
         for (const char* key : {"max_completion_tokens", "max_tokens"})
             if (const auto* v = body.find(key); v && !v->is_null()) {
-                if (!v->is_number() || v->as_double() < 1.0) throw ApiError(400, "invalid_request_error", std::string(key) + " must be a positive integer", key);
+                // Whole numbers only (a fraction was silently truncated); larger counts are clamped below.
+                if (!v->is_number() || v->as_double() < 1.0 || std::floor(v->as_double()) != v->as_double()) throw ApiError(400, "invalid_request_error", std::string(key) + " must be a positive integer", key);
                 requested = v->as_double();
                 break;
             }
@@ -942,7 +1008,10 @@ struct ApiService::Impl {
     void authorize(const HttpRequest& request) const {
         if (config.api_key.empty()) return;
         const auto bearer = request.header("authorization");
-        if (bearer == "Bearer " + config.api_key || request.header("x-api-key") == config.api_key) return;
+        // Both comparisons always run, each in time independent of the key content.
+        const bool by_bearer = secure_equal(bearer, "Bearer " + config.api_key);
+        const bool by_header = secure_equal(request.header("x-api-key"), config.api_key);
+        if (by_bearer || by_header) return;
         throw ApiError(401, "authentication_error", "invalid or missing API key");
     }
 
@@ -1056,7 +1125,11 @@ struct ApiService::Impl {
             auto effort = v->as_string();
             if (effort == "minimal") effort = "low";
             if (effort == "none") input.enable_thinking = false;
-            else input.reasoning_effort = effort;
+            else {
+                const auto& off = config.thinking_off_efforts;
+                if (std::find(off.begin(), off.end(), effort) != off.end()) input.enable_thinking = false;
+                input.reasoning_effort = effort;
+            }
         }
         std::string text;
         try { text = config.chat_renderer ? config.chat_renderer(input) : render_chat_template(input); }
@@ -1065,6 +1138,39 @@ struct ApiService::Impl {
         out.tokens = encode_prompt(text);
         out.thinking = !input.enable_thinking || *input.enable_thinking;
         out.tools = input.tools;
+        if (config.prefix_mark_block && config.prefix_intermediate_limit.value_or(0) &&
+            (!api_media || api_media->items.empty())) {
+            ChatTemplateInput head = input;
+            head.add_generation_prompt = false;
+            const MessageStartIdentity identity{config.model_id, config.prefix_mark_salt};
+            auto& history = head.messages.as_array();
+            while (history.size() > 1U && out.message_starts.size() < *config.prefix_intermediate_limit) {
+                history.pop_back();
+                try {
+                    const auto prefix = config.chat_renderer ? config.chat_renderer(head) : render_chat_template(head);
+                    const auto cut = message_start(text, out.tokens, prefix, identity, identity,
+                        [&](std::string_view part) { return tokenizer->encode(part, true); });
+                    if (cut && *cut % config.prefix_mark_block == 0 &&
+                        (out.message_starts.empty() || *cut < out.message_starts.back()))
+                        out.message_starts.push_back(*cut);
+                } catch (const ChatTemplateError&) {} // some templates cannot render a partial history
+            }
+            std::reverse(out.message_starts.begin(), out.message_starts.end());
+        }
+        // the session anchor: the same messages rendered without the generation header, when both sides of that
+        // seam tokenize as they do in the prompt (a text prompt of a request that names a session)
+        if (config.session_anchor && input.add_generation_prompt && (!api_media || api_media->items.empty()))
+            if (const auto* session = body.find("session"); session && session->is_string()) {
+                ChatTemplateInput head = input;
+                head.add_generation_prompt = false;
+                const MessageStartIdentity identity{"session-anchor", {}};
+                try {
+                    const auto history = config.chat_renderer ? config.chat_renderer(head) : render_chat_template(head);
+                    if (const auto cut = message_start(text, out.tokens, history, identity, identity,
+                            [&](std::string_view part) { return tokenizer->encode(part, true); }))
+                        out.session_anchor = *cut;
+                } catch (const ChatTemplateError&) {}
+            }
         // the stable prefix: the leading system messages and the tools rendered alone, when their tokens begin the prompt
         std::size_t lead = 0;
         while (lead + 1U < normalized.size()) {
@@ -1088,7 +1194,7 @@ struct ApiService::Impl {
     }
 
     std::shared_ptr<const ConstraintSpec> json_constraint(const Json& body, const ChatPrompt& prompt,
-        const SamplingParameters& sampling_params, const std::vector<std::string>& stops, bool responses = false) const {
+        const ResolvedSampling& sampling_params, const std::vector<std::string>& stops, bool responses = false) const {
         const Json* format = body.find("response_format");
         std::string prefix = "response_format";
         if (responses) {
@@ -1105,6 +1211,8 @@ struct ApiService::Impl {
         const auto& kind = type->as_string();
         if (kind == "text") return {};
         if (kind != "json_object" && kind != "json_schema") bad(prefix, "unsupported response format");
+        if (sampling_params.requested_sample && !sampled_constraints())
+            bad(prefix, "positive temperature with constraints requires sampled_constraints (see /v1/capabilities)");
         if (!config.engine_constraints) bad(prefix, "this engine does not execute constraints (see /v1/capabilities)");
         auto spec = std::make_shared<ConstraintSpec>();
         spec->identity = kind == "json_object" ? "json-object" : "strix-json-schema-v1";
@@ -1127,7 +1235,6 @@ struct ApiService::Impl {
                     ? "unsupported_schema_keyword" : "invalid_schema", e.keyword);
         }
         if (std::any_of(stops.begin(), stops.end(), [](const auto& stop) { return !stop.empty(); })) bad("stop", "stop strings cannot be combined with constraints");
-        if (sampling_params.temperature > 0.0) bad("temperature", "constraints require effective greedy selection");
         const auto* choice = body.find("tool_choice");
         const bool tools_off = choice && choice->is_string() && choice->as_string() == "none";
         if (const auto* tools = body.find("tools"); tools && tools->is_array() && tools->size() && !tools_off) bad("tools", "tools cannot be combined with constraints");
@@ -1142,7 +1249,7 @@ struct ApiService::Impl {
     }
     std::shared_ptr<const ConstraintSpec> selection_policy(const Json& body,
         std::shared_ptr<const ConstraintSpec> base, const std::vector<std::uint32_t>& prompt,
-        const SamplingParameters& params, bool completion = false) const {
+        const ResolvedSampling& params, bool completion = false) const {
         const auto bad = [](const std::string& field, const std::string& message) {
             throw ApiError(400, "invalid_request_error", message, field);
         };
@@ -1170,7 +1277,7 @@ struct ApiService::Impl {
         std::uint32_t top = 0;
         if (const auto* v = body.find("logprobs"); v && !v->is_null()) {
             const bool neutral = config.timed_completion_envelope && !config.engine_logprobs && ((v->is_bool() && !v->as_bool()) ||
-                (v->is_number() && exact_integer(v->number_source()) == std::optional<std::uint64_t>{0}));
+                (!params.requested_sample && v->is_number() && exact_integer(v->number_source()) == std::optional<std::uint64_t>{0}));
             if (neutral) { /* Legacy neutral scoring field: no target row scores. */ }
             else if (completion) {
                 if (!v->is_number() || v->as_double() < 0 || v->as_double() > 5 || std::floor(v->as_double()) != v->as_double())
@@ -1191,10 +1298,19 @@ struct ApiService::Impl {
         }
         if (const auto* v = body.find("prompt_logprobs"); v && !v->is_null() && !config.engine_prompt_logprobs)
             bad("prompt_logprobs", "this engine does not score prompt tokens (see /v1/capabilities)");
-        if (scores && !config.engine_logprobs) bad(body.find("logprobs") || body.find("include") ? "logprobs" : "top_logprobs", "this engine does not execute logprobs (see /v1/capabilities)");
-        if (t.active() && !config.engine_logit_transforms) bad(t.presence != 0 ? "presence_penalty" : t.frequency != 0 ? "frequency_penalty" : t.repetition != 1 ? "repetition_penalty" : "logit_bias", "this engine does not execute logit transforms (see /v1/capabilities)");
+        if (scores) {
+            const auto* field = body.find("logprobs") || body.find("include") ? "logprobs" : "top_logprobs";
+            if (params.requested_sample && !sampled_logprobs())
+                bad(field, "positive temperature with logprobs requires sampled_logprobs (see /v1/capabilities)");
+            if (!config.engine_logprobs) bad(field, "this engine does not execute logprobs (see /v1/capabilities)");
+        }
+        if (t.active()) {
+            const auto* field = t.presence != 0 ? "presence_penalty" : t.frequency != 0 ? "frequency_penalty" : t.repetition != 1 ? "repetition_penalty" : "logit_bias";
+            if (params.requested_sample && !sampled_transforms())
+                bad(field, "positive temperature with logit transforms requires sampled_transforms (see /v1/capabilities)");
+            if (!config.engine_logit_transforms) bad(field, "this engine does not execute logit transforms (see /v1/capabilities)");
+        }
         if (!scores && !t.active()) return base;
-        if (params.temperature > 0) bad("temperature", "logprobs and logit transforms require effective greedy selection; sampling is unavailable");
         auto spec = base ? std::make_shared<ConstraintSpec>(*base) : std::make_shared<ConstraintSpec>();
         spec->transform = std::move(t); spec->logprobs = scores; spec->top_logprobs = top; spec->prompt_ids = prompt;
         if (!base) spec->eos_ids = config.stop_tokens;
@@ -1225,7 +1341,7 @@ struct ApiService::Impl {
         out.set("tokens", std::move(tokens)); out.set("token_logprobs", std::move(values)); out.set("top_logprobs", std::move(tops)); out.set("text_offset", std::move(offsets)); return out;
     }
     std::shared_ptr<const ConstraintSpec> constraint(const Json& body, const ChatPrompt& prompt,
-        const SamplingParameters& params, const std::vector<std::string>& stops, std::uint32_t budget,
+        const ResolvedSampling& params, const std::vector<std::string>& stops, std::uint32_t budget,
         bool responses = false) const {
         auto base = selection_policy(body, json_constraint(body, prompt, params, stops, responses), prompt.tokens, params);
         const auto* options = body.find("strix");
@@ -1247,6 +1363,8 @@ struct ApiService::Impl {
         };
         if (!policy || !policy->is_string() || policy->as_string() != "thinking-budget-v1")
             bad("thinking_policy", "unknown thinking policy; expected thinking-budget-v1");
+        if (params.requested_sample && !sampled_thinking_budget())
+            bad("thinking_policy", "positive temperature with thinking budgets requires sampled_thinking_budget (see /v1/capabilities)");
         if (!config.engine_thinking_budget) bad("thinking_policy", "this engine does not execute thinking budgets");
         if (!prompt.thinking) bad("thinking_policy", "thinking is disabled for this request");
         const auto integer = [&](const char* field, std::uint32_t fallback, bool required) {
@@ -1269,11 +1387,8 @@ struct ApiService::Impl {
         spec->eos_ids = config.stop_tokens;
         const auto eos = tokenizer->eos_token();
         if (eos < tokenizer->vocab_size() && std::find(spec->eos_ids.begin(), spec->eos_ids.end(), eos) == spec->eos_ids.end()) spec->eos_ids.push_back(eos);
+        if (!thinking_closure_usable(*tokenizer, spec->eos_ids)) bad("thinking_policy", "missing usable end-thinking control token");
         const auto end = tokenizer->find("</think>");
-        if (end >= tokenizer->vocab_size() || tokenizer->token_bytes(end) != "</think>" ||
-            (tokenizer->type(end) != BpeTokenizer::TokenType::control && tokenizer->type(end) != BpeTokenizer::TokenType::user_defined) ||
-            std::find(spec->eos_ids.begin(), spec->eos_ids.end(), end) != spec->eos_ids.end())
-            bad("thinking_policy", "missing usable end-thinking control token");
         spec->end_thinking_id = end;
         thinking.closure_ids.push_back(end);
         const auto suffix = tokenizer->encode(thinking_answer_separator, false);
@@ -1287,7 +1402,6 @@ struct ApiService::Impl {
             bad("answer_room_tokens", "answer room plus thinking closure exceeds effective max_tokens");
         thinking.reasoning_limit = std::min(thinking.max_thinking_tokens,
             budget - thinking.answer_room_tokens - static_cast<std::uint32_t>(thinking.closure_ids.size()));
-        if (params.temperature > 0.0) bad("thinking_policy", "thinking budgets require effective greedy selection");
         if (std::any_of(stops.begin(), stops.end(), [](const auto& stop) { return !stop.empty(); })) bad("thinking_policy", "stop strings cannot be combined with thinking budgets");
         const auto* choice = body.find("tool_choice");
         const bool tools_off = choice && choice->is_string() && choice->as_string() == "none";
@@ -1296,16 +1410,17 @@ struct ApiService::Impl {
         spec->thinking = std::move(thinking);
         return spec;
     }
-    void selection_json(Json& out, const ConstraintSpec& spec, const ConstraintVerdict& verdict) const {
+    void selection_json(Json& out, const ConstraintSpec& spec, const ConstraintVerdict& verdict, bool sampled = false) const {
         out.set("selection_execution",Json(verdict.execution));
         out.set("selection_fallback",verdict.execution_fallback.empty()?Json():Json(verdict.execution_fallback));
         if (spec.transform.active()) {
             Json t = Json::object(); t.set("presence", Json(spec.transform.presence)); t.set("frequency", Json(spec.transform.frequency));
             t.set("repetition", Json(spec.transform.repetition)); t.set("bias_entries", Json(static_cast<std::uint64_t>(spec.transform.bias.size())));
-            out.set("transform", std::move(t)); out.set("unconstrained_greedy_equal", Json(false)); out.set("sampling", Json("greedy-logit-transform-v1")); out.set("sampling_effective", Json("greedy-logit-transform-v1"));
+            out.set("transform", std::move(t)); out.set("unconstrained_greedy_equal", Json(false));
+            if (!sampled) { out.set("sampling", Json("greedy-logit-transform-v1")); out.set("sampling_effective", Json("greedy-logit-transform-v1")); }
         }
         if (spec.logprobs) {
-            Json scoring = Json::object(); scoring.set("basis", Json("target-row-log-softmax"));
+            Json scoring = Json::object(); scoring.set("basis", Json(sampled ? "sampling-distribution" : "target-row-log-softmax"));
             scoring.set("execution", Json(config.scoring_execution));
             scoring.set("precision", Json(config.scoring_precision));
             scoring.set("values", Json(spec.transform.active() ? "transformed" : "raw"));
@@ -1415,8 +1530,8 @@ struct ApiService::Impl {
             const auto tokens = ticket->wait(std::chrono::milliseconds(200), done, !ticket->cancelled());
             family_deltas();
             for (const auto id : tokens) {
-                if (out.family) continue;
-                if (config.timed_completion_envelope) {
+                if (out.family) { out.token_ids.push_back(id); continue; }  // the family presents the text; the IDs stay the shared answer
+                if (config.timed_completion_envelope && !(spec && spec->logprobs)) {
                     out.token_ids.push_back(id);
                     if ((on_text || on_delta) && !is_stop_token(id) && !stopped) {
                         const auto text = filter.push(utf8.push(tokenizer->token_bytes(id)));
@@ -1453,6 +1568,7 @@ struct ApiService::Impl {
             if (client_alive && !client_alive()) ticket->cancel();
             if (!done && !ticket->cancelled() && idle && !idle()) ticket->cancel();
         }
+        if (out.family && out.family->finish_tokens) out.family->finish_tokens();
         family_deltas();
         if (out.family && !stopped) family_reasoning(reasoning_filter->finish());
         if (spec && (spec->program || spec->thinking)) { if (!emit(utf8.flush())) ticket->cancel(); }
@@ -1487,8 +1603,13 @@ struct ApiService::Impl {
         return out;
     }
 
-    std::shared_ptr<GenerationTicket> submit(std::vector<std::uint32_t> prompt, std::uint32_t max_tokens, const SamplingParameters& sampling,
-        const Json& body, std::uint32_t stable_prefix = 0, std::shared_ptr<const ConstraintSpec> spec = {}, std::shared_ptr<GenerationContext> context = {}) {
+    std::shared_ptr<GenerationTicket> submit(std::vector<std::uint32_t> prompt, std::uint32_t max_tokens, const ResolvedSampling& sampling,
+        const Json& body, std::uint32_t stable_prefix = 0, std::shared_ptr<const ConstraintSpec> spec = {},
+        std::shared_ptr<GenerationContext> context = {}, std::vector<std::uint32_t> message_starts = {},
+        std::uint32_t session_anchor = 0) {
+        const levers::RequestScope lever_scope(*queue.request_levers(), levers::RequestScope::Layer::startup);
+        if (sampling.requested_sample && !engine_samples && config.sampling_policy == "reject")
+            throw ApiError(400, "invalid_request_error", "sampling is refused on this server (sampling policy reject): send temperature 0 and no top_k, top_p or min_p", "temperature");
         (void)bool_or(body, "return_token_ids", false); // reject malformed presentation before admission
         const bool trace_emissions = bool_or(body, "return_token_emissions", false);
         if (api_request_scope) {
@@ -1517,6 +1638,9 @@ struct ApiService::Impl {
         job.prompt = std::move(prompt);
         if (api_media && api_media->table) job.embeds = api_media->table; // resolves the virtual ids of this prompt
         job.stable_prefix = stable_prefix;
+        job.prefix_intermediate_limit = config.prefix_intermediate_limit;
+        job.message_starts = std::move(message_starts);
+        job.session_anchor = session_anchor;  // cleared below unless the job is a named-session turn
         job.max_tokens = max_tokens;
         job.stop_tokens = config.stop_tokens;
         job.sampling = sampling;
@@ -1528,17 +1652,20 @@ struct ApiService::Impl {
                 job.session = session->as_string();
             }
         }
-        if (const auto* session = body.find("session"); config.sessions_enabled && !config.session_error_envelope && session && !session->is_null()) {
+        if (const auto* session = body.find("session"); (config.sessions_enabled || config.full_history_sessions) &&
+            !config.session_error_envelope && session && !session->is_null()) {
             if (!session->is_string() || session->as_string().empty() || session->as_string().size() > 128)
                 throw ApiError(400, "invalid_request_error", "session requires a valid string id", "session");
-            job.session_id = session->as_string();
-            if (!std::all_of(job.session_id.begin(), job.session_id.end(), [](unsigned char c) {
+            const auto& id = session->as_string();
+            if (!std::all_of(id.begin(), id.end(), [](unsigned char c) {
                 return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                     (c >= '0' && c <= '9') || c == '-' || c == '_';
             })) throw ApiError(400, "invalid_request_error", "invalid session id", "session");
-            if (sampling.temperature > 0.0)
+            if (config.full_history_sessions) job.cache_conversation = id;
+            else job.session_id = id;
+            if (!job.session_id.empty() && sampling.temperature > 0.0)
                 throw ApiError(400, "invalid_request_error", "sessions require greedy sampling", "temperature");
-            if (job.constraint)
+            if (!job.session_id.empty() && job.constraint)
                 throw ApiError(400, "invalid_request_error", "sessions do not support constrained output", "session");
         }
         if (const auto* ngram = body.find("ngram_draft"); ngram && !ngram->is_null()) {
@@ -1576,6 +1703,7 @@ struct ApiService::Impl {
         if (!job.session_id.empty() && (job.ngram_draft.value_or(false) || job.tool_draft.value_or(false) ||
             job.ngram_peers.value_or(false) || job.draft_depth_max || job.copy_rows || job.window_rows))
             throw ApiError(400, "invalid_request_error", "session mode requires its fixed draft policy; request draft overrides are unsupported");
+        if (job.session_id.empty()) job.session_anchor = 0;
         if (api_request_scope) {
             job.client_gone = [connection = api_request_scope->connection] { return connection->gone(); };
             if (config.prepare_job) family_call([&] { config.prepare_job(api_request_scope->request, body, job); });
@@ -1654,6 +1782,23 @@ struct ApiService::Impl {
             config.timed_completion_envelope ? "invalid_request_error" : "server_error", o.error, "", o.stats.error_code);
     }
     // "return_token_ids": true adds the generated token IDs (stop token included) for exactness checks.
+    // The per-request timing split every engine already measures (GenerationStats), under `timings`.
+    static Json request_timings_json(const Outcome& o) {
+        const auto& st = o.stats;
+        const std::uint64_t reused = st.cached_tokens + st.imported_tokens;
+        const std::uint64_t computed = st.prompt_tokens - std::min(st.prompt_tokens, reused);
+        Json t = Json::object();
+        t.set("queue_ms", Json(st.queue_ms));
+        t.set("prompt_n", Json(st.prompt_tokens));
+        t.set("cache_n", Json(reused));
+        t.set("prompt_ms", Json(st.prefill_ms));
+        t.set("prompt_per_second", Json(st.prefill_ms > 0 ? 1000.0 * static_cast<double>(computed) / st.prefill_ms : 0.0));
+        t.set("predicted_n", Json(o.output_tokens));
+        t.set("predicted_ms", Json(st.decode_ms));
+        t.set("predicted_per_second", Json(st.decode_ms > 0 ? 1000.0 * static_cast<double>(o.output_tokens) / st.decode_ms : 0.0));
+        return t;
+    }
+    static void request_declines_json(Json& out, const GenerationStats& stats) { set_declined_levers(out, stats.declined); }
     Json engine_json(const Outcome& o, const std::string& note, const Json& body) const { return with_media(engine_json_text(o, note, body)); }
     Json engine_json_text(const Outcome& o, const std::string& note, const Json& body) const {
         Json e = Json::object();
@@ -1694,7 +1839,8 @@ struct ApiService::Impl {
             e.set("draft_sources", std::move(d)); // [shadow, scored, right rows, frame cycles, frame shadows]
         }
         for (const auto& [name, value] : o.stats.engine_extra) e.set(name, parse_json(value));
-        if (o.constraint && o.stats.constraint) selection_json(e, *o.constraint, *o.stats.constraint);
+        set_declined_levers(e, o.stats.declined);
+        if (o.constraint && o.stats.constraint) selection_json(e, *o.constraint, *o.stats.constraint, o.stats.sampling == "sampling-v1");
         return e;
     }
     // The applied policy: alone at the start of a stream (o == nullptr), after the engine members at its end.
@@ -1704,21 +1850,35 @@ struct ApiService::Impl {
     Json receipt_text(const Outcome* o, const std::string& note, const Json& body, std::uint32_t limit, const ResolvedSampling& resolved, std::shared_ptr<const ConstraintSpec> spec = {}) const {
         if (spec && !config.stream_receipts) {
             Json out = Json::object();
-            selection_json(out, *spec, o && o->stats.constraint ? *o->stats.constraint : initial_verdict(*spec));
+            selection_json(out, *spec, o && o->stats.constraint ? *o->stats.constraint : initial_verdict(*spec), resolved.temperature > 0.0);
+            if (o) request_declines_json(out, o->stats);
             if (!note.empty()) out.set("note", Json(note));
             return out;
         }
-        if (o && o->family && !o->family->receipt.is_null()) return o->family->receipt;
+        if (o && o->family && !o->family->receipt.is_null()) {
+            // A family that states its own receipt keeps every member of it; the members every server answers the same
+            // way (requested token IDs, timings and declines) come from the shared schema, never twice.
+            if (!o->family->receipt.is_object()) return o->family->receipt;
+            Json out(o->family->receipt.as_object());  // a copy: Json containers share storage
+            const auto shared = engine_json_text(*o, note, body);
+            for (const char* key : {"token_ids", "queue_ms", "prefill_ms", "decode_ms", "decode_tokens_per_second", "declined"})
+                if (const auto* value = shared.find(key); value && !out.find(key)) out.set(key, *value);
+            return out;
+        }
         auto out = o ? engine_json(*o, note, body) : Json::object();
-        if (spec && !o) selection_json(out, *spec, initial_verdict(*spec));
+        if (spec && !o) selection_json(out, *spec, initial_verdict(*spec), resolved.temperature > 0.0);
         if (!note.empty()) out.set("note", Json(note));
         const bool requested_sample = resolved.requested_sample;
         out.set("sampling_requested", Json(requested_sample ? "sample" : "greedy"));
         const auto selection = spec ? spec : o ? o->constraint : nullptr;
-        const std::string effective = selection && selection->transform.active() ? "greedy-logit-transform-v1" : requested_sample && engine_samples ? "sample" : "greedy";
+        const std::string effective = resolved.temperature > 0.0 ? "sample" :
+            selection && selection->transform.active() ? "greedy-logit-transform-v1" : "greedy";
         out.set("sampling_effective", Json(effective));
         out.set("filters", resolved.filters);
-        if (resolved.temperature > 0.0) out.set("seed", Json(resolved.seed));
+        if (resolved.temperature > 0.0) {
+            out.set("seed", Json(resolved.seed));
+            out.set("seed_source", Json(resolved.seed_source));
+        }
         out.set("max_tokens_effective", Json(static_cast<std::uint64_t>(limit)));
         const auto* requested = body.find("max_completion_tokens");
         if (!requested || requested->is_null()) requested = body.find("max_tokens");
@@ -1755,7 +1915,11 @@ struct ApiService::Impl {
     AssistantOutput parsed_output(const Outcome& o, const ChatPrompt& prompt) const {
         if (o.constraint && (o.constraint->program || o.constraint->thinking)) return parsed_turn(o, prompt);
         auto parsed = parsed_turn(o, prompt);
-        if (prompt.tools_off) withhold_tool_calls(parsed, withheld_marker(prompt));
+        if (prompt.tools_off) {
+            const std::string_view marker = o.family && o.family->tool_frames_parsed
+                ? std::string_view{} : std::string_view(withheld_marker(prompt));
+            withhold_tool_calls(parsed, marker);
+        }
         return parsed;
     }
     // The marker the stream splitter holds the text from: with tool_choice "none" the family's withhold marker.
@@ -1809,12 +1973,22 @@ struct ApiService::Impl {
         return error;
     }
 
+    static void require_one_candidate(const Json& body) {
+        for (const char* key : {"n", "best_of"}) {
+            const auto* value = body.find(key);
+            if (!value || value->is_null()) continue;
+            if (value->is_number() && value->as_double() == 1.0) continue;
+            const std::string field(key);
+            throw ApiError(400, "invalid_request_error", value->is_number() && value->as_double() > 1.0 ?
+                field + " > 1 is not supported; send " + field + " = 1" : field + " must be 1", field);
+        }
+    }
+
     void chat_completions(const HttpRequest&, HttpResponseWriter& response, const Json& request_body) {
         ApiMediaGuard media_guard;
         const Json& body = media_in(request_body, media::Api::chat_completions);
+        require_one_candidate(body);
         const auto prompt = chat_prompt(body);
-        if (const auto* n = body.find("n"); n && n->is_number() && n->as_int() != 1)
-            throw ApiError(400, "invalid_request_error", "only n = 1 is supported", "n");
         std::string note;
         const auto sampling_params = sampling(body, note, true);
         const auto stops = stop_strings(body.find("stop"));
@@ -1826,7 +2000,8 @@ struct ApiService::Impl {
         const auto limit = max_tokens(body, prompt.tokens.size());
         const auto spec = constraint(body, prompt, sampling_params, stops, limit);
         const auto initial_receipt = config.stream_receipts || spec ? receipt(nullptr, note, body, limit, sampling_params, spec) : Json();
-        auto ticket = submit(prompt.tokens, limit, sampling_params, body, prompt.stable_prefix, spec, prompt.context);
+        auto ticket = submit(prompt.tokens, limit, sampling_params, body, prompt.stable_prefix, spec, prompt.context,
+                             std::move(prompt.message_starts), prompt.session_anchor);
         queue_headers(response, *ticket);
         const auto id = completion_id(config.chat_id_prefix);
         const auto created = unix_now();
@@ -1838,7 +2013,7 @@ struct ApiService::Impl {
                 ApiError error(outcome.stats.error_status ? outcome.stats.error_status : 500, "server_error", outcome.error, "", outcome.stats.error_code);
                 if (spec && outcome.stats.constraint) {
                     error.strix = Json::object();
-                    selection_json(error.strix, *spec, *outcome.stats.constraint);
+                    selection_json(error.strix, *spec, *outcome.stats.constraint, sampling_params.temperature > 0.0);
                 }
                 throw error;
             }
@@ -1852,7 +2027,7 @@ struct ApiService::Impl {
             Json choice = Json::object();
             choice.set("index", Json(0));
             choice.set("message", std::move(message));
-            if (!config.compact_chat_envelope) choice.set("logprobs", spec && spec->logprobs ? chat_scores(outcome.scores) : Json());
+            if (!config.compact_chat_envelope || (spec && spec->logprobs)) choice.set("logprobs", spec && spec->logprobs ? chat_scores(outcome.scores) : Json());
             choice.set("finish_reason", Json(finish));
             Json out = Json::object();
             out.set("id", Json(id)); out.set("object", Json("chat.completion")); out.set("created", Json(created));
@@ -1863,8 +2038,10 @@ struct ApiService::Impl {
             if (!config.compact_chat_envelope) out.set("system_fingerprint", Json("strix-" + outcome.stats.sampling));
             if (config.timed_completion_envelope) completion_data(out, outcome, body, note);
             else out.set("strix", (config.stream_receipts ? receipt(&outcome, note, body, limit, sampling_params) : engine_json(outcome, note, body)));
-            response.send(200, "application/json", out.dump());
+            if (config.request_timings && !config.timed_completion_envelope) out.set("timings", request_timings_json(outcome));
+            // Publish before the reply is visible on a different connection (e.g. GET /api/status).
             finish_entry(entry, outcome);
+            response.send(200, "application/json", out.dump());
             return;
         }
         stream_admission(ticket, body, response, "server_error");
@@ -1882,7 +2059,7 @@ struct ApiService::Impl {
             Json choice = Json::object();
             choice.set("index", Json(0));
             choice.set("delta", std::move(delta));
-            if (!config.compact_chat_envelope) choice.set("logprobs", spec && spec->logprobs ? chat_scores(pending_scores) : Json());
+            if (!config.compact_chat_envelope || (spec && spec->logprobs)) choice.set("logprobs", spec && spec->logprobs ? chat_scores(pending_scores) : Json());
             pending_scores = Json::array();
             choice.set("finish_reason", finish);
             Json out = Json::object();
@@ -1971,6 +2148,7 @@ struct ApiService::Impl {
             out.set("usage", usage_json(outcome));
             if (config.timed_completion_envelope) completion_data(out, outcome, body, note, false);
             else if (!config.compact_chat_envelope) out.set("strix", (config.stream_receipts ? receipt(&outcome, note, body, limit, sampling_params) : engine_json(outcome, note, body)));
+            if (config.request_timings && !config.timed_completion_envelope) out.set("timings", request_timings_json(outcome));
             writer.write("data: " + out.dump() + "\n\n");
         }
         writer.write("data: [DONE]\n\n");
@@ -1996,7 +2174,7 @@ struct ApiService::Impl {
         if (const auto* v = body.find("truncation"); v && !v->is_null() && !(v->is_string() && v->as_string() == "disabled"))
             reject("truncation", "only truncation disabled is supported (a prompt that does not fit is refused)");
         if (const auto* v = body.find("max_tool_calls"); v && !v->is_null()) reject("max_tool_calls", "max_tool_calls is not supported");
-        if (const auto* n = body.find("n"); n && (!n->is_number() || n->as_double() != 1.0)) reject("n", "only n = 1 is supported");
+        require_one_candidate(body);
         if (const auto* text = body.find("text")) {
             if (!text->is_object()) reject("text.format", "text.format must be {type:text}");
             if (const auto* verbosity = text->find("verbosity"); verbosity && !verbosity->is_null() &&
@@ -2155,7 +2333,8 @@ struct ApiService::Impl {
         const auto progress_interval = progress_seconds(chat);
         const auto limit = max_tokens(chat, prompt.tokens.size());
         const auto spec = constraint(body, prompt, params, stops, limit, true);
-        auto ticket = submit(prompt.tokens, limit, params, chat, prompt.stable_prefix, spec, prompt.context);
+        auto ticket = submit(prompt.tokens, limit, params, chat, prompt.stable_prefix, spec, prompt.context,
+                             std::move(prompt.message_starts), prompt.session_anchor);
         const auto id = config.timed_completion_envelope ? completion_id("resp_") : random_id("resp_");
         const auto created = unix_now();
         RecentRequest entry{id, "responses", "ok", created};
@@ -2211,7 +2390,7 @@ struct ApiService::Impl {
                 ApiError error(o.stats.error_status ? o.stats.error_status : 500, "server_error", o.error, "", o.stats.error_code);
                 if (spec && o.stats.constraint) {
                     error.strix = Json::object();
-                    selection_json(error.strix, *spec, *o.stats.constraint);
+                    selection_json(error.strix, *spec, *o.stats.constraint, params.temperature > 0.0);
                 }
                 throw error;
             }
@@ -2223,7 +2402,9 @@ struct ApiService::Impl {
             output.push(item(false, parsed.content, random_id("msg_"), status));
             if (parsed.tool_calls.is_array()) for (std::size_t i = 0; i < parsed.tool_calls.size(); ++i)
                 output.push(function_item(parsed.tool_calls.as_array()[i], call_status(parsed, i)));
-            response.send(200, "application/json", envelope(&o, std::move(output), status).dump()); finish_entry(entry, o); return;
+            const auto reply = envelope(&o, std::move(output), status).dump();
+            finish_entry(entry, o);
+            response.send(200, "application/json", reply); return;
         }
         if (!response.begin_stream(200, "text/event-stream", config.timed_completion_envelope ? Headers{{"Cache-Control","no-cache"}} : Headers{})) { ticket->cancel(); return; }
         StreamWriter writer{response, interval, progress_interval};
@@ -2319,9 +2500,7 @@ struct ApiService::Impl {
         const auto* prompt_value = body.find("prompt");
         if (!prompt_value) throw ApiError(400, "invalid_request_error", "prompt is required", "prompt");
         // One candidate and no insertion; numeric logprobs requests scores, including zero.
-        for (const char* key : {"n", "best_of"})
-            if (const auto* v = body.find(key); v && !v->is_null() && (!v->is_number() || v->as_double() != 1.0))
-                throw ApiError(400, "invalid_request_error", std::string("only ") + key + " = 1 is supported", key);
+        require_one_candidate(body);
         if (const auto* v = body.find("suffix"); v && !v->is_null() && !(v->is_string() && v->as_string().empty()))
             throw ApiError(400, "invalid_request_error", "suffix is not supported by this server yet", "suffix");
         std::vector<std::uint32_t> prompt;
@@ -2360,7 +2539,7 @@ struct ApiService::Impl {
         const auto chunk = [&](const std::string& text, const Json& finish, bool final_usage, const Outcome* outcome) {
             Json choice = Json::object();
             choice.set("index", Json(0)); choice.set("text", Json(sanitize_utf8(text)));
-            if (!config.timed_completion_envelope) choice.set("logprobs", spec && spec->logprobs ? completion_scores(outcome && !stream ? outcome->scores : pending_scores, text_offset) : Json());
+            if (!config.timed_completion_envelope || (spec && spec->logprobs)) choice.set("logprobs", spec && spec->logprobs ? completion_scores(outcome && !stream ? outcome->scores : pending_scores, text_offset) : Json());
             pending_scores = Json::array(); choice.set("finish_reason", finish);
             Json out = Json::object();
             out.set("id", Json(id)); out.set("object", Json("text_completion")); out.set("created", Json(created));
@@ -2368,6 +2547,7 @@ struct ApiService::Impl {
             Json choices = Json::array(); choices.push(std::move(choice));
             out.set("choices", std::move(choices));
             if (final_usage && outcome) { if (!stream || !config.timed_completion_envelope) out.set("usage", usage_json(*outcome)); if (config.timed_completion_envelope) completion_data(out,*outcome,body,note); else out.set("strix", (config.stream_receipts ? receipt(outcome, note, body, limit, sampling_params) : engine_json(*outcome, note, body))); }
+            if (final_usage && outcome && config.request_timings && !config.timed_completion_envelope) out.set("timings", request_timings_json(*outcome));
             if (stream && (config.stream_receipts || spec) && first_chunk && !outcome) out.set("strix", initial_receipt);
             first_chunk = false;
             return out;
@@ -2375,8 +2555,9 @@ struct ApiService::Impl {
         if (!stream) {
             auto outcome = drive(ticket, stops, {}, [&] { return !response.client_gone(); }, {}, spec);
             if (!outcome.error.empty()) execution_error(outcome, body);
-            response.send(200, "application/json", chunk(outcome.text, Json(outcome.finish == "cancelled" ? "stop" : outcome.finish), true, &outcome).dump());
+            const auto reply = chunk(outcome.text, Json(outcome.finish == "cancelled" ? "stop" : outcome.finish), true, &outcome).dump();
             finish_entry(entry, outcome);
+            response.send(200, "application/json", reply);
             return;
         }
         stream_admission(ticket, body, response, "server_error");
@@ -2505,6 +2686,7 @@ struct ApiService::Impl {
     void messages(const HttpRequest&, HttpResponseWriter& response, const Json& request_body) {
         ApiMediaGuard media_guard;
         const Json& body = media_in(request_body, media::Api::messages);
+        require_one_candidate(body);
         refuse_unexecuted(body, false, false);
         bool thinking = false;
         auto chat = anthropic_to_chat(body, thinking);
@@ -2516,6 +2698,8 @@ struct ApiService::Impl {
         std::string note;
         const auto sampling_params = sampling(body, note);
         if (const auto* t = body.find("thinking"); thinking && t && t->is_object() && t->find("budget_tokens")) {
+            if (sampling_params.requested_sample && !(config.enforce_anthropic_thinking_budget && sampled_thinking_budget()))
+                throw ApiError(400, "invalid_request_error", "positive temperature with thinking.budget_tokens requires enforced sampled_thinking_budget (see /v1/capabilities)", "thinking.budget_tokens");
             if (config.engine_thinking_budget && config.enforce_anthropic_thinking_budget) {
                 Json options = Json::object(); options.set("thinking_policy", Json("thinking-budget-v1"));
                 options.set("max_thinking_tokens", *t->find("budget_tokens")); chat.set("strix", std::move(options));
@@ -2531,7 +2715,8 @@ struct ApiService::Impl {
         const auto limit = max_tokens(body, prompt.tokens.size());
         const auto spec = constraint(chat, prompt, sampling_params, stops, limit);
         const auto initial_receipt = config.stream_receipts || spec ? receipt(nullptr, note, body, limit, sampling_params, spec) : Json();
-        auto ticket = submit(prompt.tokens, limit, sampling_params, body, prompt.stable_prefix, spec, prompt.context);
+        auto ticket = submit(prompt.tokens, limit, sampling_params, body, prompt.stable_prefix, spec, prompt.context,
+                             std::move(prompt.message_starts), prompt.session_anchor);
         queue_headers(response, *ticket);
         const auto id = config.timed_completion_envelope ? completion_id("msg_") : random_id("msg_");
         RecentRequest entry{id, "messages", "ok", unix_now()};
@@ -2554,7 +2739,7 @@ struct ApiService::Impl {
             if (!outcome.error.empty()) {
                 ApiError error(outcome.stats.error_status ? outcome.stats.error_status : 500, "api_error", outcome.error, "", outcome.stats.error_code);
                 if (spec && outcome.stats.constraint) {
-                    error.strix = Json::object(); selection_json(error.strix, *spec, *outcome.stats.constraint);
+                    error.strix = Json::object(); selection_json(error.strix, *spec, *outcome.stats.constraint, sampling_params.temperature > 0.0);
                 }
                 throw error;
             }
@@ -2581,8 +2766,8 @@ struct ApiService::Impl {
             out.set("usage", usage(outcome));
             out.set("strix", (config.stream_receipts ? receipt(&outcome, note, body, limit, sampling_params) : engine_json(outcome, note, body)));
             if (config.timed_completion_envelope) out.set("timings", timing_data(note, &outcome));
-            response.send(200, "application/json", out.dump());
             finish_entry(entry, outcome);
+            response.send(200, "application/json", out.dump());
             return;
         }
         stream_admission(ticket, body, response, "api_error");
@@ -2762,7 +2947,8 @@ struct ApiService::Impl {
             out.set("observed", std::move(o));
         }
         if (config.status_extra) config.status_extra(out);
-        deployment_status(out, config.deployment, queue, config.http_slots);
+        // Same slot source as the status_data route below: status_slots is capacity metadata without slot headers.
+        deployment_status(out, config.deployment, queue, config.status_slots.value_or(config.http_slots));
         return out;
     }
     std::string metrics() {
@@ -2821,6 +3007,10 @@ ApiChatPrompt ApiService::prepare_chat_prompt(const Json& body) const {
     return impl_->chat_prompt(impl_->media_in(body, media::Api::chat_completions));
 }
 void ApiService::set_state(std::string state) { const std::lock_guard lock(impl_->mutex); impl_->state = std::move(state); }
+void ApiService::wait_for_failed_health(std::chrono::milliseconds timeout) {
+    std::unique_lock lock(impl_->mutex);
+    impl_->failed_health.wait_for(lock, timeout, [&] { return impl_->failed_health_served; });
+}
 
 void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_response) {
     auto& impl = *impl_;
@@ -2863,24 +3053,52 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             std::string state;
             { const std::lock_guard lock(impl.mutex); state = impl.state; }
             if (impl.queue.draining() && state != "failed") state = "draining";
+            BackendHealth pair_evidence;
+            if (const auto* pair_transport = impl.config.pair_transport) {
+                pair_evidence.pair_failure = pair_transport->pair_failure();
+                if (pair_evidence.pair_failure) state = "failed";
+                pair_evidence.required_ranks = 2U;
+                pair_evidence.responsive_ranks = state == "ready" && pair_transport->peer_recently_responsive() ? 2U : 0U;
+                if (pair_evidence.responsive_ranks == 2U) pair_evidence.proof = BackendProof::control_only;
+            }
+            const auto send_health = [&](int status, const Json& body) {
+                response.send(status, "application/json", body.dump());
+                if (state == "failed") {
+                    const std::lock_guard lock(impl.mutex);
+                    impl.failed_health_served = true;
+                    impl.failed_health.notify_all();
+                }
+            };
             if (impl.config.health_record && serve_health_record_enabled()) {
-                BackendHealth evidence;
+                auto evidence = pair_evidence;
                 try {
                     if (impl.config.health_record->backend_probe_enabled && impl.config.health_provider)
                         evidence = impl.config.health_provider();
                 } catch (...) { evidence.state = BackendState::failed; }
+                if (pair_evidence.required_ranks) {
+                    evidence.required_ranks = pair_evidence.required_ranks;
+                    evidence.responsive_ranks = pair_evidence.responsive_ranks;
+                    evidence.pair_failure = pair_evidence.pair_failure;
+                    // A pair control response proves reachability only.
+                    if (evidence.proof == BackendProof::none) evidence.proof = pair_evidence.proof;
+                }
                 auto health = render_health(*impl.config.health_record, evidence, state,
                     impl.config.model_id, impl.queue.snapshot(),
                     impl.config.capabilities ? std::string_view(impl.capabilities_id) : std::string_view{});
                 deployment_health(health.body, impl.config.deployment);
-                response.send(health.status, "application/json", health.body.dump());
+                send_health(health.status, health.body);
                 return;
             }
             const bool failed = state == "failed", draining = state == "draining";
             Json out = Json::object(); out.set("status", Json(failed ? "failed" : draining ? "draining" : "ok")); if (!impl.config.minimal_metadata) out.set("model", Json(impl.config.model_id));
             if (impl.config.capabilities && !impl.config.minimal_metadata) out.set("capabilities_id", Json(impl.capabilities_id));
+            if (pair_evidence.required_ranks) {
+                auto backend = Json::object();
+                render_pair_health(backend, pair_evidence);
+                out.set("backend", std::move(backend));
+            }
             deployment_health(out, impl.config.deployment);
-            response.send(failed || draining ? 503 : 200, "application/json", out.dump());
+            send_health(failed || draining ? 503 : 200, out);
             return;
         }
         if (request.method == "GET" && request.path == "/metrics") { impl.arm(); response.send(200, "text/plain; version=0.0.4", (impl.config.metrics_data ? impl.config.metrics_data(impl.queue.snapshot()) : impl.metrics())); return; }
@@ -2899,10 +3117,15 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             if (keyed && data.is_object() && power::sampler_enabled()) data.set("power", parse_json(power::status_json()));
             // Shared route receipt (process totals, levers, explicitly set switches): same view, same access rule as power.
             if (keyed && data.is_object() && ::strix::route::enabled()) data.set("route", parse_json(::strix::route::json()));
+            // STRIX_MOE_ROUTE_STATS=1: the MoE route tap's receipt so far (union per visit and image, bytes), same access rule.
+            if (keyed && data.is_object())
+                if (const auto moe_route = ::strix::moe::route_stats_status(); !moe_route.empty())
+                    data.set("moe_route", parse_json(moe_route));
             response.send(200, "application/json", data.dump());
             return;
         }
         impl.authorize(request);
+        if (refuse_unexpected_worker(request, response, impl.config.deployment)) return;
         if (ollama_route) { impl.ollama_api(request, response); return; }
         if (handle_deployment_route(request, response, impl.queue, impl.config.deployment, impl.config.on_drain)) return;
         if (request.method == "GET" && request.path == "/v1/cache/stats" && impl.config.state_cache_stats) {
@@ -2997,10 +3220,15 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         response.send(e.status,"application/json",session_error(e.code,e.what()).dump());
     } catch (const ApiError& e) {
         RecentRequest entry{"", request.path, "error", unix_now()};
-        if (e.status() >= 500) impl.record(entry);
+        if (e.status() >= 500) {
+            impl.record(entry);
+            std::fprintf(stderr, "strix-http-error/v1 status=%d path=%s error=%s\n", e.status(), request.path.c_str(),
+                         e.what());
+        }
         response.send(e.status(), "application/json", error_body(e));
     } catch (const std::exception& e) {
         impl.record(RecentRequest{"", request.path, "error", unix_now()});
+        std::fprintf(stderr, "strix-http-error/v1 status=500 path=%s error=%s\n", request.path.c_str(), e.what());
         response.send(500, "application/json", error_body(ApiError(500, anthropic ? "api_error" : "server_error", e.what())));
     }
 }

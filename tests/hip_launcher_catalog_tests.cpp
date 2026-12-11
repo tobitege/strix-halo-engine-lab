@@ -15,10 +15,12 @@
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/kernel_registry.hpp"
 #include "strix/model_contract.hpp"
-#include "strix/q8_projection_organization.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 #include "strix/integer_projection_runtime.hpp"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <set>
@@ -322,6 +324,46 @@ int main() {
         strix::compile_launch_plan(compiled, explicit_no_islands).plan_identity,
         "explicit absent island owner preserves ordinary launcher identity");
     {
+        // The shared catalogue route is available at every width and hands back the retained launchers: the plan
+        // it builds is the registry plan field for field (same identity, functions, user data, preflight).
+        const auto same_plan = [](const strix::CompiledLaunchPlan& a, const strix::CompiledLaunchPlan& b) {
+            if (a.plan_identity != b.plan_identity || a.execution_identity != b.execution_identity ||
+                a.steps.size() != b.steps.size())
+                return false;
+            for (std::size_t i = 0; i < a.steps.size(); ++i) {
+                const auto& x = a.steps[i];
+                const auto& y = b.steps[i];
+                if (x.step_id != y.step_id || x.op != y.op || x.runtime_step != y.runtime_step ||
+                    x.implementation_identity != y.implementation_identity || x.function != y.function ||
+                    x.user_data != y.user_data || x.preflight != y.preflight)
+                    return false;
+            }
+            return true;
+        };
+        const auto set_catalogue = [](const char* value) {
+#ifdef _WIN32
+            (void)_putenv_s("STRIX_HIP_CATALOGUE_STEP", value ? value : "");
+#else
+            if (value) (void)::setenv("STRIX_HIP_CATALOGUE_STEP", value, 1);
+            else (void)::unsetenv("STRIX_HIP_CATALOGUE_STEP");
+#endif
+        };
+        for (const std::uint32_t rows : {1U, 2U, 8U, 9U, 32U, 33U, 512U}) {
+            auto wide = compiled;
+            wide.logical_rows = rows;
+            const auto incumbent = strix::compile_launch_plan(wide, launchers);
+            set_catalogue("1");
+            const auto resident = strix::HipLauncherCatalog::compile_resident_step(wide, launchers);
+            expect(resident.catalogued_steps == wide.execution.steps.size(),
+                "explicit resident plan binds every serial stage through the shared catalogue at every width");
+            expect(same_plan(resident, incumbent), "catalogue plan equals the registry plan");
+            set_catalogue(nullptr);
+            const auto control = strix::HipLauncherCatalog::compile_resident_step(wide, launchers);
+            expect(control.catalogued_steps == 0 && same_plan(control, incumbent),
+                "unset STRIX_HIP_CATALOGUE_STEP keeps the registry-only control with the same plan");
+        }
+    }
+    {
         strix::HipLauncherCatalogConfig island_config;
         island_config.virtual_q8_gdn_input = true;
         island_config.prefetch_q8_gdn_input = true;
@@ -568,6 +610,36 @@ int main() {
                 "every deferred HC catalog variant requires the lane-chain recipe");
         }
         expect(deferred_variants==1U,"deferred HC never registers a lane-chain-off fallback variant");
+        {   // Descriptor-driven catalog admission. Flash Next registers the same deferred variants (id, compiler
+            // identity, numerics) as before: the printed digest is the before/after receipt. A Qwen4 contract is
+            // declined by the HC component against its own geometry, never by a canonical model equality.
+            std::uint64_t digest=0xcbf29ce484222325ULL;
+            const auto mix=[&](const std::string& text){
+                for(const unsigned char c:text){digest^=c;digest*=0x100000001b3ULL;}
+                digest^=0xffU;digest*=0x100000001b3ULL;};
+            for(const auto& variant:deferred_registry.variants()){
+                mix(variant.id);mix(variant.compiler_identity);mix(variant.numerics.accumulator_precision);}
+            std::printf("catalog-dims flash-next deferred variants %zu digest %016llx\n",
+                deferred_registry.variants().size(),static_cast<unsigned long long>(digest));
+            // Pinned from the fc3fa04233 catalog (same fixture built against the former canonical-equality gate).
+            expect(deferred_registry.variants().size()==12U && digest==0xb3d1e745bc98d70aULL,
+                "Flash Next deferred catalog variants unchanged by descriptor-driven admission");
+            const auto q4=strix::ModelContract::qwen4_35b_a3b();
+            std::string q4_error;
+            try{strix::kernels::KernelRegistry bad;strix::register_complete_hip_kernel_catalog(q4,deferred_request,deferred_config,bad);}
+            catch(const std::invalid_argument& error){q4_error=error.what();}
+            expect(q4_error.find("compiled wide HC geometry")!=std::string::npos,
+                "Qwen4 HC split-K profile is declined by the HC component geometry");
+            auto a8_only=deferred_config;
+            a8_only.numerical_profile=strix::DecodeNumericalProfile::q51_q80_a8_down_v1;
+            a8_only.splitk_hyper_projection=a8_only.splitk_deferred_norm=false;
+            q4_error.clear();
+            try{strix::kernels::KernelRegistry other;strix::register_complete_hip_kernel_catalog(q4,deferred_request,a8_only,other);}
+            catch(const std::invalid_argument& error){q4_error=error.what();}
+            expect(q4_error.find("canonical H/I/E/K")==std::string::npos && q4_error.find("C1 A8 envelope")==std::string::npos &&
+                   q4_error.find("48-layer")==std::string::npos,
+                "Qwen4 routed A8 geometry fits the shared C1 A8 and Q5_1 grouped-down contracts");
+        }
         auto deferred_missing=deferred_config;deferred_missing.lane_chain_hyper_output=false;
         must_reject([&]{strix::kernels::KernelRegistry bad;strix::register_complete_hip_kernel_catalog(model,deferred_request,deferred_missing,bad);},
             "deferred HC catalog rejects missing lane-chain rather than silently changing the numerical recipe");
@@ -809,7 +881,7 @@ int main() {
                 expect(launcher != nullptr, "output organization has its exact bound launcher");
                 if (binding.op == strix::SerialOp::gated_delta_net) {
                     ++gdns;
-                    expect((id.find(strix::q8_projection_organization::gdn_output_wave8_marker) !=
+                    expect((id.find(strix::q8_weight_projection_organization::gdn_output_wave8_marker) !=
                         std::string::npos) == gdn_output, "GDN output marker matches request");
                     expect(id.ends_with(".virtual256.q8-output"), "GDN output marker preserves terminal suffix");
                     if (launcher) {
@@ -821,7 +893,7 @@ int main() {
                     ++qsas;
                     const bool input_prefetch = id.ends_with(strix::qsa_input_prefetch::kernel_suffix);
                     if (input_prefetch) ++prefetched;
-                    expect((id.find(strix::q8_projection_organization::qsa_output_wave8_marker) !=
+                    expect((id.find(strix::q8_weight_projection_organization::qsa_output_wave8_marker) !=
                         std::string::npos) == qsa_output, "QSA output marker survives input fallback");
                     if (launcher) {
                         const auto* actual = static_cast<const strix::HipIndexedAttentionLauncherConfig*>(launcher->user_data);

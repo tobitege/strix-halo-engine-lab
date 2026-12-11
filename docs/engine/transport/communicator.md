@@ -99,13 +99,21 @@ numbers that change between boots. `usb4_host_auto` builds the pairing at startu
    one direction only, reopen count, last error). Streams answered by a different peer process, or by a process
    with the same rank, fail the pairing: two jobs or two rank-0 processes are on the link.
 4. **Order and plan.** Accepted streams are ordered by rank 0's stream index. Rank 0 completes a stream only on
-   rank 1's acknowledgement, so its set is a subset of rank 1's; rank 0 sends its set on its first stream,
-   rank 1 finds it, keeps exactly that set (closing any extra stream) and echoes it.
+   rank 1's acknowledgement, so its set is a subset of rank 1's; rank 0 sends its set (in that order) on its first
+   stream, rank 1 finds it, keeps exactly that set in the plan's order (closing any extra stream) and echoes it.
+   The striping order alternates cables starting with the plan's first cable. With
+   `STRIX_DIST_USB4_FAST_CABLE_FIRST=1` on rank 0 (opt in, default 0) the streams of the cable with the higher
+   sysfs link rate come first (equal rates keep the index order), so a one-stream message takes the faster cable.
 5. **Per-cable capacity.** The streams of one cable (one XDomain) are measured together with a short exchange
    in both directions (16 MiB by default, a 64-byte barrier on the cable before each of five repetitions, the
    median after a warm-up, contents checked). The measured
-   rate in Mb/s, shared equally among the cable's streams, becomes the integer striping weight. Rank 0's
-   measurement decides and travels in a second plan. With `probe_bytes = 0` the weights come from the link rate.
+   rate in Mb/s, shared equally among the cable's streams, becomes the integer striping weight. With
+   `STRIX_DIST_USB4_CALIBRATE=joint`, a caller that declares the joint-calibration capability, the probe on and
+   more than one stream, the weights are measured again with every cable at once (opt in; unset keeps the
+   per-cable weights). `STRIX_DIST_USB4_CABLE_CEILING=N` (opt in, per mille of the cable's sysfs link rate, 1..1000;
+   unset or 0 = no ceiling) then limits the total of one cable's streams to that share of its link rate; a cable
+   without a known rate keeps its measurement. No ceiling value is compiled in. Rank 0's measurement decides and
+   travels in a second plan. With `probe_bytes = 0` the weights come from the link rate.
 6. **Receipt.** `Usb4Topology::receipt()` lists, per stream, the local key and device, domain, port, cable label,
    link rate, the peer's device and index, the cable's measured rate and the weight, and every candidate not
    used with its reason. The two-node fixtures print it at startup.
@@ -120,6 +128,57 @@ What the stream service could expose to make this simpler (none of it is require
 - the XDomain link state and lanes in the layout file, refreshed on hot-plug, with a generation counter;
 - an rx polling mode (`rx_napi`/`spin_us`) as a per-open option, so a job can choose it without module
   parameters.
+
+## Host transport integrity, single CRC and pipelined chunks
+
+With per-stream integrity on (`STRIX_DIST_USB4_INTEGRITY`, default 1) every piece of every stream carries a
+sequence number and the CRC-32C of its payload (the vector provider from 1 KiB where the CPU has it), checked by
+the receiving link in the posted buffer before the piece counts as delivered. Each link also folds those piece CRCs
+into the CRC-32C of the whole message it moved (one carry-less multiply per piece, no second pass), and the
+transport folds the streams' digests in message order (`link::VerifiedExchange`, `link::ExchangeDigests`).
+
+The defaults are the qualified ones: every chunk carries its payload CRC, every chunk is an acknowledged exchange
+of 1 MiB, every small message is kept until acknowledged, parts are equal, the scatter uses its block-level
+`seq_cst` fence and the producer event is confirmed. Each item below is an explicit opt-in until its two-node
+receipt exists; none of them changes the bytes delivered.
+
+| switch | default | opt-in value and what it does |
+|---|---|---|
+| `STRIX_DIST_USB4_SMALL_RESEND` | 1 | `0`: small (eager) messages go without a copy; damage to one fails the transport by name instead of being resent. A message the caller marks resendable (the seal below) and any message begun behind a still-unacknowledged retained message keep a copy regardless, so a resend round never reaches a message that is gone. |
+| `STRIX_DIST_USB4_EAGER_OWN` | 0 | `1`: the eager loop owns each link for the exchange (`Link::Exclusive`, try-lock only) and gives it back before it sleeps in `poll()`. |
+| `STRIX_DIST_SINGLE_CRC` | 0 | `1` (only over a transport that verifies delivery): chunk trailers carry a flag instead of a payload CRC and the staging buffers are not read a second time. The collective ends with a seal unit each way whose CRC is the CRC-32C of everything the rank sent (every chunk with its trailer, in order); the peer compares it with the digest of what its links accepted. |
+| `STRIX_DIST_HOST_PIPELINED` | 0 | `1` (same condition, with single CRC): a chunk's exchange returns once its bytes are handed to the driver and the peer's chunk has arrived, without waiting for the acknowledgement; the staging slab stays resendable in place (never copied) and the collective settles once after its seal. The seal is sent resendable, so a frame lost in the last chunk is repaired with the seal behind it. |
+| `STRIX_DIST_HOST_CHUNK_BYTES` | 1048576 where the route enables chunking | any other size (for example `4194304` with pipelined chunks); `0` = one piece. |
+| `STRIX_DIST_USB4_FAST_CABLE_FIRST` | 0 | `1`: see "Order and plan". |
+| `STRIX_DIST_USB4_CALIBRATE` | per-cable weights | `joint`: see "Per-cable capacity". |
+| `STRIX_DIST_USB4_CABLE_CEILING` | 0 (none) | `N` per mille of the cable's link rate. |
+| `STRIX_DIST_ROUTE` | `table` | `auto_loaded`: the `auto` size-grid measurement taken while a memory-read load runs on each rank's device. The load and the idle gap are declared, never compiled in: `STRIX_DIST_ROUTE_LOAD=ring=BYTES,passes=N,blocks=N,gap_us=N,gap_up_to=BYTES`, required with `auto_loaded`. |
+| `STRIX_DIST_GPU_WEIGHTED` | 0 (equal parts) | `1`: GPU-direct parts follow the cable weights. |
+| `STRIX_DIST_GPU_SCATTER_FENCE` | `seq_cst` | `release`: wave-level release fences in the scatter kernel. |
+| `STRIX_DIST_GPU_EVENT_WITNESS` | 1 | `0`, admitted only with `STRIX_DIST_GPU_SCATTER_FENCE=release`. |
+
+Both ranks must run the same values. With pairing, the single-CRC choice travels in the pairing plan (protocol 3)
+and a difference fails both ranks by name before any exchange; without pairing the first chunk's trailer names it.
+A route table measured with a different mode or load declaration than the peer's is refused
+("the ranks calibrated differently").
+
+Repair with a lazy acknowledgement: a pipelined chunk and every kept copy are resent from the first piece the peer
+reports missing or damaged, or by the acknowledgement clock when the report itself is lost. A blocking send
+(`STRIX_DIST_USB4_EAGER=0`) behind an unacknowledged pipelined chunk waits the linger (`STRIX_DIST_USB4_LINGER_US`)
+and then keeps a copy of its own message only; the chunk stays in its slab until the settle.
+
+GPU-direct parts (`gpu_direct_parts.hpp`): with `STRIX_DIST_GPU_WEIGHTED=1` the cut follows `GpuDirectLink::weight`
+(the sysfs link rate of each pair's cable, exchanged with the peer and used only when both ranks agree and the
+weights differ). A weighted cut whose largest part would overflow a slot, or whose smallest part would fall below
+the smaller of the minimum part and the equal part, keeps the equal parts. The host test
+`strix-dist-gpu-direct-parts-tests` checks the cuts for unequal rates, one cable and odd byte counts.
+
+Scatter fences: the default kernel is the qualified one (a system-scope `seq_cst` fence on the first wave of each
+block, and the producer event confirmed before SUBMIT, which covers the other waves). With
+`STRIX_DIST_GPU_SCATTER_FENCE=release` every wave of every block issues a release fence after its slot stores and
+before the block's barrier, so no lane leaves before its stores are complete, and the block counter and the record
+follow further release fences. Only in that form may `STRIX_DIST_GPU_EVENT_WITNESS=0` drop the event query and rely
+on the record alone (pending device qualification: the TX arena is coarse-grained).
 
 ## GPU-direct exchanges (`gpu_direct.hpp`)
 
@@ -174,8 +233,11 @@ than the GPU-direct capacity).
   a device's last one.
 - **Size router.** `STRIX_DIST_ROUTE` unset (or `table`) is the measured default:
   - with host streams (a mixed layout such as data0 host + data1 gpu_direct): up to 64 KB on the host path, two
-    rings up to 1 MB, and above that the mixed route with 35 % of the bytes on the host path
-    (`65536:host,1048576:gpu:2,inf:mix:RINGS:35`);
+    rings up to 1 MB, above that the host path up to the host capacity (the entry follows `resize_bytes`), and
+    only beyond it the mixed route with 35 % of the bytes on the host path
+    (`65536:host,1048576:gpu:2,MAX:host,inf:mix:RINGS:35`). Large messages are prefill exchanges that overlap
+    compute: idle the mixed route is the fastest (64 MB 3.39 GB/s against 2.67 on the host path), but under GPU load
+    the rings' DMA falls to about 1 GB/s while the host path keeps 1.92 GB/s (the mixed route 1.42);
   - without host streams (every stream gpu_direct): one ring up to 32 KB, two rings up to 256 KB, every ring above.
 
   Other values:

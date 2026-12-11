@@ -1,5 +1,6 @@
 #include "minimax/serve/session_service.hpp"
 #include "../../tests/session_replay/legacy_reference.hpp"
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -25,7 +26,8 @@ struct Assets final : ms::ServiceAssets {
         tokenizer.decode=[](std::span<const std::uint32_t> ids){std::string s;for(auto id:ids)if(id)s+=static_cast<char>(id);return s;};
         tokenizer.stream_bytes=[](std::uint32_t id){return id ? std::string(1,static_cast<char>(id)) : std::string{};};
         session_enabled=p.admin;
-        if(session_enabled) sessions.tasks.publish_metadata(sv::Json::object(),sv::Json::object());
+        session_admin=p.admin;
+        if(session_admin) sessions.tasks.publish_metadata(sv::Json::object(),sv::Json::object());
     }
     sv::SessionHooks hooks(bool fail) {
         auto h=runtime_hooks(engine);
@@ -51,10 +53,83 @@ std::vector<std::string> base(const std::string& root,const std::string& model="
     return {"serve","--registry-root",root,"--model",model,"--","MODEL_DIR","--rank","0"};
 }
 std::vector<std::string> with(std::vector<std::string> a,std::initializer_list<std::string> b){a.insert(a.end(),b);return a;}
+
+void default_pair_startup(const std::string& root, const sv::ServiceFactories& factories) {
+    bool ready = false;
+    sv::ServeShell shell;
+    shell.serve = [&](const sv::HttpServerConfig&, sv::HttpHandler handle, sv::SessionRuntime&) {
+        Writer health;
+        handle({"GET", "/health", "/health"}, health);
+        CHECK(health.status == 200);
+        ready = true;
+    };
+    const auto startup = invoke(base(root), factories, shell);
+    if (startup.code != 0) throw std::runtime_error("default MiniMax pair startup: " + startup.error);
+    CHECK(ready);
+
+    auto args = base(root);
+    args.insert(std::find(args.begin(), args.end(), "--"), "--family-inspect");
+    const auto served = invoke(args, factories);
+    if (served.code != 0) throw std::runtime_error("inspect the default MiniMax config: " + served.error);
+    CHECK(served.out.find("app=serve\n") != served.out.npos);
+    namespace defaults = strix::minimax::defaults;
+    const auto rank = defaults::effective_config(defaults::Cli{}, std::getenv);
+    for (const auto* key : {"\nprefill.identity=", "\nprofile_fingerprint="}) {
+        const auto start = rank.find(key);
+        CHECK(start != rank.npos);
+        const auto end = rank.find('\n', start + 1);
+        CHECK(end != rank.npos);
+        CHECK(served.out.find(rank.substr(start, end - start + 1)) != served.out.npos);
+    }
+}
+
+void deploy_check(const std::string& root, const std::filesystem::path& fixture,
+                  const sv::ServiceFactories& factories) {
+    const auto weights = fixture / "model.safetensors";
+    const auto spec = fixture / "deploy.toml";
+    {
+        const std::string header = R"({"embed_tokens.weight":{"dtype":"BF16","shape":[1,6144],"data_offsets":[0,12288]},"lm_head.trellis":{"dtype":"I16","shape":[1,1,16],"data_offsets":[12288,12320]}})";
+        std::ofstream file(weights, std::ios::binary);
+        const auto size = static_cast<std::uint64_t>(header.size());
+        for (unsigned i = 0; i < 8; ++i) file.put(static_cast<char>((size >> (8U * i)) & 255U));
+        file << header;
+        file.seekp(static_cast<std::streamoff>(8U + size + 12319U));
+        file.put('\0');
+        CHECK(file.good());
+    }
+    {
+        std::ofstream file(spec);
+        file << "schema='strix-deploy-v1'\ncontext=2048\n"
+                "devices=[{gfx_target='gfx1151',cu_count=40,mem_total_bytes=137438953472,mem_free_bytes=137438953472,unified=true,source='fixture'},"
+                "{gfx_target='gfx1151',cu_count=40,mem_total_bytes=137438953472,mem_free_bytes=137438953472,unified=true,source='fixture'}]\n";
+        CHECK(file.good());
+    }
+    auto args = with(base(root), {"--deploy", spec.string(), "--deploy-check", "--transport", "usb4auto",
+                                 "--dspark-mode", "off", "--session-cache", "off"});
+    args[6] = fixture.string();
+#ifdef _WIN32
+    CHECK(_putenv_s("STRIX_DEPLOY_FAKE_MEM_GIB", "128") == 0);
+#else
+    CHECK(setenv("STRIX_DEPLOY_FAKE_MEM_GIB", "128", 1) == 0);
+#endif
+    const auto ok = invoke(args, factories);
+    CHECK(ok.code == 0 && ok.out.find("\"chosen\":\"pair:") != std::string::npos);
+#ifdef _WIN32
+    CHECK(_putenv_s("STRIX_DEPLOY_FAKE_MEM_GIB", "1") == 0);
+#else
+    CHECK(setenv("STRIX_DEPLOY_FAKE_MEM_GIB", "1", 1) == 0);
+#endif
+    const auto refused = invoke(args, factories);
+    CHECK(refused.code == 2 && refused.out.find("no candidate fits the measured per-rank budgets") != std::string::npos);
+    std::filesystem::remove(weights);
+    std::filesystem::remove(spec);
+}
 }
 int main(int argc,char** argv) {
     try {
-        CHECK(argc==2);const std::string root=argv[1];
+        const bool default_pair = argc == 3 && std::string_view(argv[2]) == "--default-pair-startup";
+        CHECK(argc == 2 || default_pair);
+        const std::string root = argv[1];
         Counts c;bool setup_fail=false,follow_fail=false,owner_fail=false,invalid_assets=false;
         sv::ServiceFactories factories;
         ms::install_session_service(factories,[&](const ms::ServePreparation& p)->std::unique_ptr<ms::ServiceAssets>{
@@ -63,6 +138,11 @@ int main(int argc,char** argv) {
             if(invalid_assets)a->tokenizer={};
             return a;
         });
+        if (default_pair) {
+            default_pair_startup(root, factories);
+            CHECK(c.loaded == 1 && c.destroyed == 1 && c.runtime == 1);
+            return 0;
+        }
         sv::ServiceFactories production;sv::install_service_factories(production);
 #ifdef STRIX_EXPECT_MINIMAX_SERVICE
         CHECK(production.find("minimax"));
@@ -93,8 +173,18 @@ int main(int argc,char** argv) {
             auto a=base(root);a.insert(a.end(),bad.begin(),bad.end());CHECK(invoke(a,factories).code==2);
         }
         CHECK(c.loaded==0);
-        const auto fixture=std::filesystem::current_path()/"service-model";
+        const auto working_dir=std::filesystem::current_path();
+        const auto fixture=working_dir/"service-model";
         std::filesystem::create_directories(fixture);
+        const auto shipped_root=std::filesystem::absolute(root);
+        char legacy_program[] = "strix-minimax-serve";
+        char print_effective[] = "--print-effective-config";
+        char* legacy_args[] = {legacy_program, print_effective, nullptr};
+        std::filesystem::current_path(fixture);
+        const int shipped_result=ms::legacy_serve(2, legacy_args, shipped_root);
+        const int missing_result=ms::legacy_serve(2, legacy_args, fixture/"missing-registry");
+        std::filesystem::current_path(working_dir);
+        CHECK(shipped_result==0 && missing_result==2);
         std::filesystem::copy_file(std::filesystem::path(root)/"models/minimax-m3.1-flash.toml",fixture/"minimax-m3.1-flash.toml",std::filesystem::copy_options::overwrite_existing);
         for(const auto& option:{"--print-model-graph","--print-plan"}) {
             auto a=base(root);a[6]=fixture.string();a.push_back(option);CHECK(invoke(a,factories).code==0);
@@ -114,8 +204,11 @@ int main(int argc,char** argv) {
                 Writer models;handle({"GET","/v1/models","/v1/models"},models);CHECK(models.body.find("family-id")!=std::string::npos);
                 sv::HttpRequest req;req.method="POST";req.path="/v1/completions";
                 req.body=R"({"prompt":"hi","max_tokens":3,"temperature":0.7,"return_token_ids":true})";
+                Writer rejected;
+                handle(req, rejected);
+                CHECK(rejected.status == 400 && rejected.body.find("\"param\":\"temperature\"") != std::string::npos);
+                req.body=R"({"prompt":"hi","max_tokens":3,"temperature":0,"return_token_ids":true})";
                 Writer reply;handle(req,reply);CHECK(reply.status==200);
-                CHECK(reply.body.find("temperature ignored: this engine decodes greedy (exact)")!=std::string::npos);
                 CHECK(reply.body.find("[65,66,0]")!=std::string::npos);
                 req.path="/admin/sched";req.method="GET";req.body="";
                 Writer admin;handle(req,admin);CHECK(admin.status==200);
@@ -126,7 +219,8 @@ int main(int argc,char** argv) {
             } catch(...) {owner.shutdown();t.join();throw;}
             owner.shutdown();t.join();if(failure)std::rethrow_exception(failure);
         };
-        CHECK(invoke(with(base(root),{"--port","0","--model-id","family-id","--admin"}),factories,shell).code==0);
+        const auto leader_result = invoke(with(base(root),{"--port","0","--model-id","family-id","--admin"}),factories,shell);
+        if (leader_result.code != 0) throw std::runtime_error("MiniMax leader service: " + leader_result.error);
         CHECK(c.loaded==1 && c.destroyed==1 && c.runtime==1);
         auto follower=base(root);follower.back()="1";
         sv::ServeShell forbidden;
@@ -144,7 +238,9 @@ int main(int argc,char** argv) {
         CHECK(c.failed>0);
         owner_fail=true;
         const auto owner_result=invoke(with(base(root),{"--port","0"}),factories);
-        CHECK(owner_result.code==2 && owner_result.error.find("owner failed")!=std::string::npos);owner_fail=false;
+        if (owner_result.code != 2 || owner_result.error.find("owner failed") == std::string::npos)
+            throw std::runtime_error("MiniMax owner failure: " + owner_result.error);
+        owner_fail=false;
         sv::ServeShell handler_failure;
         handler_failure.serve=[](const sv::HttpServerConfig&,sv::HttpHandler handle,sv::SessionRuntime&) {
             struct ThrowWriter final : sv::HttpResponseWriter {
@@ -156,6 +252,9 @@ int main(int argc,char** argv) {
         };
         CHECK(invoke(base(root),factories,handler_failure).code==2);
         CHECK(c.loaded==c.destroyed);
+        const unsigned loaded_before_deploy_check = c.loaded;
+        deploy_check(root, fixture, factories);
+        CHECK(c.loaded == loaded_before_deploy_check);
         std::cout<<"MiniMax real service host checks passed\n";return 0;
     } catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

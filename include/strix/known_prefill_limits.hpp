@@ -8,7 +8,7 @@
 namespace strix {
 // Largest T of one tiled known-prompt prefill block (--known-prefix-prefill-rows). Every T-row
 // prefill operator works in row groups or 64-bit row strides; production CSR uses multi-CTA scans.
-inline constexpr std::uint32_t known_prefill_max_rows = 16384;
+inline constexpr std::uint32_t known_prefill_max_rows = 32768;
 // Preserve historical extents when setup reserves a configured maximum T <= 8192.
 inline constexpr std::uint32_t known_prefill_pool_rows(std::uint32_t rows) { return (std::max(8192U, rows) + 511U) / 512U * 512U; }
 inline constexpr std::uint32_t known_prefill_stage_groups(std::uint32_t rows) {
@@ -56,12 +56,47 @@ inline std::uint64_t known_prefill_merged_tail_rows(std::uint64_t m, std::uint64
     }
     return units >= 2U ? merged : 0U;
 }
+// STRIX_QPF2K_SCHED bit 256 (prompt packet): on the m rows left after the T blocks (m < T), EVERY ladder unit merged into
+// one partial block of the T owner (one epoch for the whole remainder); only the serial suffix (< smallest unit) stays.
+// Unlike bit 4 this absorbs the units off the 128-row grid, whose rows then take the T block's forms (FP16 QSA part 1,
+// the >= 32-row dense form): it changes bits, so it is a FAST/TURBO schedule and never part of the exact ladder.
+inline constexpr std::uint64_t known_prefill_sched_packet_bit = 256U;
+// The T owner admits a partial block of a multiple of this many rows (hip_known_prefix_window: >= 16 rows, rows % 8 == 0).
+inline constexpr std::uint64_t known_prefill_packet_granule = 16U;
+// Returns the packet rows, or 0 when fewer than two units would merge (the ladder then runs as before).
+inline std::uint64_t known_prefill_packet_rows(std::uint64_t m, std::uint64_t t, std::span<const std::uint32_t> tails) {
+    if (m >= t) return 0U;
+    std::uint64_t merged = 0, units = 0;
+    for (const auto rows : tails) {
+        if (!rows || m < rows) continue;
+        while (m >= rows) { m -= rows; merged += rows; ++units; }
+    }
+    return units >= 2U && merged % known_prefill_packet_granule == 0U ? merged : 0U;
+}
+// The partial T-owner block bits 4 / 256 run on the m rows left after the T blocks (0: none, the ladder runs them).
+inline std::uint64_t known_prefill_tail_block_rows(std::uint64_t m, std::uint64_t t, std::span<const std::uint32_t> tails,
+                                                    bool merged, bool packet) {
+    if (packet)
+        if (const auto rows = known_prefill_packet_rows(m, t, tails)) return rows;
+    return merged ? known_prefill_merged_tail_rows(m, t, tails) : 0U;
+}
 // Whether tail unit `rows` of the ladder for the m rows left after the T blocks is merged by bit 4 (S4 prunes its owner).
 inline bool known_prefill_tail_merged(std::uint64_t m, std::uint64_t t, std::span<const std::uint32_t> tails, std::uint32_t unit) {
     if (!known_prefill_merged_tail_rows(m, t, tails)) return false;
     for (const auto rows : tails) {
         if (!rows || m < rows) continue;
         if (rows % known_prefill_balanced_granule) return false;
+        if (rows == unit) return true;
+        m %= rows;
+    }
+    return false;
+}
+// Bit 256: whether tail unit `rows` is absorbed into the packet (every unit the ladder uses on m is); else bit 4's rule.
+inline bool known_prefill_tail_absorbed(std::uint64_t m, std::uint64_t t, std::span<const std::uint32_t> tails,
+                                        std::uint32_t unit, bool packet) {
+    if (!packet || !known_prefill_packet_rows(m, t, tails)) return known_prefill_tail_merged(m, t, tails, unit);
+    for (const auto rows : tails) {
+        if (!rows || m < rows) continue;
         if (rows == unit) return true;
         m %= rows;
     }

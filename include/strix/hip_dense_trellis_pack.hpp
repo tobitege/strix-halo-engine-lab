@@ -1,8 +1,10 @@
 #pragma once
 
+#include "strix/dense_trellis_geometry.hpp"
 #include "strix/hip_dense_trellis.hpp"
 #include "strix/hip_model_residency.hpp"
 #include "strix/mapped_model_file.hpp"
+#include "strix/model_contract.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/model_runtime_binding.hpp"
 #include <filesystem>
@@ -15,16 +17,18 @@ struct HipDenseTrellisPack {
     struct Impl;
     std::shared_ptr<Impl> impl;
     std::string mix, sha256;
+    ModelContentIdentity content;  // SHA-256 of the pack bytes actually mapped (for the cache key)
     std::uint64_t tensors = 0, packed_bytes = 0, replaced_bytes = 0, workspace_bytes = 0;
     ~HipDenseTrellisPack();
 };
 
 // Experimental G1 only. Pins both the admitted source checkpoint and the exact
-// selected pack. Reserves all workspace before publishing an immutable registry.
+// selected pack. Tensor names, shapes and workspace come from the target's
+// contract (DenseTrellisPackGeometry::of(model)). Reserves all workspace before publishing an immutable registry.
 // The owner must outlive submitted work; destruction requires quiescent callers.
 std::shared_ptr<const HipDenseTrellisPack> load_hip_dense_trellis_pack(const std::filesystem::path& path,
     const MappedModelFile& target, const ModelManifest& manifest, const ModelRuntimeBinding& binding,
-    AllocationGenerationSource& generations);
+    const ModelContract& model, AllocationGenerationSource& generations);
 
 bool hip_dense_trellis_active() noexcept;
 // Returns false without enqueueing anything for an unregistered source tensor.

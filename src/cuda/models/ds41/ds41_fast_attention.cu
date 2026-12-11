@@ -16,6 +16,8 @@
 // Only mma.sync / ldmatrix / cp.async (sm_80+); the shared layout fits the 99 KB opt-in of sm_89 and sm_120.
 #include "../../core/ptx.cuh"
 #include "strix/cuda/ds41_fast_attention.hpp"
+#include "strix/attn/query_residual.hpp"
+#include "strix/env_flags.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -126,6 +128,7 @@ __global__ __launch_bounds__(256) void fast_kv_kernel(FastKvView v) {
 }
 
 // ---- attention ------------------------------------------------------------------------------------------------------
+template <bool QueryTwo>
 __global__ __launch_bounds__(kFThreads) void fast_attention_kernel(FastAttentionView v) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     FastSmem& sm = *reinterpret_cast<FastSmem*>(smem_raw);
@@ -171,6 +174,18 @@ __global__ __launch_bounds__(kFThreads) void fast_attention_kernel(FastAttention
         for (unsigned i = 0; i < 8; ++i) packed[i] = h2u(__floats2half2_rn(x[2 * i] * down, x[2 * i + 1] * down));
         *reinterpret_cast<uint4*>(&sm.k[1][swz(h, 2U * lane)]) = make_uint4(packed[0], packed[1], packed[2], packed[3]);
         *reinterpret_cast<uint4*>(&sm.k[1][swz(h, 2U * lane + 1U)]) = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+        if constexpr (QueryTwo) {
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                const __half2 hi = __halves2half2(__ushort_as_half(static_cast<std::uint16_t>(packed[i])),
+                                                  __ushort_as_half(static_cast<std::uint16_t>(packed[i] >> 16)));
+                const float2 rounded = __half22float2(hi);
+                packed[i] = h2u(__floats2half2_rn(::strix::attn::query_residual(x[2 * i] * down, rounded.x),
+                                                 ::strix::attn::query_residual(x[2 * i + 1] * down, rounded.y)));
+            }
+            *reinterpret_cast<uint4*>(&sm.k[0][swz(h, 2U * lane)]) = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+            *reinterpret_cast<uint4*>(&sm.k[0][swz(h, 2U * lane + 1U)]) = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+        }
         if (lane == 0U) sm.qscale[h] = pow2f(e);
     }
     // tile t0 into buffer kt: piece c = tid + kFThreads i -> key c / 64, chunk c % 64 (= tid % 64)
@@ -196,10 +211,18 @@ __global__ __launch_bounds__(kFThreads) void fast_attention_kernel(FastAttention
     // the queries' A fragments of the S role (16 heads x kSDims dims) into registers
     __syncthreads();
     unsigned qa[kSDims / 16][4];
+    [[maybe_unused]] unsigned qr[QueryTwo ? kSDims / 16 : 1][4];
     {
         const unsigned arow = 16U * sh + (lane & 15U);
 #pragma unroll
         for (unsigned ks = 0; ks < kSDims / 16U; ++ks) ldsm_x4(qa[ks], &sm.k[1][swz(arow, (kSDims * sd + 16U * ks) / 8U + (lane >> 4U))]);
+    }
+    if constexpr (QueryTwo) {
+        const unsigned arow = 16U * sh + (lane & 15U);
+#pragma unroll
+        for (unsigned ks = 0; ks < kSDims / 16U; ++ks)
+            ldsm_x4(qr[ks], &sm.k[0][swz(arow, (kSDims * sd + 16U * ks) / 8U + (lane >> 4U))]);
+        __syncthreads();
     }
     issue(0U, sm.k[0]);
     // per tile (buffer b): tile landed and the previous PV done (barrier) | the next tile into k[b ^ 1], S from k[b] |
@@ -220,6 +243,10 @@ __global__ __launch_bounds__(kFThreads) void fast_attention_kernel(FastAttention
             for (unsigned ks = 0; ks < kSDims / 16U; ++ks) {
                 unsigned bb[4];
                 ldsm_x4(bb, &kt[swz(brow, (kSDims * sd + 16U * ks) / 8U + ((lane >> 3U) & 1U))]);
+                if constexpr (QueryTwo) {
+                    mma16816(s[ks & 1U][0], qr[ks], bb[0], bb[1]);
+                    mma16816(s[ks & 1U][1], qr[ks], bb[2], bb[3]);
+                }
                 mma16816(s[ks & 1U][0], qa[ks], bb[0], bb[1]);
                 mma16816(s[ks & 1U][1], qa[ks], bb[2], bb[3]);
             }
@@ -362,10 +389,19 @@ void enqueue_fast_attention(const FastAttentionView& v, cudaStream_t stream) {
         (v.o == nullptr && v.a8.codes == nullptr) || (v.a8.codes != nullptr && v.a8.stride < v.heads * kHeadDim) ||
         (v.idx != nullptr && v.kv16 == nullptr))
         throw std::invalid_argument("ds41 cuda fast attention geometry");
-    static const bool opt = cudaFuncSetAttribute(fast_attention_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                 static_cast<int>(kFastSmem)) == cudaSuccess;
-    if (!opt) throw std::runtime_error("ds41 cuda fast attention: shared memory opt-in");
-    fast_attention_kernel<<<dim3(v.heads / kFH, v.rows), kFThreads, kFastSmem, stream>>>(v);
+    static const bool query_two = ::strix::env_flag_default_off("STRIX_DS41_CUDA_ATTN_FP16_RESIDUAL");
+    if (query_two) {
+        auto kernel = fast_attention_kernel<true>;
+        STRIX_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             static_cast<int>(kFastSmem)));
+        kernel<<<dim3(v.heads / kFH, v.rows), kFThreads, kFastSmem, stream>>>(v);
+    } else {
+        // Preserve setup and launch behavior of the existing FAST arm.
+        static const bool opt = cudaFuncSetAttribute(fast_attention_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                     static_cast<int>(kFastSmem)) == cudaSuccess;
+        if (!opt) throw std::runtime_error("ds41 cuda fast attention: shared memory opt-in");
+        fast_attention_kernel<false><<<dim3(v.heads / kFH, v.rows), kFThreads, kFastSmem, stream>>>(v);
+    }
     STRIX_CUDA_CHECK(cudaGetLastError());
 }
 

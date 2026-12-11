@@ -2,6 +2,8 @@
 // host reference bit for bit (tests/hip_minimax_msa_tests.hip).
 #include "strix/hip_check.hpp"
 #include "strix/hip_minimax_msa.hpp"
+#include "minimax/attn/msa_norm_rope.hpp"
+#include "attn_core/select_mark_radix_hip.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -15,33 +17,7 @@ constexpr unsigned kMaxSelBlocks = 8192;     // 1M positions (32 KB of keys in L
 constexpr unsigned kAttnWaves = kGroup;  // one wave per query head of the KV group
 constexpr unsigned kPartial = 2 + kHeadDim;
 
-__device__ __forceinline__ float butterfly_sum(float v) {
-    for (unsigned d = 16; d >= 1; d >>= 1U) v = v + __shfl_xor(v, static_cast<int>(d), 32);
-    return v;
-}
 __device__ __forceinline__ float max_of(float a, float b) { return a < b ? b : a; }  // std::max(a, b)
-
-// Lane l holds dims 4l..4l+3 of one head in x[4]. Norm + RoPE in place (host head_norm_rope order).
-__device__ __forceinline__ void norm_rope_lane(float* x, const float* w, const RopeRow& rope, unsigned lane) {
-    float acc = 0.0F;
-    for (unsigned i = 0; i < kDimsPerLane; ++i) acc = __builtin_fmaf(x[i], x[i], acc);
-    const float sum = butterfly_sum(acc);
-    const float r = 1.0F / __builtin_sqrtf(sum / static_cast<float>(kHeadDim) + kNormEps);
-    for (unsigned i = 0; i < kDimsPerLane; ++i) x[i] = (x[i] * r) * (1.0F + w[lane * kDimsPerLane + i]);
-    float partner[kDimsPerLane];
-    for (unsigned i = 0; i < kDimsPerLane; ++i) partner[i] = __shfl_xor(x[i], 8, 32);
-    if (lane < 8) {  // dims 0..31: a = own, b = dim + 32
-        for (unsigned i = 0; i < kDimsPerLane; ++i) {
-            const unsigned d = lane * kDimsPerLane + i;
-            x[i] = __builtin_fmaf(-partner[i], rope.sin[d], x[i] * rope.cos[d]);
-        }
-    } else if (lane < 16) {  // dims 32..63: b = own, a = dim - 32
-        for (unsigned i = 0; i < kDimsPerLane; ++i) {
-            const unsigned d = (lane - 8) * kDimsPerLane + i;
-            x[i] = __builtin_fmaf(partner[i], rope.sin[d], x[i] * rope.cos[d]);
-        }
-    }
-}
 
 __global__ __launch_bounds__(32) void prep_kernel(PrepView v) {
     const unsigned r = blockIdx.x, item = blockIdx.y, lane = threadIdx.x;
@@ -134,83 +110,11 @@ __global__ __launch_bounds__(kScoreThreads) void scores_kernel(ScoreView v) {
     }
 }
 
-// Exact selection: block b (other than the newest) is chosen when it is among the kTopK - 1 best by (score desc,
-// id asc); the newest block is always chosen. Scores become order-preserving keys (-0 canonicalised to +0 so equal
-// floats give equal keys); a 4-pass 8-bit radix finds the threshold key and how many ties at it are needed; ties
-// and the final list are compacted in ascending id order by a block scan, so the result equals the host's.
-__device__ __forceinline__ std::uint32_t order_key(float x) {
-    const std::uint32_t b = f2u(x == 0.0F ? 0.0F : x);
-    return (b & 0x80000000U) != 0U ? ~b : (b | 0x80000000U);
-}
-// Inclusive block scan of one flag per thread (256 threads); returns the prefix and the block total.
-__device__ __forceinline__ unsigned block_scan(bool flag, unsigned* wave_tot, unsigned& total) {
-    const unsigned lane = threadIdx.x & 31U, wave = threadIdx.x >> 5U;
-    const unsigned mask = static_cast<unsigned>(__ballot(flag));
-    const unsigned in_wave = static_cast<unsigned>(__popc(mask & ((2U << lane) - 1U)));
-    if (lane == 31U) wave_tot[wave] = static_cast<unsigned>(__popc(mask));
-    __syncthreads();
-    unsigned before = 0;
-    total = 0;
-    for (unsigned w = 0; w < kSelThreads / 32; ++w) {
-        if (w < wave) before += wave_tot[w];
-        total += wave_tot[w];
-    }
-    __syncthreads();
-    return before + in_wave;
-}
-// Marks chosen[i] for the k best of n keys by (key desc, id asc), n > k. ids == nullptr means id = index (ascending).
-// n <= kSelThreads: exact rank by counting (one thread per candidate). Larger n (ids must ascend with the index):
-// 4-pass radix threshold, then the ties at the threshold in index order.
-__device__ void choose_topk(const std::uint32_t* keys, const std::uint32_t* ids, std::uint32_t n, std::uint32_t k,
-                            std::uint8_t* chosen, unsigned* hist, unsigned* wave_tot, std::uint32_t* sh) {
-    if (n <= kSelThreads) {
-        const std::uint32_t i = threadIdx.x;
-        if (i < n) {
-            const std::uint32_t key = keys[i], id = ids != nullptr ? ids[i] : i;
-            std::uint32_t beaten = 0;
-            for (std::uint32_t o = 0; o < n; ++o) {
-                const std::uint32_t ko = keys[o], io = ids != nullptr ? ids[o] : o;
-                beaten += (ko > key || (ko == key && io < id)) ? 1U : 0U;
-            }
-            chosen[i] = beaten < k ? 1U : 0U;
-        }
-        __syncthreads();
-        return;
-    }
-    std::uint32_t prefix = 0, prefix_mask = 0, need = k;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[threadIdx.x] = 0;
-        __syncthreads();
-        for (unsigned i = threadIdx.x; i < n; i += kSelThreads)
-            if ((keys[i] & prefix_mask) == prefix) atomicAdd(&hist[(keys[i] >> shift) & 255U], 1U);
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            unsigned above = 0, d = 255;
-            for (;; --d) {
-                if (above + hist[d] >= need) break;
-                above += hist[d];
-            }
-            sh[0] = prefix | (d << shift);
-            sh[1] = need - above;
-        }
-        __syncthreads();
-        prefix = sh[0];
-        need = sh[1];
-        prefix_mask |= 255U << shift;
-        __syncthreads();
-    }
-    unsigned ties_before = 0;
-    for (std::uint32_t base = 0; base < n; base += kSelThreads) {
-        const std::uint32_t i = base + threadIdx.x;
-        const std::uint32_t key = i < n ? keys[i] : 0U;
-        const bool tie = i < n && key == prefix;
-        unsigned tie_total = 0;
-        const unsigned tie_rank = ties_before + block_scan(tie, wave_tot, tie_total);  // inclusive
-        if (i < n) chosen[i] = (key > prefix || (tie && tie_rank <= need)) ? 1U : 0U;
-        ties_before += tie_total;
-    }
-    __syncthreads();
-}
+using attn_core::select::block_scan;
+using attn_core::select::mark_radix_topk;
+using attn_core::select::OptionalSortedIds;
+using attn_core::select::order_key_zero_equal;
+
 // Calls f(i, slot) for every chosen i, slots in index order (block scan compaction); returns the count.
 template <class F> __device__ unsigned compact_chosen(const std::uint8_t* chosen, std::uint32_t n, unsigned* wave_tot, F&& f) {
     unsigned before = 0;
@@ -218,7 +122,7 @@ template <class F> __device__ unsigned compact_chosen(const std::uint8_t* chosen
         const std::uint32_t i = base + threadIdx.x;
         const bool c = i < n && chosen[i] != 0U;
         unsigned total = 0;
-        const unsigned rank = before + block_scan(c, wave_tot, total);
+        const unsigned rank = before + block_scan<kSelThreads>(c, wave_tot, total);
         if (c) f(i, rank - 1);
         before += total;
     }
@@ -246,9 +150,9 @@ __global__ __launch_bounds__(kSelThreads) void select_kernel(SelectView v) {
     }
     const float* sc = v.scores + static_cast<std::size_t>(rh) * v.max_blocks;
     const std::uint32_t rest = nb - 1;
-    for (unsigned b = threadIdx.x; b < rest; b += kSelThreads) S.keys[b] = order_key(sc[b]);
+    for (unsigned b = threadIdx.x; b < rest; b += kSelThreads) S.keys[b] = order_key_zero_equal(sc[b]);
     __syncthreads();
-    choose_topk(S.keys, nullptr, rest, kTopK - 1, S.chosen, S.hist, S.wave_tot, S.sh);
+    mark_radix_topk<kSelThreads, false>(S.keys, rest, kTopK - 1, S.chosen, S.hist, S.wave_tot, S.sh);
     (void)compact_chosen(S.chosen, rest, S.wave_tot, [&](std::uint32_t i, unsigned o) { idx[o] = i; });
     if (threadIdx.x == 0) {
         idx[kTopK - 1] = rest;
@@ -272,11 +176,11 @@ __global__ __launch_bounds__(kSelThreads) void candidates_kernel(CandidateView v
     }
     const float* sc = v.scores + static_cast<std::size_t>(rh) * v.max_blocks;
     for (unsigned i = threadIdx.x; i < n; i += kSelThreads) {
-        S.keys[i] = order_key(sc[i]);
+        S.keys[i] = order_key_zero_equal(sc[i]);
         S.chosen[i] = 1U;
     }
     __syncthreads();
-    if (n > kTopK - 1) choose_topk(S.keys, nullptr, n, kTopK - 1, S.chosen, S.hist, S.wave_tot, S.sh);
+    if (n > kTopK - 1) mark_radix_topk<kSelThreads, false>(S.keys, n, kTopK - 1, S.chosen, S.hist, S.wave_tot, S.sh);
     const unsigned c = compact_chosen(S.chosen, n, S.wave_tot, [&](std::uint32_t i, unsigned o) {
         ck[o] = S.keys[i];
         ci[o] = i * P + R;
@@ -312,7 +216,7 @@ __global__ __launch_bounds__(kSelThreads) void merge_kernel(MergeView v) {
     const std::uint32_t n = S.sh[0];
     for (unsigned i = threadIdx.x; i < n; i += kSelThreads) S.chosen[i] = 1U;
     __syncthreads();
-    if (n > kTopK - 1) choose_topk(S.keys, S.ids, n, kTopK - 1, S.chosen, S.hist, S.wave_tot, S.sh);
+    if (n > kTopK - 1) mark_radix_topk<kSelThreads, false>(S.keys, n, kTopK - 1, S.chosen, S.hist, S.wave_tot, S.sh, OptionalSortedIds{S.ids});
     if (threadIdx.x == 0) {
         unsigned c = 0;
         for (std::uint32_t i = 0; i < n; ++i)

@@ -1,4 +1,4 @@
-#include "strix/mtp_target_window_policy.hpp"
+#include "strix/spec/verify/mtp_target_window_policy.hpp"
 #include "../apps/mtp_window_memory_reservation.hpp"
 
 #include <array>

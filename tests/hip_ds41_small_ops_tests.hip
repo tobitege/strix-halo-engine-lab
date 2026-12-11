@@ -9,6 +9,7 @@
 #include "strix/hip_ds41_layer.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -122,7 +123,7 @@ struct Timer {
     }
 };
 bool bench_on() {
-    const char* e = std::getenv("STRIX_DS41_SMALL_OPS_BENCH");
+    const char* e = ::strix::levers::raw("STRIX_DS41_SMALL_OPS_BENCH");
     return e && e[0] == '1';
 }
 

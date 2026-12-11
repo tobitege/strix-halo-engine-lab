@@ -25,11 +25,9 @@ the flags below. The serve options can also come from a TOML file (`--serve-conf
 | `--http-model-id NAME` | `qwen3.8-flash-next` | model name reported by `/v1/models` and responses |
 | `--http-api-key-file FILE` | none | require `Authorization: Bearer KEY` or `x-api-key: KEY` on the API routes |
 | `--http-batch N` | AUTO | omitted: as many request slots as memory admits ([below](#batched-decoding)); `N`: at most N; `0`: one request at a time |
-| `--http-sampling greedy\|reject\|sample` | `greedy` | requests with `temperature > 0`: run greedy and say so in the response, answer 400, or sample (sampling-v1, batched route only) |
-| `--http-default-temperature X` | `0` (built-in) | Qwen HTTP default in [0, 2]; positive values require `--http-sampling sample` |
-| `--http-default-top-k N` | `0` (built-in) | Qwen HTTP default non-negative integer, at most 4294967295 |
-| `--http-default-top-p X` | `1` (built-in) | Qwen HTTP default in (0, 1] |
-| `--http-default-min-p X` | `0` (built-in) | Qwen HTTP default in [0, 1) |
+| `--http-slot-build on-demand\|admission` | `on-demand` | `admission` builds extra slots before admitting the next cohort, after live requests finish |
+| `--http-sampling greedy\|reject\|sample` | omitted: resolved from the admitted route: `sample` on the cohort runner (automatic with two or more admitted slots, `--http-batch N` or `--deploy`) with MTP sampling speculation, `greedy` on the single runner, as before; an explicit `sample` is a startup requirement (refused when capacity selects the single runner) | requests with `temperature > 0`: run greedy and say so in the response, answer 400, or sample (sampling-v1, cohort runner only) |
+| `--http-default-temperature`, `-top-k`, `-top-p`, `-min-p` | retired | refused at startup: a server-only sampling default would make the HTTP stream differ from the command line; send the value in the request |
 | `--http-default-max-tokens N` | `4096` | generation budget when a request gives none |
 | `--http-max-queue N` | `65536` | waiting requests before new ones get 429; explicit small limits retain rejection |
 | `--http-max-connections N` | `4096` | open connections before new ones get 503; independent of execution slot occupancy |
@@ -79,6 +77,383 @@ The process prints `strix serve: listening on ADDR:PORT` on stderr once it accep
 one-line JSON receipt (`"mode":"native-mtp-http-serve"`, the number of served requests) on stdout
 when it stops.
 
+## Drafter selection in serving
+
+Automatic drafting on a supported greedy server route uses the model's declared
+arms, asset discovery rules and lane limits. Each request starts with its own
+eligible arms and proposal history. A route that binds the shared selector can
+switch arms as observed verified tokens per pass time changes. It can take a plain
+target step when context, concurrency or cost closes the draft window.
+
+Hy4's whole-model HIP server discovers its compatible block asset when available
+and reports the selection in `hy4_drafters`. Inkling's HIP and RTX served lanes share
+the CLI's learned arms and backend-specific ordering under the serving row limits.
+Pair routes preserve their model-specific rank contract. DeepSeek pair and RTX keep
+their DSpark admission policies. [Default drafting by route](../../architecture/09-speculative-decoding.md#default-drafting-by-route).
+
+The [shared cohort decoder](../scheduling/multi-request-cohort.md#shared-serving-decoder)
+assembles each round's admitted prompt rows and decode or verification rows. The
+target checks each request's prefix separately and publishes only committed output
+and state for that request.
+
+### Greedy singleton startup costs
+
+Inkling FAST on HIP and CUDA uses the bound target and named drafters to
+price greedy singleton chain scheduling. The HTTP listener opens before the
+owner checks the cache or measures on its first idle turn. Requests arriving
+during this work queue until the table or fallback policy is ready. On a cache
+miss the server prefills one short synthetic request, times verify plus commit
+at each legal width up to eight rows, and times each proposal program at its
+legal depths. It retires the synthetic lane before admitting queued work. Each published price uses the
+median of three samples after two consecutive warmups of that width or depth.
+Graph capture restarts the warmup for that program. Model draft prices use
+the centers of device-scaled bins to absorb small timing differences. Synthetic
+acceptance stays out of the model's proposal priors and request history.
+
+Each request compares the next plain token at the measured one-row price
+with the expected verified prefix of each drafter. Probes spend a fraction
+of the incumbent's modeled time on the expected cost of trying a challenger.
+The selector starts each request with the configured priors and zero probe
+credit. Its lookup index and verified prefix outcomes belong to that request.
+After an offer, the selector charges the priced draft and verify work against
+what the committed tokens would have cost in plain decode. Plain takes over at
+the next step if it wins the comparison or cumulative savings turn negative.
+Scheduled rechecks also need enough savings to pay for a first-token rejection.
+A complete table is frozen in the shared cost-table cache for
+the same binary, device, assets and serving configuration, so subsequent
+starts use the same prices. `STRIX_COST_TABLE=0` takes fresh measurements
+on each start.
+
+An explicit `STRIX_SERVE_CHAIN_DEPTH_COSTS` table takes precedence.
+`STRIX_SERVE_CHAIN_STARTUP_CALIBRATION=0` selects the incumbent costs.
+`STRIX_SERVE_CHAIN_CALIBRATION_MS` sets the sampling budget in milliseconds
+(default 20000, at most 60000). The budget is read only before a stage starts
+(the verify widths, then one stage per draft arm); a started stage runs its
+fixed sample count, so every published table has the same counts. An incomplete
+table (a budget exhausted before a stage starts) uses ordinary greedy scalar
+decode. `STRIX_SERVE_CHAIN_PLAIN_FLOOR=1` enables this floor (off by default); 0 keeps the previous arm selection
+and lets an incomplete calibration use the incumbent costs.
+The floor balance may fall 16 plain tokens below zero before it closes, and a
+closed floor reopens after 64 plain tokens with that allowance plus one plain
+token of credit per 16 tokens waited.
+These are the defaults (`steady_plain_floor_allowance_tokens` 16,
+`steady_plain_floor_recheck_tokens` 64): a deployment that already set
+`STRIX_SERVE_CHAIN_PLAIN_FLOOR=1` now keeps speculating through small losses and
+retries speculation after a close, where before one loss closed the floor for the
+rest of the request. Set both to 0 for the previous strict close.
+The `strix-chain-startup-calibration/v1` line reports its source and elapsed
+time. These prices apply to greedy scalar chains under FAST.
+
+### Deterministic cohort round costs
+
+Inkling HIP FAST automatic managed drafts use frozen round prices at two to
+64 live decode lanes. With the listener open, the scheduler reads the shared
+cost-table cache or measures synthetic plain and drafted rounds on the admitted
+device before taking the first request.
+A quote includes proposal, target verification and commit. It covers the
+physical verify rows and passes measured at that depth. Inside a measured width
+band the selector uses the cheaper measured plain round and the draft quote
+from the upper width. Quotes apply in the context band calibrated at startup.
+Unpriced or unprofitable shapes use plain decode.
+Requests use these prices and verified prefix outcomes throughout serving.
+
+Speculation floor (FAST/TURBO, every drafter source, every width above one;
+bound per engine and backend: Inkling binds it on HIP, its CUDA server keeps
+the price per width): a round that may draft never falls back to plain because of a price. When the
+price prefers plain, the round drafts at the smallest priced shape (a padded
+wide bucket keeps its K, whose rows are paid either way), else at depth 1 per
+lane. Structural refusals stay plain: no drafter, no verify room, prompt
+admission holds, startup trials, EXACT. The first plain round of a measured
+width still runs, so deeper depths stay priceable. The verify arithmetic is
+fixed in these tiers, so the ids do not change. Receipt `strix-spec-floor/v1`;
+a floored round reports `reason=spec-floor`. `STRIX_SERVE_SPEC_FLOOR=0` lets
+the price choose plain again. Startup quotes keep the best warm round on every
+arm, and `strix-round-calibration/v1` reports `commit_ms` (cycle minus draft
+and verify) and `partial_lanes` (commits that kept a strict prefix).
+The fixed cohort plan (an engine's empty qualified schedule table in
+FAST/TURBO: one target row per lane above one lane) follows the engine's
+per-backend binding (`CohortConfig::fixed_cohort_plan`; Inkling binds it on
+CUDA, not on HIP); `STRIX_SERVE_FIXED_COHORT_PLAN=1/0` overrides it. Receipt
+`strix-fixed-cohort-plan/v1 on= engine= source=`.
+
+`STRIX_SERVE_ROUND_WORK_PRICING=0` restores the previous deterministic prices.
+`STRIX_SERVE_ROUND_WORK_COST` supplies explicit coefficients in priority over
+startup measurements. Deterministic work pricing requires a persistent cost table
+for startup measurements. Without one it records `no-frozen-cost-table`.
+`STRIX_SERVE_ROUND_WORK_CALIBRATION_MS` sets the sampling
+budget in milliseconds (default 12000), read only before each width starts; a
+started width runs all its sweeps. The `strix-round-work-calibration/v1`
+and `strix-lane-cost/v1` receipts show the price source and round decisions.
+The prices come only from the frozen cost table (`keep_first`): the first
+process for a key measures once and every later process reads the same quotes.
+Without a cost table (`STRIX_COST_TABLE=0`, a baseline run, or no binary
+identity) the lever declines with `no-frozen-cost-table` and nothing is timed.
+
+### Resident wide verify
+
+`STRIX_SERVE_WIDE_VERIFY=1` opts into padded resident verification on admitted
+FAST or TURBO routes with a resident DFlash drafter and width-stable target
+arithmetic. The unset default is off in both tiers until its own timing
+receipt; the startup line `strix-wide-verify/v1` and
+`strix-wide-verify-reservation/v1 status=admitted` show that a run used it.
+On CUDA the admission also needs the resident decode step
+(`STRIX_RESIDENT_DECODE_STEP=1`), a fixed tensor head (W8A8 or A16) and BF16
+KV for the draft/verify graph. The launch uses eight physical rows per lane in
+buckets M16 through M512. Padded lanes borrow a live lane's draft slot but
+never write its draft KV ring. A request can use an anchor alone when it
+reaches its token, position or tap limit. Sampled requests use an anchor and
+read its scores when the target can retain all score rows for the pass.
+
+The owner calibrates once before opening the listener. It freezes prices
+by physical bucket and context class (the mean live context of the round).
+The three context classes end at 128, 512 and 2048 positions, exclusive.
+Each class has its own cost table identity and a bounded quote window
+governed by `STRIX_SERVE_ROUND_WORK_CALIBRATION_MS`. A bucket and class
+without a quote grants the draft depth; a declined grant is retried with
+backoff. The shortest-context ladder also warms the graph executables. A
+cache hit warms the short ladder with four-token seeds and skips the medium-
+and long-context trials. Set `STRIX_COST_TABLE_DIR` to reuse the same quotes
+across service restarts.
+A startup sweep is plain after a draft round (not recorded), plain after
+plain, a foreground draft round with one cold lane, and a steady draft round.
+Plain and steady keep their fastest of four samples; the foreground surcharge
+keeps its slowest of two. During service, decode turns without prompt rows
+replace both sides of the quote together once each side has two samples at
+the same live width; while the draft keeps winning, two plain rounds every
+256 won rounds re-measure plain (the second is the price).
+`STRIX_SERVE_WIDE_PLAIN_REFRESH` sets that period (minimum 2, which the ids
+gate uses to alternate the two routes); the startup line prints it.
+The wide price compares the wide K round with plain only. With
+`STRIX_SERVE_WIDE_ARBITER=1` (default 0) an eligible round also competes with
+the narrow priced depth the same width runs without wide verify: per context
+class and live width, committed ids per decode ms of clean rounds (no capture,
+prompt rows or riders) of each route; wide is tried first, then narrow, then
+the higher yield serves and the other route is re-measured by three rounds
+(two samples) every `STRIX_SERVE_WIDE_ARBITER_PROBE` rounds (default 64). The
+first round after a route switch is not a sample. The route is a wall-clock
+decision, so the arbiter is refused (startup decline, `reason=` in
+`strix-wide-arbiter/v1`) unless the engine binds deterministic mixed arithmetic
+and the backend's mixed arithmetic does not follow the row count; where it
+engages, ids do not depend on the route. The wide trace reports
+`narrow:arbiter`.
+`STRIX_SPEC_FIXED_DEPTH_PRICED=1` (default 0) turns `STRIX_SPEC_FIXED_DEPTH`
+from a forced depth into one more priced candidate at every chooser (lane
+round depth, cohort measured depth, round work price, block row trim, block
+arbiter, proposal planner): K is offered and runs only in rounds where its
+priced yield beats the incumbent depths (`strix-spec-fixed-depth-priced/v1`).
+The device and context receipts record the table used for a run.
+
+The successor draft uses committed taps and can run while the reply copies
+to the host. A new lane or a lane that advanced through plain decode only
+refreshes the projection it needs. Each target submission follows the
+scheduler's next grant.
+
+`strix-wide-verify-reservation/v1` reports the admitted width, slots, device
+bytes in the target row buffers, bytes charged for window programs,
+the slot footprint and the free memory observed at admission. Enable
+`STRIX_SERVE_SPECULATIVE_REPLAY_TRACE=1` for one replay or fallback receipt
+per multi-lane decode turn, including turns that also served prompt rows.
+The replay gate uses all eligible service turns and excludes startup trials.
+
+`STRIX_SERVE_SPECULATIVE_REPLAY=1` (FAST or TURBO, default off) replays the
+staged draft pass from a bounded ladder: live lanes pad to a rung of the
+verify-row ladder with copies of the first live lane that read its draft
+rings but never store into them. With `STRIX_SERVE_SPECULATIVE_REPLAY_WARM`
+(default on) the owner runs one short single-lane request before listening,
+which records every (rung, depth) of the first binding;
+`strix-speculative-replay-warm/v1` reports its host time, device MiB,
+captures and failures, and `startup=1`. Other dense or sampled bindings
+record on first use. A failed capture prints
+`strix-speculative-replay-capture-failed/v1` with its cause and is retried
+once. The ladder line states whether the cache limit can miss on capacity;
+a final counter receipt prints when the drafter closes. The continuation
+draft at eight or more lanes is captured only through the wide verify route.
+
+
+## Grouped prompt prefill
+
+Waiting short prompts can share a pass when their solo arithmetic classes and
+the executor's limits allow it. DeepSeek V4.1 negotiates the common capacity
+across ranks. Inkling 2 Mini groups on the eligible BF16 prompt path. Each
+member keeps its own positions, KV, history, draft inputs and score row.
+
+An EXACT group must preserve each request's complete generated token IDs
+under the same execution identity, prompt, sampling settings and seed. The group
+must also preserve each member's committed state and final logits bit for bit
+against its solo pass. The executor declines a group when widening its pass
+would select an unqualified arithmetic form.
+
+Set `STRIX_SERVE_PREFILL_GROUP=0` for the solo comparison or `auto` to explicitly
+request grouping. The `_MEMBERS` and `_ROWS` suffixes bound the number of members
+and total rows. `STRIX_SERVE_PREFILL_GROUP_SHORT_ROWS` sets the exclusive limit
+on a member's prompt rows. An explicit limit takes precedence over pass sizing.
+The executor's physical capacity and route constraints still apply. The
+`strix-prefill-group/v1` receipt reports the effective limits or the reason for
+solo service.
+
+MiniMax, GLM and DeepSeek V4.1 cohort servers can use the executor's cold burst
+window with an explicit group setting. Set `STRIX_SERVE_BURST_ADMISSION=0` to
+compare ordinary group admission with the burst window disabled. The same
+explicit group settings make the Qwen CUDA servers size the policy to their
+admitted pass. ERNIE layer pairs report a single-prompt executor. Single-rank
+ERNIE uses its local group capacity.
+
+For the resident Inkling tap gate, `STRIX_SERVE_GROUP_TAPS_REFUSE` takes
+precedence over the compatibility alias `STRIX_INKLING_GROUP_TAPS_REFUSE`.
+Integer prefill projections run solo, including when
+`STRIX_INK_PREFILL_BATCH=1` requests sliced groups.
+
+`STRIX_SERVE_ROLLING_PREFILL=1` opts into a shared iteration budget
+(`STRIX_SERVE_MAX_NUM_BATCHED_TOKENS`, 8192 by default for this policy).
+The scheduler reserves decode anchors and spends the remaining rows on prompt
+work and optional speculative verification. The executor supplies the row and
+member ceilings for a physical group pass. The burst window can span multiple
+passes, so the rolling scheduler intersects it with those ceilings. Only
+eligible rows in the selected prompt's route class can trigger wider grouping.
+The planner can skip up to four compatible followers that exceed the remaining
+pass budget, subject to the queue's aging limit.
+
+Set `STRIX_SERVE_ROLLING_PREFILL_COST` to five space-separated millisecond costs
+for the loaded engine, backend and numerical route. In order, they are the
+fixed prefill cost, cost per prefill row, cost per additional group member,
+fixed decode cost, and cost per decode lane. The values are read at startup.
+The implicit gap buys an admitted prefill pass and a full decode round. Before
+dispatching standalone prefill the scheduler charges time since the oldest
+ready lane's last token delivery and reserves the planned decode round. An
+explicit decode gap overrides the implicit target and uses priced prompt
+slices. A configured rolling default requires frozen costs. An explicit
+`STRIX_SERVE_ROLLING_PREFILL=1` also admits an uncalibrated run, using ordinary
+slices beside decode and observed costs when an explicit gap is set.
+
+With burst admission and calibration, a cold iteration can carry one completed
+pass across an admission boundary. The next prefill still has to fit the
+oldest ready lane's deadline. A bit-safe piece that cannot fit a refreshed
+deadline runs for progress and records an overshoot. A piece that cannot share
+the token budget runs alone and is followed by decode. Step tracing records
+the pass and waiting rows, eligible rows for the selected route, selection
+reason, gap target and elapsed time since the oldest token delivery.
+
+`STRIX_SERVE_ARRIVAL_GATHER_MS` sets the idle cohort's initial wait in milliseconds.
+The window closes when the slots fill or the deadline elapses. Queue control
+wakeups leave the deadline in effect.
+
+The HTTP server reports its open client connections to the session. A request
+that reaches the idle cohort while no connection is open beyond the live and
+queued requests starts at once: no other client can submit inside the window,
+so a lone request no longer waits the gather (15 ms on Qwen). A burst client
+opens its connections before it sends, and an idle kept-alive connection also
+counts, so both keep the gather. Without a reported count (library use, an
+external shell) the gather is unchanged. `STRIX_SERVE_ARRIVAL_GATHER_LONE=0`
+restores the fixed wait. Capabilities report `arrival_gather_lone_skip`, and
+the server log prints `strix-arrival-gather/v1` on the first skip and every
+256th. This is scheduling only: every request's ids equal its lone run.
+
+`STRIX_SERVE_BURST_ONE_PASS=1` (default off) lets an idle cohort's prompt group
+fill the executor's certified single physical pass (up to 64 members), and
+`STRIX_SERVE_ARRIVAL_GATHER_MAX_MS` (default 300) caps an idle gather that
+restarts its wait on each admitted arrival. The load line
+`strix-burst-one-pass/v1` states whether the lever applies and why not
+(for example `rolling-prefill`). A failed pass wider than an ordinary group is
+retried once in ordinary groups.
+
+`STRIX_SERVE_MIXED_WINDOWS=1` (default off) serves whole greedy prompts of at
+most `STRIX_SERVE_MIXED_PROMPT_ROWS` rows (default 256) as kept verify windows
+of the backend's window width inside the decode forward: running lanes take
+their rows first, waiting prompts fill the remaining verify budget of the same
+forward, and no running lane waits for a separate prompt pass. The route is
+chosen per prompt, never by load. It replaces the phase-program co-forward
+when both are requested. The load line `strix-mixed-windows/v1` states the
+window, the row limit and the reason; a summary line at exit counts the rows,
+pieces, merged and standalone steps, merged steps that also carried drafts,
+steps that held drafts, steps with no spare window and failed merged forwards.
+
+A window prompt never holds the other lanes' drafts. Every waiting window
+advances every step: in the decode forward when the running rows leave room,
+otherwise in a verify of its own (also before a wide round, whose padded
+bucket carries decode lanes only); that verify is timed as prompt work, and
+no cost learner samples a round that carried windows. Every window verify,
+alone, merged or replayed after a KV preemption, takes the backend's mixed
+pass, so a prompt's rows have one arithmetic route. A merged forward that
+fails fails the window lanes only; the running lanes retry once. Window lanes
+neither read nor publish the paged prefix cache. EXACT declines the route
+(`reason=exact-route`).
+
+## Prompt pieces beside decoding lanes
+
+A prompt that joins a cohort while other lanes decode is read in pieces with
+one decode round between pieces (shared `serve::bind_mixed_service`,
+`CohortConfig::prompt_slice_decoding`), so the decoding lanes wait about one
+piece instead of the whole prompt. A prompt that arrives while no lane decodes
+keeps one whole call. The decoder hands every piece together with the whole
+prompt (`CohortPrefillScope::prompt`), so a backend that plans on the whole
+prompt starts on the first piece. On the Qwen HIP MTP cohort route a piece is
+one prompt tile T, and the lane runs only whole prompt units (tiled blocks,
+tail blocks, serial rows) of its own solo sequence, so its tokens and logits
+equal the whole-prompt call. The joiner's first token comes about one decode
+round per extra piece later. Startup prints `qwen prompt pieces: on|off
+rows=T share=S [reason=...]`. A co-forward phase program keeps whole prompts.
+`STRIX_SERVE_PROMPT_PIECES=0` binds no pieces for every engine that uses the
+shared binder.
+
+A decoder whose prefill is one resumable task planned on the whole prompt
+(`prefill_slot_begin`, `prefill_slot_advance`, `prefill_slot_cancel` beside
+`prefill_slot_first`) is bound through `strix/serve/stepped_prompt.hpp`: the
+first piece opens the task of the whole prompt and every piece advances it by
+whole units of its own plan, so the units, their order, the slot state and the
+first token equal the whole call. One task is open per engine: another lane's
+prompt call first runs the open task to its end. A burst-prefix checkpoint
+piece and a continuation after a restored prefix keep the whole call of the
+unbounded schedule. On a two-rank pair the replica sends the whole prompt to
+the follower once per pieced prompt with each piece's scope; whole prompts keep
+their incumbent message. The DeepSeek V4.1 cohort route steps its device
+prefill pieces (`rank R: cohort prompt pieces: ...`; it declines with
+`reason=one-piece` when one device piece holds the whole context). The MiniMax
+cohort route reads its engine unit (a chunk or a chunk group) in layer slices,
+pieces of a quarter of `--max-rows` (`minimax prompt pieces: ...`).
+
+Measure a joiner with `scripts/bench/common/joiner_gap.py --port P --incumbents N`
+against a running server: N streaming chats decode, then one long prompt joins.
+It prints the joiner's time to first token, the decoding chats' largest gap and
+their streamed events during the admission, and text hashes for identity checks.
+
+## Graph cache counters
+
+`strix-route-counters/v1` (stderr line and `route_counters` in the status JSON) reports, per graph route,
+`captures`, `launches`, `replays`, `evictions` (a key dropped from a width-keyed executable cache to admit another)
+and `recaptures` (a miss on a key that cache evicted for room earlier). A cold key or a key invalidated by a
+binding change is not a recapture. Only a nonzero `recaptures` count shows that a larger cache limit would avoid
+captures. The counters observe the cache and never change which executables it keeps.
+
+## Replica routing
+
+Qwen4-35B-A3B, Qwen3.8-Flash-Next, Hy4-flash, Inkling 2 Mini and Nemotron 3.5
+Bolt E4B declare the whole-model replica form. A single worker uses the one-node
+form. Start a whole-model worker on each node with matching model assets, backend,
+effective tier and generation levers. Then start the router:
+
+```sh
+strix serve qwen4-35b-a3b --pair --profile exact \
+  --replica http://node-a:8080 --replica http://node-b:8080
+```
+
+`strix-serve --model qwen4-35b-a3b` accepts the same pair options. Both commands
+use the model's replica rule via `strix-router`. Add `--print-effective-config`
+to inspect the selected form before contacting the workers. The router places
+requests by active lanes and queue depth, including its own outstanding
+submissions. It uses reported free KV and usable slots to break load ties.
+It honors named sessions and favors matching prompt prefixes within one slot of
+the least-loaded worker. Actual prefix reuse depends on the worker's cache
+admission. Inspect `/router/status` for the worker counters and
+`X-Strix-Replica` for the worker selected per response.
+
+The target-only Qwen pair-prefill CLI uses the shared cost-model stage map by
+default. `STRIX_PAIR_STAGE_MAP` pins an explicit map of more than two stages.
+A two-stage map must name the resolved cut, and `STRIX_QWEN_PF_PIPE_CUT` sets
+that cut. The replica router serves
+long prompts on its whole-model workers. Pair prefill into a live replica
+slot needs a qualified handoff and a measured end-to-end crossover.
+See [replica launch and checks](../../models/inkling2-mini/README.md#two-nodes-replicas).
+
 ## Default prompt prefill
 
 On the qualified native Qwen checkpoint and target, HTTP serving resolves its known-prefix
@@ -90,6 +465,10 @@ in `apps/qwen_effective_config.hpp`). The single-request command passes its prom
 cannot see a prompt at startup, so it passes the largest request its context admits, plus its
 own constraints. The server therefore resolves:
 
+- **the context capacity**: when `--context` is omitted, the server first budgets for a 32,768-token
+  prompt plus `--http-default-max-tokens` (4,096 by default), capped at the model limit. If admission
+  fails, it tries 16K and 8K prompts with generation room, then a capacity of 8,192 tokens. The
+  CLI and HTTP use the same context sizing rule;
 - **the primary tile**: T8192, or T16384 when the context admits a request of at least 32,768
   tokens (the single-request threshold; `STRIX_QPF2K_T16K=1` asks for it from 16,384, any other
   value disables it) and the T16384 owner fits in memory beside every requested slot
@@ -122,8 +501,9 @@ line reports how many items were applied and the row-pipeline mask. `STRIX_SERVE
 keeps the startup items only; each item keeps its own `0` switch, and `STRIX_QPF2K_DEFAULTS=0`
 disables all of them.
 
-Measured on one Strix Halo node (same binary, `STRIX_SERVE_ROUTE=0` as the earlier rule, context
-33,280, four slots, explicit-sidecar MTP, interleaved runs): time to first token through the
+The automatic numerical route was measured on one Strix Halo node (same binary,
+`STRIX_SERVE_ROUTE=0` as the earlier rule, context 33,280, four slots, explicit-sidecar MTP,
+interleaved runs). Time to first token through the
 resident server 6.74-7.35 s versus 9.72-10.10 s for an 8,192-token prompt and 27.4-29.6 s versus
 39.5-41.2 s for a 32,768-token prompt. The served token IDs equal the single-request command's
 for both prompts; with the earlier rule the 32,768-token prompt did not. On that node the
@@ -148,7 +528,8 @@ not the mapping, warming policy or arithmetic. Inspection reports `target_mapped
 model residency reservation still describes the conservative full mapped backing.
 The shared startup/inspection/runtime calculation uses verified sidecar/calibration asset sizes,
 the sidecar residency planner (including copied backing and setup peak), native predictor pool,
-target capture, target-window arenas/captures, deferred banks, selector and calibration payloads.
+target capture, target-window arenas/captures, deferred banks, selector, wide copy workspace
+and calibration payloads.
 Native primary/tail PLE staging, projections, gates, snapshots, hashes and deferred GDN banks
 are reserved separately from the arenas. Routed CSR uses the production layout for
 fixed primary/tail allocations and conservatively bounds every retained partial row
@@ -158,11 +539,19 @@ Batch-certificate staging is a shared reserve derived from the target registry a
 MTP budget ceilings are limits, not simultaneous allocations; their sum is never charged.
 Automatic T declines target `--residency copy`, selective `--model-copy-tier` and
 `STRIX_MODEL_COPY_ALL` with a notice; preserve those requests and supply an explicit tiled route.
-The default workspace budget is the compiled primary-plus-tail requirement: serving retains uniform
-logits storage and all tail owners, so the CLI's compact/pruned 8 GiB limit does not apply. Default limits
-are 1 GiB metadata, at most 120 GiB UMA bounded by observed available memory, and 4 GiB host
-headroom. Explicit budgets win. Both available host memory and
-free GTT must fit. Context or memory/plan rejection tries T4096, T2048, T1024, T256, T64 and T16;
+For a labeled Qwen4 HIP pack, start the server with `--residency copy --q8-decode-layout planes4`
+and an explicit tiled route. In `--serve-config`, the equivalent settings are top-level
+`residency = "copy"` and `q8_decode_layout = "planes4"` under `[http]`. The server and CLI
+resolve the same model-load setting. `GET /v1/capabilities` reports `q8_decode_layout` and
+`q8_planes4_tensors`. A generation request can pin the expected layout with the optional
+`q8_decode_layout` field. A different value returns HTTP 400. Restart with the intended layout
+to change the resident bank.
+The workspace limit applies to each compiled arena. The automatic limit is bounded by the compiled
+primary-plus-tail requirement and the bytes left in both memory pools after reserving the other owners.
+Serving retains uniform logits storage and all tail owners, and charges their combined storage to
+UMA and GTT. Default limits are 1 GiB metadata, the observed available memory for UMA, and
+4 GiB host headroom. Explicit budgets win. Context or memory/plan rejection tries
+T4096, T2048, T1024, T256, T64 and T16;
 the `Qwen serve-prefill:` startup line records each trial's exception text (or the failed memory
 bound with required/limit bytes) and the selected T. Missing memory
 observations decline automatic allocation. If no tiled owner is admitted, the server reports
@@ -174,8 +563,21 @@ inspects a CLI route. No device work occurs during inspection, so it cannot pred
 failures or the final HTTP slot count (`http_slots.slots` remains null for a batched route).
 Later HTTP slot admission refuses zero capacity, including explicit `--http-batch 0`, measures stack costs, reserves active peaks and
 headroom, and rechecks available memory before lazy growth; a larger shared prefill arena can
-reduce admitted slot capacity. The default context remains 8192; longer contexts require the
-existing explicit context contract and do not acquire a new qualification claim.
+reduce admitted slot capacity. Contexts beyond 8,192 keep the existing longer-context qualification status.
+
+The Qwen HIP tiled generation path uses the tokenized prompt length to resolve
+the same FAST prefill defaults as the CLI. The preset's qualified band for
+`qsa_budget`, `gdn_fp16_chunk` and `moe_route_bf16` includes prompts through
+8,192 tokens, even when the server allocates a larger `--context`. Route and
+writer admission still apply. The response's `strix` fields report the effective
+prefill options for that request. Prefix checkpoints carry the numerical policy
+of the prompt that produced them, including when a later request crosses the
+8,192-token boundary.
+The K-quant FP16 WMMA prompt MoE envelope follows the same rule in the other
+direction: FAST and TURBO auto-select it for prompts of at least 8,192 tokens, so
+a server whose `--context` reaches that bound loads it, and each shorter request
+runs the exact grouped chain as the CLI does for that prompt. An explicit
+`STRIX_QWEN_PROMPT_MOE_WMMA=0|1` applies to every request.
 
 The slot arithmetic is shared by every serving family (`include/strix/serve/slot_capacity.hpp`):
 a slot has retained bytes (persistent state, paid by every built slot) and an active peak
@@ -185,6 +587,7 @@ term. Two opt-in switches, both off by default (slot counts and outputs are unch
 | Switch | Effect |
 |---|---|
 | `STRIX_SERVE_CENSUS=1` | With `--http-serve`, prints `serve-census point=before_load\|after_load\|probe` lines to stderr: host total/available, device-visible limit/used/free, kernel counters (`MemFree`, `Cached`, `Shmem`, `AnonPages`, `Mapped`, `Unevictable`, `Mlocked`, slab), the process (`self_VmRSS`, `self_RssAnon`, `self_RssFile`, `self_RssShmem`, `self_VmLck`, `self_VmPin`), registered model bytes and what the slot fit charged. `serve-census-delta` lines give the signed change between points, and one `serve-capacity` line gives the slot count each pool allows and the limiting term. All values are bytes. Use it to see where host memory goes between startup and the slot probe. |
+| `STRIX_MTP_SERIAL_SCRATCH_POOL=0` | Restores one serial arena per slot for native-rotary EXACT tiled MTP cohorts and HTTP batching. The default runs synchronous R1 forwards on the primary serial stream and arena. Each slot retains its own persistent state and window storage. The census reports the pooled serial arena and its byte size. |
 | `STRIX_SERVE_SLOT_EXACT=1` | Charges the prompt tap buffers a slot really allocates (one, or two with `STRIX_PREFILL_PIPE` bit 1) instead of always two. The measured probe and the headroom rule still bound the slot count. Not yet qualified on device. |
 
 For a configured prefix cache, omitted `--prefix-cache-block-rows` selects 1024 when it divides T.
@@ -211,57 +614,152 @@ T8192 and `8589934592` admits it. A refusal prints T, the bytes needed and per r
 the layout and the largest row buffers. Prefer the automatic owner: omit the tiled flags and
 budgets, keep the MTP calibration, golden, sidecar, pins and window budgets, and read the
 `Qwen serve-prefill:` line printed at load for the reason whenever it declines. A server with
-low-level organization flags keeps their organization instead of the single-request decode
-profile; without them it takes that profile, which is qualified at context 8192, so a longer
-explicit `--context` also needs `--unqualified-context` (the single-request rule).
+low-level organization flags keeps their organization. The automatic dense-A8 decode profile
+requires the pinned target and no explicit numerical profile or low-level organization flags.
+Its qualified context is 8192. With those flags omitted, a different explicit context requires
+`--unqualified-context` to adopt that profile.
 
 ### One node: explicit-sidecar MTP recipe
 
-The MTP target windows of a sidecar recipe (for example
-`recipes/qwen-distill-g-yarn.mtp-bundle.json`, passed as `--mtp` plus its pins) run on a fixed
-target organization, and the server checks it before loading the model, naming the missing
-flags: the D1/paired wave8 GDN and A8/grouped Q5_1/slot-parallel-down flags, the six hyper-mix
+The [distill-G recipe](../../../recipes/qwen-distill-g-yarn.mtp-bundle.json) provides explicit
+MTP pins, including the required `--mtp-sidecar-logical-name`. Older pin arrays must add
+`--mtp-sidecar-logical-name mtp-Qwen3.8-Flash-Next-shared-distillG-Q8_0.gguf` even when
+`--mtp-sidecar` points to a differently named local file. The server checks the target
+organization before loading the model and names missing flags. The target windows need the
+D1/paired wave8 GDN and A8/grouped Q5_1/slot-parallel-down flags, the six hyper-mix
 flags (window hyper-mix), and `--virtual-q8-lm-head --prefetch-q8-lm-head` (the greedy window
 rows run on that LM head; the automatic owner adds the prefetch itself unless `STRIX_SERVE_ROUTE=0`,
 an explicit T needs it). Runs that build no window (`--mtp-golden-dump`, a fixed single-request
 session) are not held to the hyper-mix and LM-head checks.
-The calibration golden is dumped once with the tiled single-request command, so that its
-calibration rows are those the server replays (a golden from a non-tiled command is refused with
-`calibration row geometry differs`):
+
+From the checkout root, use Bash and `jq` with the merged target, matching sidecar and a
+whitespace-separated `calibration.ids` file of 32 target token IDs. Dump the golden with explicit
+T8192. Both commands request eight calibration rows, so the native golden is 8,274,296 bytes
+for this model. The non-tiled dump records 31 rows from the same input (about 32 MB), which
+fails the server's eight-row replay check.
 
 ```bash
+DECODER=./build/strix-hip-decode-token
+MODEL=Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf
+SIDECAR=mtp-Qwen3.8-Flash-Next-shared-distillG-Q8_0.gguf
+RECIPE=recipes/qwen-distill-g-yarn.mtp-bundle.json
+GOLDEN=qwen-t8192.golden
+UMA_BUDGET=128849018880
+read -r -a IDS <<< "$(tr '\r\n\t' '   ' < calibration.ids)"
+mapfile -t MTP_PINS < <(jq -r --arg sidecar "$SIDECAR" '
+  .options | .["--mtp-sidecar"] = $sidecar
+  | .["--mtp-draft-vocab"] = "auto:data/draft-vocab"
+  | to_entries[] | select(.value != false)
+  | .key, (.value | select(. != true))
+' "$RECIPE" | tr -d '\r')
+MTP=(--mtp --mtp-calibration-rows 8 "${MTP_PINS[@]}")
 ORG=(--deferred-moe-status --virtual-q8-gdn-input --prefetch-q8-gdn-input
   --virtual-q8-gdn-output --wave8-q8-gdn-input --wave8-q8-gdn-output
   --q4k-a8g32-gate-up --grouped-exact-q51-down --q51-slot-parallel-down
   --parallel-hyper-mix --staged-hyper-projections --fused-staged-hyper-mix
   --typed-fused-hyper-projections --prefetch-typed-hyper-rows --prefetch-q8-hyper-output
   --virtual-q8-lm-head --prefetch-q8-lm-head)
-# MTP=(--mtp ...the recipe's pins as flags...); IDS = the calibration token ids
-strix-hip-decode-token MODEL.gguf "${IDS[@]}" --generate 64 --context 33280 "${MTP[@]}" "${ORG[@]}" \
+"$DECODER" "$MODEL" "${IDS[@]}" --generate 64 --context 33280 "${MTP[@]}" "${ORG[@]}" \
   --known-prefix-window --known-prefix-full-rows --known-prefix-prefill-rows 8192 \
   --known-prefix-workspace-budget-bytes 8589934592 \
   --known-prefix-host-metadata-budget-bytes 2147483648 \
-  --known-prefix-uma-budget-bytes 128849018880 \
+  --known-prefix-uma-budget-bytes "$UMA_BUDGET" \
   --known-prefix-host-headroom-bytes 4294967296 \
-  --mtp-golden-dump GOLDEN            # prints mtp_golden_sha256
-STRIX_SERVE_T16K=0 strix-hip-decode-token MODEL.gguf "${IDS[@]}" --generate 64 \
-  --context 33280 --http-batch 4 "${MTP[@]}" "${ORG[@]}" \
-  --mtp-golden GOLDEN --mtp-golden-sha256 SHA \
+  --mtp-golden-dump "$GOLDEN"
+```
+
+In the same Bash session, set `SHA` to the `mtp_golden_sha256` printed by the dump and start
+the server.
+
+```bash
+SHA=REPLACE_WITH_PRINTED_MTP_GOLDEN_SHA256
+STRIX_SERVE_T16K=0 "$DECODER" "$MODEL" "${IDS[@]}" --generate 64 \
+  --context 33280 --http-batch 0 "${MTP[@]}" "${ORG[@]}" \
+  --mtp-golden "$GOLDEN" --mtp-golden-sha256 "$SHA" \
   --http-serve --http-bind 127.0.0.1 --http-port 8082
 ```
 
-On one 124 GiB Strix Halo node with the 111.3 GB UD-Q4_K_XL target and the distill-G sidecar,
-the server line reads `Qwen serve-prefill: automatic T8192`, four slots are built and
-`strix serve: listening` follows after 37 s (first chat request answered; 34-94 s across the seven
-verified automatic and explicit-T starts). For an explicit T add
-`--known-prefix-window --known-prefix-full-rows --known-prefix-prefill-rows T` with all four
-budgets: workspace at least T x 998,400 bytes (8,178,892,800 at T8192, so 4 GiB is refused
-with the message above and 8 GiB admits it), metadata
-2 GiB, UMA as above or the node's explicit value, host headroom 4 GiB. The headroom must cover the
-native prefill pools, about 2.5 GB at T16 and 3.6 GB at T8192; 1 GiB is refused with
-`known prefill native pools exceed --known-prefix-host-headroom-bytes; required N`.
-Explicit rows started this way: context 33,280 and 8,192 at T8192, 16,384 at T1024 and T16,
-8,192 at T16.
+For explicit T8192 serving, add the same tiled flags and four budgets used for the dump.
+Workspace must cover T x 998,400 bytes (8,178,892,800 at T8192). The example assigns 8 GiB
+to workspace and 2 GiB to host metadata. Set the host headroom to cover the native prefill
+pools, about 2.5 GB at T16 and 3.6 GB at T8192. The example uses 4 GiB. A headroom refusal
+prints `known prefill native pools exceed --known-prefix-host-headroom-bytes; required N`.
+The earlier startup checks covered context 33,280 and 8,192 at T8192, 16,384 at T1024 and T16,
+and 8,192 at T16.
+
+Size `--known-prefix-uma-budget-bytes` from the reservation ledger on an explicit budget
+refusal. `live_bytes` already includes `file_mapping_bytes`. If starting from non-file live
+bytes, add the file mapping once to recover `live_bytes`. The retained requirement is
+`live_bytes + growth_bytes - verified_credit_bytes`. Add `temporary_bytes` for the setup
+peak. The explicit cap must cover both, and host and GTT admission still apply. For example,
+live bytes of 112,642,308,501 (including the 111,334,658,048-byte mapping) plus growth of
+12,760,547,632 require 125,402,856,133 bytes before any verified credit or setup temporary
+bytes. The older cap of `124889595904` can therefore fail. `128849018880` (120 GiB) is a
+starting value for the pinned assets and example context. Automatic serving sizes its own
+reservation, so leave the explicit budgets off for the automatic command.
+
+The example uses `--http-batch 0` to serve one request at a time. The previous startup
+measurement used `--http-batch 4`. On one 124 GiB Strix Halo node with the
+111.3 GB UD-Q4_K_XL target and the distill-G sidecar at context 33,280, automatic T8192 built
+four slots and printed `strix serve: listening` after 37 s. One chat request was verified
+(34–94 s across the seven automatic and explicit-T starts). The slot count is a memory
+admission result. Concurrent requests on the explicit-organization recipe still need device
+qualification. Slots vary with context and MemAvailable/GTT, and excess requests wait in the
+queue. See [batched decoding](#batched-decoding) for the slot, queue and connection limits.
+
+With the `ORG` array above, the resolver preserves the recipe's decode arithmetic. If the
+startup line says `automatic fp16 declined: decode-profile-not-dense-a8`, T8192 identifies
+the tile only. The 17 flags satisfy the target-window checks. Forcing the fast prefill
+profile also requires dense-A8 decode with the full v5 organization and the MTP prefill
+exclusions. To select automatic FP16 with the pinned sidecar, omit the low-level `ORG`
+flags and explicit tiling from the server command and let the server resolve both profiles.
+Use context 8192 for the qualified decode geometry. The resolver requires
+`--unqualified-context` to try that organization at context 33,280. Replay requires a
+golden with the matching numerical profile pair and the same calibration rows. The
+[engine reference](../../getting-started/engine-reference.md#command-line) lists the full v5
+organization for an explicit dense-A8 command.
+
+### Explicit dense-A8 calibration and batched serving
+
+Use a HIP build with `STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON`. In the two
+commands above, replace `"${ORG[@]}"` with the same `"${DENSE_A8[@]}"` array.
+Regenerate the golden and use its new SHA. Keep the explicit T8192 flags on
+the dump only. The serving command can use `--http-batch 4` to admit up to
+four concurrent requests, subject to the available KV and workspace budget.
+
+```bash
+DENSE_A8=(--unqualified-context --optimization-profile auto
+  --numerical-profile hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1
+  --q51-slot-parallel-down --batched-moe-activation
+  --wave8-q8-gdn-input --wave8-q8-gdn-output --wave8-q8-qsa-output
+  --prefetch-q8-lm-head --wave8-q8-lm-head)
+```
+
+Inspect the serving command with `--print-effective-config`. When T8192 fits,
+`serve_prefill_notice` shows its automatic admission and FP16 arithmetic.
+`STRIX_SERVE_FP16_MTP=0` retains the T8192 schedule and the dense-A8 arithmetic
+used for decode. Device throughput and admitted slot counts depend on memory
+and the workload.
+
+### Automatic T8192 scheduling measurements
+
+The following measurements are for the scheduling comparison. The published check for the
+explicit-organization recipe above covers startup and one chat response. The
+[README results](../../../README.md#results) list one-client decode rates for the recorded
+default HTTP route.
+
+**Qualification limit (issue [#758](https://github.com/hyukudan/strix-halo-engine-lab/issues/758)):**
+starting the server and selecting T8192 do not establish fast-prefill or concurrent-serving
+qualification for an explicitly pinned MTP recipe. In the reported Arch/gfx1151 retest at
+`d6a83ac8`, the automatic owner started, but reported `automatic fp16 declined:
+decode-profile-not-dense-a8`; the measured prefill was 27.3 tok/s and decode 8.6 tok/s at
+one client. The same report observed HTTP 500s with four simultaneous requests and a
+process exit with two clients (`known-window shared expert was detached without its
+combine`). These are reporter measurements, not a reproduction on the current tree.
+Do not use the historical TTFT or slots results below as a guarantee for that recipe and
+organization. Concurrent HTTP+MTP and the fast-prefill profile pairing remain unqualified
+for the reported configuration until the issue's physical regression gates pass. The recipe's
+pins include `--mtp-sidecar-logical-name`; keep that pin when constructing `MTP`.
 
 GPU service, nesting and slots gates reported EXACT against sequential explicit T2048: complete
 IDs and committed target state matched; service/nesting also checked prompt state, and slots
@@ -334,12 +832,12 @@ from these commands.
   partial buffers normally. Restore source leases use the same contract. Every HIP
   fence, copy, completion or drain error propagates, including OOM. Baseline explicit-cache capture and explicit
   session checkpoint operations retain their original failure contracts.
-- Decoding is greedy unless the batched route samples (below). A request with `temperature > 0` is decoded greedy
-  and the response carries `strix.note`; with `--http-sampling reject` it gets a 400 instead.
+- The single runner defaults to `reject` for sampled requests (HTTP 400). With explicit
+  `--http-sampling greedy` it decodes greedily and reports the downgrade in `strix.note`.
 
-Each sampling filter resolves independently: a non-null request value, then the configured server default,
-then the built-in value (`temperature: 0`, `top_k: 0`, `top_p: 1`, `min_p: 0`). The four default-filter flags
-are available on the Qwen command; the DeepSeek command remains greedy with built-in defaults.
+Qwen takes each non-null filter from the request, with built-in defaults `top_k: 0`, `top_p: 1` and
+`min_p: 0`. An omitted or null temperature resolves to 1 when a filter is active after conversion to float,
+and to 0 otherwise. The Qwen startup parser refuses the retired server-only defaults.
 Temperature, top-p and min-p must be finite numbers in their advertised ranges, even during greedy decoding.
 Top-k must be a non-negative integer in uint32 range. Seed must be an integer in [0, 2^63); strings,
 fractions and negative seeds are refused with a 400 naming the field before submission.
@@ -347,9 +845,7 @@ At temperature 0, filters do not change greedy argmax; non-neutral filters are a
 `filters ignored at temperature 0 (greedy)`. Positive temperature on a greedy-only engine retains the
 configured downgrade or rejection policy.
 
-A sampled request without a seed receives an API-generated 63-bit seed. The engine uses that seed and
-the policy receipt echoes it. Reusing it reproduces the run with the same model, numerical identity,
-sampler and position-keyed uniforms. Greedy receipts omit the seed.
+A sampled request without a seed uses seed 0, which the policy receipt echoes. Greedy receipts omit the seed.
 
 ## Batched decoding
 
@@ -357,7 +853,20 @@ Without `--http-batch` the server is batched with as many request slots as memor
 route needs prefix windows, the draft chain and window rows `{2,4,8}`; when they are missing, or a single-only
 feature is set (state import, copy windows), AUTO serves one request at a time and says why on startup.
 `--http-batch N` caps the slots at N (an explicit N with incompatible options is an error) and `--http-batch 0`
-selects the one-at-a-time route. AUTO never changes the numerical profile or adds MTP assets.
+selects the one-at-a-time route. AUTO keeps the numerical profile and MTP assets. Sampling policy is
+selected from the arguments before measuring capacity: AUTO without `--http-batch` resolves `reject` at every
+slot count and keeps its measured single/cohort choice. A fixed cohort (`--http-batch N` or `--deploy`) samples;
+if its launch would fall back to the single runner, startup refuses it. A cap of 1 selects the one-slot cohort.
+
+On Qwen4 with native Q8_0 and the native MTP bundle, `STRIX_QWEN_DECODE_IU4=1` explicitly
+selects the same load-time dense decode copies on the CLI and the shared text HTTP cohort.
+GDN, indexed attention and shared-expert projections use their per-member IU4 forms in
+cohorts. Automatic batched serving selects native weights for this lever. Check the
+admission in `--print-effective-config` and the copy census at load. Native cohort
+qualification is pending.
+
+With the explicit TURBO setting `STRIX_QWEN_HEAD_Q4=1`, decode head batches read the
+loaded Q4 copy in pieces of up to eight rows, including greedy batches.
 
 - Sizing: every automatic T candidate reserves the compiled primary/tail arenas once, plus each native
   owner's separate PLE staging, projections, gates, convolution snapshot, hashes, deferred GDN banks
@@ -378,6 +887,10 @@ selects the one-at-a-time route. AUTO never changes the numerical profile or add
   after re-checking memory (growth stops for the server, with a notice, when a slot no longer fits).
   A build takes 1.4-2.9 s (measured) and delays that step: it is the longest decode gap of a server that grows;
   `STRIX_HTTP_EAGER_SLOTS` trades startup time for fewer builds under load.
+- With `--http-slot-build admission`, requests can fill available slots during decode when the waiting work fits.
+  If waiting demand exceeds available slots and more slots can be built, the current cohort finishes before
+  construction starts. New requests may wait longer for their first token. Each construction still uses the
+  memory check and the same slot initializer. This policy requires the cohort route.
 - Requests beyond the built slots wait in the queue and are never rejected for busy slots: responses carry
   `X-Strix-Http-Slots` (capacity) and `X-Strix-Queue-Position` (waiting jobs ahead at submission), the final
   `strix` receipt `queue_ms`. The queue and connection limits default to 65536 / 4096.
@@ -448,9 +961,9 @@ window stream shared by all slots. The calibration replay runs once.
 - Greedy requests return exactly the tokens they return alone (and on the one-at-a-time route): every request keeps
   its own state and arithmetic, and the shared steps compute each row as the request's own window would.
 - `--http-sampling sample`: a request with `temperature > 0` samples with its own policy (`temperature`, `top_k`,
-  `top_p`, `min_p`) and `seed` (random when absent), with speculative decisions on its drafts (D-040; on the GPU as
-  in [sampled-decoding.md](../decode/sampled-decoding.md)). Its tokens follow the target distribution exactly; they are not
-  the same tokens as alone, because the drafts per cycle depend on how many requests share the cycle.
+  `top_p`, `min_p`) and `seed` (0 when absent). Coupled acceptance uses the plain draw on drafted rows.
+  Matching target distributions therefore give matching tokens across draft schedules. See the route
+  qualification scope in [sampled-decoding.md](../decode/sampled-decoding.md).
 - Statistics per request are those of the one-at-a-time route; `prefill_ms` runs from admission to the first
   token (it includes the decode cycles interleaved with the prompt), `queue_ms` from submission to admission.
   The receipt at shutdown is `"mode":"native-mtp-batch"` with slot, step and cohort window counts.
@@ -804,7 +1317,9 @@ messages: `message_start.message`; responses: `response.created`; completions: t
 whether or not `stream_options.include_usage` is set. `GET /v1/capabilities` (`"object":"strix.capabilities"`,
 `"version":1`) lists what the server executes and marks every feature it does not as `false`; its
 `capabilities_id` is a hash of the document. `sampling.defaults` reports each effective server default
-with its `value` and `source` (`server` or `builtin`), and `sampling.seed_echo: true` advertises seed receipts.
+with its `value` and `source` (`server` or `builtin`), and `sampling.seed_echo: true` advertises seed receipts. `sampling.omitted_seed` states the seed of a sampled request
+that names none: `random` (a fresh seed per request, echoed as `strix.seed` with `strix.seed_source: "random"`),
+`fixed` (seed 0, `STRIX_SERVE_RANDOM_SEED=0`) or `server` (a configured default seed).
 
 While a stream waits for tokens (queued, during a long prefill, between decode steps) and nothing was written for
 `--http-sse-keepalive` seconds, the server writes the SSE comment `: keepalive`, which clients ignore and proxies
@@ -1184,8 +1699,10 @@ encode|plain|decode FILE` exposes the tokenizer on the command line; MODEL may a
 - Batched: prompt blocks of several requests may form a segmented group; one native prompt unit owns the shared
   prefill arena at a time. With more than four decoding requests a cycle forms several 8-row cohort windows (two
   rows per request); joint planning (`STRIX_MTP_BATCH_JOINT=1`) runs in groups of at most eight requests.
-- YaRN mode (`--rope-yarn`) is CLI-only: the HTTP server refuses it (MTP is available on the explicit CLI route), and a request cannot
-  change the rotary mode.
+- YaRN mode (`--rope-yarn F --context C`, opt-in, above 262,144) serves only on the single greedy MTP route
+  (`--http-batch 0`); batch slots, sampling and sessions refuse by name. The prefix state cache needs an explicit
+  `--prefix-cache-host-bytes` (charged in the YaRN memory admission; the automatic budget stays off). Cache and
+  session keys bind the rotary descriptor, so YaRN and native entries never mix. A request cannot change the rotary mode.
 - Every built slot holds a full context of state memory and its own window owners; memory grows with the built
   slots. A nested prompt pauses the long prompt for its own prefill; boundary cancellation is not on the
   one-at-a-time route.
@@ -1604,7 +2121,7 @@ joiner or unrelated-short median TTFT and no lower complete-workload throughput.
 Keep capacity and startup settings fixed across arms; retain the private receipts.
 No timing or native exactness claim is established by the host tests in this change.
 
-Qwen `hc_output_wmma` is default ON. `hc_output_wmma` passed a pre-declared confirmation held-out set; its NLL endpoint is measured against a rounding-equivalent control whose per-case movement is capped at +-0.02 nats/token (a bounded control allowance, not an unbiased estimate of the uncapped difference); the absolute NLL change vs the exact reference also passed (-0.37 % NLL/token, upper bound +0.38 %). The off switch restores the exact output path.
+Qwen `hc_output_wmma` is ON under `--profile fast` and `--profile turbo`; `--profile exact`, the bit-exact reference, resolves it off together with the FP16 WMMA prefill; a run with no `--profile` resolves the FAST preset (the model's `presets.default`, as `strix run` does), so the default keeps it on. `hc_output_wmma` passed a pre-declared confirmation held-out set; its NLL endpoint is measured against a rounding-equivalent control whose per-case movement is capped at +-0.02 nats/token (a bounded control allowance, not an unbiased estimate of the uncapped difference); the absolute NLL change vs the exact reference also passed (-0.37 % NLL/token, upper bound +0.38 %). The off switch restores the exact output path.
 Controls are server-level only: `STRIX_PREFILL_HC_OUTPUT_WMMA=0`,
 `--prefill-disable hc_output_wmma`, or config `prefill_disable = ["hc_output_wmma"]`;
 master `STRIX_PREFILL_EXACT_FP16=1`, `--prefill-exact-fp16`, or config

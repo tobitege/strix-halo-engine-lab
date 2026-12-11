@@ -7,16 +7,19 @@
 // per-component minima are optimistic estimates, not an end-to-end layer time. A warm pass and the last timed pass are
 // compared on every branch output and state (determinism), all finite, no flag; the process exits nonzero otherwise.
 // usage: hip_glm_pf_layer_bench C T0_DSA [C T0_DSA ...]   e.g. 1024 0 2048 6144 2048 30720
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
 #include "attn_core/sparse_flash_wmma.hpp"
 #include "glm/kernels/glm_dsa.hpp"
 #include "glm/kernels/glm_tier_a.hpp"
 #include "glm/prefill/glm_pf_mla_wmma.hpp"
 #include "glm/prefill/glm_pf_moe.hpp"
 #include "glm/prefill/glm_prefill.hpp"
-#include "strix_trellis.h"
+#include "strix/core/trellis_sdk.hpp"
 #include "strix/env_arms.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -134,7 +137,7 @@ Lin make_lin(unsigned N, unsigned K, unsigned bits) {
     p.suh = {suh.data(), suh.size() * 2};
     p.svh = {svh.data(), svh.size() * 2};
     Lin l;
-    sok(strix_weights_prepare_parts(g_ctx, &p, &g_st, &l.w), "prepare");
+    sok(strix_stage_resident_weights_parts(g_ctx, &p, &g_st, &l.w), "prepare");
     l.N = N;
     l.K = K;
     l.bits = bits;
@@ -446,11 +449,12 @@ int main(int argc, char** argv) {
         {  // KDA split (extra calls; the state S / conv advance, timing only)
             hipEvent_t ke[5];
             for (auto& ev : ke) hok(hipEventCreate(&ev), "ev");
-            // scan versions 1 / 3 / 5 interleaved per repetition (same bits)
-            constexpr unsigned kSv[3] = {1, 3, 5};
-            float us[3][3][4]{};
+            // scan versions 1 / 3 / 5 / 6 interleaved per repetition (same bits); v6 fuses prep (+ conv commit) into its
+            // scan column, so compare v5 prep + conv + scan with v6 scan
+            constexpr unsigned kSvN = 4, kSv[kSvN] = {1, 3, 5, 6};
+            float us[kSvN][3][4]{};
             for (unsigned rep = 0; rep < 4; ++rep)
-                for (unsigned vi = 0; vi < 3; ++vi) {
+                for (unsigned vi = 0; vi < kSvN; ++vi) {
                     P::set_kda_scan_version(kSv[vi]);
                     P::set_kda_profile(ke);
                     P::kda_prefill(kd, qkvb, fb, gb, bb, S, conv, scr, beta, o, y, flag, C, g_hs);
@@ -465,7 +469,7 @@ int main(int argc, char** argv) {
                     }
                 }
             const char* nm[4] = {"prep", "conv", "scan", "out"};
-            for (unsigned vi = 0; vi < 3; ++vi) {
+            for (unsigned vi = 0; vi < kSvN; ++vi) {
                 std::printf("   KDA split C=%u scan v%u (us/row, median of 3):", C, kSv[vi]);
                 for (unsigned j = 0; j < 4; ++j) {
                     float m[3] = {us[vi][0][j], us[vi][1][j], us[vi][2][j]};
@@ -606,7 +610,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (kArms > 2) {  // the other STRIX_ATTN_FLASH_PF loop (pipelined loads vs single stage) on arm 23: bitwise
-                const char* had = std::getenv("STRIX_ATTN_FLASH_PF");
+                const char* had = ::strix::levers::raw("STRIX_ATTN_FLASH_PF");
                 const std::optional<std::string> keep = had ? std::optional<std::string>(had) : std::nullopt;
                 const bool pf = strix::attn_core::sparse::flash_pf_enabled();
                 hipEvent_t ev0, ev1;

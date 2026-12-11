@@ -18,14 +18,37 @@
 //   accumulation    <= 2^-16 sum |q_i k_i|   (258 FP32 additions of exact 16-bit products, any order)
 //   exact kernel    <= 2^-20 sum |q_i k_i|   (its own FP32 rounding against the real dot)
 // and sum |q_i k_i| <= |q|_2 |k|_2. kSplitDotRelError leaves a factor of four over that sum.
+#if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
+#define STRIX_INDEX_BAND_HD __host__ __device__
+#else
+#define STRIX_INDEX_BAND_HD
+#endif
 
 namespace strix::attn_core::idx {
 
 inline constexpr float kSplitDotRelError = 0x1p-13F;  // |wmma dot - exact dot| <= kSplitDotRelError * |q|_2 * |k|_2
 
-__host__ __device__ constexpr bool in_band(float score, float threshold, float delta) {
+STRIX_INDEX_BAND_HD constexpr bool in_band(float score, float threshold, float delta) {
     return score >= threshold - 2.0F * delta && score <= threshold + 2.0F * delta;
+}
+
+// Band cut without a second selection pass over every candidate. After the band is rescored, the exact top-k is
+// { b : not in the band and a[b] > t + 2 delta } (G blocks, all certain, G < k) plus the first k - G band blocks in
+// the order (exact key descending, block ascending): the blocks above the band rank inside the top-k whatever the
+// band values are (fewer than k - 1 values can precede them, see above), the blocks below it never enter, so the band
+// competes only with itself. A selector ranks the band directly when it is small (kBandRankCapacity) and keeps its
+// full pass otherwise. Keys are the selector's order keys; values that do not count (-inf, NaN) are never taken.
+inline constexpr unsigned kBandRankCapacity = 256U;
+STRIX_INDEX_BAND_HD constexpr bool band_above(float score, float threshold, float delta) {
+    return score > threshold + 2.0F * delta;  // the complement of in_band's upper bound, same expression
+}
+STRIX_INDEX_BAND_HD constexpr bool band_ranks_before(unsigned key_a, unsigned index_a, unsigned key_b, unsigned index_b) {
+    return key_a > key_b || (key_a == key_b && index_a < index_b);
+}
+// The band takes topk - above slots; usable only when that is at least one slot and no more than the band holds.
+STRIX_INDEX_BAND_HD constexpr bool band_take_valid(unsigned above, unsigned topk, unsigned band) {
+    return above < topk && topk - above <= band && band <= kBandRankCapacity;
 }
 
 // delta for the FP16 WMMA dot with both FP32 operands rounded to FP16 (GLM), vectors of at most 256 elements, every
@@ -38,11 +61,12 @@ __host__ __device__ constexpr bool in_band(float score, float threshold, float d
 // Streaming top-k (scores arrive in windows and only the retained top-k survives a window): rescore every score
 // >= threshold - 2 delta instead of the band, so the retained values are exact ones (delta 0) in the next window.
 inline constexpr float kF16Safe = 65504.0F, kF16RoundRel = 0x1p-11F, kF16RoundAbs = 0x1p-21F, kF16AccumRel = 0x1p-13F;
-__host__ __device__ constexpr float f16_dot_error(float qn, float kn) {  // qn = |q|_2, kn = |k|_2 (or an upper bound)
+STRIX_INDEX_BAND_HD constexpr float f16_dot_error(float qn, float kn) {  // qn = |q|_2, kn = |k|_2 (or an upper bound)
     const float eq = kF16RoundRel * qn + kF16RoundAbs, ek = kF16RoundRel * kn + kF16RoundAbs;
     return eq * kn + (qn + eq) * ek + kF16AccumRel * (qn + eq) * (kn + ek);
 }
 
+#if defined(__HIPCC__)
 // Work-group reduction of one value per thread (blockDim.x a multiple of 32, one slot per wave): wave shuffles, then one
 // LDS slot per wave. Two barriers; every thread returns the same value.
 template <class T, class Op> __device__ __forceinline__ T group_reduce(T x, T* slots, Op op) {
@@ -56,4 +80,8 @@ template <class T, class Op> __device__ __forceinline__ T group_reduce(T x, T* s
     return m;
 }
 
+#endif
+
 }  // namespace strix::attn_core::idx
+
+#undef STRIX_INDEX_BAND_HD

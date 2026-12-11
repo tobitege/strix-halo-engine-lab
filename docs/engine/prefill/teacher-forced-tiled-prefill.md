@@ -16,6 +16,277 @@ known-prefix route with a numerical profile, the run states the full v5 organiza
 (a bare `--numerical-profile` is rejected there); the serial route resolves the same organization
 automatically, and both produce the same logits.
 
+## Qualifying the automatic prompt route
+
+Use `--teacher-forced-score=prompt --generate 1` to score the route selected by
+the shared prompt resolver for the model, profile and lever settings. Supply
+the server's admitted `--context` when comparing its tile policy. The scorer
+uses the same block ladder, including merged or balanced blocks, and computes
+every row's R1 head. A refusal of automatic admission fails the command.
+The `strix-teacher-prompt/v1` stderr receipt records the admitted tile and
+the number of tiled and total input rows. A short unpadded suffix can still
+be scored by the serial decode path.
+
+For the Qwen prompt MoE WMMA gate, `tools/qwen4/gate_capture.py engine
+--native-reference` emits the EXACT recording and null arms and the FAST
+replay and free-running arms using the same pack. Set
+`STRIX_QWEN_PROMPT_CAPABILITY=1`, `STRIX_QWEN_PROMPT_GROUPED_MOE=1` and
+`STRIX_QWEN_PROMPT_MOE_WMMA=1` on all arms for a grouped EXACT reference.
+The WMMA switch applies only to admitted FAST or TURBO routes. Pass
+`--require-prompt-moe-wmma` to `tools/strix-gate/gate_v2.py qual` with
+`--format spool-tail`. The gate requires tiled coverage in the scoring
+window, matching tile and row coverage across arms, an execution witness in
+both FAST arms, and the normal route-file replay evidence.
+
+Without the switch, FAST and TURBO select the K-quant WMMA envelope by
+regime: prompts (or the serving context bound) of at least 8,192 tokens on
+a K-quant expert file. `STRIX_QWEN_PROMPT_MOE_WMMA=0` keeps the exact
+grouped chain; `=1` forces the envelope at any length. The receipt shows
+`moe_wmma=kquant-f16-fast-auto-8k` for the automatic choice. H32 IQ4_NL
+experts stay an explicit opt-in; with the switch on, their prefill union
+admits the type 201 triplet and runs the FP16 H32 grouped form, and any
+row set the envelope declines takes the per-token wave rows.
+
+Where FAST or TURBO runs the A8 routed decode set (Q4_K gate/up with the
+grouped Q5_1 down), the prompt MoE takes the same envelope at every prompt
+length (`moe_union=a8-envelope moe_wmma_regime=a8-all-lengths`); a step the
+envelope declines runs the per-row A8 launcher. This union is the FAST and
+TURBO default only on a model contract that holds its gate v2 receipt
+(`[gates] fast_v2_a8_envelope`, receipt word `a8_envelope_gate=`). Without
+the receipt it runs only under `--allow-pending`, and the A8 column keeps its
+per-row prompt route (`moe_union=a8-envelope-gate-v2-pending`).
+`STRIX_QWEN_PROMPT_MOE_WMMA=0` restores the per-row prompt route.
+`STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS` (default `0`, every step) scopes that union
+by step size: `1` keeps the envelope for prompt steps of more than 64 rows and
+sends smaller steps to the per-row A8 launcher, whose bits are the A8 column's
+own; a larger value sets the first row count that keeps the envelope. Full-T
+prompt steps are whole multiples of 8 rows, so a value that is not a multiple
+of 8 acts as the next one (65 keeps steps of 72 rows and more). Short served
+prompts pay the envelope's per-expert cost for one or two rows per expert.
+The known prefill plan records the scope: a plan whose T is below it names the
+serial A8 rows in its numerical identity instead of the envelope, a scoped
+plan that can run the envelope hashes the scope next to it, and the launcher
+refuses a step whose plan scope differs from the process scope. The prompt
+capability receipt reports `moe_union=a8-envelope-scoped
+a8_envelope_min_rows=N a8_envelope_below=a8-rows`. The switch stays opt-in
+until its served receipt.
+
+The `moe_route_bf16` request (`--prefill-moe-route-bf16`,
+`STRIX_QPF2K_MOE_ROUTE_BF16`, on by default in the FAST profile row) also
+covers this envelope: its down stores the slot dots as BF16 (2 bytes per
+value instead of 4) and the ordered merge reads them with the same slot
+order and FP32 chain. The effective configuration reports
+`prompt_moe_kquant_route16`, and the prefill identity carries the storage.
+The BF16 code operand accepts the same compact image. The prefill identity
+records both the code operand and the slot format when both are selected.
+
+On the same capability prompt route, `STRIX_QWEN_CAPABILITY_PROMPT_F16=1`
+under FAST or TURBO runs the
+dense projections (GDN in/out, QSA q|k|v/out, shared expert) on the FP16
+WMMA forms (`launch_dense_f16`, or its same-bits `STRIX_QPF2K_DENSE` tiled
+form) for each family whose widths those kernels take and whose sites reach
+them without dense A8 (the QSA output needs the decode wave8 Q8_0 output
+organization). An engaged family runs FP16 on every whole 32-row group of the
+prompt at any row count, independent of `STRIX_QPF2K_DENSE` and the dense A8
+row width; the 8..24-row remainder keeps the exact rows, as in the fast
+prefill profile. HC is admitted only for a geometry the HC launcher compiles
+WMMA forms for, and the launcher gates it at run time (fast path: split-K +
+lane-chain wide rows; prompt-only geometry: Q8_0 packs and the out16 or
+output-2 WMMA output). EXACT and quality never take it. The `qwen prompt
+capability` stderr line and the `qwen.capability_prompt_f16` route-receipt
+lever list every family as `engaged`, `launcher-gated:<gate>` (HC) or
+`declined:<reason>`; the arithmetic has its own profile-pair identity.
+
+With a capability HC family admitted, `STRIX_PREFILL_HC_INJECT_NORM=1`
+requests the fused MoE combine, residual injection and next HC RMS normalization.
+It defaults to 0. The fused kernel writes the BF16 residual streams and FP32
+normalized rows for the existing down, injection-dot and up forms. The owner
+provides stream-local scratch when the arena's workspace overlaps a live
+input. It submits the separate launches for small or nonuniform chunks, observable
+intermediate steps, unavailable scratch, other norm forms and split or segmented
+prefill. Device identity and launch-time qualification are pending.
+
+Under `--profile turbo`, `STRIX_PREFILL_TAIL_MASK32=1` (explicit opt-in, off by
+default; `tail-mask32-v1`) runs that 8..24-row remainder of the GDN and shared
+expert projections as one FP16 WMMA launch on the nominal 32-row layout: the
+missing rows read the last valid row again and are never stored (row mask), so
+no row outside the remainder is written. The row ladder and its tail policy
+live in `include/strix/prompt_tail_plan.hpp`; the receipt adds
+`prompt_tail=tail-mask32-v1` (or `prompt_tail=declined-<reason>` under FAST,
+EXACT or the FP16 master) and the pair takes its own identity. QSA keeps its
+exact-row remainder. The TURBO gate and timing are pending.
+
+### Integer W4A4 expert body on the prompt MoE
+
+`STRIX_MOE_EXPERT_GEMM=w4a4` asks the shared expert GEMM table
+(`src/moe_core/expert_gemm_select.hpp`) for its low-bit body. On RDNA
+integer WMMA (gfx11xx, gfx115x, gfx12xx) that is the integer W4A4 body:
+both operands are 4-bit codes and the products are exact int32 sums on
+`v_wmma_i32_16x16x16_iu4`. It runs on prefill launches only and is
+reachable from the command line and the HTTP server, which share one
+resolver and one loader:
+
+- Qwen GGUF banks: the grouped WMMA prompt MoE
+  (`STRIX_QWEN_PROMPT_MOE_WMMA=1`, capability route) and the fast-prefill
+  MoE of the qualified route (FP16 full-row prefill profile).
+- Inkling2 on HIP: the same class as `STRIX_INK_MOE_W4A4=iu4`, selected
+  wherever that lever resolves to the BF16 tile.
+
+At load each routed expert matrix gets a 4-bit image (4.25 bits per
+weight). The stored tensors stay resident: decode, short prompts and the
+layers the policy keeps off A4 read them. The images take the place of
+the prepared direct-B planes (`STRIX_QPF2K_MOE_DIRECT_B` is declined with
+`moe-w4a4-images`), so the two are never resident together.
+
+The recipe is the model's `[moe.a4_policy]`
+(`include/strix/lowprec/a4_policy.hpp`):
+
+- `rotation` 128 with `group` 32 selects the `rot` form, the rotated
+  class of `src/core/iu4a4_rot.hpp` on the grouped kernels of
+  `src/core/iu4a4_dense.hpp`. Each 128-input block of the activations and
+  of every weight row is rotated by the Hadamard transform. Activations
+  carry one integer relative scale per 32 inputs, which costs one integer
+  multiply-add per output and group; a block of 128 inputs costs one
+  convert and one FMA with the weight step. Weights carry one FP32 step
+  per output and 128 inputs.
+- `rotation` 128 with `group` 64 selects `h128`: the same rotation with
+  FP32 scales per 64 inputs on both operands. `rotation` 0 selects
+  `plain`, the 64-input form without rotation.
+- `weight` `mse_clip` selects the clip search for the image, `amax` the
+  full-range rule.
+- `a8_layers` keeps a layer's projection off A4. A layer whose gate/up is
+  listed runs its incumbent kernels. A layer whose down is listed runs
+  gate/up at A4 and the down on the K-quant FP16 kernel.
+- `smooth_down = "calibrated"` folds a per-channel smoothing into the up
+  rows and the down columns at load. `smooth_gate_up = "calibrated"`
+  folds it into the gate and up columns and multiplies the prompt rows by
+  its inverse in the prologue; only the `rot` form takes it.
+
+Three switches select what is measured:
+
+- `STRIX_MOE_W4A4_ARM=p1` (default) runs gate/up and down at A4 on every
+  layer the policy leaves at A4. `p3` is `p1` with the calibrated down
+  smoothing folded in. `p2` runs gate/up at A4 and the down on the
+  K-quant FP16 kernel on every such layer, and builds no down image.
+- `STRIX_MOE_W4A4_ACT=policy` (default), `rot` (also `g32`), `h128`
+  (also `h32`) or `plain` replaces the policy's form.
+- `STRIX_MOE_W4A4_SMOOTH=PREFIX` names the calibration moments of a
+  smoothing fold, one file `PREFIX.L<layer>.moments` per layer. Arm `p3`
+  is declined without it. A layer without a file keeps its unsmoothed
+  image and the load line counts it.
+
+On the grouped WMMA prompt MoE a full W4A4 pass runs the prompt in the same passes as the K-quant
+envelope (`STRIX_MOE_PROMPT_PASS_ROWS=2048`, `4096`, `8192`, `16384` or `32768`; default 16,384 rows, never more than the call), so each 128-row tile
+of an expert holds more live rows; the scratch of the step grows with the pass.
+
+The rot image is streamed by default (`STRIX_MOE_W4A4_IMAGE=stream`): only
+the weight steps of each layer (one FP32 per output and 128 inputs, the
+part that needs the weight rule's search) and the smoothing factors stay
+resident; before each pass one launch per matrix encodes the 4-bit codes
+of that layer from the stored experts at those steps into one layer
+scratch (`grouped_iu4a4_csr::enqueue_stream_gguf`, one half-wave per
+column and 128-input block in the lane form of the rotation). The codes
+are the codes of the resident build, so both modes compute the same bits.
+`STRIX_MOE_W4A4_IMAGE=resident` keeps the whole image resident (the
+previous behaviour). The memory charge follows the mode. A layer whose
+stored types the device decoder does not read keeps the resident image.
+
+Other MoE engines bind the same body through
+`moe_core/routed_iu4a4.hpp` (device top-k ids, the shared expert-major
+plan, raw slot rows for the engine's own combine) under their
+`[moe.a4_policy]` with `STRIX_MOE_EXPERT_GEMM=w4a4` on FAST / TURBO:
+Hy4 (known-rows plan, top-16), DS41 (IQ2_XXS / Q2_K, A8 input rows),
+ERNIE (MXFP4, every A4 layer of the policy), GLM and MiniMax (EXL3:
+`moe_core/exl3_rot_source.hpp` rebuilds the plain-basis weight block from
+the trellis, the input and output scales and the 128-point transforms).
+All of them stream the codes per pass at resident steps.
+
+The moments come from a capture run: `STRIX_IU4_TAP_DIR=DIR` on the
+grouped WMMA prompt MoE records every prompt row as the gate/up input and
+the SwiGLU output of every slot of each fourth prompt row as the down
+input, per layer. That run uses the K-quant FP16 kernels, never the W4A4
+body. `strix-calib-moments-from-rows --layout diagonal` turns the rows
+into the moment files.
+
+The body is explicit and unqualified: the table rows are off by default
+in FAST and TURBO. Each form and arm has its own numerical identity and
+its tier is whatever gate v2 gives it. The moment files are not part of
+the identity; the receipt names the recipe. It needs a model geometry of
+the class (hidden 2048 with intermediate 512, or 2560 with 640) and
+memory for the images (`--print-effective-config` charges them). A layer
+without an image keeps its FP16 kernels and the decline is recorded. The
+receipt shows for example
+`moe_w4a4=p1-h128.g32.mse.s0/h128.g32.mse.s0-unqualified` (gate/up and
+down recipe); the first step prints
+`MoE prefill rows: integer W4A4 g32 body`.
+
+### Qwen4 eight-head QSA and dependent prefill controls
+
+The Qwen4 35B-A3B HIP capability route provisionally selects eight-head FP16
+QSA in TURBO for prompt bounds of 8,192 through 16,384 tokens. The prompt
+length supplies the bound for CLI generation, and the configured capacity
+supplies it at server startup. The automatic default covers native rotary mode.
+Admission requires BF16 KV, a supported
+eight-query-head group and the prefill master switch clear. The effective
+configuration names the selected operator and its numerical identity.
+`STRIX_PREFILL_QSA_EIGHT_HEADS=0` restores the ordinary attention kernel.
+FAST keeps explicit opt-in with `=1` pending held-out qualification.
+`STRIX_QSA_EIGHT_HEADS_INT8=1` (default off) also admits Int8 KV rows
+(`kv-int8-tok-v1`) to the same eight-head attend body through its Int8
+loaders; without it an eight-head batch over Int8 KV keeps the ordinary
+attention kernel. It is an unqualified candidate pending gate v2.
+
+Two QSA schedules are available as explicit FAST and TURBO candidates on HIP.
+`STRIX_PREFILL_INDEX_SCORE_WMMA=2` with `STRIX_QSA_POOL_PACKED=1` can score
+up to 256 query rows and 256 pooled key blocks per CTA in the stage batch.
+The scorer uses one score-ring lease at a time and retains the K16 panel order
+and headwise ReLU of `=1`. Ineligible stage batches keep their ordinary scorer.
+`STRIX_PREFILL_QSA_ATTEND_TR8=1` uses the group-major eight-head attend for
+admitted BF16-KV batches with one split. The batch requires `STRIX_QSA_ATTEND_BATCH=1`
+and bit 6 of `STRIX_QPF2K_QSA_MASK`. A union cap keeps the four-row attend.
+The individual disables are `--prefill-disable index_score_wmma,qsa_attend_tr8`.
+Both candidates still need native checks, long-context fidelity and timing.
+
+<a id="qwen-qsa-prefill-layout"></a>
+For the BF16-KV eight-head batch, mask bit 14 extends bit 6 to order
+the existing four-row tiles group-major. With the usual mask, use
+`STRIX_QPF2K_QSA_MASK=0x6257` for the order-only comparison.
+`STRIX_QSA_FAST_KV_PAIR=1` with bit 6 schedules two adjacent four-row
+tiles together when the paired loader fits without spills or a loss of
+resident blocks. Each tile keeps its own union, mask, causal tail and
+online-softmax order. Eight-head pairs reuse the K and V loads when the
+same block occurs in the same slot of both tiles' current chunks. The
+explicit `qsa_attend_tr8` numerical option still selects a single eight-row
+union where it is eligible.
+
+`STRIX_QSA_POOL_PACKED=2` stores only the BF16 image of the prefill
+indexer pool. Ranges, norms and VALU fallbacks widen each word to its
+original FP32 container bits. The index WMMA scorer stages the packed
+words in 16-byte spans. Use `=1` for both pool images or `=0` for the
+default FP32 containers. These startup controls apply to both the CLI
+and HTTP prefill launcher. The eight-head schedules and BF16-only pool
+remain explicit pending native identity and timing checks.
+
+An explicit TURBO BF16-code MoE schedule request can select its parent
+`STRIX_PREFILL_MOE_BF16_CODE` when unset. The compact BF16 raw-dot spelling and its alias can
+select the grouped WMMA envelope on compatible K-quant experts when the
+envelope is unset. The BF16-code down kernel can write the same compact raw dots.
+The parent operand and envelope can still be disabled explicitly.
+
+An explicit TURBO `STRIX_PREFILL_Q8_BF16_EPOCH=1` request can select
+`STRIX_PREFILL_Q8_BF16` when unset. An explicit TURBO
+`STRIX_PREFILL_HC_NEXT_INJECT=1` request can select
+`STRIX_PREFILL_HC_DOWN_I8` and `STRIX_PREFILL_HC_INJECT_NORM` when neither is
+explicitly disabled. Existing launcher shape, layout and workspace checks
+still apply. `STRIX_PREFILL_GDN_SCAN_HISTORY=1`
+can select the projection halo inside the admitted FP16 chunk, with
+`STRIX_QPF2K_GDN_PROJECTION_CONV=0` preserving the explicit opt-out.
+
+`STRIX_PREFILL_PLE_PREPARED_ROWS_HASH_ASYNC=1` lets an admitted eager
+single prompt stage file-mapped PLE rows before the first layer, just as
+segmented prefill can stage a successor segment. The consumer validates
+the staged source and row IDs and can gather inline if staging fails.
+
 ## Execution
 
 - Every complete T-row block runs with every row's LM head (no block is headless). The head of a block
@@ -55,6 +326,6 @@ the existing prefill/decode profile identities.
 
 ## Exactness
 
-Within one numerical profile the tiled prefill reproduces the serial rows bit for bit, and the multi-row
+On the bit-equivalent tiled route qualified in D-034, the tiled prefill reproduces the serial rows bit for bit, and the multi-row
 head reproduces the R1 head per row, so the logits file is byte-identical to the serial route's file for
 the same inputs. This is checked on full-model runs, not inferred; see docs/decisions/decision-register.md (D-034).

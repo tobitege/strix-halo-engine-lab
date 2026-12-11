@@ -17,6 +17,7 @@
 #include "../../src/cuda/models/ds41/ds41_moe_device.cuh"
 
 #include <cuda_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -103,7 +104,7 @@ int moe(int argc, char** argv) {
     const bool b_gate_v3 = variant == 3 || variant == 31, b_down_v3 = variant == 3 || variant == 13 || variant == 43, b_v1_gate = variant == 13,
                b_v1_down = variant == 31 || variant == 41;
     std::printf("B arm = v%d\n", variant);
-    if (const char* e = std::getenv("STRIX_DSRTXK_V1B_R1")) {  // the v1b R1 kernel form (diagnostics)
+    if (const char* e = ::strix::levers::raw("STRIX_DSRTXK_V1B_R1")) {  // the v1b R1 kernel form (diagnostics)
         dc::set_v1b_r1_form(std::atoi(e));
         std::printf("v1b R1 form %s\n", e);
     }
@@ -335,7 +336,7 @@ int router(int argc, char** argv) {
     const bool cold = argc > 5 ? std::atoi(argv[5]) != 0 : true;
     const auto device = dc::select_device(0);
     std::printf("device %s, %d SMs\n", device.name.c_str(), device.sms);
-    if (const char* f = std::getenv("STRIX_DSRTXK_ROUTER_FORM")) {  // router v2 load schedule (same bits)
+    if (const char* f = ::strix::levers::raw("STRIX_DSRTXK_ROUTER_FORM")) {  // router v2 load schedule (same bits)
         dc::set_router_v2_form(std::atoi(f));
         std::printf("router v2 form %d\n", std::atoi(f));
     }

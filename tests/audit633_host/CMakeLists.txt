@@ -15,7 +15,7 @@ add_executable(audit633-host regression.cpp
     "${STRIX_ROOT}/src/ple_workspace.cpp"
     "${STRIX_ROOT}/src/moe_q4k_a8_runtime.cpp"
     "${STRIX_ROOT}/src/q6p_registry.cpp"
-    "${STRIX_ROOT}/src/qsa_selection_plan.cpp")
+    "${STRIX_ROOT}/src/sparse_key_selection_plan.cpp")
 target_include_directories(audit633-host PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${STRIX_ROOT}/include")
 target_compile_features(audit633-host PRIVATE cxx_std_20)
 if(MSVC)

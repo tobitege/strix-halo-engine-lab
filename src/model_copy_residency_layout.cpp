@@ -1,10 +1,11 @@
 #include "strix/hip_model_residency.hpp"
-#include "strix/host_memory.hpp"
+#include "strix/host_memory_pool.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <string_view>
 #include <limits>
 #include <stdexcept>
+#include "strix/levers.hpp"
 namespace strix {
 std::vector<CopyResidencyRange> build_registered_residency_ranges(const ModelManifest& manifest,
     const HipModelResidencyPolicy& policy, std::uint64_t file_bytes, std::uint64_t page) {
@@ -89,7 +90,7 @@ std::uint64_t selective_copy_payload_bytes(const ModelManifest& manifest, HipMod
 }
 unsigned hip_model_copy_all_mode() noexcept {
     static const unsigned mode = [] {
-        const char* v = std::getenv("STRIX_MODEL_COPY_ALL");
+        const char* v = ::strix::levers::raw("STRIX_MODEL_COPY_ALL");
         // A registered mapping stays host memory. Where host memory is a separate pool, the model belongs in the
         // GPU pool, so the copied arena is the only form there and unset or 0 select the hipMalloc arena.
         if (!v || !v[0] || v[0] == '0') return host_memory_is_separate_pool() ? 1U : 0U;

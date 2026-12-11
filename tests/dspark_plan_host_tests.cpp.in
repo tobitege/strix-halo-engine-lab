@@ -1,7 +1,9 @@
 // Host harness for verbatim production scheduling/lifecycle blocks. Device work is
 // represented by recorded admissions/outcomes; this does not qualify GPU numerics.
-#include "strix/spec/drafting.hpp"
+#include "strix/spec/selector/cohort_arms.hpp"
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -12,20 +14,20 @@
 #include <utility>
 #include <vector>
 
-namespace sp = strix::spec;
+namespace spec = strix::spec;
 namespace ds { struct Draft {}; }
 struct PlannedStep {};
+using clock_type = std::chrono::steady_clock;
+double since(clock_type::time_point t) { return std::chrono::duration<double>(clock_type::now() - t).count(); }
 void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
-struct Recorder {
-    sp::Arbiter real;
-    std::vector<sp::Outcome> outcomes;
-    std::vector<std::vector<std::uint32_t>> emitted;
-    void observe(const sp::Outcome& o, std::span<const std::uint32_t> ids) {
-        outcomes.push_back(o);
-        emitted.emplace_back(ids.begin(), ids.end());
-        real.observe(o, ids);
-    }
+
+constexpr std::uint32_t max_copy_proposed_ids = 7;
+struct Sequence {
+    std::uint32_t slot = 0;
+    std::uint32_t position = 0;
+    std::vector<std::uint32_t> generated;
 };
+
 struct BatchSpeculator {
     struct ParkedPlan;
     std::shared_ptr<ParkedPlan> park();
@@ -33,140 +35,243 @@ struct BatchSpeculator {
     PlannedStep plan_;
     std::vector<ds::Draft> drafts_;
     std::vector<std::uint32_t> window_rows_, lookup_cap_;
-    std::vector<bool> drafted_, lookup_, arbiter_used_;
-    std::vector<sp::Decision> arbiter_decision_;
+    std::vector<bool> drafted_, lookup_;
+    std::vector<spec::CohortDraftArms::Choice> choices_;
     std::uint32_t lookup_mask_ = 0, planned_drafting_ = 0, planned_decoders_ = 0, planned_total_ = 0;
     bool planned_prompt_rows_ = false, planned_probe_ = false;
-    double plan_seconds_ = 0, planned_gap_ = 0, planned_overhead_ = 0, planned_draft_ms_ = 0;
+    double plan_seconds_ = 0, planned_gap_ = 0, planned_overhead_ = 0, planned_draft_seconds_ = 0;
     std::uint64_t planned_key_ = 0;
-    struct LookupSlot { std::shared_ptr<Recorder> arbiter; sp::Proposal proposal; };
-    std::vector<LookupSlot> lookup_slots_{3};
+    struct LookupSlot { std::unique_ptr<spec::CohortDraftArms> arms; std::uint64_t next_position = 0; };
+    std::vector<LookupSlot> lookup_slots_;
+    std::vector<std::array<std::uint32_t, max_copy_proposed_ids + 1U>> looked_tokens_;
+    std::vector<std::vector<std::uint32_t>> observed_rows_;  // what COLLECT queued: slot, row, kept
 
-    void plan(std::uint32_t n, bool arbitrated, double draft_ms) {
-        drafts_.assign(n, {});
-        window_rows_.assign(n, 1);
-        drafted_.assign(n, arbitrated);
-        lookup_.assign(n, false);
-        arbiter_used_.assign(n, arbitrated);
-        arbiter_decision_.assign(n, sp::Decision{sp::Source::model});
-        planned_draft_ms_ = draft_ms;
-    }
-    void finish(const std::vector<std::uint32_t>& slots, std::uint64_t position,
-                const std::vector<std::uint32_t>& tokens) {
-        struct Sequence { std::uint32_t slot; };
-        std::vector<Sequence> storage;
-        for (auto slot : slots) storage.push_back({slot});
+    // The admission of one plan (the production block runs verbatim over these inputs).
+    struct Admission {
+        std::vector<bool> drafting;
+        std::vector<std::vector<double>> given;
+        std::uint32_t nlookup = 0, lookup_rows = 0;
+        std::vector<std::uint32_t> limit1;
+    };
+    struct Request { std::uint32_t slot, position, remaining, limit; };
+    struct Inputs {
+        bool arbiter_on = true, controller_drafts = true, drafter = true;
+        std::uint32_t fixed_rows = 0, align = 0, budget = 6;
+        std::vector<Request> requests;
+    };
+    Admission admit(const Inputs& in) {
+        const bool arbiter_on_ = in.arbiter_on;
+        const bool allow_drafts_ = true, calib_ = false;
+        const int token = 0;
+        const int* drafter_ = in.drafter ? &token : nullptr;
+        struct { std::uint32_t fixed_rows, align; } options_{in.fixed_rows, in.align};
+        struct { std::uint32_t capacity(std::uint32_t) const { return 4096; } } target_;
+        struct { double lookup_seconds = 0.0; } stats_;
+        const std::uint32_t copy_proposed_ids_ = 5;
+        const auto nd = static_cast<std::uint32_t>(in.requests.size());
+        const std::uint32_t budget = in.budget;
+        std::vector<Sequence> storage(nd);
         std::vector<Sequence*> seqs;
-        for (auto& s : storage) seqs.push_back(&s);
-        struct Seen { std::uint32_t owner, r0, count, accepted, kept; std::uint64_t context; };
-        std::vector<Seen> arbitrated;
+        std::vector<std::uint32_t> dec, slots, limit1, remaining_storage;
+        for (std::uint32_t k = 0; k < nd; ++k) {
+            storage[k] = {in.requests[k].slot, in.requests[k].position, {1000U + k}};
+            seqs.push_back(&storage[k]);
+            dec.push_back(k);
+            slots.push_back(in.requests[k].slot);
+            limit1.push_back(in.requests[k].limit);
+            remaining_storage.push_back(in.requests[k].remaining);
+        }
+        const std::span<const std::uint32_t> remaining(remaining_storage);
+        const std::vector<std::uint32_t> plain_n_{0, 1, 1, 1};
+        const std::vector<bool> measured_n_{false, true, true, true};
+        const std::vector<std::pair<std::uint32_t, std::uint32_t>> chunks;
+        struct Controller {
+            bool drafts;
+            std::vector<bool> plan_drafts(const std::vector<std::uint32_t>& s, const std::vector<std::uint32_t>& limit,
+                                          std::uint32_t) const {
+                std::vector<bool> r(s.size(), drafts);
+                for (std::size_t i = 0; i < r.size(); ++i) r[i] = r[i] && limit[i] > 1U;
+                return r;
+            }
+        } controller_{in.controller_drafts};
+        std::vector<std::vector<double>> given;
+        std::uint32_t nlookup = 0, lookup_rows = 0;
+        choices_.assign(nd, {});
+        lookup_cap_.assign(nd, 0U);
+        looked_tokens_.resize(nd);
+@ADMISSION@
+        return {drafting, given, nlookup, lookup_rows, limit1};
+    }
+
+    void finish(const std::vector<std::uint32_t>& slots, const std::vector<std::uint32_t>& tokens_in) {
+        const std::span<const std::uint32_t> tokens(tokens_in);
+        struct Observed { std::uint32_t slot, row, kept; spec::CohortDraftArms::Choice choice; };
+        std::vector<Observed> observed;
         for (std::uint32_t i = 0; i < slots.size(); ++i) {
-            const auto r0 = i, count = 1U, accepted = 0U, kept = 1U;
-            struct { std::uint64_t position; } s{position};
+            const auto r0 = i, slot = slots[i], kept = 1U;
             @COLLECT@
         }
+        for (const auto& o : observed) observed_rows_.push_back({o.slot, o.row, o.kept});
         const double ss = 0.02, fs = 0.001;
-        @OBSERVE@
+@OBSERVE@
+        (void)ss;
     }
 };
 @PARKED@
 @PARK@
 @RESUME@
 
-bool admitted(const sp::Decision& decision, bool used, bool legacy, std::uint32_t fixed_rows,
-              std::uint32_t limit = 6, std::uint32_t budget = 6, bool allow = true) {
-    const std::uint32_t nd = 1, lookup_rows = 0;
-    const bool allow_drafts_ = allow, calib_ = false;
-    struct { std::uint32_t fixed_rows; } options_{fixed_rows};
-    const std::vector<std::uint32_t> dec{0}, slots{0}, limit1{limit}, plain_n_{0, 1}, chunks;
-    const std::vector<bool> measured_n_{false, true}, arbiter_used_{used};
-    const std::vector<sp::Decision> arbiter_decision_{decision};
-    struct Controller {
-        bool legacy;
-        std::vector<bool> plan_drafts(const std::vector<std::uint32_t>&,
-                                     const std::vector<std::uint32_t>&, std::uint32_t) const { return {legacy}; }
-    } controller_{legacy};
-    @ADMISSION@
-    return drafting[0];
+using Batch = BatchSpeculator;
+void seed(Batch& b, std::uint32_t slot, bool model, std::uint32_t capacity, std::uint64_t next_position) {
+    if (b.lookup_slots_.size() <= slot) b.lookup_slots_.resize(slot + 1U);
+    auto& lane = b.lookup_slots_[slot];
+    lane.arms = std::make_unique<spec::CohortDraftArms>(model, capacity);
+    // a repeated stretch: the stream ends on "5 6", seen before, followed by 7 8 9 10 11
+    const std::vector<std::uint32_t> history{1, 2, 5, 6, 7, 8, 9, 10, 11, 3, 4, 5, 6};
+    lane.arms->commit(history);
+    lane.next_position = next_position;
 }
 
-void admission_test(bool check_probe) {
-    sp::Arbiter a;
-    for (std::uint32_t r = 1; r <= 6; ++r) a.seed_cost(r, 20.0 + 5.0 * (r - 1U));
-    sp::StepInput in;
-    in.model_max_k = 5;
-    in.model_pass_tokens = 1;
-    in.model_pass_ms = 55;
-    in.max_rows = 6;
-    const std::vector<std::uint32_t> ids{7};
-    for (std::uint32_t i = 0; i < a.config().min_model_passes; ++i) {
-        const auto d = a.decide(in);
-        check(d.source == sp::Source::model && d.probe, "expected initial model probe");
-        if (check_probe) check(admitted(d, true, false, 0), "legacy veto suppressed the model probe");
-        sp::Outcome o;
-        o.source = sp::Source::model; o.rows = 6; o.proposed = 5; o.verify_ms = 45; o.draft_ms = 10;
-        a.observe(o, ids);
+Batch::Inputs one(std::uint32_t slot = 0, std::uint32_t position = 12) {
+    Batch::Inputs in;
+    in.requests.push_back({slot, position, 100U, 6U});
+    return in;
+}
+
+// the controller admits a model draft and the selector's incumbent is the model block: the plan stands
+void model_case() {
+    Batch b;
+    seed(b, 0, true, 0U, 13U);
+    auto a = b.admit(one());
+    check(b.choices_[0].arm != spec::ArmSelector::kNone && b.choices_[0].source == spec::Source::model, "model block was not chosen");
+    check(a.drafting[0] && a.given.empty() && a.nlookup == 0U && a.limit1[0] == 6U, "model window changed by selection");
+    auto shortened = one();
+    shortened.requests[0].limit = 1;  // no room for a draft: the model arm cannot draft
+    check(!b.admit(shortened).drafting[0], "a draft was admitted without room");
+    auto refused = one();
+    refused.controller_drafts = false;  // the cost controller does not admit a model block: no model arm
+    auto r = b.admit(refused);
+    check(b.choices_[0].source != spec::Source::model && !r.drafting[0], "selector overrode the controller refusal");
+}
+
+// a copy arm is probed once the incumbent has run, and then admits a window within the row budget
+void copy_case() {
+    Batch b;
+    seed(b, 0, false, 1U << 12, 13U);
+    bool copied = false;
+    for (std::uint32_t pass = 0; pass < 40 && !copied; ++pass) {
+        auto a = b.admit(one());
+        check(!a.drafting[0], "no model drafter was configured");
+        const auto c = b.choices_[0];
+        check(c.arm != spec::ArmSelector::kNone, "a decision was expected");
+        std::vector<std::uint32_t> emitted{7};
+        if (c.source == spec::Source::lookup) {
+            copied = true;
+            check(a.nlookup == 1U && a.given.size() == 1U && !a.given[0].empty(), "copy window was not admitted");
+            const auto n = b.lookup_cap_[0];
+            check(n >= 1U && n <= 5U && n == a.given[0].size() && a.lookup_rows == n, "copy rows are not accounted");
+            check(a.limit1[0] == 1U, "a copy window still allows a model draft");
+            check(b.looked_tokens_[0][0] == 1000U && b.looked_tokens_[0][1] == 7U, "copy window tokens are not the proposal");
+            emitted.assign(n + 1U, 1U);
+        } else {
+            check(a.given.empty() && b.lookup_cap_[0] == 0U, "a plain row carries copy state");
+        }
+        b.finish({0}, emitted);
     }
-    auto d = a.decide(in);
-    check(d.source == sp::Source::serial, "one-token model yield must select serial");
-    check(!admitted(d, true, true, 6), "fixed window executed a rejected model arm");
-    check(!admitted(d, true, true, 0), "controller overrode serial");
-    check(admitted(d, false, true, 6), "legacy fixed window changed outside arbiter scope");
-    check(!admitted(d, false, false, 0), "legacy rejection changed outside arbiter scope");
-    d.source = sp::Source::lookup;
-    check(!admitted(d, true, true, 6), "lookup also admitted the model arm");
-    d.source = sp::Source::model;
-    check(admitted(d, true, false, 0), "model admission depends on legacy controller");
-    check(!admitted(d, true, false, 0, 1), "model ignored context/remaining limit");
-    check(!admitted(d, true, false, 0, 6, 1), "model ignored row budget");
-    check(!admitted(d, true, false, 0, 6, 6, false), "model ignored disabled drafts");
+    check(copied, "the copy arm was never tried");
+    check(!b.observed_rows_.empty(), "no pass was observed");
+    // a fixed window bounds the copy rows
+    Batch f;
+    seed(f, 0, false, 1U << 12, 13U);
+    auto in = one();
+    in.fixed_rows = 3;
+    for (std::uint32_t pass = 0; pass < 40; ++pass) {
+        (void)f.admit(in);
+        check(f.lookup_cap_[0] <= 2U, "a fixed window of 3 rows admitted a longer copy");
+        f.finish({0}, {7});
+    }
 }
 
-void parked_test(bool lone_first) {
-    BatchSpeculator b;
-    for (auto& slot : b.lookup_slots_) slot.arbiter = std::make_shared<Recorder>();
-    auto& lone = b.lookup_slots_[0];
-    lone.proposal.tokens = {10, 11};
-    sp::StepInput input;
-    input.lookup = &lone.proposal;
-    (void)lone.arbiter->real.decide(input);
-    sp::Arbiter oracle;
-    (void)oracle.decide(input);
-    const std::uint32_t first_n = lone_first ? 1U : 2U, second_n = lone_first ? 2U : 1U;
-    b.plan(first_n, lone_first, lone_first ? 7.5 : 0.0);
-    auto first = b.park();
-    b.plan(second_n, !lone_first, lone_first ? 0.0 : 7.5);
-    auto second = b.park();
-    const auto finish_group = [&](bool is_lone) {
-        b.finish(is_lone ? std::vector<std::uint32_t>{0} : std::vector<std::uint32_t>{1, 2},
-                 is_lone ? 100U : 900U, is_lone ? std::vector<std::uint32_t>{10} : std::vector<std::uint32_t>{90, 91});
+// no spare row: the selector does not decide, nothing is observed, and the plan is the controller's
+void none_case() {
+    Batch b;
+    seed(b, 0, true, 1U << 12, 13U);
+    auto in = one();
+    in.budget = 1;
+    auto a = b.admit(in);
+    check(b.choices_[0].arm == spec::ArmSelector::kNone && !a.drafting[0] && a.given.empty(), "a row-only plan was decided");
+    b.finish({0}, {7});
+    check(b.observed_rows_.empty(), "a row-only pass was observed");
+}
+
+// a request whose stream is not current (state changed outside the planner) keeps the controller's plan
+void stale_case() {
+    Batch b;
+    seed(b, 0, true, 1U << 12, 99U);
+    auto a = b.admit(one());
+    check(b.choices_[0].arm == spec::ArmSelector::kNone && a.drafting[0] && a.given.empty() && a.nlookup == 0U,
+          "a request out of sequence was selected");
+}
+
+// the lever off: the block is inert, whatever the lane holds
+void off_case() {
+    Batch b;
+    seed(b, 0, true, 1U << 12, 13U);
+    auto in = one();
+    in.arbiter_on = false;
+    auto a = b.admit(in);
+    check(b.choices_[0].arm == spec::ArmSelector::kNone && a.drafting[0] && a.given.empty() && a.lookup_rows == 0U,
+          "the selector acted with the lever off");
+    in.drafter = false;
+    check(!b.admit(in).drafting[0], "a drafter-less plan drafted");
+}
+
+void parked_case(bool lone_first) {
+    Batch b;
+    seed(b, 0, true, 1U << 12, 0U);  // the lone request: regime of one lane
+    seed(b, 1, true, 1U << 12, 0U);  // the group of two: regime of two lanes
+    seed(b, 2, true, 1U << 12, 0U);
+    const auto plan_group = [&](bool lone) {
+        Batch::Inputs in;
+        if (lone) in.requests = {{0, 12, 100U, 6U}};
+        else in.requests = {{1, 12, 100U, 6U}, {2, 12, 100U, 6U}};
+        for (auto& lane : b.lookup_slots_) lane.next_position = 13U;
+        (void)b.admit(in);
+        b.planned_draft_seconds_ = lone ? 0.0075 : 0.0;
+        b.window_rows_.assign(in.requests.size(), 1U);
+        for (const auto& c : b.choices_) check(c.arm != spec::ArmSelector::kNone, "no decision to park");
     };
+    const auto finish_group = [&](bool lone) {
+        b.finish(lone ? std::vector<std::uint32_t>{0} : std::vector<std::uint32_t>{1, 2},
+                 lone ? std::vector<std::uint32_t>{10} : std::vector<std::uint32_t>{90, 91});
+    };
+    plan_group(lone_first);
+    auto first = b.park();
+    check(b.choices_.empty() && b.planned_draft_seconds_ == 0.0, "park left the plan's choices behind");
+    plan_group(!lone_first);
+    auto second = b.park();
     b.resume(first);
-    finish_group(lone_first);
+    check(b.choices_.size() == (lone_first ? 1U : 2U) && b.choices_[0].lanes == (lone_first ? 1U : 2U),
+          "resume restored the wrong group's choices");
+    check(b.planned_draft_seconds_ == (lone_first ? 0.0075 : 0.0), "resume restored the wrong draft wall");
+    finish_group(lone_first);  // a wrong group's choice reaches a lane without that regime and throws
     b.resume(second);
+    check(b.planned_draft_seconds_ == (lone_first ? 0.0 : 0.0075), "second resume restored the wrong draft wall");
     finish_group(!lone_first);
-    check(lone.arbiter->outcomes.size() == 1, "parked arbitrated pass lost observation");
-    check(b.lookup_slots_[1].arbiter->outcomes.empty() && b.lookup_slots_[2].arbiter->outcomes.empty(),
-          "unarbitrated group gained an observation");
-    const auto& o = lone.arbiter->outcomes[0];
-    check(o.context == 100 && o.draft_ms == 7.5 && o.source == sp::Source::model,
-          "parked context/source/draft timing changed");
-    check(lone.arbiter->emitted[0] == std::vector<std::uint32_t>{10}, "observed wrong group's token IDs");
-    oracle.observe(o, lone.arbiter->emitted[0]);
-    b.plan(1, true, 2.5);
-    b.finish({0}, 101, {11});
-    oracle.observe(lone.arbiter->outcomes.back(), lone.arbiter->emitted.back());
-    for (std::uint32_t depth = 1; depth <= 2; ++depth)
-        check(lone.arbiter->real.survival(sp::Source::lookup, lone.proposal.bucket(), depth) ==
-              oracle.survival(sp::Source::lookup, lone.proposal.bucket(), depth), "pending evidence misaligned");
+    check(b.observed_rows_.size() == 3U, "a parked pass lost or gained an observation");
 }
 
 int main(int argc, char** argv) {
     try {
         check(argc == 2, "expected test case");
         const std::string test = argv[1];
-        if (test == "serial" || test == "probe") admission_test(test == "probe");
-        else parked_test(test == "lone-first");
+        if (test == "model") model_case();
+        else if (test == "copy") copy_case();
+        else if (test == "none") none_case();
+        else if (test == "stale") stale_case();
+        else if (test == "off") off_case();
+        else if (test == "lone-first" || test == "multi-first") parked_case(test == "lone-first");
+        else throw std::runtime_error("unknown case");
         return 0;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

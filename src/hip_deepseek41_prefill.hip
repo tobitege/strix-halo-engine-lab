@@ -1,4 +1,8 @@
+#include "strix/ds41_exact_flags.hpp"
+#include "strix/profile/decline.hpp"
 #include <cassert>
+#include <iostream>
+#include "strix/ds41_dense_geometry.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pinned_host.hpp"
 #include "strix/file_snapshot.hpp"
@@ -6,19 +10,27 @@
 #include "strix/ds41_prefill_tuning.hpp"
 #include "strix/hip_ds41_dense_fp16.hpp"
 #include "strix/deepseek41_prefill.hpp"
+#include "strix/deepseek41_pair_defaults.hpp"
+#include "device/hip_cost_identity.hpp"
 #include "strix/ds41_prefill_precision.hpp"
 
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/deepseek41_plan.hpp"
-#include "strix/dist/communicator.hpp"
+#include "strix/dist/communicator_hip.hpp"
+#include "xport/ahead_plan.hpp"
 #include "xport/ds41_adapter.hpp"
 #include "hip_deepseek41_prefill_xport.hpp"
+#include "strix/deepseek41_prefill_lease.hpp"
 #include "core/hip_range_weight_loader.hpp"
+#include "core/tp_join_sum.hpp"
 #include "core/hip_host_ready.hpp"
 #include "core/layer_read_ahead.hpp"
+#include "core/hip_prompt_projection.hpp"
+#include "core/null_ulp.hpp"
+#include <charconv>
 #include <optional>
 #include "strix/ds41_engram.hpp"
-#include "strix/session/embed_splice_hip.hpp"
+#include "strix/session/embed_splice_device.hpp"
 #include "strix/ds41_expert_tp.hpp"
 #include "strix/hip_ds41_expert_tp.hpp"
 #include "strix/ds41_moe.hpp"
@@ -31,8 +43,16 @@
 #include "strix/hip_ds41_layer.hpp"
 #include "strix/hip_ds41_prefill.hpp"
 #include "strix/hip_ds41_rn_table.hpp"
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "moe_core/grouped_iu4a4_csr.hpp"
+#include "moe_core/routed_iu4a4.hpp"
+#include "strix/hip_ggml_weight_formats.hpp"
+#include "strix/lowprec/a4_policy.hpp"
+#include "strix/model_data/deepseek_v4_1_flash.hpp"
+#include "strix/moe/expert_gemm_override.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include "strix/lever_cache.hpp"
 
 #include <algorithm>
@@ -63,6 +83,8 @@
 #include <unistd.h>
 
 namespace strix::deepseek41 {
+
+static_assert(kPromptTileRows == core::prompt_projection::kMinRows, "the whole-prompt pin uses the tile's own rows");
 namespace {
 
 void check(hipError_t e, const char* what) {
@@ -123,25 +145,8 @@ std::vector<T> download(const T* p, std::size_t n, hipStream_t s) {
     return out;
 }
 
-// Diagnostics (PrefillOptions::null_ulp_layer / trace): the last mantissa bit of every finite nonzero value flipped,
+// Diagnostics (PrefillOptions::null_ulp_layer / trace): the shared one-ulp null (core/null_ulp.hpp) on every stream value,
 // and an order-independent 64-bit hash per stream row.
-// seed != 0: one ulp up or down (magnitude +-1 in the bit pattern) by a hash of (seed, i), so seeds sample the noise.
-__global__ void ulp_flip_kernel(float* p, std::size_t n, std::uint32_t seed) {
-    const std::size_t i = blockIdx.x * 256ULL + threadIdx.x;
-    if (i >= n) return;
-    const float f = p[i];
-    if (f == 0.0F || !isfinite(f)) return;
-    if (seed == 0U) {
-        p[i] = __int_as_float(__float_as_int(f) ^ 1);
-        return;
-    }
-    std::uint64_t x = (std::uint64_t{seed} << 40) ^ i;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-    x ^= x >> 31;
-    const int b = __float_as_int(f);
-    p[i] = __int_as_float((x & 1U) || (b & 0x7FFFFF) == 0 ? b + 1 : b - 1);
-}
 __global__ void row_hash_kernel(const float* s, std::size_t row, std::uint64_t* out) {
     __shared__ std::uint64_t red[256];
     const float* r = s + blockIdx.x * row;
@@ -181,6 +186,7 @@ public:
     Mapped(const Mapped&) = delete;
     Mapped& operator=(const Mapped&) = delete;
     [[nodiscard]] const std::uint8_t* at(std::uint64_t offset) const { return base_ + offset; }
+    [[nodiscard]] std::uint64_t size() const noexcept { return size_; }
 
 private:
     int fd_ = -1;
@@ -204,11 +210,13 @@ double seconds_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
 }
 
+#include "hip_deepseek41_prefill_w4a4.inc"
+
 // Prefill routes of a dense site resident on the device (the shared expert: one expert, slot = row).
 struct DeviceSiteRoutes {
     Dev<std::uint32_t> begins, entry_rows, entry_slots, batch_expert, batch_begin, batch_count, batch_total;
-    ds41::PrefillRoutesView view{};
-    DeviceSiteRoutes(const ds41::PrefillRoutes& r, hipStream_t s)
+    ds41::PrefillExpertAssignmentsView view{};
+    DeviceSiteRoutes(const ds41::PrefillExpertAssignments& r, hipStream_t s)
         : begins(r.begins.size()), entry_rows(r.entry_rows.size()), entry_slots(r.entry_slots.size()), batch_expert(r.batch_expert.size()),
           batch_begin(r.batch_begin.size()), batch_count(r.batch_count.size()), batch_total(1) {
         begins.upload(r.begins, s);
@@ -265,11 +273,6 @@ __global__ void unpack_rows_kernel(PackFields f, const std::uint32_t* __restrict
     }
 }
 
-__global__ void add_halves_kernel(const float* __restrict__ h0, const float* __restrict__ h1, float* __restrict__ out, std::uint32_t n) {
-    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = h0[i] + h1[i];
-}
-
 // The live window of the prefill ring (capacity src_capacity) into a layer's decode ring (capacity dst_capacity):
 // one block per position first .. first + count - 1, the 528-byte entry as 132 words.
 __global__ void ring_copy_kernel(const std::uint32_t* __restrict__ src, std::uint32_t src_capacity, std::uint32_t* __restrict__ dst,
@@ -322,15 +325,14 @@ __global__ void final_entries_kernel(FinalEntries f) {
 }
 // STRIX_DS41_PREFILL_O_A8_FUSED (read per call; default on, =0 off): the attention combine writes o's A8 operands
 bool prefill_o_a8_fused() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_O_A8_FUSED");
-    return !(v && v[0] == '0');
+    return strix::ds41::prefill_o_a8_fused_default();
 }
 // STRIX_DS41_PREFILL_O_LOW_A8_FUSED (read per call; default on, =0 off): o_a's dense calls write o_low's A8 operands for
 // o_b (quantize_a8's bits) when their form owns whole 32-output groups; else the separate quantize_a8 as before
 // STRIX_DS41_PREFILL_O_B_ONE (read per call; default on, =0 off): o_b's two K-halves (h0, then + h1) in one dense call
 // (k_parts 2: one launch, h0 kept in registers), the bits of the two calls
 bool prefill_o_b_one() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_O_B_ONE");
+    const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_O_B_ONE");
     return !(v && v[0] == '0');
 }
 // Routed-MoE and window schedule (bitwise; read per call, defaults from the shared resolver deepseek41_pair_defaults):
@@ -352,15 +354,17 @@ bool prefill_flash_q16() {
 std::uint32_t prefill_moe_window_cap() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_PREFILL_MOE_WINDOW_CAP", 8192U, 1U, 65536U); }
 bool prefill_joint_layer() { return strix::envcfg::flag("STRIX_DS41_PREFILL_JOINT_LAYER", false, strix::EnvFlagMatch::exact); }
 std::uint32_t prefill_joint_layer_rows() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_PREFILL_JOINT_LAYER_ROWS", 1024U, 0U, 65536U); }
-// FAST policy ds41-decoder-replay-bounded-v1 (STRIX_DS41_DECODER_REPLAY = R rows, a multiple of 128; 0/unset off; set by the
+// Bounded replay policy ds41-decoder-replay-bounded-v1 (STRIX_DS41_DECODER_REPLAY = R rows, a multiple of 128; 0/unset off; set by the
 // governed profile table): every decoder layer runs only its last R rows, window keys floored at the cut
 // (ds41::plan_bounded_replay). STRIX_DS41_DECODER_REPLAY_ORACLE=1 (measurement only): the exact cone's rows with the same
-// key floors, whose last-row logits and state must equal the bounded run's bit for bit (fixture b).
+// key floors, whose last-row logits and state equal the bounded run's bit for bit only without row-set dependent FAST
+// levers. At R = 512, the FAST set with per-view Engram FP16 selection can change the final eight head rows.
+// The bounded run therefore keeps every decoder row from the cut.
 std::uint32_t prefill_decoder_replay_rows() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_DECODER_REPLAY", 0U, 0U, 65536U); }
 bool prefill_decoder_replay_oracle() { return strix::envcfg::flag("STRIX_DS41_DECODER_REPLAY_ORACLE", false, strix::EnvFlagMatch::exact); }
 unsigned prefill_window_drain() { return strix::envcfg::number<unsigned>("STRIX_DS41_PREFILL_WINDOW_DRAIN", 1U, 0U, 3U); }
 bool prefill_o_low_a8_fused() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_O_LOW_A8_FUSED");
+    const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_O_LOW_A8_FUSED");
     return !(v && v[0] == '0');
 }
 // STRIX_DS41_PREFILL_HC_FUSE (read per call; default on, =0 off): the attention's hc expansion also computes the ffn
@@ -368,35 +372,20 @@ bool prefill_o_low_a8_fused() {
 // round trip), and the ffn site reads the MoE canonical rank sum's three terms in place (no stored y); same kernels'
 // arithmetic, same bits
 bool prefill_hc_fuse() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_HC_FUSE");
+    const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_HC_FUSE");
     return !(v && v[0] == '0');
 }
 // STRIX_DS41_PREFILL_HC_COLLAPSE (read per call; default on with HC_FUSE, =0 off): that fused expansion also writes the
 // next site's collapsed rows (the collapse uses the expansion's own pre), so the site's RMSNorm reads x instead of the
 // 4-copy stream; same bits
 bool prefill_hc_collapse() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_HC_COLLAPSE");
-    return !(v && v[0] == '0');
+    return strix::ds41::prefill_hc_collapse_default();
 }
 // STRIX_DS41_PREFILL_FINAL_KV=all (default since P17.5: 8K prefill +1.8 %, bitwise) | none | <comma-separated layers>
 bool prefill_final_kv(std::uint32_t layer) {
     static strix::lever_cache<std::vector<bool>> on_cache{[] {
-        std::vector<bool> r(1024, false);
-        const char* v = std::getenv("STRIX_DS41_PREFILL_FINAL_KV");
-        if (!v || !*v) return std::vector<bool>(1024, true);
-        const std::string s(v);
-        if (s == "all") return std::vector<bool>(1024, true);
-        if (s == "none" || s == "off") return r;
-        std::size_t i = 0;
-        while (i < s.size()) {
-            const std::size_t j = s.find(',', i);
-            const auto l = std::stoul(s.substr(i, j == std::string::npos ? std::string::npos : j - i));
-            if (l >= r.size()) throw std::invalid_argument("STRIX_DS41_PREFILL_FINAL_KV: layer out of range");
-            r[l] = true;
-            if (j == std::string::npos) break;
-            i = j + 1U;
-        }
-        return r;
+        constexpr const char* key = "STRIX_DS41_PREFILL_FINAL_KV";
+        return strix::ds41::exact_layer_switch(key, std::getenv(key));
     }};
     const std::vector<bool> on = on_cache.get();
     return layer < on.size() && on[layer];
@@ -415,6 +404,8 @@ struct PrefillGroupPlan {
     // A site runs with it, never re-selected from the summed rows: dense_exact pins the exact kernels (the FAST form's
     // 128-row threshold would otherwise take summed short members), dense_fast leaves the selector (every member is at
     // or above the threshold, so is the sum), batch_exact keeps the batch kernel (q_b / o_a under dense_min_rows).
+    // prompt_tile hands the explicit prompt tile its weight (every member has the tile's rows, so has the sum); any
+    // other route withholds it, so summed members below the tile keep their solo route.
     std::vector<prefill_plan::DenseRoute> dense;
 };
 
@@ -429,11 +420,15 @@ struct DevicePrefill::Impl {
     // the routed-expert MoE of every layer (one scratch; STRIX_DS41_PREFILL_MOE_PERSIST=0: one object per layer)
     bool moe_window_auto = false;
     std::unique_ptr<ds41::PrefillMoe> moe;
+    std::unique_ptr<w4a4::Routed> w4a4_routed;  // STRIX_MOE_EXPERT_GEMM=w4a4 (FAST MoE): steps of the layers, scratch, plan
     bool moe_persist = true;
     // resumable runs (PrefillTask): the task whose run is in progress (its worker thread runs run_from and stops at the
     // unit boundaries), and a sequence left invalid by a cancelled task (extend refused until the next run)
     PrefillTask::State* task = nullptr;
     bool broken = false, cancel_broken = false;
+    // STRIX_DS41_PREFILL_LEASE: who progresses the pair transport during a run, and the Channel kept between runs
+    // (STRIX_DS41_PREFILL_LEASE_PERSIST; strix/deepseek41_prefill_lease.hpp)
+    prefill_lease::Ledger<prefill_xport::Exchange> lease;
     // row_split all-gathers on the communication stream, overlapped with independent work (default;
     // STRIX_DS41_PREFILL_ASYNC_GATHER=0: synchronous exchanges on the main stream)
     bool async_gather = true;
@@ -451,6 +446,8 @@ struct DevicePrefill::Impl {
     // this rank's rows), so the wait no longer leaves the GPU idle. Same kernel, same inputs: bitwise identical. Only
     // when the next unit boundary does not park (m.q is shared). Default on; STRIX_DS41_PREFILL_EARLY_QB=0: after.
     bool early_q_b = true;
+    static constexpr std::uint32_t max_q_banks = 64U;
+    std::uint32_t early_q_b_chunks = 1U, q_banks = 1U;
     bool staged_gather_allowed = true;  // not STRIX_DS41_PREFILL_STAGED_GATHER=0 (staged_gather also needs staged_half)
     PrefillOptions requested;           // the options the object was constructed with: the base apply_levers resolves from
     Dev<std::uint32_t> pack_send, pack_recv;
@@ -463,8 +460,8 @@ struct DevicePrefill::Impl {
     bool dense_select = false, env_dense_q_b = false, env_dense_o_a = false;
     // q_b / o_a take the dense kernel only from this many rows per call (STRIX_DS41_PREFILL_DENSE_MIN_ROWS, default 256:
     // the selector's per-site forms start there; smaller chunks, cone tails and extends stay on the batch kernel)
-    std::uint32_t dense_min_rows = 256;
-#ifdef STRIX_DS41_PREFILL_FP16_LT
+    std::uint32_t dense_min_rows = ds41::dense_geometry::kPolicy.dense_min_rows;
+#ifdef STRIX_HAS_DS41_PREFILL_FP16_LT
     ds41::DenseFp16Cache dense_fp16;
 #endif
     // projection bit (PrefillOptions::fp16_projections) of a layer's call of `rows` rows on the FP16 backend
@@ -489,11 +486,11 @@ struct DevicePrefill::Impl {
     void fast(const ds41::Q8A8DensePrefillView* views, unsigned count, std::uint32_t rows, const std::uint16_t* a16, std::uint32_t a16_stride,
               const float* input_x, void* st, unsigned groups = 1) {
         (void)views, (void)count, (void)rows, (void)a16, (void)a16_stride, (void)input_x, (void)st, (void)groups;
-#ifdef STRIX_DS41_PREFILL_FP16_LT
+#ifdef STRIX_HAS_DS41_PREFILL_FP16_LT
         dense_fp16.enqueue_fast(views, count, rows, a16, a16_stride, input_x, st, groups, options.fp16_wsplit);
         fast_used = true;
 #else
-        throw std::runtime_error("FP16 dense prefill requires STRIX_DS41_PREFILL_FP16_LT");
+        throw std::runtime_error("FP16 dense prefill requires the hipBLASLt backend");
 #endif
     }
     bool bf16_at(std::uint32_t layer) const {
@@ -502,15 +499,30 @@ struct DevicePrefill::Impl {
     bool fast_attn_at(std::uint32_t layer) const {
         return options.fast_attention && layer >= options.approx_layer_first && layer < options.approx_layer_end;
     }
-    // true: the view's output A8 (a8_codes) was written
-    bool dense(const ds41::Q8A8DensePrefillView& v, const float* input_x, void* st, bool fp16) {
+    // prompt_weight: the Q8 FP16 prompt projection's tensor of a q_a / kv / q_b view, only where prompt_q8_at admits the
+    // layer (else null: the view keeps its dense route)
+    bool prompt_q8_at(std::uint32_t layer) const { return prompt_q8_f16_at(options, layer, exact_dense_from); }
+    // the solo sequence's whole-prompt pin put the tile on every q_a / kv / q_b call of this layer (whatever its rows)
+    bool prompt_tile_pinned(std::uint32_t layer) const {
+        return prompt_seq.pin() == prefill_plan::PromptRoutePin::tile && prompt_q8_at(layer);
+    }
+    // true: the view's output A8 (a8_codes) was written. prompt_weight non-null: the call's route is the prompt tile,
+    // pinned by the whole prompt (solo) or by every member's (group), so the tile takes it whatever its rows (min_rows 1;
+    // each row is its own chain over K, so a short call's rows carry the bits the same rows have in a long one).
+    bool dense(const ds41::Q8A8DensePrefillView& v, const float* input_x, void* st, bool fp16,
+               const ManifestTensor* prompt_weight = nullptr) {
         (void)input_x;
+        if (options.prompt_q8_f16 && !options.fp16_dense && !dense_exact && prompt_weight != nullptr && prompt_weight->ggml_type == 8U &&
+            !v.exact && v.row_width == 0U && v.k_offset == 0U && v.k_parts == 1U && !v.accumulate && v.a8_codes == nullptr &&
+            core::prompt_projection::try_q8_f16(
+                {v.weight, input_x, v.out, v.width, v.count, v.rows, v.x_stride, v.out_stride}, st, 1U))
+            return false;
         if (fp16) {
-#ifdef STRIX_DS41_PREFILL_FP16_LT
+#ifdef STRIX_HAS_DS41_PREFILL_FP16_LT
             dense_fp16.enqueue(v,input_x,st,options.fp16_keep_a8);
             return false;
 #else
-            throw std::runtime_error("FP16 dense prefill requires STRIX_DS41_PREFILL_FP16_LT");
+            throw std::runtime_error("FP16 dense prefill requires the hipBLASLt backend");
 #endif
         } else if ((dense_select && v.tall == 0U) || dense_exact) {
             auto w = v;
@@ -528,7 +540,12 @@ struct DevicePrefill::Impl {
     // from STRIX_DS41_FAST_DENSE_MIN_ROWS rows. fast_supported
     // stays true: q8a8::supported does not depend on rows, so where a member's route is dense_fast the group's selector over
     // the summed rows decides as the member's did; claiming support can only split a group, never pin a member away from its
-    // solo form. The FP16 backend (fp16_dense) is not planned: a group pass declines it.
+    // solo form. The FP16 backend (fp16_dense) is not planned: a group pass declines it. The explicit prompt tile
+    // (prompt_q8_f16) is planned on q_a / kv / q_b from the WHOLE prompt's pin (prompt_route_of(rows): `rows` is the fresh
+    // run's whole prompt), ahead of the FAST form as dense() runs it: a pinned prompt takes it on every call, windows below
+    // the tile rows (q_b's attention chunks, cone tails, q_b under dense_min_rows) included; an unpinned prompt never.
+    // Its shape refusals (q_b's RoPE image on flash layers, which runs first; a weight that is not Q8_0) are not
+    // planned: they refuse a group call as they refuse the solo call, so claiming the tile there can only split a group.
     prefill_plan::DensePlan dense_plan(std::uint32_t rows) const {
         const auto& c = model.config;
         const bool split = distributed() && options.row_split && rows >= split_min_rows;
@@ -540,6 +557,8 @@ struct DevicePrefill::Impl {
                 auto& u = rules[std::size_t{r} * ds41::kDenseSites + site];
                 u.fast = options.fast_dense;
                 u.fast_min_rows = ds41::fast_profile::dense_min_rows();
+                u.prompt = DevicePrefill::prompt_route_of(options, rows) != 0U &&
+                           (site == ds41::kDenseQa || site == ds41::kDenseKv || site == ds41::kDenseQb);
                 switch (site) {
                 case ds41::kDenseQa: u.dense = dense_q_a, u.k = c.hidden_size; break;
                 case ds41::kDenseKv: u.dense = dense_kv, u.k = c.hidden_size; break;
@@ -697,6 +716,10 @@ struct DevicePrefill::Impl {
     std::uint32_t group_used = 0;               // members of the last run_group (0: none)
     bool solo_discarded = false;                // run_group dropped the single sequence: export_state() refuses until run / import
     const PrefillGroupPlan* grp = nullptr;      // set by run_group around its run_from
+    // the explicit prompt tile's whole-prompt route pin of the solo sequence (strix/prefill_dense_plan.hpp): resolved by
+    // run_from from the declared prompt (set_prompt_rows) or the fresh run's rows, kept by its continuations, restored
+    // by import_state from AttentionState::prompt_route and recorded by export_state*
+    prefill_plan::PromptRouteSequence prompt_seq;
     std::vector<PrefillResult> group_results;   // filled by the head of a group pass
     // group scratch: the members' last rows (head), their logits blocks, argmax candidates, seed rows of every member
     Dev<float> gh, gh_peer, gl_own, gl_other, gdeltas;
@@ -813,48 +836,57 @@ struct DevicePrefill::Impl {
     // Not here (they size buffers or select what is loaded; reload): EXPERT_TP, WINDOW, SLABS, OVERLAY, STAGED_HALF, MEM_GUARD.
     void resolve_levers(PrefillOptions& opts, const PrefillOptions& req) {
         DevicePrefill::resolve_option_levers(opts, req);  // the PrefillOptions part (header: shared with the serve)
-        const char* v = std::getenv("STRIX_DS41_PREFILL_MOE_PERSIST");
+        const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_PERSIST");
         moe_persist = !(v != nullptr && v[0] == '0');
-        v = std::getenv("STRIX_DS41_PREFILL_ASYNC_GATHER");
+        v = ::strix::levers::raw("STRIX_DS41_PREFILL_ASYNC_GATHER");
         async_gather = !(v != nullptr && v[0] == '0');
-        v = std::getenv("STRIX_DS41_PREFILL_PACK");
+        v = ::strix::levers::raw("STRIX_DS41_PREFILL_PACK");
         pack = !(v != nullptr && v[0] == '0');
-        v = std::getenv("STRIX_DS41_PREFILL_JOINT");
+        v = ::strix::levers::raw("STRIX_DS41_PREFILL_JOINT");
         moe_joint = v != nullptr && v[0] == '1';
-        v = std::getenv("STRIX_DS41_PREFILL_OVERLAP");
+        v = ::strix::levers::raw("STRIX_DS41_PREFILL_OVERLAP");
         overlap = !(v != nullptr && v[0] == '0');
         split_min_rows = req.split_min_rows;
-        if (v = std::getenv("STRIX_DS41_PREFILL_SPLIT_MIN_ROWS"); v != nullptr && *v != 0)
+        if (v = ::strix::levers::raw("STRIX_DS41_PREFILL_SPLIT_MIN_ROWS"); v != nullptr && *v != 0)
             split_min_rows = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
         joint_max_rows = req.joint_max_rows;
-        if (v = std::getenv("STRIX_DS41_PREFILL_JOINT_MAX_ROWS"); v != nullptr && *v != 0)
+        if (v = ::strix::levers::raw("STRIX_DS41_PREFILL_JOINT_MAX_ROWS"); v != nullptr && *v != 0)
             joint_max_rows = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
         dense_q_a = true, dense_kv = true, dense_q_b = false, dense_o_a = false;  // the member defaults
-        dense_min_rows = 256;
-        if (v = std::getenv("STRIX_DS41_PREFILL_DENSE_SITES"); v != nullptr) {
+        dense_min_rows = ds41::dense_geometry::kPolicy.dense_min_rows;
+        if (v = ::strix::levers::raw("STRIX_DS41_PREFILL_DENSE_SITES"); v != nullptr) {
             const std::string list = std::string(",") + v + ",";
             dense_q_a = list.find(",q_a,") != std::string::npos;
             dense_kv = list.find(",kv,") != std::string::npos;
             dense_q_b = list.find(",q_b,") != std::string::npos;
             dense_o_a = list.find(",o_a,") != std::string::npos;
         }
-        if (v = std::getenv("STRIX_DS41_PREFILL_DENSE_MIN_ROWS"); v != nullptr && *v != 0) dense_min_rows = static_cast<std::uint32_t>(std::stoul(v));
+        if (v = ::strix::levers::raw("STRIX_DS41_PREFILL_DENSE_MIN_ROWS"); v != nullptr && *v != 0) dense_min_rows = static_cast<std::uint32_t>(std::stoul(v));
         env_dense_q_b = dense_q_b;
         env_dense_o_a = dense_o_a;
         // the exact dense selector is the default (bitwise EQUAL, 2K -5.5 % / 8K -5.1 % TTFT);
         // STRIX_DS41_DENSE_SELECT=0 = the loaded configuration above (STRIX_DS41_DENSE_TALL / PREFILL_DENSE_SITES)
         dense_select = false;
-        if (v = std::getenv("STRIX_DS41_DENSE_SELECT"); !(v != nullptr && v[0] == '0' && v[1] == 0)) {
+        if (v = ::strix::levers::raw("STRIX_DS41_DENSE_SELECT"); !(v != nullptr && v[0] == '0' && v[1] == 0)) {
             dense_select = true;
             dense_q_b = true;
             dense_o_a = true;
         }
         // row_split exchanges only: STAGED_GATHER (also needs staged_half, which the constructor decides) and EARLY_QB
-        v = std::getenv("STRIX_DS41_PREFILL_STAGED_GATHER");
+        v = ::strix::levers::raw("STRIX_DS41_PREFILL_STAGED_GATHER");
         staged_gather_allowed = !(v != nullptr && v[0] == '0');
         staged_gather = staged_half && staged_gather_allowed;
-        v = std::getenv("STRIX_DS41_PREFILL_EARLY_QB");
-        early_q_b = !(opts.row_split && v != nullptr && v[0] == '0');
+        early_q_b_chunks = 1U;
+        if (opts.row_split) {
+            v = ::strix::levers::raw("STRIX_DS41_PREFILL_EARLY_QB");
+            if (v && *v) {
+                const char* end = v + std::strlen(v);
+                const auto parsed = std::from_chars(v, end, early_q_b_chunks);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || early_q_b_chunks > max_q_banks)
+                    throw std::invalid_argument("STRIX_DS41_PREFILL_EARLY_QB must be between 0 and 64");
+            }
+        }
+        early_q_b = early_q_b_chunks != 0U;
     }
     // The same tables for rows at arbitrary positions (a group pass: every member's rows from position 0); the next
     // single-sequence run uploads its own again (pos_base invalid)
@@ -892,15 +924,15 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     // on, ds41-expert-tp2-i1152-v1, the decode's bits.
     PrefillOptions options = requested;
     // (the variable applies to two-rank prefills only: a world-1 prefill holds every expert whole, the expert-parallel form)
-    if (const char* v = std::getenv("STRIX_DS41_PREFILL_EXPERT_TP"); v != nullptr && *v != 0 && options.world == 2U) options.expert_tp = v[0] == '1';
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_EXPERT_TP"); v != nullptr && *v != 0 && options.world == 2U) options.expert_tp = v[0] == '1';
     // STRIX_DS41_PREFILL_WINDOW=W: rows per attention call and row-split unit (same bits for any W)
-    if (const char* v = std::getenv("STRIX_DS41_PREFILL_WINDOW"); v != nullptr && *v != 0)
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_WINDOW"); v != nullptr && *v != 0)
         options.window_rows = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
     // An explicit WINDOW takes precedence. Selection happens before any scratch allocation
     // or row-owner map is built, and stays fixed for this DevicePrefill's lifetime.
     const bool large_slabs = ds41::prefill_tuning::enabled("STRIX_DS41_PREFILL_SLABS");
     if (large_slabs && options.window_rows == PrefillOptions{}.window_rows &&
-        (std::getenv("STRIX_DS41_PREFILL_WINDOW") == nullptr || !*std::getenv("STRIX_DS41_PREFILL_WINDOW"))) {
+        (::strix::levers::raw("STRIX_DS41_PREFILL_WINDOW") == nullptr || !*::strix::levers::raw("STRIX_DS41_PREFILL_WINDOW"))) {
         const auto rows = options.max_rows != 0U ? options.max_rows : options.max_positions;
         options.window_rows = ds41::prefill_tuning::attention_rows(rows, options.chunk_rows, ds41::attn::kHeads,
                                                                  options.max_positions, options.attention_lanes);
@@ -925,15 +957,15 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     for (const auto& t : m.model.manifest.tensors) m.tensors.emplace(t.name, &t);
     {
         auto path = options.weights_overlay;
-        if (const char* e = std::getenv("STRIX_DS41_OVERLAY"); path.empty() && e != nullptr && *e != 0) path = e;
+        if (const char* e = ::strix::levers::raw("STRIX_DS41_OVERLAY"); path.empty() && e != nullptr && *e != 0) path = e;
         if (!path.empty()) m.overlay = std::make_unique<ds41::WeightOverlay>(path, m.model.manifest);
     }
     check(hipStreamCreateWithFlags(&m.stream, hipStreamNonBlocking), "stream");
     const auto& c = m.model.config;
     {
-        const std::uint32_t per_rank = c.n_routed_experts / options.world;
-        m.expert_first = options.rank * per_rank;
-        m.expert_end = m.expert_first + per_rank;
+        const auto resident = plan::uniform_rank_range(c.n_routed_experts, options.world, options.rank);
+        m.expert_first = resident.begin;
+        m.expert_end = resident.end;
         m.head_slice = m.distributed() ? ds41::vocab_slice(c.vocab_size, 2U, options.rank) : ds41::VocabSlice{0U, c.vocab_size};
         if (options.expert_tp) {
             if (options.world != 2U || options.stream_experts || c.moe_intermediate_size != ds41::expert_tp::inter)
@@ -953,7 +985,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     // STRIX_DS41_PREFILL_MEM_GUARD_GIB=G (default off): before loading anything, the bytes this prefill would load (the
     // weights not found in shared_weights, the streamed-expert slots) must fit in MemAvailable minus G GiB, else throw
     // (a harness that failed to share the weights fails here instead of exhausting the node's memory).
-    if (const char* g = std::getenv("STRIX_DS41_PREFILL_MEM_GUARD_GIB"); g != nullptr && *g != 0) {
+    if (const char* g = ::strix::levers::raw("STRIX_DS41_PREFILL_MEM_GUARD_GIB"); g != nullptr && *g != 0) {
         std::uint64_t need = 0, shared = 0;
         for (const auto& n : names) {
             std::uint64_t bytes = m.tensors.at(n)->byte_size;
@@ -1157,7 +1189,14 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     m.trace_hash = Dev<std::uint64_t>(T);
     m.image_rows = Dev<std::uint8_t>(T);
     m.image_rows.zero(m.stream);
-    m.q = Dev<float>(C * QH);
+    if (m.distributed() && options.row_split && m.staged_gather_allowed && m.early_q_b_chunks > 1U) {
+        const auto rank_chunks = static_cast<std::uint32_t>((split_stream_rows + C - 1U) / C);
+        const auto budget_mib = envcfg::number<std::uint32_t>("STRIX_DS41_PREFILL_EARLY_QB_MIB", 1024U, 0U, 65536U);
+        m.q_banks = xport::ahead_banks(m.early_q_b_chunks, rank_chunks, C * QH * sizeof(float), std::size_t{budget_mib} << 20U);
+        std::fprintf(stderr, "deepseek41 prefill q_b requested=%u banks=%u extra_bytes=%zu\n",
+            m.early_q_b_chunks, m.q_banks, std::size_t{m.q_banks - 1U} * C * QH * sizeof(float));
+    }
+    m.q = Dev<float>(std::size_t{m.q_banks} * C * QH);
     m.o = Dev<float>(C * QH);
     m.ocodes = Dev<std::int8_t>(C * QH);
     m.odeltas = Dev<float>(C * QH / 32U);
@@ -1180,7 +1219,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         const std::size_t half_rows = options.row_split ? std::max(split_rows, std::min<std::size_t>(T, m.split_min_rows)) : T;
         if (options.row_split) {
             bool want = true;
-            if (const char* v = std::getenv("STRIX_DS41_PREFILL_STAGED_HALF"); v != nullptr && v[0] == '0') want = false;
+            if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_STAGED_HALF"); v != nullptr && v[0] == '0') want = false;
             const std::size_t bytes = split_rows * H * 4U;
             auto* comm = options.communicator;
             if (want && comm->send_staging(std::min(bytes, comm->max_bytes())) != nullptr) {
@@ -1223,7 +1262,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         m.quality_deltas=Dev<float>(std::size_t(nr)*H/32);
         m.quality_sums=Dev<std::int32_t>(std::size_t(nr)*H/32);
     }
-#ifndef STRIX_DS41_PREFILL_FP16_LT
+#ifndef STRIX_HAS_DS41_PREFILL_FP16_LT
     if(options.fp16_dense)throw std::invalid_argument("FP16 prefill backend not built");
 #endif
     m.h = Dev<float>(H);
@@ -1309,6 +1348,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
 DevicePrefill::~DevicePrefill() {
     if (!impl_) return;
     if (impl_->prefetch.joinable()) impl_->prefetch.join();
+    (void)impl_->lease.reset_if_idle();  // a resident Channel ends its progress before the streams go
     for (auto& ln : impl_->lanes) {
         if (ln.done != nullptr) (void)hipEventDestroy(ln.done);
         if (ln.stream != nullptr) (void)hipStreamDestroy(ln.stream);
@@ -1346,7 +1386,8 @@ std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& ggu
     for (const auto& st : plan.steps)
         for (const auto& w : st.weights)
             if (w.find("engram_embd") == std::string::npos) names.insert(w);
-    const std::uint32_t experts = o.expert_tp ? c.n_routed_experts : c.n_routed_experts / std::max(1U, o.world);
+    const auto experts = o.expert_tp ? c.n_routed_experts
+        : strix::plan::uniform_rank_cut(c.n_routed_experts, std::max(1U, o.world));
     const auto head = o.world == 2U ? ds41::vocab_slice(c.vocab_size, 2U, o.rank).count : c.vocab_size;
     std::uint64_t need = 0;
     for (const auto& n : names) {  // the constructor's rules: the expert range (or TP part), the vocabulary slice, shared tensors
@@ -1501,6 +1542,9 @@ struct PrefillTask::State {
         if (!ok) {
             m->cancel_broken = true;  // the sequence's state is partial
             m->defer_next = 0;
+            // an error path: a resident Channel of an earlier leased run is dropped too (the peer is told at the next
+            // leased run and starts fresh with this rank)
+            (void)m->lease.reset_if_idle();
             try {
                 drain();
             } catch (...) {
@@ -1635,7 +1679,7 @@ std::unique_ptr<PrefillTask> DevicePrefill::begin_from(std::span<const std::uint
 
 void DevicePrefill::set_precision_for_new_sequence(bool dense,bool attention) {
     if(impl_->task)throw std::logic_error("cannot change precision during a prefill task");
-#ifndef STRIX_DS41_PREFILL_FP16_LT
+#ifndef STRIX_HAS_DS41_PREFILL_FP16_LT
     if(dense)throw std::invalid_argument("FP16 prefill backend not built");
 #endif
     impl_->options.fp16_dense=dense;impl_->options.bf16_attention=attention;impl_->broken=true;
@@ -1651,12 +1695,17 @@ void DevicePrefill::apply_levers() {
     auto& m = *impl_;
     PrefillOptions o = m.options;
     m.resolve_levers(o, m.requested);
-#ifndef STRIX_DS41_PREFILL_FP16_LT
+#ifndef STRIX_HAS_DS41_PREFILL_FP16_LT
     if (o.fp16_dense) throw std::invalid_argument("FP16 prefill backend not built");
 #endif
     if (o.fast_attention && o.fast_attention_flash) m.prepare_flash_mirrors();
     m.options = o;
     m.broken = true;  // like set_precision_for_new_sequence: the next run() starts a new sequence
+}
+
+void DevicePrefill::release_lease() {
+    if (impl_->task) throw std::logic_error("deepseek41 prefill: release_lease during a prefill task");
+    impl_->lease.reset();
 }
 
 void DevicePrefill::set_dense_select(bool on) {
@@ -1675,6 +1724,7 @@ void DevicePrefill::set_precision_for_new_sequence(const PrefillOptions& p) {
     set_precision_for_new_sequence(p.fp16_dense, p.bf16_attention);
     auto& o = impl_->options;
     o.fp16_projections = p.fp16_projections;
+    o.prompt_q8_f16 = p.prompt_q8_f16;
     o.approx_layer_first = p.approx_layer_first;
     o.approx_layer_end = p.approx_layer_end;
     o.fp16_min_rows = p.fp16_min_rows;
@@ -1693,6 +1743,7 @@ void DevicePrefill::set_precision_for_new_sequence(const PrefillOptions& p) {
     o.fast_engram = p.fast_engram;
     o.fast_shared = p.fast_shared;
     o.fast_moe_f16 = p.fast_moe_f16;
+    o.fast_i4 = p.fast_i4;
     // no process-wide switch: run_from installs these options as the precision of its own execution (another
     // DevicePrefill of the process keeps its own; strix/ds41_prefill_precision.hpp)
     impl_->rebuild_dense_classes();             // the FAST dense routes of this owner changed
@@ -1702,6 +1753,110 @@ PrefillResult DevicePrefill::run(std::span<const std::uint32_t> tokens) {
     if (impl_->task != nullptr) throw std::logic_error("deepseek41 prefill: a task is in progress");
     impl_->embed_run = std::exchange(impl_->embed_next, {});
     return run_from(tokens, 0U);
+}
+
+PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> tokens, serve::PrefillSnapshotPolicy snapshots) {
+    auto& m = *impl_;
+    const auto& startup = pair_defaults::profile_resolution();
+    if (startup.profile != strix::profile::Name::fast && !startup.is_turbo()) return run(tokens);
+    if (!m.distributed()) {
+        auto single = run(tokens);
+        single.profile_route = "previous: one rank (the band rows bind the pair)";
+        return single;
+    }
+
+    const auto& o = m.options;
+    const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
+    const bool baseline_on = baseline && *baseline && std::string_view(baseline) != "0";
+    const bool captures_allow_route = snapshots.permits_prefill(m.snap_next.size());
+    const bool scope = o.communicator->transport_name().starts_with("usb4-host:") && m.moe_window_auto &&
+        m.overlay == nullptr && m.file->size() == pinned_file(PinnedFileKind::target_q2).bytes &&
+        m.dense_select && m.split_min_rows == PrefillOptions{}.split_min_rows && !m.moe_joint &&
+        m.joint_max_rows == PrefillOptions{}.joint_max_rows && m.async_gather && m.pack &&
+        m.overlap && m.moe_persist && m.staged_gather_allowed && m.early_q_b &&
+        m.task == nullptr && captures_allow_route && m.embed_next.empty() &&
+        !baseline_on;
+    // One sequence per forward: a multi-slot server keeps idle group-pass storage (group_members, run_group only), which
+    // neither runs here nor changes this pass's arithmetic, so it is not a live lane.
+    const std::string device_product = scope ? strix::device::hip_cost_device_identity() : std::string{};
+    const auto resolution = pair_defaults::resolve_prefill_profile(startup, o, tokens.size(), 1U, device_product, scope);
+    const std::string option_decline =
+        scope && !resolution ? pair_defaults::prefill_profile_decline(startup, o, tokens.size(), device_product, scope) : std::string{};
+    // With a known promotion scope the prompt's profile receipt goes to stderr ("profile {json}"): the line the promotion
+    // draft reads levers.LEVER.promotion_reference from. Nothing is printed without the scope.
+    if (resolution && o.promotion.known())
+        for (const auto& entry : resolution->entries)
+            if (!entry.promotion_reference.empty()) {
+                std::fprintf(stderr, "profile %s\n", resolution->json().c_str());
+                break;
+            }
+    const auto* d1 =resolution ? resolution->find("d1_prefill") : nullptr;
+    // R=256 runs only on top of an admitted D1 request (gate v2 D1R scored exactly that set).
+    const auto* replay = resolution ? resolution->find("decoder_replay") : nullptr;
+    bool local = d1 && d1->value == "1";
+    // The decline line names this rank's first failing condition (stderr only; the route is unchanged).
+    const char* why = local ? "" : !scope ? "outside the measured execution:" : !resolution ? "options outside the measured composition" : "no band row applies";
+    std::string missing;
+    if (!scope) {
+        const std::pair<bool, const char*> terms[] = {
+            {o.communicator->transport_name().starts_with("usb4-host:"), "transport"}, {m.moe_window_auto, "moe-window"},
+            {m.overlay == nullptr, "overlay"}, {m.file->size() == pinned_file(PinnedFileKind::target_q2).bytes, "weights-file"},
+            {m.dense_select, "dense-select"}, {m.split_min_rows == PrefillOptions{}.split_min_rows, "split-min-rows"},
+            {!m.moe_joint, "moe-joint"}, {m.joint_max_rows == PrefillOptions{}.joint_max_rows, "joint-max-rows"},
+            {m.async_gather, "async-gather"}, {m.pack, "pack"}, {m.overlap, "overlap"}, {m.moe_persist, "moe-persist"},
+            {m.staged_gather_allowed, "staged-gather"}, {m.early_q_b, "early-q-b"}, {m.task == nullptr, "task"},
+            {captures_allow_route, "snapshots"}, {m.embed_next.empty(), "embeds"}, {!baseline_on, "baseline"}};
+        for (const auto& [ok, name] : terms)
+            if (!ok) missing += std::string(" ") + name;
+    } else if (!option_decline.empty()) {
+        missing = " " + option_decline;  // the first term of the measured composition the options miss
+    }
+
+    // Either rank may decline before any arithmetic changes. The startup profile handshake
+    // already agrees the tier and explicit switches. This exchange agrees the request's route.
+    if (local) {
+        try {
+            m.prepare_flash_mirrors();
+        } catch (const std::runtime_error&) {
+            local = false;
+            why = "flash mirrors unavailable";
+        }
+    }
+    const std::array<std::uint64_t, 2> mine{tokens.size(), local ? resolution->fingerprint() : 0U};
+    std::array<std::uint64_t, 2> peer{};
+    o.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(peer)),
+        strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x44315046U, 0U});
+    if (peer[0] != mine[0]) throw std::runtime_error("deepseek41 D1: ranks disagree on prompt length");
+    const bool admitted = pair_defaults::paired_d1(mine[1], peer[1]);
+    const auto deferred = snapshots.release_if_admitted(admitted, m.snap_next);
+    if (!admitted) {
+        std::fprintf(stderr, "deepseek41 D1: %zu prompt tokens, no paired D1 admission (this rank: %s%s; peer: %s); previous prefill route\n",
+                     tokens.size(), local ? "admitted" : why, missing.c_str(), peer[1] != 0U ? "admitted" : "declined");
+        auto previous = run(tokens);
+        previous.profile_route = std::string("previous: ") + (local ? "peer not admitted" : std::string(why) + missing);
+        return previous;
+    }
+    std::fprintf(stderr, "%s\n", d1->ladder.c_str());
+
+    // The change is sequence-local. Explicit arms, group passes, continuations and later requests keep their own options.
+    struct RestoreOptions {
+        PrefillOptions& active;
+        PrefillOptions previous;
+        ~RestoreOptions() { active = std::move(previous); }
+    } restore{m.options, m.options};
+    apply_d1_prefill(m.options);
+    std::string route = "d1";
+    if (const auto bound = pair_defaults::resolved_replay_rows(*resolution); replay && bound != 0U) {
+        std::fprintf(stderr, "%s\n", replay->ladder.c_str());
+        m.options.decoder_replay_rows = bound;
+        route += "+r" + std::to_string(bound);
+    } else if (replay && replay->ladder_lowered) {
+        route += " (replay declined: " + replay->ladder + ")";
+    }
+    auto result = run(tokens);
+    result.profile_route = std::move(route);
+    result.deferred_snapshots = deferred;
+    return result;
 }
 
 PrefillResult DevicePrefill::extend(std::span<const std::uint32_t> tokens) {
@@ -1716,7 +1871,8 @@ std::uint32_t DevicePrefill::positions() const noexcept { return impl_->rows_don
 PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std::uint32_t start) {
     auto& m = *impl_;
     // this object's FAST dense / MoE precision for every dispatch of the run (thread of the run: caller or task worker)
-    const ds41::PrefillPrecisionScope precision_scope(ds41::PrefillPrecision{m.options.fast_dense, m.options.fast_moe, m.options.fast_moe_f16});
+    const ds41::PrefillPrecisionScope precision_scope(ds41::PrefillPrecision{m.options.fast_dense, m.options.fast_moe, m.options.fast_moe_f16,
+                                                                       m.options.fast_i4});
     // provided embedding rows of this run (none: text, nothing below changes)
     const strix::session::EmbedSplice embeds = std::exchange(m.embed_run, {});
     const ds41::RnWideOff own_kernels;  // the prefill keeps its own Q8_0 x A8 kernels (P12: the multi-row form is -1 %)
@@ -1775,6 +1931,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     if (P0 % m.options.window_rows != 0U) throw std::invalid_argument("deepseek41 prefill: extend needs the rows so far to be a multiple of window_rows");
     // group pass (run_group): the members' rows concatenated, the plan forced on the pass; nullptr = one sequence
     const PrefillGroupPlan* const grp = m.grp;
+    // the solo sequence's whole-prompt route pin (a group pass routes by its plan: every member a fresh whole prompt)
+    if (grp == nullptr) (void)m.prompt_seq.begin(DevicePrefill::prompt_tile_lever(m.options), kPromptTileRows, P0, T);
     if (grp != nullptr) m.upload_row_positions(grp->pos, m.stream);
     else if (m.pos_base != P0) m.upload_positions(P0, m.stream);
     m.snap_points = std::exchange(m.snap_next, {});
@@ -1812,27 +1970,31 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     const std::uint32_t first_decoder = ds41::SuffixReplayGeometry{}.first_decoder;
     // the bounded decoder replay's bound (0 off) and oracle form, agreed by both ranks with the deferral below
     // (PrefillOptions::decoder_replay_rows, else the environment). A run from position 0 only: a later run (extend)
-    // continues from the bounded state with the exact plan.
-    const std::uint32_t bounded = P0 != 0U ? 0U : (m.options.decoder_replay_override || m.options.decoder_replay_rows != 0U) ? m.options.decoder_replay_rows : prefill_decoder_replay_rows();
+    // continues from the bounded state with the exact plan. v1 bounds a fresh prompt's whole run: a run whose decoder
+    // cone a later piece takes over (a decoder-deferral request), that writes in-run snapshot states, or a group pass
+    // needs every decoder row, so it takes the exact plan (bound 0, reported in decoder_replay_rows) instead of
+    // refusing; the caller's piece plan decides, the same on both ranks (agreed below).
+    const std::uint32_t deferral_rows = std::exchange(m.defer_next, 0U);
+    const std::uint32_t requested = P0 != 0U ? 0U : (m.options.decoder_replay_override || m.options.decoder_replay_rows != 0U) ? m.options.decoder_replay_rows : prefill_decoder_replay_rows();
+    const std::uint32_t bounded = deferral_rows != 0U || !m.snap_points.empty() || grp != nullptr ? 0U : requested;
     const bool bounded_oracle = bounded != 0U && prefill_decoder_replay_oracle();
     result.decoder_replay_rows = bounded;
     result.decoder_replay_oracle = bounded_oracle;
     bool defer = false;
     {
-        const std::uint32_t next_rows = std::exchange(m.defer_next, 0U);
-        static strix::lever_cache<bool> defer_on_cache{[] { const char* v = std::getenv("STRIX_DS41_DEFER_DECODER"); return !(v && std::strcmp(v, "0") == 0); }};
+        static strix::lever_cache<bool> defer_on_cache{strix::ds41::defer_decoder_default};
         const bool defer_on = defer_on_cache.get();
-        if (next_rows != 0U && defer_on && m.options.cone && m.options.layers == c.num_hidden_layers && m.options.layers > first_decoder &&
+        if (deferral_rows != 0U && defer_on && m.options.cone && m.options.layers == c.num_hidden_layers && m.options.layers > first_decoder &&
             m.snap_points.empty() && (P0 + T) % W == 0U && grp == nullptr) {
             ds41::SuffixReplayGeometry g;
             g.layers = c.num_hidden_layers;
             g.draft_rows = m.options.draft_rows;
             defer = true;
-            for (const auto& pl : ds41::plan_suffix_replay(g, 0U, next_rows).layers)
+            for (const auto& pl : ds41::plan_suffix_replay(g, 0U, deferral_rows).layers)
                 if (pl.layer >= first_decoder && pl.out_begin / W * W < attn::kWindow) defer = false;
         }
         if (grp == nullptr && m.distributed() && (m.options.cone || bounded != 0U) && m.options.layers == c.num_hidden_layers) {  // both ranks: the same decision
-            const std::array<std::uint32_t, 3> mine{defer ? 1U : 0U, defer ? next_rows : 0U, bounded | (bounded_oracle ? 0x80000000U : 0U)};
+            const std::array<std::uint32_t, 3> mine{defer ? 1U : 0U, defer ? deferral_rows : 0U, bounded | (bounded_oracle ? 0x80000000U : 0U)};
             std::array<std::uint32_t, 3> other{};
             m.options.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(other)),
                                                   dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x64656631U, P0});
@@ -2035,28 +2197,59 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     }
     // Draft structural paths remain opt-in until the paired device gates pass.
     const auto structure_enabled = [](const char* name) {
-        const char* baseline = std::getenv("STRIX_DS41_BASELINE");
+        const char* baseline = ::strix::levers::raw("STRIX_DS41_BASELINE");
         const char* value = std::getenv(name);
         return !(baseline && std::strcmp(baseline, "1") == 0) && value && std::strcmp(value, "1") == 0;
     };
-    std::unique_ptr<prefill_xport::Exchange> prefill_channel;
-    if (structure_enabled("STRIX_DS41_PREFILL_LEASE") && m.distributed() && m.task == nullptr) {
-        // The communicator and Channel must never progress the same transport
-        // together. Task scheduling can park and run other communicator users;
-        // retain its existing route until persistent ownership is qualified.
-        m.options.communicator->release_transport(st);
-        prefill_xport::Exchange::Options opt;
-        opt.rank = me;
-        opt.stream = st;
-        opt.capacity = std::size_t{16} << 20U;
-        opt.depth = 4;
-        prefill_channel = std::make_unique<prefill_xport::Exchange>(m.options.communicator->transport(), opt);
+    // The communicator and Channel must never progress the same transport together. Task scheduling can park and run
+    // other communicator users; it retains its existing route until that ownership is qualified.
+    prefill_lease::Request lease_request;
+    lease_request.requested = structure_enabled("STRIX_DS41_PREFILL_LEASE");
+    if (lease_request.requested) {
+        const char* persist = ::strix::levers::raw("STRIX_DS41_PREFILL_LEASE_PERSIST");
+        lease_request.persist = persist != nullptr && std::strcmp(persist, "1") == 0;
     }
-    if (structure_enabled("STRIX_DS41_PREFILL_LEASE"))
-        std::fprintf(stderr, "ds41 prefill lease: requested=1 effective=%u reason=%s\n", prefill_channel ? 1U : 0U,
-                     prefill_channel ? "draft-channel" : m.task ? "task-transport-ownership" : "not-distributed");
+    lease_request.distributed = m.distributed();
+    lease_request.task = m.task != nullptr;
+    const auto lease_decision = prefill_lease::resolve(lease_request);
+    // Pair the two ranks' Channels before the transport changes hands (strix/deepseek41_prefill_lease.hpp): each offers
+    // the generation it could reuse on this transport, stream and rank; both reuse it only if both offer the same one,
+    // else both make the next generation (also the Channel's wire epoch). One control exchange per leased run.
+    // A world-1 prefill has no communicator: the binding is read only for an effective lease, never before it.
+    prefill_lease::Offer lease_peer;
+    if (lease_decision.effective) {
+        if (m.options.communicator == nullptr)
+            throw std::logic_error("deepseek41 prefill lease: an effective lease needs a communicator");
+        const prefill_lease::Binding lease_binding{&m.options.communicator->transport(), st, me};
+        const auto mine = m.lease.offer(lease_decision, lease_binding).wire();
+        std::array<std::uint64_t, 3> other{};
+        try {
+            m.options.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(other)),
+                                                  dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x6C736531U, P0});
+        } catch (...) {
+            (void)m.lease.reset_if_idle();  // the pair's state is unknown: never reuse this Channel
+            throw;
+        }
+        lease_peer = prefill_lease::Offer::from_wire(other);
+    }
+    prefill_lease::Scope<prefill_xport::Exchange> lease_scope(m.lease);  // yields after the Channel's users below are gone
+    prefill_xport::Exchange* const prefill_channel = m.lease.acquire(
+        lease_decision, lease_peer, [&] { m.options.communicator->release_transport(st); },
+        [&](std::uint64_t generation) {
+            prefill_xport::Exchange::Options opt;
+            opt.rank = me;
+            opt.epoch = generation;  // a stale peer Channel is refused by its first trailer, not by the drain deadline
+            opt.stream = st;
+            opt.capacity = std::size_t{16} << 20U;
+            opt.depth = 4;
+            return std::make_unique<prefill_xport::Exchange>(m.options.communicator->transport(), opt);
+        });
+    if (lease_decision.requested)
+        std::fprintf(stderr, "ds41 prefill lease: requested=1 effective=%u reason=%s%s%s generation=%llu\n", prefill_channel ? 1U : 0U,
+                     lease_decision.reason, prefill_channel ? " pairing=" : "", prefill_channel ? m.lease.last_pairing().reason : "",
+                     static_cast<unsigned long long>(m.lease.generation()));
     prefill_xport::Runtime prefill_runtime;
-    prefill_xport::Communicator prefill_wire(m.options.communicator, prefill_channel.get(), prefill_runtime);
+    prefill_xport::Communicator prefill_wire(m.options.communicator, prefill_channel, prefill_runtime);
     using PrefillRawCommunicator = prefill_xport::Communicator;
     using PrefillRawExchange = xport::Ds41RawSlotsExchange<PrefillRawCommunicator, hipStream_t, dist::Tag>;
     using PrefillStagedRawExchange = xport::Ds41RawSlotsStagedExchange<PrefillRawCommunicator, hipStream_t, dist::Tag>;
@@ -2221,7 +2414,17 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     const auto pin_exact = [&](std::uint32_t layer, std::uint32_t site) { return grp_route(layer, site) == prefill_plan::DenseRoute::dense_exact; };
     const auto grp_dense = [&](std::uint32_t layer, std::uint32_t site) {
         const auto r = grp_route(layer, site);
-        return r == prefill_plan::DenseRoute::dense_exact || r == prefill_plan::DenseRoute::dense_fast;
+        return r == prefill_plan::DenseRoute::dense_exact || r == prefill_plan::DenseRoute::dense_fast ||
+               r == prefill_plan::DenseRoute::prompt_tile;
+    };
+    // the weight dense() needs for the explicit prompt tile (nullptr: the tile is off for this call). Solo: the whole
+    // prompt's pin (every call of a pinned prompt, whatever the rows of the call or of the piece). Group pass: only a
+    // site whose members all took the tile.
+    const auto prompt_weight = [&](std::uint32_t layer, std::uint32_t site, const std::string& name) -> const ManifestTensor* {
+        if (!m.prompt_q8_at(layer)) return nullptr;
+        if (grp == nullptr && !m.prompt_tile_pinned(layer)) return nullptr;
+        if (grp != nullptr && grp_route(layer, site) != prefill_plan::DenseRoute::prompt_tile) return nullptr;
+        return m.tensors.at(name);
     };
     m.candidates.zero(st);
 
@@ -2342,8 +2545,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             engram_data = m.engram_pinned;
             if (!requests.empty())
             {
-                const char* split_env = std::getenv("STRIX_DS41_ENGRAM_SPLIT_READ");
-                engram_split_read = !(split_env && std::strcmp(split_env, "0") == 0);
+                engram_split_read = strix::ds41::engram_split_read_default();
                 engram_layer_blocks = structure_enabled("STRIX_DS41_ENGRAM_DEVICE_READY");
                 // OFF retains the qualified first/rest read order. ON generalises
                 // the same shared read-ahead loop to independently ready layers.
@@ -2509,7 +2711,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     // dense-site routes by (rows, groups): one "expert" per group, slot = row * groups + group (overlap: kept across runs)
     std::map<std::pair<std::uint32_t, std::uint32_t>, std::unique_ptr<DeviceSiteRoutes>> run_routes;
     auto& route_cache = m.overlap ? m.route_cache : run_routes;
-    const auto site_routes = [&](std::uint32_t n, std::uint32_t groups) -> const ds41::PrefillRoutesView& {
+    const auto site_routes = [&](std::uint32_t n, std::uint32_t groups) -> const ds41::PrefillExpertAssignmentsView& {
         auto& slot = route_cache[{n, groups}];
         if (!slot) slot = std::make_unique<DeviceSiteRoutes>(ds41::prefill_site_routes(n, groups, 16U), st);
         return slot->view;
@@ -2749,7 +2951,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 v.out = s.op == Op::q_a ? m.qr.p + std::size_t{r0} * QA : m.kv.p + std::size_t{r0} * D;
                 v.out_stride = v.count;
                 v.exact = pin_exact(layer, s.op == Op::q_a ? ds41::kDenseQa : ds41::kDenseKv);
-                m.dense(v, m.x.p + std::size_t{r0} * H, st, fp16);
+                m.dense(v, m.x.p + std::size_t{r0} * H, st, fp16,
+                        prompt_weight(layer, s.op == Op::q_a ? ds41::kDenseQa : ds41::kDenseKv, s.weights[0]));
                 break;
             }
             ds41::Q8A8PrefillView v;
@@ -2856,11 +3059,19 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     attn::hip::enqueue_compress(v, st);
                     L.carry_cur = 1 - L.carry_cur;
                 };
-                // q = q_b(qr) of this rank's chunk at r0 (n rows) into m.q; q16_chunk: the last chunk's q is the BF16 image
+                xport::AheadPlan q_plan{split ? m.q_banks : 1U, Tn > o0 ? (Tn - o0 + C - 1U) / C : 0U, 0U};
+                const auto q_bank = [&](std::uint32_t r0) {
+                    if (q_plan.banks == 1U) return m.q.p;
+                    return m.q.p + std::size_t{q_plan.bank((r0 - o0) / C)} * C * QL;
+                };
+                // q_b writes the chunk's bank and returns whether that bank contains the BF16 image.
                 const bool q16_layer = m.flash_attn_at(layer) && prefill_flash_q16();
-                bool q16_chunk = false;
+                // a solo prompt pinned on the tile runs every q_b chunk on it, those under dense_min_rows included (a
+                // chunk's rows follow the piece: the batch kernel there would make the route depend on the cut)
+                const bool q_b_pinned = grp == nullptr && m.prompt_tile_pinned(layer) &&
+                                        m.tensors.at(p + "attn_q_b.weight")->ggml_type == 8U;
                 const auto q_b_chunk = [&](std::uint32_t r0, std::uint32_t n) {
-                    q16_chunk = false;
+                    float* const q = q_bank(r0);
                     const bool fp16_q_b = m.fp16_at(4U, layer, n);
                     if (fp16_q_b && m.options.fp16_fast) {
                         ds41::Q8A8DensePrefillView v;
@@ -2869,10 +3080,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         v.count = QL;
                         v.rows = n;
                         v.x_stride = QA;
-                        v.out = m.q.p;
+                        v.out = q;
                         v.out_stride = QL;
                         m.fast(&v, 1U, n, m.qr16.p + std::size_t{r0} * QA, QA, nullptr, st);
-                    } else if (fp16_q_b || (m.dense_q_b && (grp != nullptr ? grp_dense(layer, ds41::kDenseQb) : n >= m.dense_min_rows))) {  // a group pass: the members' route
+                    } else if (fp16_q_b || (m.dense_q_b && (grp != nullptr ? grp_dense(layer, ds41::kDenseQb) : n >= m.dense_min_rows || q_b_pinned))) {  // a group pass: the members' route
                         ds41::Q8A8DensePrefillView v;
                         v.weight = q8_rows(m.dev(p + "attn_q_b.weight"), std::size_t{head0} * c.head_dim, QA);
                         v.width = QA;
@@ -2881,16 +3092,15 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         v.deltas = m.qdeltas.p + std::size_t{r0} * QA / 32U;
                         v.rows = n;
                         v.x_stride = QA;
-                        v.out = m.q.p;
+                        v.out = q;
                         v.out_stride = QL;
                         v.exact = pin_exact(layer, ds41::kDenseQb);
-                        // flash layers: q's BF16 image after RoPE into m.q's own memory (u16, QL per row; nothing else
-                        // reads m.q there), row i with the RoPE row of chunk row r0 + i (the attention's rope + w0)
+                        // Flash layers may store the BF16 image after RoPE directly in the chunk's bank.
                         const attn::RopeRow* qrope = (r.rope == attn::RopeKind::window ? m.lrope_window.p : m.lrope_comp.p) + r0;
-                        if (!v.exact && !fp16_q_b && q16_layer && ds41::enqueue_q_b_rope_image(v, reinterpret_cast<std::uint16_t*>(m.q.p), qrope, st))
-                            q16_chunk = true;
-                        else
-                            m.dense(v, m.qr.p + std::size_t{r0} * QA, st, fp16_q_b);
+                        if (!v.exact && !fp16_q_b && q16_layer && ds41::enqueue_q_b_rope_image(v, reinterpret_cast<std::uint16_t*>(q), qrope, st))
+                            return true;
+                        m.dense(v, m.qr.p + std::size_t{r0} * QA, st, fp16_q_b,
+                                prompt_weight(layer, ds41::kDenseQb, p + "attn_q_b.weight"));
                     } else {
                         ds41::Q8A8PrefillView v;
                         v.weight = q8_rows(m.dev(p + "attn_q_b.weight"), std::size_t{head0} * c.head_dim, QA);
@@ -2900,12 +3110,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         v.routes = site_routes(n, 1U);
                         v.codes = m.qcodes.p + std::size_t{r0} * QA;
                         v.deltas = m.qdeltas.p + std::size_t{r0} * QA / 32U;
-                        v.out = m.q.p;
+                        v.out = q;
                         ds41::enqueue_q8_0_a8_prefill(v, st);
                     }
+                    return false;
                 };
-                // m.early_q_b: the first chunk's q_b already ran while the final entries crossed (below)
-                bool first_q_b_done = false;
+                std::array<bool, Impl::max_q_banks> q16_ahead{};
                 // Every window K/V of the layer (rows from k0) and every compressed entry (rows from x0: below k0 only a KV
                 // source in the cone, layer 20, whose entries every decoder layer reads) in row order on the main stream;
                 // a row's index scores, selection and attention read only entries of rows up to its own, so the windows
@@ -2994,19 +3204,26 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         entries_exchange.emplace(prefill_wire, st, staged_send, entry_bytes,
                             dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), layer, ++exchange_seq});
                         index_projections();  // while the entries cross
-                        // the first chunk's q_b too, unless the task parks at that chunk's boundary (m.q is shared)
+                        // A task can park and share scratch. Keep its existing single-chunk admission rule.
                         if (m.early_q_b && o0 < Tn && (m.task == nullptr || m.task->runs_through(PrefillUnitLevel::finest, 1U))) {
+                            q_plan.limit = m.task == nullptr ? m.early_q_b_chunks : 1U;
                             mark_part(0);  // timing: the q_b into its own part, as in the loop
-                            q_b_chunk(o0, std::min(C, Tn - o0));
+                            for (std::uint32_t unit = 0; unit < q_plan.ahead(); ++unit) {
+                                const std::uint32_t r0 = o0 + unit * C;
+                                q16_ahead[unit] = q_b_chunk(r0, std::min(C, Tn - r0));
+                            }
                             mark_part(2);
-                            first_q_b_done = true;
                         }
+                        mark_part(0);  // timing: the wait for the peer's entries into its own part (5), not the projections
                         recv_words = static_cast<const std::uint32_t*>(entries_exchange->finish(st));
+                        mark_part(5);
                     } else {
                         start_gather();
                         index_projections();  // while the entries cross
+                        mark_part(0);
                         exchange_rows(m.pack_send.p, own_words, m.pack_recv.p, peer_words, 4U, layer);
                         join_gather();
+                        mark_part(5);
                     }
                     for (std::uint32_t sg = 0; sg < nseg; ++sg) {
                         const FinalEntries fe = entries_of(sg, sec_pe[sg], m.ppos64.p, const_cast<std::uint32_t*>(recv_words) + sec_pe[sg].off);
@@ -3037,6 +3254,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     const Field kv{m.kv.p + std::size_t{L0.k0} * D, m.peer_kv.p + std::size_t{pk0} * D, D * 4U};
                     const Field ckv{m.ckv.p + std::size_t{L0.x0} * D, m.peer_ckv.p + std::size_t{px0} * D, D * 4U};
                     const Field cscore{m.cscore.p + std::size_t{L0.x0} * D, m.peer_cscore.p + std::size_t{px0} * D, D * 4U};
+                    mark_part(0);  // timing: the exchange and its wait into part 5
                     if (!r.owns_kv) {
                         exchange_fields({kv}, Tn - L0.k0, Tp - pk0, layer);
                     } else if (R0.x0 == R0.k0) {  // the same rows for all three (every encoder layer)
@@ -3048,6 +3266,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         else exchange_fields({ckv}, Tn - L0.x0, Tp - px0, layer);
                     }
                     join_gather();
+                    mark_part(5);
                 }
                 if (P0 != 0U) {  // extend: the layer's last window positions before the run, into their slots of the run's ring
                     const std::uint32_t first = P0 > attn::kWindow ? P0 - attn::kWindow : 0U;
@@ -3091,7 +3310,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     const float* h0 = m.options.rank == 0U ? own : peer;
                     const float* h1 = m.options.rank == 0U ? peer : own;
                     const std::uint32_t count = n * H;
-                    add_halves_kernel<<<(count + 255U) / 256U, 256, 0, st>>>(h0, h1, m.y.p + std::size_t{pending} * H, count);
+                    core::tp_join::tp_join_kernel<<<(count + 255U) / 256U, 256, 0, st>>>(
+                        h0, h1, m.y.p + std::size_t{pending} * H, core::tp_join::Sum{count});
                     check(hipGetLastError(), "add halves");
                     if (staged_half) staged_halves_exchange->release(st);
                     staged_halves_exchange.reset();
@@ -3110,7 +3330,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         cut(PrefillUnitLevel::finest, s.layer, "attn.chunk");
                         ++chunks_cut;
                     }
-                    if (!first_q_b_done || r0 != o0) q_b_chunk(r0, n);
+                    const auto q_unit = (r0 - o0) / C;
+                    const bool q16_chunk = q_unit < q_plan.ahead() ? q16_ahead[q_unit] : q_b_chunk(r0, n);
                     mark_part(2);
                     drain_windows(1U);
                     check(hipEventRecord(m.chunk_ready, st), "chunk ready");
@@ -3171,6 +3392,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                         iv.block_size = sv.block_size;
                                         sv.compact = true;
                                     }
+                                    static const bool tensor_index = strix::env_flag_default_off("STRIX_DS41_HIP_INDEX_BF16");
+                                    iv.tensor_scores = tensor_index && m.fast_attn_at(layer) && !r.candidate_user;
                                     attn::hip::enqueue_index_scores(iv, ls);
                                     attn::hip::enqueue_select(sv, ls);
                                 }
@@ -3181,7 +3404,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         v.capacity = seq_capacity(win.seg);
                         v.topk = attn::kTopK;
                         v.heads = heads;
-                        v.q = m.q.p + std::size_t{w0 - r0} * QL;
+                        v.q = q_bank(r0) + std::size_t{w0 - r0} * QL;
                         v.sink = m.devf(p + "attn_sinks.weight") + head0;
                         v.rope = rope;
                         v.pos = pos;
@@ -3208,7 +3431,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             v.kv16 = seq_kv16(win.seg);
                             if (v.ring16 == nullptr || (r.ratio != 0U && v.kv16 == nullptr))
                                 throw std::logic_error("ds41-attn-bf16flash-v1: missing mirror of the window's sequence");
-                            if (q16_chunk) v.q16 = reinterpret_cast<const std::uint16_t*>(m.q.p) + std::size_t{w0 - r0} * QL;
+                            if (q16_chunk) v.q16 = reinterpret_cast<const std::uint16_t*>(q_bank(r0)) + std::size_t{w0 - r0} * QL;
                             attn::hip::enqueue_attention_flash_prefill(v, ls);
                             if (!flash_reported) {
                                 std::fprintf(stderr, "deepseek41 prefill effective attention: ds41-attn-bf16flash-v1 q16=%d\n", q16_chunk ? 1 : 0);
@@ -3418,9 +3641,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 m.identity_pre = false;
                 if (m.options.null_ulp_layer == static_cast<int>(layer) && no > 0U) {
                     const std::size_t count = std::size_t{no} * stream_row;
-                    ulp_flip_kernel<<<static_cast<unsigned>((count + 255U) / 256U), 256, 0, st>>>(stream_now() + std::size_t{o0} * stream_row, count,
-                                                                                     m.options.null_seed);
-                    check(hipGetLastError(), "ulp flip");
+                    check(strix::core::null_ulp::enqueue(stream_now() + std::size_t{o0} * stream_row, count, m.options.null_seed, st), "ulp flip");
+                    result.null_nudged += count;
                 }
                 if (m.options.trace) {
                     PrefillLayerTrace t;
@@ -3516,7 +3738,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 // then down on the same core into this rank's shared rows. Below the FAST dense row floor, or for a view the
                 // core does not take, the exact expert kernels below (the whole expert in one form).
                 if (m.options.fast_shared && no >= m.fast_shared_min_rows) {
-                    constexpr std::uint32_t kSharedFastRows = 2048U;
+                    constexpr std::uint32_t kSharedFastRows = ds41::dense_geometry::kPolicy.shared_fast_rows;
                     const std::uint32_t pass = std::min(no, kSharedFastRows);
                     const auto product = [&](const std::uint8_t* weight, std::uint32_t width, std::uint32_t count, const std::int8_t* codes,
                                              const float* deltas, float* out, std::uint32_t rows) {
@@ -3799,11 +4021,28 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     return;
                 }
                 if (!m.distributed()) {  // world 1: the combine chunk by chunk (task: pieces of TMC rows)
+                    // shared W4A4 body (opt-in, FAST MoE, resident or slot-streamed experts of an A4 layer of the policy)
+                    const char* w4a4_decline = w4a4::decline_reason(m.options.fast_moe, m.options.fast_i4 > 0 || (m.options.fast_i4 < 0 && ds41::fast_profile::moe_i4_on()),
+                                                                     m.distributed(), m.expert_tp, false);
+                    if (w4a4_decline == nullptr) w4a4_decline = w4a4::layer_reason(layer, K, c.n_routed_experts, H, I);
+                    w4a4::decline_once(w4a4_decline);
+                    const bool use_w4a4 = w4a4_decline == nullptr;
+                    if (use_w4a4) {
+                        if (!m.w4a4_routed) m.w4a4_routed = std::make_unique<w4a4::Routed>();
+                        m.w4a4_routed->ensure_layer(layer, static_cast<const std::uint8_t*>(w.gate), static_cast<const std::uint8_t*>(w.up), static_cast<const std::uint8_t*>(w.down), st);
+                        m.w4a4_routed->clear_status(st);
+                    }
                     for (std::uint32_t ch = 0; ch < pieces(no); ++ch) {
                         cut(PrefillUnitLevel::finest, s.layer, "moe.chunk");
-                        if (TMC == MC) moe.enqueue_combine(in, ch, y, st);
+                        if (use_w4a4) {
+                            const auto piece = view(in, ch * TMC);
+                            m.w4a4_routed->run(layer, static_cast<const std::uint8_t*>(w.gate), static_cast<const std::uint8_t*>(w.up), static_cast<const std::uint8_t*>(w.down), piece.ids, piece.rows, MC, piece.codes, piece.deltas, w.limit,
+                                               moe.raw_slots(), st);
+                            moe.enqueue_combine_slots(piece, y + std::size_t{ch} * TMC * H, st);
+                        } else if (TMC == MC) moe.enqueue_combine(in, ch, y, st);
                         else moe.enqueue_combine(view(in, ch * TMC), 0U, y + std::size_t{ch} * TMC * H, st);
                     }
+                    if (use_w4a4) m.w4a4_routed->finish(layer, st);
                     if (!m.moe_persist || m.options.stream_experts) check(hipStreamSynchronize(st), "moe");
                     return;
                 }
@@ -3990,6 +4229,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     if (gseed_rows != 0U)
         for (std::uint32_t j = 0; j < 3U; ++j) assemble_group_seed(j);
     prefill_wire.drain(); // validates every receipt before run state is published
+    lease_scope.drained();  // the communicator owns the transport again; a persistent Channel stays resident, idle
     m.seed_rows = defer ? 0U : seed_n;
     m.seed_first = P0 + seed_begin;
     check(hipStreamSynchronize(st), "prefill");
@@ -4024,7 +4264,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         m.group_used = 0;
         m.solo_discarded = false;
     }
-#ifdef STRIX_DS41_PREFILL_FP16_LT
+#ifdef STRIX_HAS_DS41_PREFILL_FP16_LT
     if (m.fast_used) {
         // FP16 output form: no value of this run may have left the FP16 range (checked after the timed run)
         m.fast_used = false;
@@ -4082,6 +4322,7 @@ void DevicePrefill::import_state(const AttentionState& s) {
     if (s.layers.size() != m.options.layers) fail("layer count differs");
     if (s.tokens.size() != s.position || s.position == 0U) fail("token history length != position, or an empty state");
     if (s.position % m.options.window_rows != 0U || s.position >= m.options.max_positions) fail("position not a multiple of window_rows or no room left");
+    if (s.prompt_route > static_cast<std::uint8_t>(prefill_plan::PromptRoutePin::tile)) fail("unknown prompt route pin");
     for (std::uint32_t l = 0; l < m.options.layers; ++l) {
         const auto& r = m.roles[l];
         const auto& L = m.attn[l];
@@ -4130,6 +4371,7 @@ void DevicePrefill::import_state(const AttentionState& s) {
     m.state_incomplete = false;  // a complete state replaces a deferred run's (only after the import succeeded)
     m.defer_next = 0;
     m.solo_discarded = false;    // the single sequence is the imported one again
+    m.prompt_seq.import(static_cast<prefill_plan::PromptRoutePin>(s.prompt_route));  // its continuation keeps the state's pin
 }
 
 // The attention state of one sequence: `layers` its per-layer state, T its rows, local_rows the rows this rank computed of
@@ -4219,14 +4461,21 @@ AttentionState DevicePrefill::export_state() const {
     if (m.state_incomplete) throw std::logic_error("deepseek41 prefill: the last run deferred its decoder (its continuation completes the state)");
     // after run_group the single sequence was discarded (rows 0): its members export by segment
     if (m.solo_discarded) throw std::logic_error("deepseek41 prefill: the last pass was a group: export_state(segment)");
-    return export_sequence(m, m.attn, m.rows_done, m.local_rows_done, m.last_row_local);
+    auto s = export_sequence(m, m.attn, m.rows_done, m.local_rows_done, m.last_row_local);
+    s.prompt_route = static_cast<std::uint8_t>(m.prompt_seq.pin());
+    return s;
 }
+
+std::uint8_t DevicePrefill::prompt_route(std::uint64_t prompt_rows) const noexcept { return prompt_route_of(impl_->options, prompt_rows); }
+void DevicePrefill::set_prompt_rows(std::uint64_t prompt_rows) { impl_->prompt_seq.declare(prompt_rows); }
 
 AttentionState DevicePrefill::export_state(std::size_t segment) const {
     const auto& m = *impl_;
     if (segment >= m.group_used) throw std::out_of_range("deepseek41 prefill: no such member in the last group pass");
     const auto& sq = m.group[segment];
-    return export_sequence(m, sq.attn, sq.rows_done, sq.local_rows_done, sq.last_row_local);
+    auto s = export_sequence(m, sq.attn, sq.rows_done, sq.local_rows_done, sq.last_row_local);
+    s.prompt_route = prompt_route_of(m.options, sq.rows_done);  // a member is a fresh whole prompt (its plan's pin)
+    return s;
 }
 
 // ---- group pass ----
@@ -4269,7 +4518,9 @@ serve::PrefillGroupCapacity DevicePrefill::group_capacity() const noexcept {
     cap.local_rows = m.streams[0].n / (std::size_t{m.model.config.hc_mult} * m.model.config.hidden_size);
     cap.split_class_mask = 1U;
     cap.rejected_class_mask = kSoloRouteClass;  // the dense route class of every member is represented (bit 2 of #591 retired)
-    cap.fast = o.fast_dense || o.fast_moe || o.fast_attention || o.bf16_attention;
+    cap.fast = o.fast_dense || o.fast_moe || o.fast_attention || o.bf16_attention || o.prompt_q8_f16;
+    // the prompt tile's group identity is pending on a device: grouped only on an explicit request (serve::qualify_fast)
+    cap.group_requires_request = o.prompt_q8_f16 && !ds41::kGroupPromptTileQualified;
     cap.reason = declined != nullptr ? declined :
                  cap.members < 2U ? "no-group-storage" : "eligible-routes-only; member-dense-dispatch-mismatch-solo";
     return cap;
@@ -4408,7 +4659,7 @@ std::vector<PrefillResult> DevicePrefill::run_group(std::span<const PrefillSegme
 }
 
 void DevicePrefill::set_engram_lookahead(std::span<const std::uint32_t> next) {
-    static strix::lever_cache<bool> on_cache{[] { const char* v = std::getenv("STRIX_DS41_ENGRAM_LOOKAHEAD"); return !(v && std::strcmp(v, "0") == 0); }};
+    static strix::lever_cache<bool> on_cache{strix::ds41::engram_lookahead_default};
     const bool on = on_cache.get();
     impl_->engram_next.assign(next.begin(), next.end());
     if (!on) impl_->engram_next.clear();
@@ -4453,6 +4704,7 @@ AttentionState DevicePrefill::export_state_at(std::uint32_t position) const {
     const std::size_t k = static_cast<std::size_t>(it - m.snap_points.begin());
     AttentionState s;
     s.position = position;
+    s.prompt_route = static_cast<std::uint8_t>(m.prompt_seq.pin());  // the run's whole prompt, not the rows up to p
     s.layers.resize(m.options.layers);
     for (std::uint32_t l = 0; l < m.options.layers; ++l) {
         const auto& r = m.roles[l];

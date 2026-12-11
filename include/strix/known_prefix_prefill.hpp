@@ -1,7 +1,9 @@
 #pragma once
 
-#include "strix/compiled_speculative_verify.hpp"
-#include "strix/speculative_verify_runtime.hpp"
+#include "strix/compact_prefill_storage.hpp"
+#include "strix/spec/verify/compiled_speculative_verify.hpp"
+#include "strix/spec/verify/speculative_verify_runtime.hpp"
+#include "strix/moe/exact_grouped_workspace.hpp"
 #include <stdexcept>
 
 namespace strix {
@@ -32,15 +34,24 @@ struct KnownPrefillRequest {
     std::uint32_t qsa_score_ring_rows=0;
     // Owner may preserve the complete legacy stage-image ABI.
     bool compact_stage_images=true;
+    bool exact_grouped_moe=false;
+    // Build capability the plan admits BF16 workspace levers against (this binary's by default; host tests model both).
+    // Last field: positional initializers in apps/ and tests/ keep their meaning.
+    bool compact_prefill_storage_built=kCompactPrefillStorage;
 };
 struct CompiledKnownPrefixPrefill {
     std::uint32_t logical_rows=0;
     std::uint64_t prefill_execution_identity=0,prefill_kernel_plan_identity=0;
     KnownWindowArena arena;
+    moe_core::ExactGroupedWorkspace exact_grouped_moe; // aligned suffix of the physical arena
     std::uint64_t external_qsa_score_bytes=0,qsa_score_ring_workspace_bytes=0;
     std::uint32_t qsa_score_ring_rows=0;
     bool terminal_logits_arena=false;
     std::uint64_t compact_qsa_output_savings=0;
+    std::uint64_t compact_qsa_input_savings=0;
+    // Decode split-K partial extent removed from every packed indexed-attention row (0 when the serial plan has
+    // none). Prefill rows never run the verify-window split and are >= 16 rows, so they keep the split-off bytes.
+    std::uint64_t qsa_split_partials_trim=0;
     // Closed selection/format contract only. Its row plans are never relabelled
     // as a T-row window or executed as complete eight-row forwards.
     CompiledKnownPrefixWindow tile8;
@@ -48,7 +59,29 @@ struct CompiledKnownPrefixPrefill {
     std::vector<std::uint32_t> logit_row_indices;
     std::uint64_t workspace_budget_bytes=0,host_metadata_payload_budget_bytes=0;
     std::uint64_t host_metadata_payload_bytes=0;
+    // Grouped prompt requested over A8 routed-union steps (no exact or H32 union step): the full-T step runs the
+    // K-quant FP16 WMMA envelope, and rows it declines run the serial A8 launcher (never the 8-row A8 tile union).
+    // Part of the numerical identity when set (known_prefix_prefill.cpp identities).
+    bool a8_envelope_union=false;
+    // Step scope of that union (q51_known_rows::a8_envelope_min_rows_requested, 0 = every step): a full-T step of fewer
+    // rows runs the serial A8 launcher. A plan whose T is below it never runs the envelope and its identity names the
+    // serial A8 rows (A8SERRW1), not A8ENVEL1; a scoped plan that can run it hashes the scope next to A8ENVEL1.
+    std::uint32_t a8_envelope_min_rows=0;
 };
+// The plan's A8 envelope union can run the envelope on some full-T step (every step has at most T rows).
+[[nodiscard]] bool known_prefill_a8_envelope_runs(const CompiledKnownPrefixPrefill& plan) noexcept;
+
+enum class KnownPrefillMoeRows { tiled, a8_csr, grouped };
+
+// Native H32 borrows the eight-row union metadata and reserves WMMA scratch
+// separately. Only the incumbent block-GEMV chain needs the grouped scratch.
+// The A8 envelope union (a8_envelope_union) takes the full-T grouped entry without scratch.
+[[nodiscard]] KnownPrefillMoeRows known_prefill_moe_rows(const CompiledKnownPrefixPrefill& plan,
+    bool full_moe, bool a8_q51, bool a8_q80, bool prompt_wmma) noexcept;
+// Per-row bytes the BF16 QSA input images save on the full-T workspace (0 when the lever is off or the smaller layout
+// would alias an incumbent one). refused_build throws invalid_argument naming the build option.
+[[nodiscard]] std::uint64_t compact_qsa_input_savings(const ModelContract& model, bool compact_output,
+    CompactPrefillAdmission admission);
 [[nodiscard]] CompiledKnownPrefixPrefill compile_known_prefix_prefill(
     const ModelContract&,const CompiledSerialExecution&,const ModelManifest&,
     const ExecutionTensorAccessPlan&,const KnownPrefillRequest&);

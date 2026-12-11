@@ -10,6 +10,7 @@
 #include "strix/gguf_reader.hpp"
 
 #include <cuda_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -401,9 +402,9 @@ int main() {
         test_synthetic(model, 12, {1, 2, 4, 8}, false, rng, "synthetic model-shape gemv");
         test_synthetic(model, 12, {3, 70}, true, rng, "synthetic model-shape grouped");
 
-        if (const char* path = std::getenv("STRIX_DS41_EXPERTS_GGUF")) {
-            const char* layer = std::getenv("STRIX_DS41_LAYER");
-            test_real(path, layer ? static_cast<std::uint32_t>(std::atoi(layer)) : 20U, std::getenv("STRIX_DS41_ROUTES"), rng);
+        if (const char* path = ::strix::levers::raw("STRIX_DS41_EXPERTS_GGUF")) {
+            const char* layer = ::strix::levers::raw("STRIX_DS41_LAYER");
+            test_real(path, layer ? static_cast<std::uint32_t>(std::atoi(layer)) : 20U, ::strix::levers::raw("STRIX_DS41_ROUTES"), rng);
         }
     } catch (const std::exception& e) {
         std::printf("FAIL exception: %s\n", e.what());

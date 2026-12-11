@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 
 namespace M = strix::glm::moe;
 namespace X = strix::glm::pf::exact_moe;
@@ -36,8 +37,8 @@ void check(bool pass, const std::string& name) {
 struct Variant {
     std::string saved;
     bool present;
-    Variant() : present(std::getenv("STRIX_GLM_PF_EXACTMOE_V") != nullptr) {
-        if (present) saved = std::getenv("STRIX_GLM_PF_EXACTMOE_V");
+    Variant() : present(::strix::levers::raw("STRIX_GLM_PF_EXACTMOE_V") != nullptr) {
+        if (present) saved = ::strix::levers::raw("STRIX_GLM_PF_EXACTMOE_V");
     }
     static void set(const char* value) {
 #ifdef _WIN32
@@ -176,7 +177,7 @@ bool equal32(const std::vector<float>& a, const std::vector<float>& b, const std
 // output still carries it and is checked bitwise (R16); the routed pairs' outputs are compared as before.
 bool aux_combine_fused(unsigned R) {
     const unsigned v = X::selected_variant(R);
-    const char* e = std::getenv("STRIX_GLM_PF_AUX_COMBINE");
+    const char* e = ::strix::levers::raw("STRIX_GLM_PF_AUX_COMBINE");
     return (v == 11 || v == 14) && (!e || std::string(e) == "1");
 }
 // Zeroes the shared pair's rows in both vectors; true when every such row of `got` is still poison.

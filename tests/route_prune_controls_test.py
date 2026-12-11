@@ -36,8 +36,11 @@ print(f"{cases} master-control/JSON cases and 5 malformed-input rejections passe
 # Host tests cannot submit HIP work, but must catch a stale binding to the raw request.
 root = Path(__file__).resolve().parents[1]
 window = (root / "src/hip_known_prefix_window.hip").read_text(encoding="utf-8")
-assert "routed_config.prefill_moe_route_prune=prefill_route_prune_active();" in window
-assert "const bool pruned=prefill_route_prune_active().active();" in window
+# Both consumers bind the effective policy for the model's top_k (an inert cap resolves off).
+assert ("routed_config.prefill_moe_route_prune=moe_core::route_prune_for_top_k("
+        "prefill_route_prune_active(),routed_config.top_k);") in window
+assert ("const bool pruned=moe_core::route_prune_for_top_k("
+        "prefill_route_prune_active(),u32(model.num_experts_per_token)).active();") in window
 assert "moe_core::route_prune_active()" not in window
 launcher = (root / "src/hip_moe_experts_launcher.hip").read_text(encoding="utf-8")
 assert "static moe_core::RouteCensusWriter<> writer(path);" in launcher

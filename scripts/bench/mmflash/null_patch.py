@@ -13,10 +13,11 @@ Unset: no launch, bytes unchanged (measured: logits and every selection slot ide
 """
 import sys
 from pathlib import Path
+import re
 
-path = sys.argv[1]
-src = open(path, encoding="utf-8").read()
-launcher = Path(path).resolve().parents[3] / "apps/minimax_rank_main.cpp"
+path = Path(sys.argv[1])
+src = path.read_text(encoding="utf-8")
+launcher = path.resolve().parents[3] / "apps/minimax_rank_main.cpp"
 app = launcher.read_text(encoding="utf-8")
 A3 = "namespace {"
 A4 = "    const auto t0 = Clock::now();\n    // STRIX_MM_QUALITY_SELECT"
@@ -25,6 +26,11 @@ for anchor in (A3, A4, A5):
     assert app.count(anchor) == 1, ("launcher anchor", anchor, app.count(anchor))
 A1 = "struct Engine::Impl {"
 A2 = '            if (tl && !traced_batch) tl->mark("msa", false);'
+if '#include "engine_impl.hpp"' in src:
+    path = path.with_name("engine_decode.hip")
+    src = path.read_text(encoding="utf-8")
+    A1 = "// Layer L up to the attention partial:"
+    A2 = A2[4:]
 assert src.count(A1) == 1, ("anchor 1", src.count(A1))
 assert src.count(A2) == 1, ("anchor 2", src.count(A2))
 K = r'''std::string mmflash_prompt_json;  // Set by the scratch launcher's serial session adapter.
@@ -72,6 +78,8 @@ H = r'''            {   // DIAGNOSTIC null control (scripts/bench/mmflash/null_p
                 }
             }
 '''
+if path.name == "engine_decode.hip":
+    H = re.sub(r"^    ", "", H, flags=re.M)
 src = src.replace(A1, K + A1).replace(A2, H + A2)
 app = '#include "strix/serve/json.hpp"\n' + app
 app = app.replace(A3, "namespace strix::minimax::engine { extern std::string mmflash_prompt_json; }\n" + A3)

@@ -18,6 +18,8 @@ struct Entry {
     std::string cmake;                   // CMake option building the family; empty: always built
     std::string profile_tag;             // profile::Engine tag; empty: the engine has no pair profile table
     std::string allow_pending_env;
+    std::string select;                  // "exact": chosen only by its id/name, never by the family alias
+    std::string cuda_binary_suffix;      // CUDA executables built for this row's shape: <binary><suffix> (empty: none)
     std::vector<std::string> defaults;   // source files holding the engine's switch/defaults tables
     std::vector<std::string> apps;       // entry points
     std::vector<std::string> adapter;    // family adapter validating the description

@@ -1,4 +1,4 @@
-// gfx1151 driver of the FP32 prefill identity tests (src/minimax/rtxpf/fp32_identity_tests.inc).
+// gfx1151 driver of the FP32 prefill identity tests (tools/bench/minimax/fp32_identity_tests.inc).
 #include <hip/hip_runtime.h>
 
 #include <cstdio>
@@ -14,7 +14,7 @@ static void hip_check(hipError_t e, const char* what) {
 #define GPU_H2D(d, h, n) hip_check(hipMemcpy((d), (h), (n), hipMemcpyHostToDevice), "h2d")
 #define GPU_D2H(h, d, n) hip_check(hipMemcpy((h), (d), (n), hipMemcpyDeviceToHost), "d2h")
 #define GPU_SYNC() hip_check(hipDeviceSynchronize(), "sync")
-#include "minimax/rtxpf/fp32_identity_tests.inc"
+#include "../tools/bench/minimax/fp32_identity_tests.inc"
 
 int main() {
     // host RNE half helper vs the compiler's _Float16 conversion

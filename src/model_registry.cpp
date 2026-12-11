@@ -56,6 +56,12 @@ std::vector<Entry> parse(const md::ModelDescription& file) {
         e.cmake = text(t, "cmake", id, false);
         e.profile_tag = text(t, "profile_tag", id, false);
         e.allow_pending_env = text(t, "allow_pending_env", id, false);
+        e.select = text(t, "select", id, false);
+        if (!e.select.empty() && e.select != "exact") throw std::invalid_argument("model " + id + ": select must be \"exact\"");
+        e.cuda_binary_suffix = text(t, "cuda_binary_suffix", id, false);
+        if (!e.cuda_binary_suffix.empty() &&
+            (e.cuda_binary_suffix.front() != '-' || e.cuda_binary_suffix.find_first_not_of("-abcdefghijklmnopqrstuvwxyz0123456789") != std::string::npos))
+            throw std::invalid_argument("model " + id + ": cuda_binary_suffix must be '-' then [a-z0-9-]");
         e.defaults = list(t, "defaults", id);
         e.apps = list(t, "apps", id);
         e.adapter = list(t, "adapter", id);

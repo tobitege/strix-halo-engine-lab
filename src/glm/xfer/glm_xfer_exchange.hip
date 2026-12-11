@@ -2,12 +2,20 @@
 #include "strix/pinned_host.hpp"
 // The GLM exchange module behind the engine's Exchange seam (see glm_xfer_exchange.hpp).
 #include "glm_xfer_exchange.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/pair/replicated_state.hpp"
+#include "strix/pair/segmented_merge.hpp"
+#include "strix/pair/argmax_status.hpp"
+#include "strix/exec/step_lanes.hpp"
 #include "glm_post_exchange.hpp"
 #include "glm_xfer_device.hpp"
+#include "strix/levers.hpp"
 
 #include "glm/common/glm_math.hpp"
 
+#include <chrono>
 #include <cstring>
+#include <immintrin.h>
 #include <cstdio>
 #include <cstdlib>
 
@@ -31,18 +39,24 @@ __global__ void reduce_kernel(float* p, const float* peer, unsigned rank, std::s
 }
 
 // (value bits | id << 32) per row into the TX slot; the single block publishes it.
-__global__ void pack_kernel(const float* value, const std::uint32_t* id, std::uint64_t* tx, unsigned rows, ProducerTarget t) {
-    for (unsigned r = threadIdx.x; r < rows; r += blockDim.x)
-        tx[r] = (static_cast<std::uint64_t>(id[r]) << 32U) | __builtin_bit_cast(std::uint32_t, value[r]);
+// A set sticky non-finite flag makes this rank's candidates the shared sentinel (local id too), so both ranks see it.
+__global__ void pack_kernel(const float* value, std::uint32_t* id, const unsigned* nonfinite, std::uint64_t* tx, unsigned rows,
+                            ProducerTarget t) {
+    const bool bad = nonfinite != nullptr && *nonfinite != 0U;
+    for (unsigned r = threadIdx.x; r < rows; r += blockDim.x) {
+        tx[r] = strix::pair::argmax_pack(__builtin_bit_cast(std::uint32_t, value[r]), id[r], bad);
+        if (bad) id[r] = strix::pair::kNonFiniteId;
+    }
     glmx_publish(t, gridDim.x);
 }
 
-// R18 merge on both ranks, the engine's rule verbatim: take the peer's when pv > v || (pv == v && pi < i).
+// R18 merge on both ranks, the engine's rule verbatim (shared): take the peer's when pv > v || (pv == v && pi < i);
+// the non-finite sentinel is sticky.
 __global__ void merge_kernel(float* value, std::uint32_t* id, const std::uint64_t* peer, unsigned rows) {
     for (unsigned r = threadIdx.x; r < rows; r += blockDim.x) {
         const float pv = __builtin_bit_cast(float, static_cast<std::uint32_t>(peer[r]));
         const auto pi = static_cast<std::uint32_t>(peer[r] >> 32U);
-        if (pv > value[r] || (pv == value[r] && pi < id[r])) {
+        if (strix::pair::argmax_take_peer(value[r], id[r], pv, pi)) {
             value[r] = pv;
             id[r] = pi;
         }
@@ -71,9 +85,10 @@ SeqparExchange::~SeqparExchange() {
     // Retire device users BEFORE Channel frees its RX slots, including after
     // an enqueue failure. A progress failure releases all flag wait packets.
     try { channel_.drain(); } catch (...) {}
-    for (auto s : side_.compute) if (s) (void)hipStreamSynchronize(s);
-    (void)hipStreamSynchronize(side_.stream);
-    (void)hipStreamSynchronize(stream_);
+    for (auto s : side_.compute) if (s) side_.retired &= hipStreamSynchronize(s) == hipSuccess;
+    side_.retired &= hipStreamSynchronize(side_.stream) == hipSuccess;
+    side_.retired &= hipStreamSynchronize(stream_) == hipSuccess;
+    channel_.consumers_retired(side_.retired);
 }
 
 SeqparExchange::Side::Side(unsigned max_rows, unsigned compute_streams) : streams(compute_streams) {
@@ -111,7 +126,7 @@ SeqparExchange::Side::~Side() {
     // normal execution joins and synchronizes the compute queues before exit.
     for (auto s : compute) if (s) (void)hipStreamSynchronize(s);
     if (stream) (void)hipStreamSynchronize(stream);
-    if (normalized_host) (void)strix::host_pin::release(normalized_host);
+    if (normalized_host && retired) (void)strix::host_pin::release(normalized_host);
     if (column) (void)hipEventDestroy(column);
     for (auto e : consumed) if (e) (void)hipEventDestroy(e);
     for (auto e : ready) if (e) (void)hipEventDestroy(e);
@@ -193,9 +208,9 @@ void SeqparExchange::start_gather(float* normalized, SeqparRows tile, unsigned l
     if (normalized != side_.normalized_dev) throw std::invalid_argument("glm seqpar: AG needs coherent consumer buffer");
     const auto own = seqpar_owner(tile, rank_), peer_rows = seqpar_owner(tile, 1U - rank_);
     produce(lane, producer);
-    channel_.send_host(side_.normalized_host + own.elements(), side_.normalized_host + peer_rows.elements(), own.bytes(),
-                       Tag{Kind::gather, static_cast<std::uint32_t>(site_ % 90U), site_ / 90U});
-    (void)channel_.recv();
+    channel_.exchange_host(side_.normalized_host + own.elements(), side_.normalized_host + peer_rows.elements(), own.bytes(),
+                           Tag{Kind::gather, static_cast<std::uint32_t>(site_ % 90U), site_ / 90U},
+                           SeqparChannel::HostOrdering::stream);
     produced(lane);
     ++site_;
 }
@@ -215,7 +230,7 @@ void SeqparExchange::materialize_last(float* residual, unsigned rows) {
 
 namespace {
 void boundary_form(bool& kwait, bool& bracket) {
-    const char* v = std::getenv("STRIX_GLMX_BOUNDARY");
+    const char* v = ::strix::levers::raw("STRIX_GLMX_BOUNDARY");
     // Default kw: measured token level (N = 1 / 8) kw 16.35 / 22.36 ms vs kw-br 16.50 / 22.41 ms; the separate bracket kernel
     // costs +0.20 / +0.49 ms/token locally (slower rank; 90 extra launches) and its overlap inside the wire window does
     // not pay it back (design notes).
@@ -227,11 +242,13 @@ void boundary_form(bool& kwait, bool& bracket) {
 }  // namespace
 
 XferExchange::XferExchange(dist::Transport& transport, std::uint32_t rank, unsigned max_rows)
-    : transport_(&transport), rank_(rank), max_rows_(max_rows) {
+    : transport_(&transport), rank_(rank), max_rows_(max_rows),
+      frame_rows_(::strix::serve::pair_forward_frame_rows(max_rows, kRowF32)) {
     boundary_form(kwait_, use_bracket_);
 }
 XferExchange::XferExchange(std::unique_ptr<dist::Transport> transport, std::uint32_t rank, unsigned max_rows)
-    : owned_(std::move(transport)), transport_(owned_.get()), rank_(rank), max_rows_(max_rows) {
+    : owned_(std::move(transport)), transport_(owned_.get()), rank_(rank), max_rows_(max_rows),
+      frame_rows_(::strix::serve::pair_forward_frame_rows(max_rows, kRowF32)) {
     boundary_form(kwait_, use_bracket_);
 }
 XferExchange::~XferExchange() {
@@ -247,17 +264,81 @@ XferExchange::~XferExchange() {
     if (bracket_ != nullptr) (void)hipFree(bracket_);
 }
 
-void XferExchange::complete() {
-    if (xf_ != nullptr) xf_->drain();
+// Waits for every posted exchange, then gives the verdicts that need them complete: the channel's own (identity, size,
+// CRC seal) and, for a packed wire, the invalid-value counter of the pack kernels (all retired before the last message
+// of the step was published on the ordered stream).
+void XferExchange::drain_checked() {
+    if (xf_ == nullptr) return;
+    xf_->drain();
+    join_.settle(step_);
 }
 
+void XferExchange::complete() {
+    drain_checked();
+    // The drain covered every round in flight; a drain that throws leaves them in the ledger (the failure is sticky).
+    ::strix::serve::retire_pair_forward(epochs_, [](const ForwardEpochs::Epoch&) {});
+}
+
+void XferExchange::bind_wire(const strix::xport::PairWire& wire) {
+    if (xf_ != nullptr) throw std::logic_error("glm xfer exchange: wire format already fixed");
+    static_assert(kHidden % strix::dist::block_partials::kValues == 0);  // every row is whole scale groups
+    join_ = strix::xport::hip::PackedPairJoin("glm", wire.format);
+    if (wire.packed())
+        std::fprintf(stderr, "glm xfer exchange rank %u: decode joins in %s (%s)\n", rank_, wire.name(), wire.identity.c_str());
+}
+
+void XferExchange::bind_run_ahead(bool on) {
+    if (xf_ != nullptr) throw std::logic_error("glm xfer exchange: round retirement already fixed");
+    run_ahead_ = on;
+}
+
+// The round `epoch` is complete on the progress thread once at most the rounds launched after it are outstanding
+// (rounds complete in launch order). Never waits for a newer round.
+void XferExchange::harvest_forward(const ForwardEpochs::Epoch& epoch) {
+    if (xf_ == nullptr) throw std::logic_error("glm xfer exchange: round harvested without a channel");
+    const auto newer = static_cast<unsigned>(epochs_.launched() - epoch.id - 1U);
+    const auto deadline = std::chrono::steady_clock::now() + xf_->options().timeout;
+    while (xf_->replay_outstanding() > newer) {
+        xf_->check();
+        if (std::chrono::steady_clock::now() > deadline)
+            throw std::runtime_error("glm xfer exchange: round of step " + std::to_string(epoch.token) +
+                                     " not complete within the timeout");
+        _mm_pause();
+    }
+    xf_->check();
+}
+
+void XferExchange::launch_forward() {
+    ++step_;
+    layer_ = 0;
+}
+
+void XferExchange::settle_forward() {
+    while (epochs_.in_flight() > 1U)
+        ::strix::serve::retire_oldest_pair_forward(epochs_, [&](const ForwardEpochs::Epoch& epoch) { harvest_forward(epoch); });
+}
+
+void XferExchange::check_forward() {
+    if (xf_ == nullptr) return;
+    xf_->check();
+    join_.settle(step_ == 0 ? 0 : step_ - 1U);
+}
+
+// Every eager entry: rounds retired late are verified before work that is not a recorded round.
 Exchanger& XferExchange::ensure(hipStream_t s) {
+    Exchanger& x = raw_channel(s);
+    if (!recording_forward_ && epochs_.in_flight() != 0) complete();
+    return x;
+}
+
+Exchanger& XferExchange::raw_channel(hipStream_t s) {
     if (xf_ == nullptr) {
         Options o;
         o.rank = rank_;
-        o.capacity = std::max(GlmSchedule::row_bytes(max_rows_), attention_bytes_);
+        o.capacity = std::max(GlmSchedule::row_bytes(frame_rows_), attention_bytes_);
         o.stream = s;
         o.from_env();
+        o.replicated_state_check = strix::envcfg::flag(pair::kReplicatedStateEnv, false, strix::EnvFlagMatch::exact);
         xf_ = std::make_unique<Exchanger>(*transport_, o);
     } else if (xf_->options().stream != s) {
         throw std::logic_error("glm xfer exchange: every call must use the stream of the first one");
@@ -268,16 +349,40 @@ Exchanger& XferExchange::ensure(hipStream_t s) {
 void XferExchange::reduce(float* p, unsigned rows, hipStream_t s) {
     if (rows == 0 || rows > max_rows_) throw std::invalid_argument("glm xfer exchange: rows");
     Exchanger& x = ensure(s);
-    const std::size_t bytes = GlmSchedule::row_bytes(rows);
     strix::xport::TransportBackend<Exchanger> backend(x);
     static_assert(strix::xport::Backend<decltype(backend)>);
-    const auto ticket = backend.post_copy(Tag{layer_ % 2 == 0 ? Kind::attn_sum : Kind::ffn_sum, static_cast<std::uint32_t>(layer_ / 2), step_}, p, bytes);
+    const Tag tag{layer_ % 2 == 0 ? Kind::attn_sum : Kind::ffn_sum, static_cast<std::uint32_t>(layer_ / 2), step_};
+    if (join_.packed()) {
+        reduce_packed(x, p, rows, tag);
+        x.verify_replicated_device_state(p, GlmSchedule::row_bytes(rows), Tag{Kind::control, tag.layer, tag.step});
+        ++layer_;
+        return;
+    }
+    chunks(rows).each([&](unsigned first, unsigned count) {
+        auto* local = p + std::size_t{first} * kHidden;
+        const std::size_t bytes = GlmSchedule::row_bytes(count);
+        const auto ticket = backend.post_copy(tag, local, bytes);
+        strix::xport::finish_half_sum(backend, ticket, s, [&](auto received) {
+            const auto* peer = static_cast<const float*>(received.remote);
+            const std::size_t n = bytes / sizeof(float);
+            reduce_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(local, peer, rank_, n);
+            ok(hipGetLastError(), "reduce");
+        });
+    });
+    x.verify_replicated_device_state(p, GlmSchedule::row_bytes(rows), Tag{Kind::control, tag.layer, tag.step});
     ++layer_;
-    const auto* peer = static_cast<const float*>(backend.wait(ticket, s).remote);
-    const std::size_t n = bytes / sizeof(float);
-    reduce_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(p, peer, rank_, n);
-    ok(hipGetLastError(), "reduce");
-    backend.release(ticket, s);
+}
+
+// R17 on a packed wire: the partial is packed into the TX slot, and the join writes
+// widen(rank 0's wire) + widen(rank 1's wire) over it, rank 0 first on both ranks. This rank's own operand is its
+// packed TX slot, so both ranks hold the same sum. Same messages, tags and chunking as the FP32 path.
+void XferExchange::reduce_packed(Exchanger& x, float* p, unsigned rows, const Tag& tag) {
+    chunks(rows).each([&](unsigned first, unsigned count) {
+        auto* local = p + std::size_t{first} * kHidden;
+        const auto plan = join_.plan(x, count, kHidden);
+        join_.send(x, plan, local, tag, fold_enabled());
+        join_.join(x, plan, local, nullptr);
+    });
 }
 
 void XferExchange::boundary(const float* part, const float* X, const float* mix, float* Xout, unsigned* flag, unsigned rows,
@@ -287,28 +392,30 @@ void XferExchange::boundary(const float* part, const float* X, const float* mix,
 
 bool XferExchange::fused_boundary_rows(const float* part, const float* X, const float* mix, float* Xout, unsigned* flags,
                                        unsigned rows, unsigned flag_stride, hipStream_t s) {
+    if (join_.packed()) return false;  // the engine runs reduce (packed join) + hc_expand
     boundary_rows(part, X, mix, Xout, flags, rows, flag_stride, s);
     return true;
 }
 
 XferExchange::ProducerSlot XferExchange::producer_slot(unsigned rows, hipStream_t s) {
-    if (rows == 0 || rows > max_rows_) return {};
+    if (rows == 0 || rows > frame_rows_ || join_.packed()) return {};  // a packed wire: the producer keeps its FP32 partial
     Exchanger& x = ensure(s);
     const auto t = x.producer_target();
     auto* data = static_cast<float*>(x.tx());
     produced_ = data;
-    return {data, {t.flag, t.counter, t.sequence}};
+    return {data, t};
 }
 
 XferExchange::SplitSlot XferExchange::producer_slot_split(unsigned rows, unsigned head_cols, hipStream_t s) {
-    if (rows < 2 || rows > max_rows_ || head_cols == 0 || head_cols >= 4096U || !kwait_ || use_bracket_) return {};
+    if (rows < 2 || rows > frame_rows_ || head_cols == 0 || head_cols >= 4096U || !kwait_ || use_bracket_ || join_.packed())
+        return {};
     Exchanger& x = ensure(s);
     const auto h = x.head_target();
     const auto t = x.producer_target();
     auto* data = static_cast<float*>(x.tx());
     produced_ = data;
     split_cols_ = head_cols;
-    return {data, {h.flag, h.counter, h.sequence}, {t.flag, t.counter, t.sequence}};
+    return {data, h, t};
 }
 
 // Host call between the head producer's launch and the tail producer's launch: the head (rows x head_cols floats) is
@@ -321,10 +428,24 @@ void XferExchange::split_head(unsigned rows, unsigned head_cols) {
 void XferExchange::boundary_rows(const float* part, const float* X, const float* mix, float* Xout, unsigned* flag,
                                   unsigned rows, unsigned flag_stride, hipStream_t s) {
     if (rows == 0 || rows > max_rows_) throw std::invalid_argument("glm xfer exchange: rows");
+    if (join_.packed()) throw std::logic_error("glm xfer exchange: fused boundary on a packed wire (use reduce + hc_expand)");
+    const Tag tag{layer_ % 2 == 0 ? Kind::attn_sum : Kind::ffn_sum, static_cast<std::uint32_t>(layer_ / 2), step_};
+    if (rows > frame_rows_ && produced_) throw std::logic_error("glm xfer exchange: chunked boundary needs a full local partial");
+    chunks(rows).each([&](unsigned first, unsigned count) {
+        const auto offset = std::size_t{first} * kHidden;
+        boundary_chunk(part + offset, X + offset * kHc, mix + std::size_t{first} * kHcMix, Xout + offset * kHc,
+                       flag ? flag + std::size_t{first} * flag_stride : nullptr, count, flag_stride, s, tag);
+    });
+    xf_->verify_replicated_device_state(Xout, GlmSchedule::row_bytes(rows) * kHc,
+                                        Tag{Kind::control, tag.layer, tag.step});
+    ++layer_;
+}
+
+void XferExchange::boundary_chunk(const float* part, const float* X, const float* mix, float* Xout, unsigned* flag,
+                                  unsigned rows, unsigned flag_stride, hipStream_t s, const Tag& tag) {
     Exchanger& x = ensure(s);
     const std::size_t bytes = GlmSchedule::row_bytes(rows);
     strix::xport::TransportBackend<Exchanger> backend(x);
-    const Tag tag{layer_ % 2 == 0 ? Kind::attn_sum : Kind::ffn_sum, static_cast<std::uint32_t>(layer_ / 2), step_};
     // A partial produced in the slot of producer_slot() is already written and published by its last kernel.
     const bool produced = produced_ != nullptr && part == produced_;
     if (produced_ != nullptr && !produced) throw std::logic_error("glm xfer exchange: producer slot taken but not used by the next boundary");
@@ -334,11 +455,10 @@ void XferExchange::boundary_rows(const float* part, const float* X, const float*
     split_cols_ = 0;
     // STRIX_GLMX_FOLD=N (xport row fold): boundaries of at most N rows have their pair sum (R17, rank 0's partial
     // first) computed by the exchange progress thread; post_expand then reads one folded slot. Same bits.
-    if (fold_enabled_.load(std::memory_order_relaxed) && x.can_fold(bytes)) x.fold_next(strix::xport::RowFold::sum_f32);
-    const auto ticket = produced ? backend.post_publish(tag, bytes, Publish::producer) : backend.post_copy(tag, part, bytes);
-    ++layer_;
+    if (fold_enabled() && x.can_fold(bytes)) x.fold_next(strix::xport::RowFold::sum_f32);
+    const auto ticket = backend.post_half_sum(tag, bytes, part, produced, Publish::producer);
     if (use_bracket_) {
-        if (bracket_ == nullptr) ok(hipMalloc(reinterpret_cast<void**>(&bracket_), GlmSchedule::row_bytes(max_rows_) * kHc), "bracket");
+        if (bracket_ == nullptr) ok(hipMalloc(reinterpret_cast<void**>(&bracket_), GlmSchedule::row_bytes(frame_rows_) * kHc), "bracket");
         hc_bracket(X, mix, bracket_, rows, s);  // inside the wire window
     }
     const RxView none{};
@@ -367,37 +487,66 @@ void XferExchange::boundary_rows(const float* part, const float* X, const float*
 }
 
 void XferExchange::merge(MergeRow* rows, unsigned n, MergeCtl& ctl, hipStream_t s) {
-    if (n == 0 || n > 8 || n > max_rows_) throw std::invalid_argument("glm xfer exchange: merge rows");
-    const std::size_t bytes = sizeof(MergeCtl) + static_cast<std::size_t>(n) * sizeof(MergeRow);
-    std::memcpy(merge_tx_.data(), &ctl, sizeof(ctl));
-    std::memcpy(merge_tx_.data() + sizeof(ctl), rows, n * sizeof(MergeRow));
-    Exchanger& x = ensure(s);
-    ok(hipMemcpyAsync(x.tx(), merge_tx_.data(), bytes, hipMemcpyHostToDevice, s), "merge up");
-    x.send(bytes, Tag{Kind::control, static_cast<std::uint32_t>(layer_ / 2), step_}, Publish::kernel);
-    const void* peer = x.recv();
-    ok(hipMemcpyAsync(merge_rx_.data(), peer, bytes, hipMemcpyDeviceToHost, s), "merge down");
-    ok(hipStreamSynchronize(s), "merge sync");
-    x.drain();  // validate identity, size and CRC before trusting the packet
-    MergeCtl pc{};
-    std::array<MergeRow, 8> peer_rows{};
-    std::memcpy(&pc, merge_rx_.data(), sizeof(pc));
-    std::memcpy(peer_rows.data(), merge_rx_.data() + sizeof(pc), n * sizeof(MergeRow));
-    spec::merge_rank_order({rows, n}, ctl, {peer_rows.data(), n}, pc, rank_);
+    merge_batch({rows, n}, {&ctl, 1}, {&n, 1}, s);
+}
+
+void XferExchange::merge_batch(std::span<MergeRow> rows, std::span<MergeCtl> controls,
+                               std::span<const unsigned> ends, hipStream_t s) {
+    if (rows.size() > max_rows_) throw std::invalid_argument("glm xfer exchange: merge rows");
+    const auto exchange = [&](std::span<const std::byte> mine, std::span<std::byte> peer) {
+        // Host control shares the channel and its integrity checks with the activation reductions.
+        ensure(s).exchange_control(mine, peer, Tag{Kind::control, static_cast<std::uint32_t>(layer_ / 2), step_});
+    };
+    const auto merge = [&](auto mine, auto& ctl, auto peer, const auto& pc) {
+        spec::merge_rank_order(mine, ctl, peer, pc, rank_);
+    };
+    pair::exchange_segmented_merge(rows, controls, ends, exchange, merge);
     ++step_;
     layer_ = 0;
 }
 
-void XferExchange::argmax(float* value, std::uint32_t* id, unsigned rows, hipStream_t s) {
+bool XferExchange::prepare_run_ahead(hipStream_t s) {
+    return !use_bracket_ && ensure(s).options().run_ahead_jobs != 0U;
+}
+
+std::optional<unsigned> XferExchange::forward_replay_phase(hipStream_t s) {
+    if ((use_bracket_ && bracket_ == nullptr) || layer_ != 0 || produced_ != nullptr || split_cols_ != 0)
+        return std::nullopt;
+    auto& x = raw_channel(s);  // not an eager entry: a round retired late stays in flight while the next one launches
+    if (!x.supports_replay()) return std::nullopt;
+    return x.replay_phase();
+}
+
+void XferExchange::argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s) {
+    enqueue_argmax(value, id, nonfinite, rows, s);
+    retire_forward();
+}
+
+void XferExchange::enqueue_argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s) {
     if (rows == 0 || rows > max_rows_) throw std::invalid_argument("glm xfer exchange: rows");
     Exchanger& x = ensure(s);
     auto* tx = static_cast<std::uint64_t*>(x.tx());
-    pack_kernel<<<1, 64, 0, s>>>(value, id, tx, rows, x.producer_target());
+    pack_kernel<<<1, 64, 0, s>>>(value, id, nonfinite, tx, rows, x.producer_target());
     ok(hipGetLastError(), "argmax pack");
     x.send(std::size_t{rows} * 8, Tag{Kind::argmax, GlmSchedule::kLayers, step_}, Publish::producer);
     const auto* peer = static_cast<const std::uint64_t*>(x.recv());
     merge_kernel<<<1, 64, 0, s>>>(value, id, peer, rows);
     ok(hipGetLastError(), "argmax merge");
-    x.drain();  // the step's CPU sync point: every exchange of the step checked (identity, size, CRC) before use
+}
+
+XferExchange::VerifyFrame XferExchange::verify_frame(hipStream_t stream) {
+    auto& channel = ensure(stream);
+    return {static_cast<std::byte*>(channel.tx()), channel.producer_target()};
+}
+
+const std::byte* XferExchange::exchange_verify(std::size_t bytes, hipStream_t stream) {
+    auto& channel = ensure(stream);
+    channel.send(bytes, Tag{Kind::control, static_cast<std::uint32_t>(layer_ / 2), step_}, Publish::producer);
+    return static_cast<const std::byte*>(channel.recv());
+}
+
+void XferExchange::retire_forward() {
+    complete();  // every exchange of the step checked (identity, size, CRC) before use
     ++step_;
     layer_ = 0;
 }

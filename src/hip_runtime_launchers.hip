@@ -1,7 +1,10 @@
 #include "strix/hip_hc_wide_rows_tests.hpp"
-#include "strix/hip_mtp_native_validation.hpp"
+#include "strix/numeric/bf16_bits.hpp"
+#include "strix/spec/mtp/hip_mtp_native_validation.hpp"
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_runtime_launchers.hpp"
+#include "strix/cohort_step_plan.hpp"
 
 #include "strix/dispatch_resources.hpp"
 #include "strix/rows_launch_registry.hpp"
@@ -74,6 +77,25 @@ std::uint64_t activation_bytes(
         "unsupported HIP activation storage");
 }
 
+std::uint64_t storage_bytes(HipActivationStorage storage) {
+    return storage == HipActivationStorage::fp32 ? 4U : 2U;
+}
+
+bool has_distinct_streams(const HipElementwiseLauncherConfig& config) noexcept {
+    return hip_stream_storage(config.activation, config.stream_activation) != config.activation;
+}
+
+// Stream bytes per element of expand / inject. Admitted pairs (activation, streams): (bf16, bf16), (fp32, fp32),
+// (bf16, fp32).
+std::uint64_t stream_bytes(const HipElementwiseLauncherConfig& config) {
+    const auto streams = hip_stream_storage(config.activation, config.stream_activation);
+    if (streams != config.activation &&
+        !(config.activation == HipActivationStorage::bf16 && streams == HipActivationStorage::fp32)) {
+        throw std::invalid_argument("unsupported HIP elementwise activation and stream storage pair");
+    }
+    return storage_bytes(streams);
+}
+
 const HipElementwiseLauncherConfig&
 require_config(void* user_data) {
     if (user_data == nullptr) {
@@ -124,29 +146,22 @@ __device__ void store_activation(
 __device__ void store_activation(
     std::uint16_t* destination,
     float value) {
-    const auto bits =
-        __float_as_uint(value);
-    const auto rounded =
-        bits +
-        0x7fffU +
-        ((bits >> 16U) & 1U);
-    *destination =
-        static_cast<std::uint16_t>(
-            rounded >> 16U);
+    *destination = numeric::bf16_bits::float_to_bf16(value);
 }
 
 #include "hip_qpf2k_pinned.inc"
 // Serial and window-row kernels share these per-element bodies, operand-pinned (hip_qpf2k_pinned.inc) so the
 // fused forms that store the same values reproduce them for NaN inputs too.
-template <typename Storage>
-__device__ __forceinline__ void inject_element(const Storage* hyper, const Storage* hidden, float weight, Storage* output) {
+// The streams (hyper, output) and the hidden row may differ in type (FP32 streams with a BF16 hidden row).
+template <typename StreamStorage, typename Storage>
+__device__ __forceinline__ void inject_element(const StreamStorage* hyper, const Storage* hidden, float weight, StreamStorage* output) {
     store_activation(output, qpf2k_fmac(load_activation(hyper), weight, load_activation(hidden)));
 }
 template <typename Storage>
 __device__ __forceinline__ void combine_element(const Storage* shared, const Storage* routed, Storage* output) {
     store_activation(output, qpf2k_add(load_activation(shared), load_activation(routed)));
 }
-// Windows of 2/4/8 rows; cohorts of several sessions' windows up to 32 rows (inject cohort launches).
+// Windows of 2/4/8 rows; cohort launches take up to 32 rows per argument block (pieces of a 128-row cohort).
 constexpr std::uint32_t kElementwiseMaxRows = 32;
 struct ElementwiseRowsArgs {
     const void* first[kElementwiseMaxRows];
@@ -186,10 +201,10 @@ __global__ void combine_rows_kernel(Args rows, std::uint32_t hidden_size) {
         static_cast<Storage*>(elementwise_tiled(rows.output[r], rows.tile_output, rows)) + index);
 }
 
-template <typename Storage>
+template <typename Storage, typename StreamStorage = Storage>
 __global__ void hyper_expand_kernel(
     const Storage* input,
-    Storage* output,
+    StreamStorage* output,
     std::uint32_t hidden_size,
     std::uint32_t hc_count,
     std::uint32_t rows) {
@@ -243,15 +258,17 @@ __global__ void hyper_expand_pitched_rows_kernel(const Storage* input, std::uint
     for (std::uint32_t s = 0; s < hc_count; ++s) store_activation(out + static_cast<std::uint64_t>(s) * hidden_size, value);
 }
 
-template <typename Storage>
+template <typename Storage, typename StreamStorage = Storage>
 __global__ void inject_kernel(
-    const Storage* hyper_input,
+    const StreamStorage* hyper_input,
     const Storage* hidden,
     const float* injection_weights,
-    Storage* output,
+    StreamStorage* output,
     std::uint32_t hidden_size,
     std::uint32_t hc_count,
-    std::uint32_t rows) {
+    std::uint32_t rows,
+    const std::uint32_t* halt) { // stage gate (MtpNativeContext::halt), nullptr = ungated
+    if (mtp_stage_halted(halt)) return;
     const auto index =
         static_cast<std::uint64_t>(blockIdx.x) *
             blockDim.x +
@@ -311,20 +328,32 @@ __global__ void inject_pitched_rows_kernel(const Storage* hyper_input, std::uint
 // Multi-session draft batch: row blockIdx.y is one session's one-row inject (same element function).
 struct MtpInjectRows {
     const std::uint16_t* hyper[8]; const std::uint16_t* hidden[8]; const float* weights[8]; std::uint16_t* output[8];
+    std::uint16_t* current[8];
+    const std::uint32_t* halt[8]; // per-row stage gate
 };
+template<bool Publish>
 __global__ void mtp_inject_rows_kernel(MtpInjectRows rows, std::uint32_t hidden_size, std::uint32_t hc_count) {
     const auto r = blockIdx.y;
+    if (mtp_stage_halted(rows.halt[r])) return;
     const auto index = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const auto expanded_width = static_cast<std::uint64_t>(hidden_size) * hc_count;
     if (index >= expanded_width) return;
     const auto stream = index / static_cast<std::uint64_t>(hidden_size);
     const auto feature = index % static_cast<std::uint64_t>(hidden_size);
-    inject_element(&rows.hyper[r][index], &rows.hidden[r][feature], rows.weights[r][stream], &rows.output[r][index]);
+    if constexpr(Publish) {
+        std::uint16_t next;
+        inject_element(&rows.hyper[r][index], &rows.hidden[r][feature], rows.weights[r][stream], &next);
+        rows.output[r][index]=next;
+        rows.current[r][index]=next;
+    } else {
+        inject_element(&rows.hyper[r][index], &rows.hidden[r][feature], rows.weights[r][stream], &rows.output[r][index]);
+    }
 }
 // Multi-session draft batch: the publish_next_state copy (wide_next -> wide_current) of every row, 16 bytes per lane.
-struct MtpCopyRows { const uint4* source[8]; uint4* destination[8]; };
+struct MtpCopyRows { const uint4* source[8]; uint4* destination[8]; const std::uint32_t* halt[8]; };
 __global__ void mtp_copy_rows_kernel(MtpCopyRows rows, std::uint64_t vectors) {
     const auto r = blockIdx.y;
+    if (mtp_stage_halted(rows.halt[r])) return;
     for (std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < vectors;
          i += static_cast<std::uint64_t>(gridDim.x) * blockDim.x)
         rows.destination[r][i] = rows.source[r][i];
@@ -335,7 +364,9 @@ __global__ void moe_combine_kernel(
     const Storage* shared,
     const Storage* routed,
     Storage* output,
-    std::uint64_t elements) {
+    std::uint64_t elements,
+    const std::uint32_t* halt) { // stage gate (MtpNativeContext::halt), nullptr = ungated
+    if (mtp_stage_halted(halt)) return;
     const auto index =
         static_cast<std::uint64_t>(blockIdx.x) *
             blockDim.x +
@@ -385,7 +416,7 @@ void validate_buffer(
     }
 }
 
-template <typename Storage>
+template <typename Storage, typename StreamStorage = Storage>
 void launch_hyper_expand_typed(
     const ExecutionDispatchContext& context,
     const HipElementwiseLauncherConfig& config,
@@ -403,14 +434,14 @@ void launch_hyper_expand_typed(
             std::uint32_t threads) {
             hipLaunchKernelGGL(
                 HIP_KERNEL_NAME(
-                    hyper_expand_kernel<Storage>),
+                    hyper_expand_kernel<Storage, StreamStorage>),
                 dim3(blocks),
                 dim3(threads),
                 0,
                 hip_execution_stream(),
                 reinterpret_cast<const Storage*>(
                     input.address),
-                reinterpret_cast<Storage*>(
+                reinterpret_cast<StreamStorage*>(
                     output.address),
                 config.hidden_size,
                 config.hc_count,
@@ -446,6 +477,7 @@ PreparedHyperExpand prepare_hyper_expand(
             context, 0);
     const auto element_bytes =
         activation_bytes(config);
+    const auto stream_element_bytes = stream_bytes(config);
 
     const auto input_required =
         checked_mul(
@@ -460,7 +492,7 @@ PreparedHyperExpand prepare_hyper_expand(
                     context.logical_rows,
                     config.hidden_size),
                 config.hc_count),
-            element_bytes);
+            stream_element_bytes);
     validate_buffer(
         input,
         input_required,
@@ -491,6 +523,10 @@ void launch_hyper_expand(
 
     switch (config.activation) {
     case HipActivationStorage::bf16:
+        if (has_distinct_streams(config)) {
+            launch_hyper_expand_typed<std::uint16_t, float>(context, config, input, output);
+            return;
+        }
         launch_hyper_expand_typed<
             std::uint16_t>(
                 context,
@@ -514,6 +550,7 @@ void launch_hyper_expand(
 // and the inputs and outputs each sit at one pitch.
 bool launch_hyper_expand_rows(std::span<const ExecutionDispatchContext> rows, void* user_data) {
     if (rows.size() < 2U || rows.size() > 65535U) return false;
+    if (has_distinct_streams(require_config(user_data))) return false;
     if (const auto* scope = current_hip_launch_context(); scope && scope->graph_capture) return false;
     const auto first = prepare_hyper_expand(rows[0], user_data);
     const auto second = prepare_hyper_expand(rows[1], user_data);
@@ -553,7 +590,7 @@ bool launch_hyper_expand_rows(std::span<const ExecutionDispatchContext> rows, vo
 }
 [[maybe_unused]] const bool hyper_expand_rows_registered = register_rows_launch(&launch_hyper_expand, &launch_hyper_expand_rows);
 
-template <typename Storage>
+template <typename Storage, typename StreamStorage = Storage>
 void launch_inject_typed(
     const ExecutionDispatchContext& context,
     const HipElementwiseLauncherConfig& config,
@@ -573,22 +610,23 @@ void launch_inject_typed(
             std::uint32_t threads) {
             hipLaunchKernelGGL(
                 HIP_KERNEL_NAME(
-                    inject_kernel<Storage>),
+                    inject_kernel<Storage, StreamStorage>),
                 dim3(blocks),
                 dim3(threads),
                 0,
                 hip_execution_stream(),
-                reinterpret_cast<const Storage*>(
+                reinterpret_cast<const StreamStorage*>(
                     hyper.address),
                 reinterpret_cast<const Storage*>(
                     hidden.address),
                 reinterpret_cast<const float*>(
                     weights.address),
-                reinterpret_cast<Storage*>(
+                reinterpret_cast<StreamStorage*>(
                     output.address),
                 config.hidden_size,
                 config.hc_count,
-                context.logical_rows);
+                context.logical_rows,
+                nullptr);
         });
 }
 
@@ -626,6 +664,7 @@ PreparedInject prepare_inject(
             context, 0);
     const auto element_bytes =
         activation_bytes(config);
+    const auto stream_element_bytes = stream_bytes(config);
 
     const auto expanded_elements =
         checked_mul(
@@ -636,7 +675,7 @@ PreparedInject prepare_inject(
     const auto expanded_bytes =
         checked_mul(
             expanded_elements,
-            element_bytes);
+            stream_element_bytes);
     const auto hidden_bytes =
         checked_mul(
             checked_mul(
@@ -689,6 +728,10 @@ void launch_inject(
 
     switch (config.activation) {
     case HipActivationStorage::bf16:
+        if (has_distinct_streams(config)) {
+            launch_inject_typed<std::uint16_t, float>(context, config, hyper, hidden, weights, output);
+            return;
+        }
         launch_inject_typed<
             std::uint16_t>(
                 context,
@@ -715,6 +758,7 @@ void launch_inject(
 // of its four buffers sits at one pitch.
 bool launch_inject_rows(std::span<const ExecutionDispatchContext> rows, void* user_data) {
     if (rows.size() < 2U || rows.size() > 65535U) return false;
+    if (has_distinct_streams(require_config(user_data))) return false;
     if (const auto* scope = current_hip_launch_context(); scope && scope->graph_capture) return false;
     const auto first = prepare_inject(rows[0], user_data);
     const auto second = prepare_inject(rows[1], user_data);
@@ -792,7 +836,8 @@ void launch_moe_combine_typed(
                     routed.address),
                 reinterpret_cast<Storage*>(
                     output.address),
-                elements);
+                elements,
+                nullptr);
         });
 }
 
@@ -948,7 +993,7 @@ kernels::KernelVariant make_elementwise_variant(
         activation_name(config.activation);
     variant.numerics.accumulator_precision = "fp32";
     variant.numerics.output_precision =
-        activation_name(config.activation);
+        activation_name(hip_stream_storage(config.activation, config.stream_activation));
     variant.numerics.row_invariant = true;
     variant.numerics.deterministic = true;
     variant.qualification = qualification;
@@ -970,6 +1015,9 @@ std::string elementwise_kernel_id(
         std::string(operation) +
         "." +
         activation_name(config.activation) +
+        (has_distinct_streams(config)
+                ? std::string(".s") + activation_name(hip_stream_storage(config.activation, config.stream_activation))
+                : std::string()) +
         ".h" +
         std::to_string(config.hidden_size) +
         ".hc" +
@@ -1013,6 +1061,10 @@ void register_hip_elementwise_kernel_variants(
     }
     static_cast<void>(
         activation_bytes(config));
+    static_cast<void>(stream_bytes(config));
+    // Combine has no streams: its variant is keyed as a canonical-stream config.
+    auto combine_config = config;
+    combine_config.stream_activation.reset();
 
     const auto hyper_shape =
         execution_shape_for(
@@ -1057,10 +1109,10 @@ void register_hip_elementwise_kernel_variants(
             elementwise_kernel_id(
                 "moe_combine",
                 request,
-                config),
+                combine_config),
             kernels::OperatorFamily::moe_combine,
             combine_shape,
-            config,
+            combine_config,
             qualification));
 }
 
@@ -1076,6 +1128,11 @@ hip_elementwise_launcher_identity(
         hash,
         static_cast<std::uint64_t>(
             config.activation));
+    // Streams enter the identity only when distinct (canonical identities are unchanged); combine has none.
+    if (config.stream_activation.has_value() && has_distinct_streams(config) && operation_tag != moe_combine_tag) {
+        hash_u64(hash, 0x73747265616d73ULL);
+        hash_u64(hash, static_cast<std::uint64_t>(*config.stream_activation));
+    }
     return hash;
 }
 
@@ -1250,7 +1307,7 @@ void launch_hip_mtp_moe_combine(const MtpNativeContext& c,void* stream) {
         reinterpret_cast<const std::uint16_t*>(c.resources->view(HipMtpBuffer::hidden1).address),
         reinterpret_cast<const std::uint16_t*>(c.resources->view(HipMtpBuffer::hidden2).address),
         reinterpret_cast<std::uint16_t*>(c.resources->view(HipMtpBuffer::hidden0).address),
-        c.model->hidden_size);
+        c.model->hidden_size,c.halt);
     check_hip(hipGetLastError(),"MTP native MoE combine launch");
 }
 
@@ -1281,12 +1338,13 @@ void launch_hip_mtp_inject(const MtpNativeContext& c,MtpInjectRole role,void* st
         reinterpret_cast<const std::uint16_t*>(c.resources->view(attn?HipMtpBuffer::hidden1:HipMtpBuffer::hidden0).address),
         reinterpret_cast<const float*>(c.resources->view(HipMtpBuffer::injection).address),
         reinterpret_cast<std::uint16_t*>(c.resources->view(attn?HipMtpBuffer::wide_work:HipMtpBuffer::wide_next).address),
-        static_cast<std::uint32_t>(c.model->hidden_size),static_cast<std::uint32_t>(c.model->hc_count),1U);
+        static_cast<std::uint32_t>(c.model->hidden_size),static_cast<std::uint32_t>(c.model->hc_count),1U,c.halt);
     check_hip(hipGetLastError(),"MTP native injection launch");
 }
-void launch_hip_mtp_inject_rows(std::span<const MtpNativeContext> contexts,MtpInjectRole role,void* stream) {
+void launch_hip_mtp_inject_rows(std::span<const MtpNativeContext> contexts,MtpInjectRole role,void* stream,bool publish) {
     if(contexts.empty() || contexts.size()>8U || !stream) throw std::invalid_argument("MTP injection batch size or stream is invalid");
     const auto attn=role==MtpInjectRole::attention;
+    if(publish && role!=MtpInjectRole::mlp) throw std::invalid_argument("MTP state publish requires MLP injection");
     MtpInjectRows rows{};
     const auto h=static_cast<std::uint32_t>(contexts.front().model->hidden_size);
     const auto hc=static_cast<std::uint32_t>(contexts.front().model->hc_count);
@@ -1298,11 +1356,23 @@ void launch_hip_mtp_inject_rows(std::span<const MtpNativeContext> contexts,MtpIn
         rows.hidden[t]=reinterpret_cast<const std::uint16_t*>(c.resources->view(attn?HipMtpBuffer::hidden1:HipMtpBuffer::hidden0).address);
         rows.weights[t]=reinterpret_cast<const float*>(c.resources->view(HipMtpBuffer::injection).address);
         rows.output[t]=reinterpret_cast<std::uint16_t*>(c.resources->view(attn?HipMtpBuffer::wide_work:HipMtpBuffer::wide_next).address);
+        if(publish) {
+            const auto wide=mtp_native::product(mtp_native::product(h,hc),sizeof(std::uint16_t));
+            const auto current=mtp_native::buffer(c,HipMtpBuffer::wide_current,wide);
+            mtp_native::disjoint({current,mtp_native::buffer(c,HipMtpBuffer::wide_next,wide),
+                mtp_native::buffer(c,HipMtpBuffer::wide_work,wide),
+                mtp_native::buffer(c,HipMtpBuffer::hidden0,mtp_native::product(h,2)),
+                mtp_native::buffer(c,HipMtpBuffer::injection,mtp_native::product(hc,4))});
+            rows.current[t]=reinterpret_cast<std::uint16_t*>(current.address);
+        }
+        rows.halt[t]=c.halt;
     }
     check_hip(hipGetLastError(),"MTP injection batch pending HIP error");
     const auto wide=mtp_native::product(h,hc);
-    hipLaunchKernelGGL(mtp_inject_rows_kernel,dim3(prepare_1d_blocks(wide),static_cast<unsigned>(contexts.size())),dim3(256),0,
-        reinterpret_cast<hipStream_t>(stream),rows,h,hc);
+    const dim3 grid(prepare_1d_blocks(wide),static_cast<unsigned>(contexts.size()));
+    const auto s=reinterpret_cast<hipStream_t>(stream);
+    if(publish) hipLaunchKernelGGL(mtp_inject_rows_kernel<true>,grid,dim3(256),0,s,rows,h,hc);
+    else hipLaunchKernelGGL(mtp_inject_rows_kernel<false>,grid,dim3(256),0,s,rows,h,hc);
     check_hip(hipGetLastError(),"MTP injection batch launch");
 }
 void launch_hip_mtp_publish_next_rows(std::span<const MtpNativeContext> contexts,void* stream) {
@@ -1316,6 +1386,7 @@ void launch_hip_mtp_publish_next_rows(std::span<const MtpNativeContext> contexts
             throw std::invalid_argument("MTP state publish batch views are invalid");
         bytes=source.bytes;
         rows.source[t]=reinterpret_cast<const uint4*>(source.address);rows.destination[t]=reinterpret_cast<uint4*>(destination.address);
+        rows.halt[t]=contexts[t].halt;
     }
     const auto vectors=bytes/16U;
     hipLaunchKernelGGL(mtp_copy_rows_kernel,dim3(static_cast<unsigned>(std::min<std::uint64_t>((vectors+255U)/256U,64U)),
@@ -1363,6 +1434,8 @@ ElementwiseRowsArgs prepare_elementwise_rows(std::span<const ExecutionDispatchCo
 }
 ElementwiseRowsArgs prepare_inject_rows(std::span<const ExecutionDispatchContext> rows,
     const HipElementwiseLauncherConfig& config) {
+    if (has_distinct_streams(config))
+        throw std::invalid_argument("known-window and prefill inject rows do not support distinct residual stream storage");
     auto* user = const_cast<HipElementwiseLauncherConfig*>(&config);
     const auto hidden = checked_mul(config.hidden_size, activation_bytes(config));
     const auto expanded = checked_mul(hidden, config.hc_count);
@@ -1465,6 +1538,17 @@ ElementwiseRowsViews inject_known_window_rows_views(std::span<const ExecutionDis
     const HipElementwiseLauncherConfig& config) {
     return elementwise_views(prepare_inject_rows(rows, config), rows.size());
 }
+bool hip_inject_step_view(const ExecutionDispatchContext& context, void* user_data, HipInjectStepView& view) {
+    if (has_distinct_streams(require_config(user_data))) return false;
+    const auto p = prepare_inject(context, user_data);
+    view.config = &p.config;
+    view.hyper = reinterpret_cast<const void*>(p.hyper.address);
+    view.hidden = reinterpret_cast<const void*>(p.hidden.address);
+    view.weights = reinterpret_cast<const float*>(p.weights.address);
+    view.output = reinterpret_cast<const void*>(p.output.address);
+    return true;
+}
+ExecutionLaunchFunction hip_inject_launch_function() noexcept { return &launch_inject; }
 ElementwiseRowsViews moe_combine_known_window_rows_views(std::span<const ExecutionDispatchContext> rows,
     const HipElementwiseLauncherConfig& config) {
     auto views = elementwise_views(prepare_combine_rows(rows, config), rows.size());
@@ -1592,17 +1676,35 @@ void moe_combine_known_window_rows_preflight(std::span<const ExecutionDispatchCo
     static_cast<void>(prepare_combine_rows(rows, config));
 }
 namespace {
-// The inject (or MoE-combine) rows of several sessions' windows (each segment admitted as its own window) as
-// one argument block; no row may write what a row of another segment reads or writes.
-ElementwiseRowsArgs prepare_elementwise_cohort_rows(std::span<const std::span<const ExecutionDispatchContext>> segments,
-    const HipElementwiseLauncherConfig& config, std::uint32_t& count, bool inject) {
-    ElementwiseRowsArgs all{};
-    count = 0;
+// The inject (or MoE-combine) rows of several sessions' windows (each segment admitted as its own window), up to
+// kCohortOperatorMaxRows rows; no row may write what a row of another segment reads or writes. The kernel argument
+// block holds kElementwiseMaxRows rows (a 128-row block would pass the 4 KB kernel-argument limit), so the rows
+// launch as consecutive pieces of at most 32 rows in one pass; each row's element arithmetic is unchanged and a
+// cohort of up to 32 rows is still one launch with the same grid.
+constexpr std::uint32_t kElementwiseCohortMaxRows = kCohortOperatorMaxRows;
+struct ElementwiseCohortRows {
+    std::array<const void*, kElementwiseCohortMaxRows> first{}, second{};
+    std::array<const float*, kElementwiseCohortMaxRows> weights{};
+    std::array<void*, kElementwiseCohortMaxRows> output{};
+    std::uint32_t count = 0;
+    ElementwiseRowsArgs piece(std::uint32_t base, std::uint32_t n) const {
+        ElementwiseRowsArgs args{};
+        for (std::uint32_t r = 0; r < n; ++r) {
+            args.first[r] = first[base + r]; args.second[r] = second[base + r];
+            args.weights[r] = weights[base + r]; args.output[r] = output[base + r];
+        }
+        return args;
+    }
+};
+ElementwiseCohortRows prepare_elementwise_cohort_rows(std::span<const std::span<const ExecutionDispatchContext>> segments,
+    const HipElementwiseLauncherConfig& config, bool inject) {
+    ElementwiseCohortRows all{};
+    auto& count = all.count;
     struct Range { std::uintptr_t low, high; };
     const auto hidden = checked_mul(config.hidden_size, activation_bytes(config));
     const auto expanded = inject ? checked_mul(hidden, config.hc_count) : hidden;
     for (const auto& segment : segments) {
-        if (count + segment.size() > kElementwiseMaxRows) throw std::invalid_argument("known-window elementwise cohort exceeds 32 rows");
+        if (count + segment.size() > kElementwiseCohortMaxRows) throw std::invalid_argument("known-window elementwise cohort exceeds 128 rows");
         const auto args = inject ? prepare_inject_rows(segment, config) : prepare_combine_rows(segment, config);
         for (std::size_t r = 0; r < segment.size(); ++r, ++count) {
             all.first[count] = args.first[r]; all.second[count] = args.second[r];
@@ -1624,26 +1726,34 @@ ElementwiseRowsArgs prepare_elementwise_cohort_rows(std::span<const std::span<co
 } // namespace
 void inject_known_window_cohort_rows_launch(std::span<const std::span<const ExecutionDispatchContext>> segments,
     const HipElementwiseLauncherConfig& config) {
-    std::uint32_t count = 0;
-    const auto args = prepare_elementwise_cohort_rows(segments, config, count, true);
-    const dim3 grid(prepare_1d_blocks(checked_mul(config.hidden_size, config.hc_count)), count);
-    if (config.activation == HipActivationStorage::bf16)
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(inject_rows_kernel<std::uint16_t>), grid, dim3(256U), 0,
-            elementwise_rows_stream(), args, config.hidden_size, config.hc_count);
-    else hipLaunchKernelGGL(HIP_KERNEL_NAME(inject_rows_kernel<float>), grid, dim3(256U), 0,
-            elementwise_rows_stream(), args, config.hidden_size, config.hc_count);
+    const auto all = prepare_elementwise_cohort_rows(segments, config, true);
+    const auto blocks = prepare_1d_blocks(checked_mul(config.hidden_size, config.hc_count));
+    for (std::uint32_t base = 0; base < all.count; base += kElementwiseMaxRows) {
+        const auto n = std::min(kElementwiseMaxRows, all.count - base);
+        const auto args = all.piece(base, n);
+        const dim3 grid(blocks, n);
+        if (config.activation == HipActivationStorage::bf16)
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(inject_rows_kernel<std::uint16_t>), grid, dim3(256U), 0,
+                elementwise_rows_stream(), args, config.hidden_size, config.hc_count);
+        else hipLaunchKernelGGL(HIP_KERNEL_NAME(inject_rows_kernel<float>), grid, dim3(256U), 0,
+                elementwise_rows_stream(), args, config.hidden_size, config.hc_count);
+    }
     check_hip(hipGetLastError(), "known-window inject cohort rows launch");
 }
 void moe_combine_known_window_cohort_rows_launch(std::span<const std::span<const ExecutionDispatchContext>> segments,
     const HipElementwiseLauncherConfig& config) {
-    std::uint32_t count = 0;
-    const auto args = prepare_elementwise_cohort_rows(segments, config, count, false);
-    const dim3 grid(prepare_1d_blocks(config.hidden_size), count);
-    if (config.activation == HipActivationStorage::bf16)
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(combine_rows_kernel<std::uint16_t>), grid, dim3(256U), 0,
-            elementwise_rows_stream(), args, config.hidden_size);
-    else hipLaunchKernelGGL(HIP_KERNEL_NAME(combine_rows_kernel<float>), grid, dim3(256U), 0,
-            elementwise_rows_stream(), args, config.hidden_size);
+    const auto all = prepare_elementwise_cohort_rows(segments, config, false);
+    const auto blocks = prepare_1d_blocks(config.hidden_size);
+    for (std::uint32_t base = 0; base < all.count; base += kElementwiseMaxRows) {
+        const auto n = std::min(kElementwiseMaxRows, all.count - base);
+        const auto args = all.piece(base, n);
+        const dim3 grid(blocks, n);
+        if (config.activation == HipActivationStorage::bf16)
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(combine_rows_kernel<std::uint16_t>), grid, dim3(256U), 0,
+                elementwise_rows_stream(), args, config.hidden_size);
+        else hipLaunchKernelGGL(HIP_KERNEL_NAME(combine_rows_kernel<float>), grid, dim3(256U), 0,
+                elementwise_rows_stream(), args, config.hidden_size);
+    }
     check_hip(hipGetLastError(), "known-window MoE-combine cohort rows launch");
 }
 void moe_combine_known_window_rows_launch(std::span<const ExecutionDispatchContext> rows,

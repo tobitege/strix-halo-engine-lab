@@ -1,5 +1,5 @@
 // Exact tiled DOT2 gate against the linked rows=1 library, plus reuse timing.
-#include "strix_trellis.h"
+#include "strix/core/trellis_sdk.hpp"
 #include "glm/prefill/glm_pf_exact.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -144,7 +144,7 @@ Lin prepare(Ctx& cx, const std::string& dir, const Shape& sh, bool synthetic) {
     p.suh = {suh.data(), suh.size()};
     p.svh = {svh.data(), svh.size()};
     Lin l;
-    sok(strix_weights_prepare_parts(cx.c, &p, &cx.st, &l.w), std::string("prepare ") + sh.name);
+    sok(strix_stage_resident_weights_parts(cx.c, &p, &cx.st, &l.w), std::string("prepare ") + sh.name);
     l.bits = sh.bits;
     l.N = static_cast<unsigned>(p.rows);
     l.I = static_cast<unsigned>(p.columns);

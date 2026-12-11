@@ -10,6 +10,7 @@
 #include <span>
 #include <vector>
 
+#include "strix/attn/hybrid_rope.hpp"
 #include "strix/ds41_scalar_codecs.hpp"
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -48,10 +49,9 @@ using codec::e2m1_encode;
 DS41A_HD float e8m0_value(std::uint8_t e) { return codec::e8m0(e); }
 DS41A_HD float e4m3_value(std::uint8_t c) { return codec::e4m3(c); }
 DS41A_HD float e2m1_value(std::uint8_t c) { return codec::e2m1(c); }
-DS41A_HD int e2m1_int2(std::uint8_t c) { return codec::e2m1_doubled(c); }
+DS41A_HD int e2m1_int2(std::uint8_t c) { return codec::fp4_e2m1_times_two(c); }
 DS41A_HD int log2_ceil(float x) {  // ceil(log2(x)) from the bits, x > 0 (the reference's fast_log2_ceil)
-    const std::uint32_t b = f2u(x);
-    return static_cast<int>((b >> 23U) & 255U) - 127 + ((b & 0x7FFFFFU) != 0U ? 1 : 0);
+    return codec::log2_ceil_positive_normal(x);
 }
 DS41A_HD float f16_to_float(std::uint16_t h) {  // exact half conversion; backend forms below
 #if defined(__CUDA_ARCH__)
@@ -106,10 +106,7 @@ DS41A_HD std::uint32_t order_key(float x) {  // monotone float -> uint32 (for se
 struct RopeRow { float c[kRopePairs]; float s[kRopePairs]; };
 enum class RopeKind : std::uint8_t { window, compressed };  // theta 10000 / theta 160000 + YaRN (factor 16 over 65536)
 RopeRow rope_row(RopeKind kind, std::uint64_t position);
-DS41A_HD void rope_pair(float& x0, float& x1, float c, float s, bool inverse) {
-    const float a = x0, b = x1;
-    if (!inverse) { x0 = a * c - b * s; x1 = a * s + b * c; } else { x0 = a * c + b * s; x1 = b * c - a * s; }
-}
+using strix::attn::rope_pair;
 
 // ---- layer plan: KV / index sources and reuse (released config) ----
 struct LayerAttention {

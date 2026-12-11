@@ -25,14 +25,16 @@ def block(text, marker):
 
 
 engine = read("src/minimax/engine/engine.hip")
+state_path = source / "src/minimax/engine/engine_impl.hpp"
+state = state_path.read_text(encoding="utf-8") if state_path.is_file() else engine
 core = read("src/core/f16_dense_tall.hpp")
 control = read("src/glm/serve/glm_serve_control.hpp")
 pieces = {
     "OWNER": (block(core, "struct DeviceStorageDeleter") + ";\n" +
               re.search(r"template <class T> using DeviceStorage = .*;", core)[0])
              if "struct DeviceStorageDeleter" in core else "",
-    "WEIGHT_FIELD": re.search(r"^    [^\n]*\bwr16(?:\s*=.*)?;[^\n]*", engine, re.M)[0],
-    "FLAG_FIELD": re.search(r"^    [^\n]*\brouter_flags(?:\s*=.*)?;[^\n]*", engine, re.M)[0],
+    "WEIGHT_FIELD": re.search(r"^    [^\n]*\bwr16(?:\s*=.*)?;[^\n]*", state, re.M)[0],
+    "FLAG_FIELD": re.search(r"^    [^\n]*\brouter_flags(?:\s*=.*)?;[^\n]*", state, re.M)[0],
     "WEIGHT_ALLOC": re.search(r"^\s*y\.wr16[^\n]*dalloc[^\n]*;", engine, re.M)[0],
     "FLAG_ALLOC": re.search(r"^\s*router_flags[^\n]*dalloc[^\n]*;", engine, re.M)[0],
     "HELLO": block(control, "struct Hello") + ";\n" + block(control, "inline std::string hello_mismatch"),

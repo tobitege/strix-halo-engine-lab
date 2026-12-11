@@ -1,3 +1,4 @@
+#include "strix/session/paired_disk_quota.hpp"
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
 #include "strix/turbo.hpp"
@@ -51,6 +52,16 @@ std::uint64_t chain(std::uint64_t parent, std::span<const std::uint32_t> block) 
     h = fnv_bytes(block.data(), block.size() * 4U, h);
     return h == 0U ? 1U : h;  // 0 means "no prefix"
 }
+
+// The parent of a chain's first block for a whole-prompt route pin (AttentionState::prompt_route): 0 for pin 0 (the
+// historical root: keys and files unchanged), else a fixed non-zero key of the pin, so the blocks and snapshots of
+// another pin never share a key and a lookup with one pin cannot reach a state of another.
+std::uint64_t prefix_root(std::uint8_t route) {
+    if (route == 0U) return 0U;
+    const std::array<std::uint32_t, 2> tag{0x70696E52U /* "Rnip" */, route};
+    return chain(0U, tag);
+}
+bool is_prefix_root(std::uint64_t parent) { return parent == 0U || parent == prefix_root(1U); }
 
 double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 
@@ -514,6 +525,22 @@ std::string prefix_continuation_decline() {
     if (fp::shared_on())
         add("FAST shared ds41-shared-f16-v1 selects its route by the locally owned rows of each piece (dense_min_rows=" +
             std::to_string(fp::dense_min_rows()) + "): a cache hit or another cut changes the arithmetic of the same prompt");
+    // The Q8 FP16 prompt tile (STRIX_DS41_PROMPT_Q8_F16) is not declined: its route is pinned once from the whole
+    // prompt's rows (DevicePrefill::prompt_route, strix/prefill_dense_plan.hpp prompt_route_pin) and runs on every call
+    // of the prompt whatever the piece; the cache files every state under the pin of its prompt (PrefixCache::lookup),
+    // so a continuation runs the route of the uncached whole prompt and a prompt of another pin misses.
+    return why;
+}
+
+std::string session_continuation_decline() {
+    std::string why = prefix_continuation_decline();
+    // A session state holds decoded rows (the decode forward never runs the prompt tile) beside the prompt's tile rows:
+    // the uncached whole prompt (prompt + decoded tokens) would run those rows on the tile, so a session resume cannot
+    // equal it. The prefix tier (prefill states only) continues; session snapshots and parked sessions stay off.
+    if (strix::envcfg::flag("STRIX_DS41_PROMPT_Q8_F16", false, EnvFlagMatch::exact))
+        why += std::string(why.empty() ? "" : "; ") +
+               "Q8 FP16 prompt tile q8-prompt-f16-v1 (STRIX_DS41_PROMPT_Q8_F16): a session state holds decoded rows the "
+               "uncached whole prompt would run on the tile (prefix cache on, pinned by the whole prompt)";
     return why;
 }
 
@@ -540,6 +567,8 @@ PrefixNamespace prefix_namespace_from_env(bool expert_tp_decode) {
         t += strix::ds41::fast_profile::attention_flash() ? "prefill_attention=bf16flash-v1;" : "prefill_attention=f16wmma-v1;";
     if (strix::ds41::fast_profile::dense_on())
         t += "prefill_dense=q8a8-f16-v1;dense_min_rows=" + std::to_string(strix::ds41::fast_profile::dense_min_rows()) + ";";
+    if (strix::envcfg::flag("STRIX_DS41_PROMPT_Q8_F16", false, EnvFlagMatch::exact))
+        t += "prefill_q8=q8-prompt-f16-v1;prompt_route=whole-prompt-pin-v1;";
     if (strix::ds41::fast_profile::engram_on()) t += "prefill_engram=f16wmma-v1;";
     if (strix::ds41::fast_profile::shared_on()) {
         t += "prefill_shared=q8a8-f16-v1;";
@@ -788,11 +817,12 @@ const PrefixCache::DiskEntry* PrefixCache::disk_entry(std::uint64_t key, std::ui
     return &e;
 }
 
-PrefixLookup PrefixCache::lookup(std::span<const std::uint32_t> tokens, std::uint32_t min_rows) {
+PrefixLookup PrefixCache::lookup(std::span<const std::uint32_t> tokens, std::uint32_t min_rows, bool require_logits,
+                                 std::uint8_t route) {
     PrefixLookup out;
     ++stats_.lookups;
     const std::uint32_t B = options_.block;
-    std::uint64_t key = 0, disk_bytes = 0;
+    std::uint64_t key = prefix_root(route), disk_bytes = 0;
     for (std::uint32_t k = 0; std::size_t{k + 1U} * B <= tokens.size(); ++k) {
         const auto piece = tokens.subspan(std::size_t{k} * B, B);
         const std::uint64_t parent = key;
@@ -807,7 +837,7 @@ PrefixLookup PrefixCache::lookup(std::span<const std::uint32_t> tokens, std::uin
         const bool ram_snap = bool(snap);
         const bool disk_snap = d != nullptr && d->snapshot;
         const bool whole = left == 0U && (ram_snap || disk_snap) && (ram_snap ? ram_next(*snap) : d->next_token) != kPrefixUnknownNextToken;
-        if ((ram_snap || disk_snap) && (whole || left >= min_rows)) {
+        if ((ram_snap || disk_snap) && (whole || left >= min_rows) && (!require_logits || left != 0U)) {
             out.resume = out.shared;
             out.key = key;
             out.next_token = ram_snap ? ram_next(*snap) : d->next_token;
@@ -823,9 +853,9 @@ PrefixLookup PrefixCache::lookup(std::span<const std::uint32_t> tokens, std::uin
     return out;
 }
 
-std::uint32_t PrefixCache::covered(std::span<const std::uint32_t> tokens, std::uint32_t position) const {
+std::uint32_t PrefixCache::covered(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint8_t route) const {
     const std::uint32_t B = options_.block;
-    std::uint64_t key = 0;
+    std::uint64_t key = prefix_root(route);
     std::uint32_t out = 0;
     for (std::uint32_t k = 0; std::size_t{k + 1U} * B <= std::min<std::size_t>(position, tokens.size()); ++k) {
         const auto piece = tokens.subspan(std::size_t{k} * B, B);
@@ -838,7 +868,8 @@ std::uint32_t PrefixCache::covered(std::span<const std::uint32_t> tokens, std::u
     return out;
 }
 
-AttentionState PrefixCache::load(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint64_t key) {
+AttentionState PrefixCache::load(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint64_t key,
+                                 std::uint8_t route) {
     const std::uint32_t B = options_.block;
     const auto fail = [](const std::string& what) { throw std::runtime_error("deepseek41 prefix cache: " + what); };
     last_load_ = {};
@@ -847,7 +878,7 @@ AttentionState PrefixCache::load(std::span<const std::uint32_t> tokens, std::uin
     // the path: per depth the RAM node, else the disk entry
     std::vector<std::shared_ptr<const PrefixCacheSegment>> ram(D);
     std::vector<const DiskEntry*> dsk(D, nullptr);
-    std::uint64_t k_key = 0;
+    std::uint64_t k_key = prefix_root(route);
     for (std::uint32_t k = 0; k < D; ++k) {
         const auto piece = tokens.subspan(std::size_t{k} * B, B);
         const std::uint64_t parent = k_key;
@@ -945,6 +976,7 @@ AttentionState PrefixCache::load(std::span<const std::uint32_t> tokens, std::uin
     }
     AttentionState s;
     s.position = position;
+    s.prompt_route = route;  // the pin whose chain held it: the continuation runs it
     s.tokens.assign(tokens.begin(), tokens.begin() + position);
     s.layers.resize(layers);
     // snapshot pieces
@@ -1029,7 +1061,7 @@ void PrefixCache::use(const AttentionState& loaded, std::uint64_t key) {
     }
     // a block read from disk?
     if (!from_disk) {
-        std::uint64_t k_key = 0;
+        std::uint64_t k_key = prefix_root(loaded.prompt_route);
         for (std::uint32_t k = 0; k < D && !from_disk; ++k) {
             const auto piece = std::span<const std::uint32_t>(loaded.tokens).subspan(std::size_t{k} * B, B);
             k_key = chain(k_key, piece);
@@ -1040,13 +1072,14 @@ void PrefixCache::use(const AttentionState& loaded, std::uint64_t key) {
     ++stats_.disk_hits;
     if (!options_.promote) return;
     std::vector<std::uint64_t> keys(D);
-    std::uint64_t k_key = 0;
+    std::uint64_t k_key = prefix_root(loaded.prompt_route);
     for (std::uint32_t k = 0; k < D; ++k) keys[k] = k_key = chain(k_key, std::span<const std::uint32_t>(loaded.tokens).subspan(std::size_t{k} * B, B));
     (void)insert_ram(loaded, logits, 0U, keys);
 }
 
-AttentionState PrefixCache::state(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint64_t key) {
-    auto s = load(tokens, position, key);
+AttentionState PrefixCache::state(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint64_t key,
+                                  std::uint8_t route) {
+    auto s = load(tokens, position, key, route);
     use(s, key);
     return s;
 }
@@ -1061,9 +1094,13 @@ std::uint64_t PrefixCache::snapshot_bytes(const AttentionState& s, std::uint32_t
 }
 
 bool PrefixCache::insert(const AttentionState& s, std::uint64_t logits_fnv, std::uint32_t kv_from) {
+    return insert_tiers(s, logits_fnv, kv_from).any();
+}
+
+PrefixInsertResult PrefixCache::insert_tiers(const AttentionState& s, std::uint64_t logits_fnv, std::uint32_t kv_from) {
     namespace attn = ds41::attn;
     const std::uint32_t B = options_.block;
-    if (s.position == 0U || s.position % B != 0U || s.tokens.size() != s.position || kv_from % B != 0U || kv_from > s.position) return false;
+    if (s.position == 0U || s.position % B != 0U || s.tokens.size() != s.position || kv_from % B != 0U || kv_from > s.position) return {};
     set_layout(s);
     if (s.layers.size() != layout_.size()) throw std::invalid_argument("deepseek41 prefix cache: layer count differs from the cache's");
     for (std::size_t l = 0; l < layout_.size(); ++l) {
@@ -1076,13 +1113,45 @@ bool PrefixCache::insert(const AttentionState& s, std::uint64_t logits_fnv, std:
     const std::uint32_t blocks = s.position / B;
     std::vector<std::uint64_t> keys(blocks);
     {
-        std::uint64_t key = 0;
+        std::uint64_t key = prefix_root(s.prompt_route);
         for (std::uint32_t k = 0; k < blocks; ++k) keys[k] = key = chain(key, std::span<const std::uint32_t>(s.tokens).subspan(std::size_t{k} * B, B));
     }
     const bool ram = insert_ram(s, logits_fnv, kv_from, keys);
     const bool disk = has_disk() && insert_disk(s, logits_fnv, kv_from, keys);
     if (ram || disk) ++stats_.inserts;
-    return ram || disk;
+    return {ram, disk};
+}
+
+void PrefixCache::withdraw(const AttentionState& s, bool ram, bool disk) {
+    const std::uint32_t B = options_.block;
+    if (s.position == 0U || s.position % B != 0U || s.tokens.size() != s.position) return;
+    std::uint64_t key = prefix_root(s.prompt_route);
+    for (std::uint32_t k = 0; k < s.position / B; ++k) key = chain(key, std::span<const std::uint32_t>(s.tokens).subspan(std::size_t{k} * B, B));
+    if (ram) {
+        const auto id = ram_id(key);
+        (void)owner_->remove(scope_, [&](const PrefixCacheCheckpoint& c) { return c.chain_retention && c.digest == id; });
+    }
+    if (disk && has_disk())
+        if (const auto it = disk_.find(key); it != disk_.end() && it->second->snapshot) {
+            ++stats_.disk_dropped;
+            drop_disk_snapshot(*it->second);
+            prune_disk(key);
+        }
+}
+
+void PrefixCache::drop(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint8_t route) {
+    const std::uint32_t B = options_.block;
+    std::uint64_t key = prefix_root(route);
+    std::vector<ModelContentIdentity> ids;
+    for (std::uint32_t k = 0; std::size_t{k + 1U} * B <= std::min<std::size_t>(position, tokens.size()); ++k) {
+        key = chain(key, tokens.subspan(std::size_t{k} * B, B));
+        ids.push_back(ram_id(key));
+    }
+    if (!ids.empty())
+        (void)owner_->remove(scope_, [&](const PrefixCacheCheckpoint& c) {
+            return c.chain_retention && std::find(ids.begin(), ids.end(), c.digest) != ids.end();
+        });
+    if (has_disk()) forget(tokens, position, route);
 }
 
 bool PrefixCache::insert_ram(const AttentionState& s, std::uint64_t logits_fnv, std::uint32_t kv_from, const std::vector<std::uint64_t>& keys) {
@@ -1119,7 +1188,11 @@ bool PrefixCache::insert_ram(const AttentionState& s, std::uint64_t logits_fnv, 
     cp->identity=ram_id(0); cp->digest=ram_id(keys.back()); cp->position=s.position; cp->block_rows=B;
     cp->segments.push_back(tip); cp->charge=snap_charge; cp->fixed.bytes=fixed_payload;
     cp->retention.scope=scope_; cp->retention.max_bytes=options_.budget_bytes?options_.budget_bytes:UINT64_MAX;
-    const bool ok=owner_->retain_chain(cp,[&](PrefixCacheCheckpoint& target,const PrefixCacheAllocator& allocate) {
+    // An allocation the host could not give is this tier's refusal, not the end of the prefill: the two ranks
+    // compare the outcome and keep the entry only when both stored it (retain_chain leaves the tier unchanged).
+    bool ok=false;
+    try {
+    ok=owner_->retain_chain(cp,[&](PrefixCacheCheckpoint& target,const PrefixCacheAllocator& allocate) {
         for(auto& n:fresh) {
             n->payload=allocate(block_payload);
             auto* out=n->payload.data.get();
@@ -1139,6 +1212,8 @@ bool PrefixCache::insert_ram(const AttentionState& s, std::uint64_t logits_fnv, 
             put(&rn,8); put(&cn,8); put(&cv,8); put(l.ring.data(),l.ring.size()); put(l.carry.data(),l.carry.size()*4);
         }
     });
+    } catch(const PrefixCacheAllocationFailure&) { ok=false; }
+    catch(const std::bad_alloc&) { ok=false; }
     if(ok) ++clock_; else ++stats_.refused;
     return ok;
 }
@@ -1193,9 +1268,9 @@ bool PrefixCache::insert_disk(const AttentionState& s, std::uint64_t logits_fnv,
         DiskEntry* tip = have > 0U ? disk_.at(keys[have - 1U]).get() : nullptr;
         if (tip != nullptr) ++tip->children;
         const auto evicted = stats_.disk_evicted_snapshots;
-        while (stats_.disk_bytes > room && stats_.disk_snapshots > 0U) evict_disk_one();
+        const bool fits = reserve_disk_room(room);
         if (tip != nullptr) --tip->children;
-        if (stats_.disk_bytes > room) {
+        if (!fits) {
             if (tip != nullptr) prune_disk(tip->key);
             ++stats_.disk_refused;
             return false;
@@ -1248,7 +1323,7 @@ bool PrefixCache::insert_disk(const AttentionState& s, std::uint64_t logits_fnv,
                 put_raw(*file, L.idx_keys.data() + first * attn::kIdxEntryBytes, per * attn::kIdxEntryBytes);
             }
         }
-        const std::uint64_t parent = k > 0U ? keys[k - 1U] : 0U;
+        const std::uint64_t parent = k > 0U ? keys[k - 1U] : prefix_root(s.prompt_route);
         seal(*file, kMagicBlock, options_.model_id, layout_hash, B, static_cast<std::uint32_t>(layers), keys[k], parent, k + 1U, kKindBlock, seq);
         auto e = std::make_unique<DiskEntry>();
         e->key = keys[k];
@@ -1316,14 +1391,20 @@ void PrefixCache::remove_disk(std::uint64_t key) {
     disk_.erase(it);
 }
 
-void PrefixCache::evict_disk_one() {
-    DiskEntry* victim = nullptr;
-    for (auto& [key, e] : disk_)
-        if (e->snapshot && (victim == nullptr || e->last_use < victim->last_use || (e->last_use == victim->last_use && e->key < victim->key))) victim = e.get();
-    if (victim == nullptr) return;
-    ++stats_.disk_evicted_snapshots;
-    drop_disk_snapshot(*victim);
-    prune_disk(victim->key);
+bool PrefixCache::reserve_disk_room(std::uint64_t room) {
+    // All ranks replay the same logical clock and keys in this cache.
+    const auto scan = [&] {
+        session::OldestDiskEntry<std::uint64_t, std::uint64_t> oldest;
+        for (const auto& [key, entry] : disk_)
+            if (entry->snapshot) oldest.offer(entry->last_use, key);
+        return std::move(oldest).victim();
+    };
+    const auto remove = [&](std::uint64_t key) {
+        ++stats_.disk_evicted_snapshots;
+        drop_disk_snapshot(*disk_.at(key));
+        prune_disk(key);
+    };
+    return session::paired_disk_reserve([&] { return stats_.disk_bytes <= room; }, scan, remove);
 }
 
 void PrefixCache::prune_disk(std::uint64_t key) {
@@ -1346,7 +1427,7 @@ void PrefixCache::sweep_disk() {
     std::unordered_set<std::uint64_t> valid;
     std::vector<std::uint64_t> drop;
     for (const auto* e : order) {
-        bool ok = e->depth == 1U ? e->parent == 0U : valid.contains(e->parent) && disk_.at(e->parent)->depth + 1U == e->depth;
+        bool ok = e->depth == 1U ? is_prefix_root(e->parent) : valid.contains(e->parent) && disk_.at(e->parent)->depth + 1U == e->depth;
         if (ok) valid.insert(e->key);
         else drop.push_back(e->key);
     }
@@ -1372,14 +1453,27 @@ void PrefixCache::sweep_disk() {
     }
 }
 
-void PrefixCache::forget(std::span<const std::uint32_t> tokens, std::uint32_t position) {
+void PrefixCache::forget(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint8_t route) {
     const std::uint32_t B = options_.block;
-    std::uint64_t key = 0;
+    std::uint64_t key = prefix_root(route);
     std::vector<std::uint64_t> path;
+    std::vector<ModelContentIdentity> ram;
     for (std::uint32_t k = 0; std::size_t{k + 1U} * B <= std::min<std::size_t>(position, tokens.size()); ++k) {
         key = chain(key, tokens.subspan(std::size_t{k} * B, B));
         if (disk_.contains(key)) path.push_back(key);
+        ram.push_back(ram_id(key));
     }
+    // RAM tier: every snapshot whose chain passes through a forgotten block goes, the same set the disk sweep below
+    // drops (the blocks and what hangs below them).  The owner releases the blocks no remaining snapshot holds, so a
+    // following lookup of this prefix is a miss in both tiers on every rank that forgot it; a state still leased by a
+    // reader stays valid until that reader lets go.
+    if (!ram.empty())
+        stats_.ram_dropped += owner_->remove(scope_, [&](const PrefixCacheCheckpoint& c) {
+            if (!c.chain_retention || c.segments.empty()) return false;
+            for (auto n = c.segments.front(); n; n = n->ancestor)
+                if (n->block_index < ram.size() && n->digest == ram[static_cast<std::size_t>(n->block_index)]) return true;
+            return false;
+        });
     for (const auto k : path) {
         ++stats_.disk_dropped;
         remove_disk(k);

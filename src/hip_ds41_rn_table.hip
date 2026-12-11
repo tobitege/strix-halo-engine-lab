@@ -2,6 +2,7 @@
 
 #include "strix/hip_ds41_rn_table.hpp"
 #include "strix/lever_cache.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -68,7 +69,7 @@ constexpr SiteRow table[] = {
 };
 
 bool forced_shape() {
-    static strix::lever_cache<bool> forced{[] { const char* e = std::getenv("STRIX_DS41_RN_SHAPE"); return e != nullptr && e[0] != 0; }};
+    static strix::lever_cache<bool> forced{[] { const char* e = ::strix::levers::raw("STRIX_DS41_RN_SHAPE"); return e != nullptr && e[0] != 0; }};
     return forced.get();
 }
 
@@ -83,7 +84,7 @@ RnWideOff::~RnWideOff() { rn_wide_off = previous; }
 
 int rn_wide_mode() {
     static strix::lever_cache<int> mode{[] {
-        const char* e = std::getenv("STRIX_DS41_RN_WIDE");
+        const char* e = ::strix::levers::raw("STRIX_DS41_RN_WIDE");
         return e && e[0] == '0' ? 0 : e && e[0] == '1' ? 1 : 2;
     }};
     return rn_wide_off ? 0 : mode.get();

@@ -11,6 +11,29 @@ read and what "exact" covers: [methodology](../../methodology.md). Build instruc
 
 <a id="glm-pair"></a>
 
+## Tier defaults
+
+| Tier | HIP USB4 pair |
+|---|---|
+| EXACT | R1b decode identity, R1 prompt prefill and bundled MTP for eligible greedy decode |
+| FAST (model preset) | Keeps the decode and MTP defaults. Adds the WMMA prefill bundle for eligible fresh prompts of 1,024–8,192 tokens |
+| TURBO | Inherits FAST and admits the WMMA set at the matching 31,258-token CLI execution |
+
+The FAST band requires the measured Radeon 8060S pair and host-stream layout, one lane,
+a matching EXL3 route and admitted prefill capacity. Cached, interleaved or out-of-band
+requests use the fallback. `STRIX_GLM_PF_WMMA=0` disables the bundle and `--mtp 0` disables
+MTP. Sampled MTP is explicit. The CUDA preset projects TURBO onto FAST. Its pending pair
+arithmetic does not become a CUDA default. The RTX producer defaults to
+`--hc-projection packed` in every tier. Prefill, decode and verification use the
+same packed identity. Use `--hc-projection serial` to select the earlier serial
+identity. Enable the shared HIP pair cohort on both ranks with
+`STRIX_GLM_SERVE_COHORT=1` for admitted text requests.
+
+Eligible greedy pair CLI and server requests can use context lookup with bundled
+MTP. The RTX decode service also offers MTP self-speculation and lookup under the
+shared selector. Its explicit off controls are `--mtp-self-spec 0` and
+`--spec-lookup 0`. [Default drafting by route](../../architecture/09-speculative-decoding.md#default-drafting-by-route).
+
 ## Run: the pair
 
 **Weights:** [hyukudan/GLM-5.3-Flash-exl3-mirror](https://huggingface.co/hyukudan/GLM-5.3-Flash-exl3-mirror) (mirror of `turboderp/GLM-5.3-Flash-exl3`, 4.05 bpw, used as
@@ -69,7 +92,7 @@ runs.
 | `STRIX_GLM_PF_OBAR` | 10, 7, 6, 5, 4, 2 |
 | `STRIX_GLM_PF_MLA_GEMM` | 3, 2, 1 |
 | `STRIX_GLM_PF_SCORES` | 7, 6, 5, 4, 3, 2 |
-| `STRIX_GLM_PF_KDA_SCAN` | 5, 3, 1 |
+| `STRIX_GLM_PF_KDA_SCAN` | 6, 5, 3, 1 |
 | `STRIX_GLM_PF_DENSE_ROWS` | 4, 3, 2, 1 |
 | `STRIX_GLM_PF_DENSE_FORM` | 0, 1, 2, 3, 4, 5, 6, 7 (physical form of version 4; 0 = automatic per shape) |
 
@@ -88,10 +111,35 @@ with the same tokens. Both ranks start the prefill timer after a pair barrier, s
 wall and neither includes the peer's load time (the barrier wait is printed; `STRIX_GLM_PF_TIMER_BARRIER=0` restores the
 old start). `strix-tokenize MODEL_DIR encode|plain|decode FILE` runs the engine's tokenizer (the
 same `MODEL_DIR/tokenizer.json` the server loads) on the command line. `--identity r1` selects a different reference identity. Prefill automatically uses
-8192 rows if both ranks admit them, otherwise 4096. See the [resolver](../../../apps/glm_rank_defaults.hpp),
+8192 rows if both ranks admit them, otherwise 4096. See the [resolver](../../../src/glm/load/glm_rank_defaults.hpp),
 [model families](../model-families.md) and [qualification/performance](../../performance.md).
 
 Prefill MLA switches: `STRIX_GLM_PF_SCORES=6` and `STRIX_GLM_PF_OBAR=7` (o-bar v7; `=5` v5) restore earlier stages; default o-bar v10 stages 2 k per batch with the same chains (pair logits bitwise equal to v7 at 8K and 32K; o-bar time 7-9 % lower, TTFT 8K -0.7 %, 32K -0.3 %). `STRIX_GLM_PF_MLA_GEMM=2` restores GEMM v2 (`=1` legacy); default v3 keeps the ascending-k FMA chains (pair logits and state bitwise equal to v2 at 8K and 32K; MLA GEMM time 41-43 % lower, TTFT 8K -1.9 %, 32K -2.3 %).
+
+<a id="glm-image"></a>
+
+## Image input: the pair (draft)
+
+A prompt can carry images through the model's projector file (a separate GGUF, `clip.projector_type = glm5v`). The
+tower runs on the CPU ahead of the run and the ranks splice its rows into the prompt prefill:
+
+```sh
+./build/strix-glm5-vision encode MMPROJ.gguf IMAGE.png IMAGE.rows
+./build/strix-glm5-vision expand PROMPT.u32 PROMPT.image.u32 IMAGE.rows
+./build/strix-glm5-rank MODEL_DIR --world 2 --rank R --transport usb4-auto \
+    --prompt PROMPT.image.u32 --embed-rows IMAGE.rows --decode 64
+```
+
+The server takes `image_url` parts of chat requests with `--vision MMPROJ.gguf` on rank 0; it encodes each new
+image on its CPU and sends the rows to rank 1 once.
+
+Draft: the host half is tested on synthetic projector files and a fake engine. On the integrated #1281 head
+(`4d91c55c`, gfx1151 pair), the maintainer ran one image request with the repository's synthetic test projector.
+This is an HTTP smoke, not image-quality qualification. The reported greedy and fixed-seed sampled text token IDs
+matched previous main. Real-projector qualification, image answer quality and timing remain pending on this build;
+the contributor's earlier real-projector smoke was on a prior build. Commands, status and limits:
+[image input](../../engine/vision.md#glm-53-flash); the adapter and its gate:
+[vision adapters](../../engine/vision-adapters.md#glm-53-flash).
 
 <a id="glm-serve"></a>
 
@@ -109,18 +157,30 @@ and read the tokenizer from `MODEL_DIR/tokenizer.json`:
 Defaults: 8 request slots (`--slots`, at most 8), 8192 positions per slot (`--capacity`), exact MTP self-speculation
 with one request in flight, batched MTP verify with more (`STRIX_GLM_SERVE_G2=0` = batched plain steps), decode-first
 chunked prefill of 512 tokens while others decode (`--prefill-chunk 0` = whole prompts). The chunk is resolved by the same route policy as the CLI: both ranks print `effective serve-prefill-chunk=...` with the dense core its calls take, and the reason whenever a chunk declines the large-call core. After a prompt's first chunk the chunks are grouped by the decode cohort (up to 4 x 512 tokens while at most two requests decode, admitted by a 3 s stall estimate from the latest call, not a latency ceiling, with base and tail dense routes preserved and decode debt retained across prompt completion; `STRIX_SERVE_PREFILL_INTERLEAVE=0` = one 512-token chunk per round; rank 0 prints `effective serve-prefill-interleave=...`): an 8,192-token prompt admitted while one request decodes reaches its first token in 15.0 to 15.1 s against 18.5 to 18.7 s (three runs each, fast profile, same 16 tokens as the prompt alone), and the decoding request receives 2.3 to 2.5 tokens/s during that prefill against 2.0, with a longest gap of 1.8 s against 1.2 to 1.3 s. `--serial` admits one
-request at a time; `--api-key-file F` requires a bearer key. `--selftest N` on rank 0 (no HTTP) runs N built-in
+request at a time; `--api-key-file F` requires a bearer key.
+Sampled requests (`temperature > 0`) decode by plain steps unless `STRIX_GLM_SERVE_SAMPLED_MTP` names a rule on both
+ranks (opt-in, pending its pair gates on this build, see [glm-serve-sampled-mtp](../../optimizations.md#glm-serve-sampled-mtp);
+values `0` = off, `coupled`, `rejection`; resolved by the same profile resolution as every lever and printed as
+`effective serve-sampled-mtp=...`). With `coupled` one sampled request in flight decodes through MTP, and rank 0 decides every verify row with the request's sampler over the
+row's full vocabulary (rank 1 sends its half), accepting a draft only when it equals that sampled token, so a seed gives the tokens of plain sampling. From temperature 0.7 the drafts are drawn from the drafter's rows the same way. `rejection` selects rejection sampling (exact in distribution, not the tokens of plain sampling; `--profile fast` or `turbo` only). Draft counts are in `strix.sampling_receipt`; the response's `strix.mtp_*` fields read 0 on this server, greedy or sampled. `--selftest N` on rank 0 (no HTTP) runs N built-in
 prompts together and each alone and reports EXACT/FAIL with tok/s per concurrency level.
 
 `--prefix-cache-gib G` sets the host-RAM prompt snapshot LRU to G GiB per rank (default 4;
 `--prefix-cache-gib 0` turns it off; set the same budget on both ranks). Stores require both ranks to snapshot successfully and each rank to have
-at least 16 GiB MemAvailable; missing memory readings and oversize snapshots refuse the store. A hit restores
-the longest strict prompt-prefix key, then prefills the suffix through the usual chunk scheduler. With MTP,
-the key includes the prompt's first greedy output token and restores at the original prompt frontier.
+MemAvailable covering the snapshot plus the RAM margin of the load admission (8 GiB, `STRIX_GLM_MEM_MARGIN_GIB`);
+missing memory readings and oversize snapshots refuse the store (counted in `strix_glm_serve_prefix_refused_total`, reason on stderr).
+When the keep is full, the lead releases enough retained bytes on both ranks before staging. It first releases
+the entry for the same key if present, then the least recently used entries. An entry being restored cannot
+be evicted. Retained plus staged bytes stay within the grant. If a rank then refuses the store because of its
+memory floor, a failed snapshot copy, or different layout, both ranks drop the new snapshot and the old evictions
+stand. A hit restores the longest strict prompt-prefix key and prefills the suffix through the usual chunk scheduler.
+With MTP the key is the prompt's tokens, and the snapshot restores at that frontier.
 The contract is exact trunk restoration and unchanged emitted tokens; MTP rows retain the existing
 chunk scheduling rule. `strix.prefix_cache` reports `hit_tokens`, `prefill_tokens`, and `restore_ms` when
 the cache is on. `--selftest N --selftest-prefix` compares two-turn streams against cleared-cache replays
-and requires hits; `--selftest-prefix-long L` uses first turns of about L tokens and prints the turn-2
+and requires hits; on the pair it also compares both ranks' state digests after each prefill (warm restore plus
+suffix against the cleared-cache prefill; trunk components bitwise, the MTP layer reported but not gated) and prints
+`prefix selftest state digest: N/N EXACT|FAIL (rank 0 .., rank 1 ..)`; `--selftest-prefix-long L` uses first turns of about L tokens and prints the turn-2
 admit-to-ready time from the cache and cold. The other selftests also restore repeated prompts from the
 cache; pass `--prefix-cache-gib 0` for cache-off figures.
 
@@ -140,6 +200,50 @@ in the [GLM RTX guide](../../../src/cuda/models/glm/README.md).
 <a id="how-fast"></a>
 
 ## Measured results: the pair
+
+### Strix Halo decode
+
+These Strix Halo measurements use Radeon 8060S graphics, 128 GB per node and factory power limits.
+
+Measured on `697e0a9296`, 2026-11-30. FAST with default settings. One HTTP request (C1), up to 256 greedy
+output tokens, after warm-up. Decode rates exclude time to first token (TTFT). Each triplet follows the
+listed prompt lengths.
+
+| Model | Hardware | Content | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| GLM-5.3 Flash | USB4 pair | Code | MTP | 1,695 / 6,062 / 19,829 | 42.6 / 38.5 / 39.3 | 25.9 / 25.5 / 25.2 |
+| GLM-5.3 Flash | USB4 pair | Prose | MTP | 1,813 / 6,377 / 24,390 | 45.7 / 41.2 / 42.9 | 25.8 / 25.5 / 25.1 |
+| GLM-5.3 Flash | USB4 pair | Chat | MTP | 1,781 / 6,717 / 25,017 | 39.5 / 36.5 / 32.8 | 25.9 / 25.5 / 25.2 |
+
+Measured on `42fd3c3f7e`, 2026-11-30. CLI in FAST with default settings, one request and up to 128 output
+tokens.
+
+| Model | Hardware | Drafting | Prompt (tokens) | Default (tok/s) | Plain (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| GLM-5.3 Flash | USB4 pair | MTP | 2,048 / 8,192 | 40.0 / 34.6 | — |
+
+### Strix Halo prefill
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings except where marked TURBO. Measured
+pairs used host-only USB4 transport with the 2bq layout. CLI rows at 32,500 tokens come from one run.
+HTTP runs discarded warm-up.
+
+| Model | Hardware | Route | Profile | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| GLM-5.3 Flash | USB4 pair | CLI (TP2) | FAST | 2,048 / 8,192 / 32,500 | 721.1 / 913.3 / 634.0 |
+| GLM-5.3 Flash | USB4 pair | HTTP | FAST | 2,037 | 698.0 |
+
+### Strix Halo HTTP cohorts
+
+Measured on `42fd3c3f7e`, 2026-11-30. FAST with default settings. C denotes concurrent clients. Aggregate
+wall-clock tok/s include TTFT, with up to 128 output tokens per request after warm-up. Runs used short
+prompts and the listed slot settings.
+
+| Model | Hardware | Server | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| GLM-5.3 Flash | USB4 pair | Cohort route | 27.9 | 33.3 | 36.8 | 40.5 | 40.5 |
+
+### Earlier measurements
 
 Sources: [performance records](../../performance.md) and [current GLM defaults/evidence](../../optimizations.md#glm).
 
@@ -177,10 +281,6 @@ workspace, install/staging, late safety and startup reserve terms in GiB.
 
 | Mode | Prompt / context | Measured | Build / exactness |
 |---|---|---:|---|
-| Prefill, `fast` profile (opt-in; quality qualification in progress) | 8K, engine, fresh process, more than 110 GiB free memory on both nodes | **8.92 s = 918 tok/s**; with one node's memory full of page cache at launch the same run took 9.5-10.1 s (the driver pauses the GPU queues while pages are reclaimed during load): free memory on both nodes before a pair timing | main `ae06f9466`; logits and state hashes equal across runs |
-| Prefill, wave-parallel router (exact, default) and FAST shared expert on 128-row slices (opt-in with `fast`; quality qualification in progress; `STRIX_GLM_PF_WMMA_SHARED128=0` restores 64 rows) | 8K / 32K, engine, warm second prefill in the process, strict ABAB | exact 8K **12.366 s = 664 tok/s** vs 12.478 s (3 pairs), 32K 51.064 s = 642 tok/s vs 51.265 s (1 pair); `fast` 8K warm **8.571 s = 957 tok/s** vs 8.606 s (2 pairs); router kernel at 4,096 rows 1.116 -> 0.033 ms | #637; exact logits bitwise, FAST same bits as the 64-row slices |
-| Served prefill under load, `fast` (opt-in; quality qualification in progress) | 8K prompt admitted while one stream decodes, ABAB x3 | TTFT **15.03-15.06 s** with chunks grouped by the decode cohort (default) vs 18.50-18.55 s with `STRIX_SERVE_PREFILL_INTERLEAVE=0`; decoding lane 2.32 vs 1.89 tok/s during the prefill, longest gap 1.80 vs 1.20 s | #590; 8K request tokens equal the request alone |
-| Served prefill under load, cut by layers, `fast` (opt-in; quality qualification in progress) | same 8K prompt beside one decoding stream, 3 runs per arm | median TTFT **10.82 s** with layer units (default) vs 15.14 s with `STRIX_GLM_SERVE_PREFILL_UNITS=0` (-28.5 %); decoding lane 4.10-4.12 vs 3.20-3.30 tok/s, longest gap 0.96 vs 1.81 s; a 7,999-token prompt keeps token chunks (14.85 s); tokens equal idle vs load | #601 (measured on its final head) |
 | Greedy decode, R1 | 31-token chat prompt + 64 generated tokens | **45.29 ms/token = 22.1 tok/s**; **51 %** of calculated 23.2 ms floor | `1836c99c`; tokens equal the reference |
 | Batch decode, R1 | Eight independent rows, benchmark context unspecified | **122.0 ms/step = 65.5 tok/s aggregate** | `1836c99c`; tokens equal the earlier real-pair reference |
 | Exact chunked prefill | 1K / 8K / 32K benchmark prompts, kind unspecified | TTFT **4.268 / 34.70 / 144.75 s** (240 / 236 / 226 tok/s) | `875ca821`, integrated in `41d8cfdc`; both ranks' logits bitwise equal the previous exact prefill |
@@ -197,21 +297,43 @@ workspace, install/staging, late safety and startup reserve terms in GiB.
 | Decode fused HC norm (default) | C1 MTP decode and R8 batch, ABA ×2 | **−2.3 %** C1 MTP, **−3.1 %** R8 | tokens and R8 equal the reference; `STRIX_GLM_HC_NORM=0` restores the unfused finish |
 | Decode one-launch mHC site (default) | C1 decode `--mtp 0` and R8 batch, fresh-process ABBA | **−1.45 %** C1, R8 unchanged | tokens and R8 equal the reference on both ranks; `STRIX_GLM_HC_SITE=0` restores the three launches |
 | Decode step flag checked with the head (default) | C1 decode `--mtp 0` and R8 batch, fresh-process ABBA | **−0.2 %** C1, R8 within noise | tokens and R8 equal the reference on both ranks; `STRIX_GLM_STEP_FLAG=0` restores the mid-step host sync |
-| Latest decode, all defaults (#332 `ec76191f2`) | C1 decode `--mtp 0` and R8 batch, two runs | **39.00–39.03 ms/token** (25.6 tok/s, 57 % of the 44.7 tok/s ceiling); R8 **112.14–112.31 ms/step** (71.3 tok/s aggregate, calculated) | 24/24 exact on both ranks |
-| Latest exact chunked prefill, all defaults (#300 `32ec66bd3`) | 1K / 8K / 32K benchmark prompts, 8,192-row chunks | TTFT **2.83 / 15.15 / 61.96 s** (541 / 529 tok/s at 8K / 32K); MoE remainder tiles 8K 15.35 → 15.15 s (−1.3 %, alternating pairs), 32K −1.2 % over both run orders (62.58 → 61.96 s, −1.0 %, in one; −1.4 % in the other) | logits bitwise on both ranks |
+| Decode with all defaults (#332 `ec76191f2`) | C1 decode `--mtp 0` and R8 batch, two runs | **39.00–39.03 ms/token** (25.6 tok/s, 57 % of the 44.7 tok/s ceiling); R8 **112.14–112.31 ms/step** (71.3 tok/s aggregate, calculated) | 24/24 exact on both ranks |
+| Exact chunked prefill with all defaults (#300 `32ec66bd3`) | 1K / 8K / 32K benchmark prompts, 8,192-row chunks | TTFT **2.83 / 15.15 / 61.96 s** (541 / 529 tok/s at 8K / 32K); MoE remainder tiles 8K 15.35 → 15.15 s (−1.3 %, alternating pairs), 32K −1.2 % over both run orders (62.58 → 61.96 s, −1.0 %, in one; −1.4 % in the other) | logits bitwise on both ranks |
 | Served, `strix-glm5-serve --selftest 8` (defaults) | Concurrent streams C1 / C2 / C4 / C6 / C8, steady state (all streams decoding); 8 built-in short chat prompts in the GLM chat template, 22–59 prompt tokens (mean ~33), up to 128 greedy tokens each, barrier start, prefix cache off | **C1 40.0 / C2 53.0 (G2 off 37.8) / C4 59.9 (53.6) / C6 62.5 (62.4) / C8 69.5 (69.4) tok/s aggregate**; per stream 40.1 / 26.5 / 15.0 / 10.4 / 8.7; C1 plain (MTP off) 25.30; engine CLI `--batch` R8 69–71 | RESULT EXACT: every stream's tokens equal the same prompt run alone (C=1 plain reference) at every level, G2 on and off |
 | Served, decode-first chunked prefill (`--prefill-chunk 512`, default) | 4 prompts of ~1,830 tokens arriving every 16 decode rounds into 4 running streams, 128 generated tokens each, cache off | Longest decode stall **6.65 → 2.67 s (−60 %)** vs `--prefill-chunk 0`; a lone request is prefilled whole | exact |
 | Served prompt-prefix cache (default, 4 GiB per rank) | Two-turn conversations, first turn ~4,100 tokens, turn 2 adds 53 tokens; alone and batched, against the same request after clearing the cache | Turn-2 admit-to-ready **8.57–8.98 s → 0.82–0.89 s (~10x)** for the 4,120-token prompt (459–481 → 4,629–5,024 tok/s); restore 9–11 ms; 4,067 of 4,120 prompt tokens restored | tokens equal the cleared-cache replay (8/8; 16/16 on short prompts) on both ranks |
 | Exact chunked prefill, MLA scores v7 (on the PR #279 defaults) | 8K / 32K benchmark prompts, 8,192-row chunks | rank-0 scores kernel **2.60 → 2.27 s** at 32K (−12 %) and **0.533 → 0.485 s** at 8K (−9 %); TTFT not slower: 32K 65.68 → 65.54 s (−0.2 %, mean of both run orders: 65.574 → 65.524 new first, 65.778 → 65.549 previous first), 8K 16.23 → 16.12 s (−0.6 %, 4 arms) | logits bitwise equal v6 on both ranks; same binary, v6 via `STRIX_GLM_PF_SCORES=6`; rank 0 under the kernel tracer; the TTFT change is inside the ~1 s run-to-run spread at 32K |
 | Exact chunked prefill, dense rows v2 (default; `STRIX_GLM_PF_DENSE_ROWS=1` restores v1) | 1K / 8K benchmark prompts (1,024 / 8,192 tokens), interleaved v2 / v1 arms | TTFT 8K **15.06 → 14.92 s** (−0.9 %, 544 → 549 tok/s), 1K warm **2.80 → 2.75 s** (−1.9 %, 366 → 372 tok/s); every v2 arm faster than every v1 arm; KDA f_b / g_b kernels (128 → 4096) **1.19–1.21×** at 8,192 rows. Roofline: at 14.92 s for 8,192 tokens (549 tok/s) the exact pair prefill runs at about 16 % of its linears-only compute floor (31.8 GFLOP/token on 2 x 54 TF = 2.4 s); the binding limit is the exact kernel schedule rather than memory bandwidth or the cable: the MoE and dense linears run on FP32 VALU tiles to keep the bitwise identity, and this change only shortens the dense-row part of that schedule. | logits and state bitwise equal v1 on both ranks (same per-output ascending FMA chain); device gate 80/80 bitwise; the 16,384-long chains of the legacy mHC path keep the v1 tile |
 | Exact chunked prefill, mHC mix collapse + norm in one kernel (default; `STRIX_GLM_PF_MIXNORM=0` restores the two kernels) | 8K / 32K benchmark prompts (8,192 / 32,768 tokens), alternating on / off arms | TTFT 8K **15.07 → 14.95 s** (−0.8 %, 544 → 548 tok/s), 32K **63.23 → 62.23 s** (−1.6 %, 518 → 527 tok/s, against the mean of the bracketing off arms). Roofline: at 14.95 s for 8,192 tokens (548 tok/s) and 62.23 s for 32,768 tokens (527 tok/s) the exact pair prefill runs at about 16 % / 15 % of its linears-only compute floor (31.8 GFLOP/token on 2 x 54 TF = 2.4 s at 8K, 9.6 s at 32K); the binding limit is the exact kernel schedule rather than memory bandwidth or the cable: the MoE and dense linears run on FP32 VALU tiles to keep the bitwise identity, and this change only removes one memory round trip per hyper-connection site. | logits bitwise equal the anchors on the pair at 1K, 8K and 32K; device gate bitwise over 1 to 4096 rows and special values (only propagated NaN payloads may differ) |
-| FAST WMMA prefill linear cores (`glm-pf-wmma-x`, opt-in `STRIX_GLM_PF_WMMA=1`) | 8K / 32K benchmark prompts, 8,192-row chunks, fresh process per arm | TTFT **15.45 → 12.94 s (−16.3 %)** at 8K and **62.3 → 51.2 s (−17.8 %)** at 32K (mean of both run orders); rank-0 linear kernels at 8K: MoE 5.15 → 3.42 s, dense X3 2.61 → 1.71 s | FAST, not bitwise the exact prefill: pre-registered quality-parity check passed at 1K / 8K / 32K; off (`STRIX_GLM_PF_WMMA=0` or unset, the default) equals the exact logits anchors on both ranks |
+| FAST WMMA prefill linear cores (`glm-pf-wmma-x`, opt-in `STRIX_GLM_PF_WMMA=1`) | 8K / 32K benchmark prompts, 8,192-row chunks, fresh process per arm | TTFT **15.45 → 12.94 s (−16.3 %)** at 8K and **62.3 → 51.2 s (−17.8 %)** at 32K (mean of both run orders); rank-0 linear kernels at 8K: MoE 5.15 → 3.42 s, dense X3 2.61 → 1.71 s | FAST, not bitwise the exact prefill: pre-registered quality-parity check passed at 1K / 8K / 32K; off (`STRIX_GLM_PF_WMMA=0` to force the exact route) equals the exact logits anchors on both ranks |
 | FAST KDA plain-weight projections on WMMA (`glm-pf-kda-wmma-v1`, on with `STRIX_GLM_PF_WMMA=1`; `STRIX_GLM_PF_KDA_WMMA=0` turns it off) | 8K / 32K benchmark prompts, fresh process per arm, against FAST without it | Prefill 8K **9.25 → 9.05 s (−2.1 %)** (2 alternating pairs), 32K **37.74 → 37.13 s (−1.6 %)** (2 off / 3 on runs; one disturbed run of each arm discarded) | FAST, not bitwise: teacher-forced 3 × 256 positions KL 0.0038 / 0.0004 / 0.0004 nats, top-1 98.0 / 100 / 100 %, NLL change −0.006 / +0.001 / +0.002; off keeps the previous bytes |
 | FAST MLA absorb / out GEMMs on the shared FP16 WMMA tile core (`glm-pf-mla-wmma-v1`, on with `STRIX_GLM_PF_WMMA=1`; `STRIX_GLM_PF_MLA_WMMA=0` turns it off), with bf16 q-tilde and FP16 o-bar images | 8K / 32K benchmark prompts, fresh process per arm, against FAST without it | Prefill 8K **8.504 → 8.399 s warm (−1.2 %), 9.847 → 9.489 s cold (−3.6 %)** (3 alternating pairs, before the q-tilde / o-bar images; layer bench with both images −5.0 ms per call) | FAST, not bitwise: gate vs FAST KL 0.0053, top-1 98.2 %, dNLL -0.0002 (1,536 rows prose / code / chat) |
 | FAST fused MLA/DSA attention core (`glm-pf-attn-wmma`, on with `STRIX_GLM_PF_WMMA=1`; `STRIX_GLM_PF_ATTN_WMMA=0` turns it off) | 8K / 32K benchmark prompts, 8,192-row chunks, fresh process per arm, against FAST without the core | Prefill 8K **10.600 → 9.695 s (−8.5 %)** (2 alternating pairs), 32K **44.30 → 40.26 s (−9.1 %)** (one off / on / off set); layer bench: scores + softmax + o-bar 2.6× / 3.2× faster at the 8K / 32K positions | FAST, not bitwise: prefill-logits KL 7.8e-4 nats at 8K, top-1 and greedy equal over 8 decode steps; exact mode unchanged (logits equal the anchors on both ranks); teacher-forced check over 3 prompts pending |
-| Exact chunked prefill, mHC expand + norm two rows per block (default; `STRIX_GLM_PF_HC_EXPAND_ROWS=1` restores one row per block) | 8K benchmark prompt (8,192 tokens), alternating on / off arms, other exact prefill levers of that build enabled | TTFT 8K **13.671 → 13.611 s** (−0.44 %, above the 0.024 s spread within an arm) | logits bitwise equal the anchors on both ranks at 8K; host and device gates bitwise against the one-row kernel |
+| Exact chunked prefill, mHC expand + norm two rows per block (the kernel of that build; since replaced by the shared row expansion, `STRIX_GLM_PF_HC_EXPAND_BW`, same bits) | 8K benchmark prompt (8,192 tokens), alternating on / off arms, other exact prefill levers of that build enabled | TTFT 8K **13.671 → 13.611 s** (−0.44 %, above the 0.024 s spread within an arm) | logits bitwise equal the anchors on both ranks at 8K; host and device gates bitwise against the one-row kernel |
 | Exact / FAST chunked prefill, token-ordered MoE gate/up input transform (default; `STRIX_GLM_PF_IN_TOKEN=0` restores the tile-ordered transform) | 8K / 32K benchmark prompts, on / off arms in both orders, fresh process per arm | FAST 8K TTFT **10.55 → 10.21 s** (median of 4 pairs); exact 8K 13.195 → 12.868 s; FAST 32K 43.49 → 42.39 s (one pair); exact 32K: 56.32 -> 53.41 s and 57.63 -> 55.52 s in two pairs (off first, on first): -2.9 / -2.1 s, mean -2.5 s (-4.5 %), identical full logits files on both ranks (an earlier single pair showed -5.5 s from a slow off arm; it did not reproduce). | logits and state digests identical in every arm on both ranks; full logits files identical in the exact arms |
 | R1b teacher-forced agreement | 32 prompts, 256 positions each; chat, code, JSON, math, reasoning, translation | **8,126/8,192 = 99.19 %** top-1; mean KL **~1.8e-3 nats** | `4dad4c19`; free runs diverge on **28/32** prompts within 19–227 tokens |
+
+The HIP WMMA prefill bundle uses X3 linears, MLA GEMMs, KDA projections and sparse
+attention with 16-key blocks. `--profile fast` (and TURBO, which nests it) admits it
+automatically on the measured Radeon 8060S USB4 host pair (two 40 Gb/s cables and four
+streams) for one fresh text prompt of 1,024-8,192 tokens, an admitted 8,192-row chunk,
+one lane, and the EXL3 R1b/MTP route. FAST gate v2 with MoE route replay passed on 5
+windows of 8,192 tokens (1,275 rows): pooled KL 0.00018 (null 0.00007), top-1 0.9969,
+dNLL -0.0013 (se 0.0009), route-flip ratio 1.05. The band receipt is the lower observed
+8K EXACT-to-bundle ratio (12.319 to 8.227 s cold, x1.50 with a 10 % margin; see
+[glm-pf-wmma-x](../../optimizations.md#glm-pf-wmma-x)). TURBO also admits it at the
+measured 31,258-token prompt (55.006 to 35.552 s against FAST); that row is CLI-only:
+the server asks the ladder only for a fresh whole prompt (no decoding cohort, so the
+engine cuts it into 8,192-row pieces as the CLI does) up to the FAST band's own upper
+edge (the band row's data). Prompts below 1,024 tokens and other prompts above
+8,192 tokens keep the exact cores; a served prompt above the band says so in its line
+(`outside measured execution: prompt above the FAST band`).
+
+Other executions use the FAST route, including host-only inspection, memory
+fallback to a smaller chunk, cached or interleaved prefill, and native modes
+without configuration agreement. The prompt receipt names the selected route.
+Explicit arithmetic switches retain their controls and require pair
+configuration agreement. `STRIX_GLM_PF_WMMA=0` disables the umbrella.
 
 The R≥3 buffer fix is verified on the real pair. The latest integration uses direct exchange for plain
 forwards and exact MoE v3 for prefill; the speculative oracle also passes with drained exchange switching.

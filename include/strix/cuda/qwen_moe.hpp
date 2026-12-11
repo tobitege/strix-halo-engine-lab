@@ -6,8 +6,8 @@
 //
 // Kernels, in stream order (one launch each per layer):
 //   prologue  = prefill_prologue<Bf16=true>        (src/hip_moe_q4k_a8_probe.hip:159, quantize_row :41)
-//   csr       = build_prefill_csr_waves, cap 16     (src/hip_moe_q4k_a8_known_rows.hip:460) + this port's 64-assignment tiles
-//   project   = project_prefill_wmma<Q4K|Q5K,16>    (:860, gate_up_chains :791, SwiGLU + h quantizer :885-909)
+//   csr       = assemble_prefill_row_offsets_waves, cap 16     (src/hip_moe_q4k_a8_known_rows.hip:460) + this port's 64-assignment tiles
+//   project   = project_quantized_prefill_wmma<Q4K|Q5K,16>    (:860, gate_up_chains :791, SwiGLU + h quantizer :885-909)
 //   down      = down_prefill_wmma<Q51|Q80,16>       (:1005, down_chains :957)
 //   merge     = known_moe_prefill_merge_kernel      (src/hip_moe_experts_launcher.hip:2660)
 //   commit    = known_moe_prefill_commit_kernel     (:2684)
@@ -22,10 +22,11 @@
 
 #include "strix/cuda/amd_math.cuh"
 #include "strix/qwen_weight_packs.hpp"
+#include "strix/cuda/qwen_exp_shape.hpp"
 
 namespace strix::cuda::qwen_moe {
 
-inline constexpr std::uint32_t hidden = 2560, ffn = 640, experts = 512, top_k = 10;
+inline constexpr std::uint32_t hidden = ::strix::cuda::qwen_exp::kShape.hidden, ffn = ::strix::cuda::qwen_exp::kShape.ffn, experts = ::strix::cuda::qwen_exp::kShape.experts, top_k = ::strix::cuda::qwen_exp::kShape.top_k;
 inline constexpr std::uint32_t hip_batch = 16, tile_rows = 64;
 // Row status / summary bits (include/strix/hip_moe_q4k_a8_probe.hpp:6, known_rows.hip:75).
 inline constexpr std::uint32_t invalid_route = 1, nonfinite_activation = 2, invalid_delta = 4, projection_nonfinite = 8;
@@ -37,7 +38,7 @@ template <class T> struct Strided { T* base = nullptr; std::uint64_t stride = 0;
 
 // CSR workspace (q51_known_rows::scratch_layout equivalent) plus this port's tiles.
 struct Csr {
-    std::uint32_t* summary = nullptr;   // [32] (summary words of build_prefill_csr_waves)
+    std::uint32_t* summary = nullptr;   // [32] (summary words of assemble_prefill_row_offsets_waves)
     std::uint32_t* offsets = nullptr;   // [experts + 1]
     std::uint32_t* touched = nullptr;   // [experts]
     std::uint32_t* rows = nullptr;      // [A]  A = rows * top_k
@@ -83,13 +84,18 @@ struct Weights {
     std::uint32_t down_type = type_q5_1;       // 7 or 8
     const std::uint8_t* down = nullptr;        // [experts][hidden][ffn/32 blocks]
     ExpertArithmetic arithmetic=ExpertArithmetic::incumbent;
+    bool decode_tile = true;   // gsq_bf16_mma / gsq_i8_turbo: steps of <= 16 rows bind the decode tile form (bitwise the tile form)
+    // gsq_bf16_mma: with wide_tile, launches routing at least wide_min_avg rows per expert on average (0 =
+    // native_mma::kWideMinAvgRows) bind the wide 128-row tile form, bitwise the tile form.
+    bool wide_tile = false;
+    std::uint32_t wide_min_avg = 0;
 };
 
 // The single steps (tests) and the whole routed MoE of one layer. Any rows >= 1 is accepted (the HIP entry requires
 // 16 <= rows <= prefill_max_rows, rows % 8 == 0; the bits of a row never depend on rows). record: optional device
 // DeferredMoeFirstError {domain, bits} (include/strix/deferred_moe_status.hpp).
 void enqueue_prologue(const Rows&, std::uint32_t rows, std::uint32_t clear_words, cudaStream_t);
-void enqueue_csr(const Rows&, std::uint32_t rows, cudaStream_t);
+void enqueue_csr(const Rows&, std::uint32_t rows, cudaStream_t, std::uint32_t rows_per_tile = 64);  // 64, or 128 (wide tensor-core form)
 // moe_mma: FAST form (Config::forms.moe_mma): single-FP32-chain IMMA project/down on the A8 types, bit-changing.
 void enqueue_project(const Rows&, std::uint32_t rows, const Weights&, const amdmath::Tables&, cudaStream_t, bool moe_mma = false);
 void enqueue_down(const Rows&, std::uint32_t rows, const Weights&, cudaStream_t, bool moe_mma = false);

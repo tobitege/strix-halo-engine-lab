@@ -1,5 +1,6 @@
 #include "strix/indexed_attention_workspace.hpp"
-#include "strix/qsa_selection_plan.hpp"
+#include "strix/sparse_key_selection_plan.hpp"
+#include "attn_core/eager_selected_split_plan.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -74,7 +75,8 @@ void append(
 IndexedAttentionWorkspaceLayout
 build_indexed_attention_workspace_layout(
     const ModelContract& model,
-    std::uint64_t alignment, bool hierarchical_selection, std::uint32_t gqa_heads_per_block, bool external_block_scores, bool compact_attention_output) {
+    std::uint64_t alignment, bool hierarchical_selection, std::uint32_t gqa_heads_per_block, bool external_block_scores, bool compact_attention_output,
+    bool compact_qsa_inputs) {
     if (const auto error =
             model.validate();
         !error.empty()) {
@@ -86,11 +88,13 @@ build_indexed_attention_workspace_layout(
             "indexed-attention workspace alignment must be non-zero");
     }
 
-    if (compact_attention_output && model.bytes_fp32 != sizeof(float))
-        throw std::invalid_argument("compact QSA output requires FP32 containers");
+    if ((compact_attention_output || compact_qsa_inputs) && model.bytes_fp32 != sizeof(float))
+        throw std::invalid_argument("compact QSA images require FP32 containers");
     (void)qsa_gqa_organization_marker(gqa_heads_per_block);
     IndexedAttentionWorkspaceLayout layout;
     layout.compact_attention_output = compact_attention_output;
+    layout.compact_qsa_inputs = compact_qsa_inputs;
+    const auto qkv_element_bytes = compact_qsa_inputs ? sizeof(std::uint16_t) : model.bytes_fp32;
     layout.alignment =
         alignment;
     layout.maximum_blocks =
@@ -163,7 +167,7 @@ build_indexed_attention_workspace_layout(
         cursor,
         checked_mul(
             q_gate_width,
-            model.bytes_fp32),
+            qkv_element_bytes),
         alignment,
         layout.q_gate_offset,
         layout.q_gate_bytes);
@@ -172,7 +176,7 @@ build_indexed_attention_workspace_layout(
         cursor,
         checked_mul(
             kv_width,
-            model.bytes_fp32),
+            qkv_element_bytes),
         alignment,
         layout.current_k_offset,
         layout.current_k_bytes);
@@ -181,7 +185,7 @@ build_indexed_attention_workspace_layout(
         cursor,
         checked_mul(
             kv_width,
-            model.bytes_fp32),
+            qkv_element_bytes),
         alignment,
         layout.current_v_offset,
         layout.current_v_bytes);
@@ -228,6 +232,22 @@ build_indexed_attention_workspace_layout(
         align_up(
             cursor,
             alignment);
+    return layout;
+}
+
+std::uint64_t qsa_split_partials_bytes(const ModelContract& model, std::uint64_t alignment) {
+    const auto per_head = attn_core::eager_selected::GroupedSplitK::extent_floats_per_head(
+        static_cast<unsigned>(std::min<std::uint64_t>(model.head_dim, std::numeric_limits<unsigned>::max())));
+    return align_up(checked_mul(checked_mul(model.attention_heads, per_head), sizeof(float)), alignment);
+}
+
+IndexedAttentionWorkspaceLayout append_qsa_split_partials(IndexedAttentionWorkspaceLayout layout,
+                                                         const ModelContract& model) {
+    if (layout.split_partials_bytes) return layout;
+    auto cursor = layout.total_bytes;
+    append(cursor, qsa_split_partials_bytes(model, layout.alignment), layout.alignment, layout.split_partials_offset,
+           layout.split_partials_bytes);
+    layout.total_bytes = align_up(cursor, layout.alignment);
     return layout;
 }
 

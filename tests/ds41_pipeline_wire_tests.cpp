@@ -227,6 +227,13 @@ int main() try {
         h.bytes = 12345;
         h.flags = 3;
         auto b = pipe::encode_header(h);
+        constexpr std::array<std::uint8_t, 32> original_wire{
+            0x44, 0x53, 0x34, 0x50, 0x01, 0x00, 0x03, 0x00,
+            0x63, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x39, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x03, 0x00, 0x00, 0x00, 0x27, 0x79, 0x4f, 0x95,
+        };
+        expect(b == original_wire, "header matches the original wire bytes");
         const auto back = pipe::decode_header(b);
         expect(back.type == pipe::MsgType::step && back.request == 99U && back.bytes == 12345U && back.flags == 3U, "header round trip");
         auto bad = b;

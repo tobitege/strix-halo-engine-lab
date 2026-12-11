@@ -1,6 +1,11 @@
 #pragma once
+
+#include "core/lowprec_hip/iu8_wmma.hpp"
+#include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/levers.hpp"
 #include "strix/hip_dense_trellis.hpp"
+#include "strix/compact_prefill_storage.hpp"
 
 // T-row Q8_0 projections for known-prefix windows (T = 1..8) and prompt
 // windows (T = 16, 32, 64; see project_wide_rows_kernel).
@@ -31,7 +36,8 @@
 // A Site supplies Input (uint16_t BF16 or float), rows, input[] (or
 // row_input(r)), segments, width, outputs, the coefficient/fma/add arithmetic of
 // its R1 kernel and store(out, row, value); it may override outs, sub, prefetch,
-// dense_a8_outs, dense_a8_width (an exact fixed-width contract), and a8_family
+// short_k_q8 (the direct K=512 schedule, default on), dense_a8_outs,
+// dense_a8_width (an exact fixed-width contract), and a8_family
 // (the dense A8 scratch family). The including
 // translation unit owns the arithmetic flags (the dense A8 kernels disable contraction
 // themselves and use explicit FMAs and round-to-nearest divisions).
@@ -39,28 +45,42 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_ext.h>
 #include <hip/hip_runtime.h>
+#include "strix/hip/legacy_launch.hpp"
+#include "strix/decode_projection_group.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/core/pack_residency.hpp"
+#include "strix/core/q8_lane_policy.hpp"
+#include "strix/projection_role_policy.hpp"
+#include "strix/prompt_tail_plan.hpp"
 #include "core/gemv_rows.hpp"
+#include "core/lowprec_hip/q8_a8_geometry.hpp"
+#include "core/lowprec_hip/q8_wmma_operand.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <span>
+#include <vector>
 
 #include "hip_q6p_weights.hpp"
 #include "hip/weight/ggml_sources.hpp"
 #include "strix/q6p_registry.hpp"
+#include "strix/decode_head_rows.hpp"
 #include "strix/hip_gsq_a8_groups.hpp"
 #include "moe_core/dense_a8_small_layout.hpp"
 #include "strix/known_window_cohort.hpp"
 #include "core/iu4_onfly.hpp"
 #include "core/iu4_plan.hpp"
+#include "core/lowprec_hip/iu4r_rotate.hpp"
 #include "core/w4a16.hpp"
 #include "strix/onfly_i4.hpp"
 
@@ -120,9 +140,7 @@ constexpr unsigned pow2u(unsigned v) { return v <= 1U ? 1U : 2U * pow2u((v + 1U)
 
 __device__ __forceinline__ const unsigned char* segment_row(const Segments& s, std::uint32_t out, std::uint32_t width,
     unsigned& m, std::uint32_t& row) {
-    m = 0;
-    while (m + 1U < s.count && out >= s.first[m + 1U]) ++m;
-    row = out - s.first[m];
+    ::strix::decode::locate(s.first, s.count, out, m, row);  // decode step plan: projection group index
     return s.weights[m] + static_cast<std::uint64_t>(row) * (width / 32U) * 34U;
 }
 template <unsigned Outs>
@@ -138,7 +156,7 @@ __device__ __forceinline__ void group_rows(const Segments& s, std::uint32_t g, s
 // Lane ^ D: shared exact exchange for distance 16; retain the existing row-local DPP.
 template <unsigned D> __device__ __forceinline__ float lane_xor(float v) {
     if constexpr (D == 16U) return strix::qwen_dpp::xor32<16U>(v);
-    else return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x160 | static_cast<int>(D), 0xf, 0xf, false));
+    else return __int_as_float(STRIX_HIP_MOV_DPP_ROW_SHARE_XMASK(__float_as_int(v), 0x160 | static_cast<int>(D), 0xf, 0xf, false));
 }
 
 // v holds pairs x leaves values (index pair * L + leaf). Lane steps 16..1 split the
@@ -192,7 +210,7 @@ __device__ __forceinline__ void reduce(float (&v)[N], unsigned lane) {
 // instead of per-element selects of operands.
 template <unsigned D> __device__ __forceinline__ float lane_xor_wide(float v) {
     if constexpr (D == 16U)
-        return __uint_as_float(__builtin_amdgcn_permlanex16(__float_as_uint(v), __float_as_uint(v), 0x76543210U, 0xfedcba98U, false, false));
+        return __uint_as_float(STRIX_HIP_EXCHANGE16(__float_as_uint(v), __float_as_uint(v), false, false));
     else return lane_xor<D>(v);
 }
 template <class Tree, unsigned N, unsigned Step = 0U, unsigned Count = N>
@@ -311,9 +329,10 @@ template<unsigned Outs> using Q8Fetch = ::strix::weight::hip::Q8Fetch<Outs>;
 // Q6P32 segments: weights[m] is the Q6P32 copy of a tensor with exactly the
 // segment's outputs as rows.
 __device__ __forceinline__ q6p::Row segment_row_q6(const Segments& s, std::uint32_t out, std::uint32_t width) {
-    unsigned m = 0;
-    while (m + 1U < s.count && out >= s.first[m + 1U]) ++m;
-    return q6p::row_of(s.weights[m], width, out - s.first[m]);
+    unsigned m;
+    std::uint32_t row;
+    ::strix::decode::locate(s.first, s.count, out, m, row);
+    return q6p::row_of(s.weights[m], width, row);
 }
 template<unsigned Outs> using Q6Fetch = ::strix::weight::hip::Q6Fetch<Outs>;
 
@@ -334,12 +353,143 @@ template <> struct RowsFormat<true> : ::strix::weight::hip::Q6RowsSource {
     }
 };
 
+// The resident planes4 source changes only weight addresses. The project's leaf
+// chains, reduction and store remain those of project_rows_kernel.
+struct RowsPlanes4Format : ::strix::weight::hip::Q8RowsSource {
+    using Row = ::strix::weight::hip::Q8Planes4Row;
+    template<unsigned Outs> using Fetch = ::strix::weight::hip::Q8Planes4Fetch<Outs>;
+    template<unsigned Outs> __device__ static std::uint64_t codes(const Fetch<Outs>& f, unsigned o, std::uint32_t) {
+        return f.codes[o];
+    }
+    template<unsigned Outs> __device__ static unsigned scale(const Fetch<Outs>& f, unsigned o) {
+        return f.scale[o];
+    }
+    template<unsigned Outs> __device__ static void rows(const Segments& s, std::uint32_t g, std::uint32_t outputs,
+        std::uint32_t width, Row (&w)[Outs], unsigned packed_segments) {
+#pragma unroll
+        for (unsigned o = 0; o < Outs; ++o) {
+            unsigned m; std::uint32_t row;
+            ::strix::decode::locate(s.first, s.count, min(g * Outs + o, outputs - 1U), m, row);
+            const q8_decode::Matrix matrix{width / 32U, s.first[m + 1U] - s.first[m]};
+            if (!(packed_segments & (1U << m))) {
+                w[o] = {s.weights[m] + static_cast<std::uint64_t>(row) * matrix.blocks * 34U, nullptr, 0U};
+                continue;
+            }
+            const auto offsets = matrix.planes_block(row, 0U);
+            const unsigned first = row & ~(q8_decode::Matrix::tile_rows - 1U);
+            w[o] = {s.weights[m] + offsets.codes, s.weights[m] + offsets.scale,
+                    min(q8_decode::Matrix::tile_rows, matrix.rows - first)};
+        }
+    }
+};
+
+// Head input (strix/decode_head_rows.hpp): a Site with head_input reads, for the output group that starts at
+// first_out, the input row of its head; every other Site reads site.input[r] (the same load as before).
+template <class Site> constexpr bool head_input_of() { return requires { Site::head_input; }; }
+template <class Site>
+__device__ __forceinline__ const typename Site::Input* direct_input(const Site& site, unsigned r, std::uint32_t first_out) {
+    using Input = typename Site::Input;
+    if constexpr (head_input_of<Site>())
+        return static_cast<const Input*>(site.input[r]) +
+               ::strix::decode::head_input_offset(first_out, site.head_outputs, site.input_stride);
+    else return static_cast<const Input*>(site.input[r]);
+}
+// Paired store (strix/decode_projection_group.hpp pair_unit): a Site with pair_first, pair_half and
+// store_pair(unit, row, value, next) walks the units from pair_first interleaved (gate j, up j adjacent), so the
+// store of an even paired unit receives its partner's value (`next`) and can apply a GLU to both: one launch for
+// gate + up + GLU. Every unit keeps its row, operands and tree (the tree adds lane l to lane l ^ D at every level
+// whatever the unit's slot in the wave), so each value is bitwise the one-member launch's. Direct form only;
+// launch() takes no other path for such a Site. Other Sites compile to the same code.
+template <class Site> constexpr bool paired_store_of() {
+    return requires(const Site& s, std::uint32_t u, float v) { s.pair_first; s.pair_half; s.store_pair(u, 0U, v, v); };
+}
+
+using ShortQ8 = core::gemv_rows::ShortQ8;
+template <class Site> struct ShortQ8Site : Site {
+    static constexpr unsigned short_k_threads = ShortQ8::lanes * ShortQ8::waves;
+};
+template <class Site> constexpr unsigned rows_threads_of() {
+    if constexpr (requires { Site::short_k_threads; }) return Site::short_k_threads;
+    else return kThreads;
+}
+template <class Site> constexpr bool short_k_q8_of() {
+    if constexpr (requires { Site::short_k_q8; }) return Site::short_k_q8 && ShortQ8::row_count(Site::rows);
+    else return false;
+}
+// The direct K=512 schedule keeps every lane's ascending-K partials and the R1 reduction tree, so its outputs equal
+// the generic rows kernel's bit for bit at rows 1/2/4/8 (tests/hip_q8_rows_projection_tests.hip
+// shared_down_short_k_fixture: digest equal with the switch on and off). STRIX_Q8_ROWS_SHORT_K=0 keeps the generic form.
+inline bool short_k_q8_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_Q8_ROWS_SHORT_K", true);
+    return enabled;
+}
+
+template <class Site>
+__device__ __forceinline__ void project_short_q8_rows(const Site& site) {
+    using Input = typename Site::Input;
+    constexpr unsigned Batch = Site::rows < ShortQ8::row_batch ? Site::rows : ShortQ8::row_batch;
+    const unsigned lane = threadIdx.x % ShortQ8::lanes;
+    const auto out = blockIdx.x * ShortQ8::waves + threadIdx.x / ShortQ8::lanes;
+    if (out >= site.outputs) return;
+
+    // Admission guarantees a single complete Q8_0 segment. Fetch both chunks
+    // before visiting any activation row and keep the coefficients wave-local.
+    const unsigned char* weights[1]{site.segments.weights[0] +
+        static_cast<std::uint64_t>(out) * (ShortQ8::width / 32U) * 34U};
+    const unsigned base = ShortQ8::leaves * lane;
+    Q8Fetch<1U> packed[ShortQ8::chunks];
+#pragma unroll
+    for (unsigned k = 0; k < ShortQ8::chunks; ++k) packed[k].load(weights, base + k * ShortQ8::chunk);
+    float coefficient[ShortQ8::chunks][ShortQ8::leaves];
+#pragma unroll
+    for (unsigned k = 0; k < ShortQ8::chunks; ++k)
+#pragma unroll
+        for (unsigned leaf = 0; leaf < ShortQ8::leaves; ++leaf)
+            coefficient[k][leaf] = Site::coefficient(packed[k].scale[0], static_cast<std::int8_t>(packed[k].codes[0] >> (8U * leaf)));
+
+    // Unroll pointer indexing so each row pointer remains a direct kernel
+    // parameter. Only a pair's leaves feed each reduction, even for R8.
+#pragma unroll
+    for (unsigned first = 0; first < Site::rows; first += Batch) {
+        float partial[Batch * ShortQ8::leaves]{};
+#pragma unroll
+        for (unsigned r = 0; r < Batch; ++r) {
+            const auto* input = static_cast<const Input*>(site.input[first + r]) + base;
+            float activation[ShortQ8::chunks][ShortQ8::leaves];
+            load8(input, activation[0]);
+            load8(input + ShortQ8::chunk, activation[1]);
+            ShortQ8::accumulate(partial + r * ShortQ8::leaves, coefficient, activation,
+                [](float& acc, float c, float x) { Site::fma(acc, c, x); });
+        }
+        reduce_wide<Site, Batch * ShortQ8::leaves, ShortQ8::leaves>(partial, lane);
+        // The reduce-scatter places each row on its group's first lane. Keep
+        // the gate and output pointers statically indexed in those stores too.
+#pragma unroll
+        for (unsigned r = 0; r < Batch; ++r)
+            if (lane == r * (ShortQ8::lanes / Batch)) site.store(out, first + r, partial[0]);
+    }
+}
+
 // Staged: every block copies all rows to LDS once, then loops over output groups.
 // Direct: one output group per wave.
+template <class Site>
+struct RowsPlanes4Site : Site {
+    static constexpr bool planes4 = true;
+    unsigned packed_segments;
+};
+
 template <class Site, unsigned Outs, bool Staged, bool Q6 = false>
-__global__ __launch_bounds__(kThreads) void project_rows_kernel(Site site) {
+__global__ __launch_bounds__(rows_threads_of<Site>()) void project_rows_kernel(Site site) {
+    if constexpr (requires { Site::short_k_threads; }) {
+        static_assert(Outs == 1U && !Staged && !Q6 && short_k_q8_of<Site>());
+        project_short_q8_rows(site);
+        return;
+    }
+    static_assert(!head_input_of<Site>() || (!Staged && !Q6), "head input: direct non-Q6 form only");
+    static_assert(!paired_store_of<Site>() || (!Staged && !Q6 && Outs % 2U == 0U),
+                  "paired store: direct Q8_0 form, an even number of outputs per wave");
     using Input = typename Site::Input;
-    using Format = RowsFormat<Q6>;
+    using Format = std::conditional_t<requires { Site::planes4; }, RowsPlanes4Format, RowsFormat<Q6>>;
     constexpr unsigned Rows = Site::rows, Pairs = Outs * Rows, N = pow2u(Pairs) * 8U, Depth = prefetch_of<Site, Staged>();
     const unsigned lane = threadIdx.x & 31U;
     const std::uint32_t width = site.width, groups = (site.outputs + Outs - 1U) / Outs;
@@ -351,7 +501,16 @@ __global__ __launch_bounds__(kThreads) void project_rows_kernel(Site site) {
     }
     for (std::uint32_t g = blockIdx.x * kWaves + threadIdx.x / 32U; g < groups; g += Staged ? gridDim.x * kWaves : groups) {
         typename Format::Row w[Outs];
-        Format::rows(site.segments, g, site.outputs, width, w);
+        if constexpr (paired_store_of<Site>()) {
+#pragma unroll
+            for (unsigned o = 0; o < Outs; ++o) {
+                unsigned m; std::uint32_t row;
+                w[o] = segment_row(site.segments, ::strix::decode::pair_unit(min(g * Outs + o, site.outputs - 1U), site.pair_first,
+                    site.pair_half), width, m, row);
+            }
+        } else if constexpr (requires { Site::planes4; }) {
+            Format::rows(site.segments, g, site.outputs, width, w, site.packed_segments);
+        } else Format::rows(site.segments, g, site.outputs, width, w);
         float v[N]{};
         typename Format::template Fetch<Outs> next[Depth];
 #pragma unroll
@@ -373,7 +532,7 @@ __global__ __launch_bounds__(kThreads) void project_rows_kernel(Site site) {
             for (unsigned r = 0; r < Rows; ++r) {
                 float x[8];
                 if constexpr (Staged) load8(reinterpret_cast<const Input*>(q8_rows_lds) + r * width + base, x);
-                else load8(static_cast<const Input*>(site.input[r]) + base, x);
+                else load8(direct_input(site, r, g * Outs) + base, x);
 #pragma unroll
                 for (unsigned o = 0; o < Outs; ++o)
 #pragma unroll
@@ -381,11 +540,40 @@ __global__ __launch_bounds__(kThreads) void project_rows_kernel(Site site) {
             }
         }
         reduce<Site, N, 8U>(v, lane);
-        store_pairs<pow2u(Pairs)>(v[0], lane, [&](unsigned pair, float value) {
-            if (pair < Pairs && g * Outs + pair / Rows < site.outputs) site.store(g * Outs + pair / Rows, pair % Rows, value);
-        });
+        if constexpr (paired_store_of<Site>()) {
+            constexpr unsigned delta = ::strix::decode::paired_output_lane_delta(32U, pow2u(Pairs), Rows);
+            const float partner = __shfl_down(v[0], delta);
+            store_pairs<pow2u(Pairs)>(v[0], lane, [&](unsigned pair, float value) {
+                const auto unit = g * Outs + pair / Rows;
+                if (pair < Pairs && unit < site.outputs) site.store_pair(unit, pair % Rows, value, partner);
+            });
+        } else
+            store_pairs<pow2u(Pairs)>(v[0], lane, [&](unsigned pair, float value) {
+                if (pair < Pairs && g * Outs + pair / Rows < site.outputs) site.store(g * Outs + pair / Rows, pair % Rows, value);
+            });
     }
 }
+
+template <class Site>
+void launch_planes4_rows(const RowsPlanes4Site<Site>& site, hipStream_t stream) {
+    constexpr unsigned outs = outs_of<Site, false>();
+    const dim3 grid((site.outputs + outs * kWaves - 1U) / (outs * kWaves));
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_kernel<RowsPlanes4Site<Site>, outs, false>),
+        grid, dim3(kThreads), 0, stream, site);
+}
+
+#ifdef STRIX_BUILD_KNOWN_WINDOW_DIAGNOSTIC
+template <class Site>
+void launch_decode_layout_probe(const Site& site, q8_decode::Layout layout, hipStream_t stream) {
+    constexpr unsigned outs = outs_of<Site, false>();
+    const dim3 grid((site.outputs + outs * kWaves - 1U) / (outs * kWaves)), block(kThreads);
+    if (layout == q8_decode::Layout::planes4) {
+        launch_planes4_rows(RowsPlanes4Site<Site>{site, (1U << site.segments.count) - 1U}, stream);
+    } else
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_kernel<Site, outs, false>),
+            grid, block, 0, stream, site);
+}
+#endif
 
 // Stepped: the block stages the rows in LDS one window of 256 * Span columns at
 // a time (core/gemv_rows.hpp: stage_window + stepped, double buffered), and its
@@ -489,6 +677,23 @@ template <class Site> __device__ __forceinline__ const typename Site::Input* row
     if constexpr (requires { site.row_input(r); }) return site.row_input(r);
     else return static_cast<const typename Site::Input*>(site.input[r]);
 }
+// A Site window of Site::rows rows run by a kernel of P > Site::rows rows: rows Site::rows..P - 1 read the last row again
+// and are never stored, so every stored row keeps its own FMA chains and trees (the per-row contract: the bits of R1).
+template <class Site, unsigned P> struct PaddedRows : Site {
+    static_assert(P > Site::rows);
+    static constexpr unsigned rows = P;
+    __device__ const typename Site::Input* row_input(unsigned r) const {
+        return ::strix::q8_rows::row_input(static_cast<const Site&>(*this), r < Site::rows ? r : Site::rows - 1U);
+    }
+    __device__ void store(std::uint32_t o, unsigned r, float value) const {
+        if (r < Site::rows) Site::store(o, r, value);
+    }
+};
+// Narrowest FP32 input whose 6- and 7-row windows take the padded 8-row VOPD kernel. Measured (gfx1151, cold weights,
+// median of 24, projection shapes 1536..8192 wide): project_rows_kernel R6 / R7 cost 1.1x..1.7x the padded R8 VOPD
+// call (8192 -> 3072: R6 254 / R7 259 us vs 151 us), the stepped kernel at 6144 -> 2560 R6 176 / R7 217 us vs 93 us;
+// 1024-wide inputs lose (1024 -> 8192: R6 63 vs 77 us).
+constexpr std::uint32_t kPaddedMinWidth = 1536U;
 template <class Site, unsigned Outs, unsigned Sub>
 __global__ __launch_bounds__(kThreads) void project_wide_rows_kernel(Site site) {
     using Input = typename Site::Input;
@@ -718,18 +923,25 @@ template <class Site, unsigned Outs, unsigned Per> struct CoefProducer {
 // Producer of the 4-output VOPD kernels with Waves = 4, 2 or 1 waves per block: lane L
 // of wave w decodes features 8L..8L+7 of outputs w * G .. w * G + G - 1 (G = 4 / Waves),
 // so every weight row pointer stays wave-uniform; same slots as CoefProducer.
-template <class Site, unsigned Waves> struct VopdProducer {
+// Q6: the segments hold Q6P32 copies (q6_site): the 8 codes and the scale of the same
+// features come from the copy's group (q6p::load_group / codes8), so the coefficients,
+// the FMAs and the tree are those of the Q8_0 form over the copy's values.
+template <class Site, unsigned Waves, bool Q6 = false> struct VopdProducer {
     static constexpr unsigned G = 4U / Waves;
     struct Fetch { unsigned scale[G]; std::uint64_t codes[G]; };
-    const unsigned char* pw[G];
+    std::conditional_t<Q6, q6p::Row, const unsigned char*> pw[G];
     unsigned po, pf;
     std::uint32_t width;
     __device__ __forceinline__ void init(const Site& site, std::uint32_t g, unsigned wave, unsigned lane) {
         po = wave * G; pf = 8U * lane; width = site.width;
 #pragma unroll
         for (unsigned j = 0; j < G; ++j) {
-            unsigned m; std::uint32_t row;
-            pw[j] = segment_row(site.segments, min(g * 4U + po + j, site.outputs - 1U), width, m, row);
+            const std::uint32_t out = min(g * 4U + po + j, site.outputs - 1U);
+            if constexpr (Q6) pw[j] = q6p::uniform(segment_row_q6(site.segments, out, width));
+            else {
+                unsigned m; std::uint32_t row;
+                pw[j] = segment_row(site.segments, out, width, m, row);
+            }
         }
     }
     __device__ __forceinline__ Fetch fetch(std::uint32_t k) const {
@@ -737,7 +949,11 @@ template <class Site, unsigned Waves> struct VopdProducer {
         Fetch result;
 #pragma unroll
         for (unsigned j = 0; j < G; ++j) {
-            ::strix::weight::hip::Q8RowsSource::load(pw[j],f,result.scale[j],result.codes[j]);
+            if constexpr (Q6) {
+                const auto group = q6p::load_group(pw[j], f);
+                result.scale[j] = group.scale;
+                result.codes[j] = q6p::codes8(group.qs, group.qh, q6p::shift_of(f));
+            } else ::strix::weight::hip::Q8RowsSource::load(pw[j],f,result.scale[j],result.codes[j]);
         }
         return result;
     }
@@ -753,7 +969,7 @@ template <class Site, unsigned Waves> struct VopdProducer {
         }
     }
 };
-template <class Site, unsigned Outs, unsigned Sub, unsigned W, bool Vopd>
+template <class Site, unsigned Outs, unsigned Sub, unsigned W, bool Vopd, bool Q6 = false>
 __global__ __launch_bounds__((32U * coef_waves<Site, Sub, W>())) void project_wide_rows_coef_kernel(Site site) {
     using Input = typename Site::Input;
     constexpr unsigned Rows = Site::rows, Batches = Rows / Sub, Waves = coef_waves<Site, Sub, W>(), Threads = 32U * Waves;
@@ -761,7 +977,8 @@ __global__ __launch_bounds__((32U * coef_waves<Site, Sub, W>())) void project_wi
     static_assert((Rows > 8U || Vopd) && Rows % Sub == 0U && Batches % Waves == 0U && Pairs <= 32U);
     static_assert(Vopd || Per == 2U || Per == 4U || Per == 8U, "each thread decodes 2, 4 or 8 coefficients per chunk");
     static_assert(!Vopd || (Outs == 4U && Sub == 4U && fused_fma_of<Site>()));
-    using Producer = std::conditional_t<Vopd, VopdProducer<Site, Waves>, CoefProducer<Site, Outs, (Per < 2U ? 2U : Per > 8U ? 8U : Per)>>;
+    static_assert(!Q6 || Vopd, "Q6P32 copies: VOPD producer only");
+    using Producer = std::conditional_t<Vopd, VopdProducer<Site, Waves, Q6>, CoefProducer<Site, Outs, (Per < 2U ? 2U : Per > 8U ? 8U : Per)>>;
     __shared__ float4 coef[2][Outs * 64U];
     const unsigned lane = threadIdx.x & 31U, wave = uniform(threadIdx.x / 32U);
     const std::uint32_t width = site.width, chunks = (width + 255U) / 256U, full = width / 256U;
@@ -1117,7 +1334,7 @@ __global__ __launch_bounds__(32U * W) void project_wide_rows_lane_kernel(Site si
 // most kDenseA8Rows rows use the pitch-64 slots; prompt sites of up to kDenseA8WideRows rows (one
 // launch per 256 prompt rows: each weight byte streams once per 256 rows, not per 64) use the
 // pitch-256 slots. The site's coefficient/fma/add are not used; its store receives y.
-constexpr std::uint32_t kDenseA8Rows = 64U, kDenseA8WideRows = 256U, kDenseA8MaxWidth = 8192U, kDenseA8Families = 4U;
+constexpr std::uint32_t kDenseA8Families = 4U;
 constexpr std::uint64_t kDenseA8CodeBytes = std::uint64_t{kDenseA8Rows} * kDenseA8MaxWidth;
 constexpr std::uint64_t kDenseA8SlotBytes = kDenseA8CodeBytes + std::uint64_t{kDenseA8MaxWidth / 32U} * kDenseA8Rows * 4U;
 constexpr std::uint64_t kDenseA8WideCodeBytes = std::uint64_t{kDenseA8WideRows} * kDenseA8MaxWidth;
@@ -1125,7 +1342,6 @@ constexpr std::uint64_t kDenseA8WideSlotBytes = kDenseA8WideCodeBytes + std::uin
 template <unsigned Rows> constexpr std::uint32_t dense_a8_pitch() { return Rows <= kDenseA8Rows ? kDenseA8Rows : kDenseA8WideRows; }
 constexpr std::uint32_t kDenseA8CanonicalNan = 0x7fc00000U;
 // Widths the dense A8 forms accept: whole 64-feature block pairs (dword-aligned Q8 rows).
-constexpr bool dense_a8_width(std::uint64_t width) { return width && width % 64U == 0U && width <= kDenseA8MaxWidth; }
 
 struct DenseA8Slot { std::int8_t* codes; float* deltas; };
 inline unsigned char* dense_a8_pool() {
@@ -1168,7 +1384,7 @@ template <class Site> constexpr unsigned a8_family_of() {
 
 __device__ __forceinline__ float dense_a8_canonical(float v) { return v != v ? __uint_as_float(kDenseA8CanonicalNan) : v; }
 template <unsigned D> __device__ __forceinline__ int lane_xor_int(int v) {
-    return __builtin_amdgcn_mov_dpp(v, 0x160 | static_cast<int>(D), 0xf, 0xf, false);
+    return STRIX_HIP_MOV_DPP_ROW_SHARE_XMASK(v, 0x160 | static_cast<int>(D), 0xf, 0xf, false);
 }
 
 // One block's quarter (8 features; the block's four lanes form one DPP quad): codes packed
@@ -1234,6 +1450,20 @@ template <class Site> constexpr bool mall_nontemporal_of() {
     if constexpr (requires { Site::mall_nontemporal; }) return Site::mall_nontemporal;
     else return false;
 }
+template <class Site> struct MallNontemporalSite : Site {
+    static constexpr bool mall_nontemporal = true;
+};
+template <bool Q6, class Site, class Launch>
+void launch_dense_a8_cache_policy(const Site& site, Launch&& launch) {
+    if constexpr (!Q6 && requires { Site::allow_mall_nontemporal; }) {
+        static const bool enabled = strix::envcfg::flag("STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT", false);
+        if (enabled) {
+            launch(MallNontemporalSite<Site>{site});
+            return;
+        }
+    }
+    launch(site);
+}
 template<unsigned Outs,bool Nontemporal=false> using DenseA8Weights=::strix::weight::hip::Q8SignedSource::Weights<Outs,Nontemporal>;
 template<unsigned Outs> using DenseA8Q6Weights=::strix::weight::hip::Q6SignedSource::Weights<Outs>;
 using DenseA8Dword2=::strix::weight::hip::DenseA8Dword2;
@@ -1286,11 +1516,16 @@ __global__ __launch_bounds__(kThreads) void project_rows_dense_a8_kernel(Site si
     // Block 32s + l has the parity of l: byte selectors and scale half of the nine dwords.
     const unsigned odd = lane & 1U, select = odd ? 0x07060504U : 0x05040302U, shift = odd ? 16U : 0U;
     // Lanes past the last block repeat it; the chain never reads their slots.
-    using Weights = std::conditional_t<Q6, DenseA8Q6Weights<Outs>, DenseA8Weights<Outs, mall_nontemporal_of<Site>()>>;
+    constexpr bool planes4 = requires { Site::planes4; };
+    using Weights = std::conditional_t<planes4, ::strix::weight::hip::Q8Planes4SignedWeights<Outs>,
+        std::conditional_t<Q6, DenseA8Q6Weights<Outs>, DenseA8Weights<Outs, mall_nontemporal_of<Site>()>>>;
     const auto fetch = [&](std::uint32_t t, Weights& into) {
         const std::uint32_t g = first + t / supers * step;
-        typename RowsFormat<Q6>::Row w[Outs];
-        if constexpr (Q6) {
+        using Format = std::conditional_t<planes4, RowsPlanes4Format, RowsFormat<Q6>>;
+        typename Format::Row w[Outs];
+        if constexpr (planes4) {
+            Format::rows(site.segments, g, site.outputs, width, w, site.packed_segments);
+        } else if constexpr (Q6) {
             // Rows straight from the kernel argument (global pointers; each lane reads its own block).
 #pragma unroll
             for (unsigned o = 0; o < Outs; ++o) w[o] = segment_row_q6(site.segments, std::min<std::uint32_t>(g * Outs + o, site.outputs - 1U), width);
@@ -1337,7 +1572,7 @@ __global__ __launch_bounds__(kThreads) void project_rows_dense_a8_kernel(Site si
         for (unsigned o = 0; o < Outs; ++o) {
             int q[8];
             float dw;
-            if constexpr (Q6) {
+            if constexpr (Q6 || planes4) {
                 current.codes(o, q);
                 dw = __half2float(__ushort_as_half(static_cast<unsigned short>(current.d[o])));
             } else {
@@ -1350,7 +1585,7 @@ __global__ __launch_bounds__(kThreads) void project_rows_dense_a8_kernel(Site si
                 const int a[8]{x[r][0].x, x[r][0].y, x[r][0].z, x[r][0].w, x[r][1].x, x[r][1].y, x[r][1].z, x[r][1].w};
                 int dot = 0;
 #pragma unroll
-                for (unsigned k = 0; k < 8U; ++k) dot = __builtin_amdgcn_sudot4(true, a[k], true, q[k], dot, false);
+                for (unsigned k = 0; k < 8U; ++k) dot = STRIX_HIP_SUDOT4(true, a[k], true, q[k], dot, false);
                 if (lane < ChainBlocks)
                     chain[wave][o * Rows + r][lane] = make_float2(dw * delta[r], static_cast<float>(dot));
             }
@@ -1376,292 +1611,7 @@ __global__ __launch_bounds__(kThreads) void project_rows_dense_a8_kernel(Site si
     }
 }
 
-// 16/32/64 rows. A wave owns TM x TN 16x16 tiles (rows x outputs); the 4 waves of a block
-// share the row tiles and consecutive blocks share the output tiles. Per Q8_0 block pair
-// (68 bytes, dword aligned) each lane loads 17 dwords of its output row; the even block's
-// codes are realigned by two bytes, the odd block's are aligned. Per block: two
-// v_wmma_i32_16x16x16_iu8 (K = 16 + 16) on a zero accumulator, then the chain step per D
-// element. Layouts (wave32): A lane i%16 = row i, B lane i%16 = output i, D element e of
-// lane l = (row 2e + l/16, output l%16); the upper half wave repeats A/B.
-typedef int dense_a8_v4i __attribute__((ext_vector_type(4)));
-typedef int dense_a8_v8i __attribute__((ext_vector_type(8)));
-template <class Site, unsigned TM, unsigned TN>
-__global__ __launch_bounds__(128) void project_rows_dense_a8_wmma_kernel(Site site, const std::int8_t* codes, const float* deltas) {
-#pragma clang fp contract(off)
-    constexpr unsigned Rows = Site::rows;
-    static_assert(Rows % (16U * TM) == 0U && Rows <= kDenseA8WideRows);
-    constexpr std::uint32_t pitch = dense_a8_pitch<Rows>();
-    const unsigned lane = threadIdx.x & 31U, wave = threadIdx.x / 32U, i = lane & 15U, h = lane >> 4U;
-    constexpr std::uint32_t row_tiles = Rows / (16U * TM);
-    const std::uint32_t width = site.width, outputs = site.outputs, pairs = width / 64U;
-    const std::uint32_t m0 = blockIdx.x % row_tiles * 16U * TM, n0 = (blockIdx.x / row_tiles * 4U + wave) * 16U * TN;
-    if (n0 >= outputs) return;
-    const unsigned char* w[TN];
-#pragma unroll
-    for (unsigned t = 0; t < TN; ++t) {
-        unsigned m; std::uint32_t row;
-        w[t] = segment_row(site.segments, min(n0 + 16U * t + i, outputs - 1U), width, m, row);
-    }
-    // A lane i carries row 8 (i % 2) + i / 2 of its tile, so D element e of lane l (A row 2e + l/16)
-    // is row 8 h + e: a lane's eight epilogue rows (and their deltas) are consecutive.
-    const std::int8_t* a[TM];
-#pragma unroll
-    for (unsigned t = 0; t < TM; ++t) a[t] = codes + static_cast<std::uint64_t>(m0 + 16U * t + 8U * (i & 1U) + (i >> 1U)) * width;
-    const std::uint32_t erow = m0 + 8U * h;
-    float acc[TM][TN][8];
-#pragma unroll
-    for (unsigned t = 0; t < TM; ++t)
-#pragma unroll
-        for (unsigned u = 0; u < TN; ++u)
-#pragma unroll
-            for (unsigned e = 0; e < 8U; ++e) acc[t][u][e] = 0.0F;
-    // The block dot accumulates onto 0x4B400000 (1.5 * 2^23): |dot| <= 32 * 127 * 127 < 2^22, so the
-    // sum's bits are the float 1.5 * 2^23 + dot and subtracting 1.5 * 2^23 gives float(dot) exactly
-    // (one v_sub_f32, which dual-issues; v_cvt_f32_i32 does not).
-    constexpr int kMagic = 0x4B400000;
-    constexpr float kMagicF = 12582912.0F;
-    const dense_a8_v8i magic{kMagic, kMagic, kMagic, kMagic, kMagic, kMagic, kMagic, kMagic};
-    // Weights stream one block pair ahead (the next pair's 17 dwords per output tile are in flight
-    // during this pair's WMMAs and epilogue); the last pair reloads itself.
-    unsigned next[TN][17];
-    const auto fetch = [&](std::uint32_t pair) {
-#pragma unroll
-        for (unsigned u = 0; u < TN; ++u) {
-            const auto* q4 = ::strix::weight::hip::Q8SignedSource::paired_blocks(w[u],pair);
-            const DenseA8Dword4 c0 = q4[0], c1 = q4[1], c2 = q4[2], c3 = q4[3];
-            const unsigned last = ::strix::weight::hip::Q8SignedSource::paired_last(w[u],pair);
-            const unsigned q[17]{c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w, c2.x, c2.y, c2.z, c2.w, c3.x, c3.y, c3.z, c3.w, last};
-#pragma unroll
-            for (unsigned k = 0; k < 17U; ++k) next[u][k] = q[k];
-        }
-    };
-    // 4 x 2 tiles have no VGPRs left for a second set (256 with spills): they load in place.
-    constexpr bool ahead = TM * TN <= 4U;
-    if constexpr (ahead) fetch(0U);
-    for (std::uint32_t p = 0; p < pairs; ++p) {
-        dense_a8_v4i wb[2][TN][2];
-        float dw[2][TN];
-        unsigned cur[TN][17];
-        if constexpr (!ahead) fetch(p);
-#pragma unroll
-        for (unsigned u = 0; u < TN; ++u)
-#pragma unroll
-            for (unsigned k = 0; k < 17U; ++k) cur[u][k] = next[u][k];
-        if constexpr (ahead) fetch(p + 1U < pairs ? p + 1U : p);
-#pragma unroll
-        for (unsigned u = 0; u < TN; ++u) {
-            const unsigned (&q)[17] = cur[u];
-            dw[0][u] = static_cast<float>(__ushort_as_half(static_cast<unsigned short>(q[0] & 0xffffU)));
-            dw[1][u] = static_cast<float>(__ushort_as_half(static_cast<unsigned short>(q[8] >> 16U)));
-            // Opaque FP32 scales: the products stay v_mul_f32 (dual-issuable) instead of folding
-            // the f16 conversion into v_fma_mix_f32 (same value: the conversion is exact).
-            asm volatile("" : "+v"(dw[0][u]), "+v"(dw[1][u]));
-#pragma unroll
-            for (unsigned k = 0; k < 4U; ++k) {
-                wb[0][u][0][k] = static_cast<int>(__builtin_amdgcn_alignbyte(q[k + 1U], q[k], 2U));
-                wb[0][u][1][k] = static_cast<int>(__builtin_amdgcn_alignbyte(q[k + 5U], q[k + 4U], 2U));
-                wb[1][u][0][k] = static_cast<int>(q[9U + k]);
-                wb[1][u][1][k] = static_cast<int>(q[13U + k]);
-            }
-        }
-        dense_a8_v4i ab[2][TM][2];
-#pragma unroll
-        for (unsigned t = 0; t < TM; ++t) {
-            const auto* x = reinterpret_cast<const dense_a8_v4i*>(a[t] + 64U * p);
-            ab[0][t][0] = x[0]; ab[0][t][1] = x[1]; ab[1][t][0] = x[2]; ab[1][t][1] = x[3];
-        }
-#pragma unroll
-        for (unsigned s = 0; s < 2U; ++s) {
-            const float* d = deltas + ((2U * p + s) * pitch + erow);
-            float da[TM][8];
-#pragma unroll
-            for (unsigned t = 0; t < TM; ++t) {
-                const float4 lo = reinterpret_cast<const float4*>(d + 16U * t)[0], hi = reinterpret_cast<const float4*>(d + 16U * t)[1];
-                da[t][0] = lo.x; da[t][1] = lo.y; da[t][2] = lo.z; da[t][3] = lo.w;
-                da[t][4] = hi.x; da[t][5] = hi.y; da[t][6] = hi.z; da[t][7] = hi.w;
-            }
-            // All tiles' first K halves, then all second halves, then the epilogues: no WMMA waits
-            // on the one just issued, and no epilogue on a WMMA still in flight.
-            dense_a8_v8i c[TM][TN];
-#pragma unroll
-            for (unsigned t = 0; t < TM; ++t)
-#pragma unroll
-                for (unsigned u = 0; u < TN; ++u)
-                    c[t][u] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, ab[s][t][0], true, wb[s][u][0], magic, false);
-#pragma unroll
-            for (unsigned t = 0; t < TM; ++t)
-#pragma unroll
-                for (unsigned u = 0; u < TN; ++u)
-                    c[t][u] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, ab[s][t][1], true, wb[s][u][1], c[t][u], false);
-#pragma unroll
-            for (unsigned t = 0; t < TM; ++t)
-#pragma unroll
-                for (unsigned u = 0; u < TN; ++u)
-#pragma unroll
-                    for (unsigned e = 0; e < 8U; ++e) {
-                        acc[t][u][e] = __builtin_fmaf(dw[s][u] * da[t][e], __int_as_float(c[t][u][e]) - kMagicF, acc[t][u][e]);
-#if defined(STRIX_WFMT_CAPTURE) && STRIX_WFMT_CAPTURE
-                        if constexpr (requires { site.capture_partial(acc[t][u][e]); }) site.capture_partial(acc[t][u][e]);
-#endif
-                    }
-        }
-    }
-#pragma unroll
-    for (unsigned t = 0; t < TM; ++t)
-#pragma unroll
-        for (unsigned u = 0; u < TN; ++u) {
-            const std::uint32_t n = n0 + 16U * u + i;
-            if (n < outputs)
-#pragma unroll
-                for (unsigned e = 0; e < 8U; ++e) site.store(n, m0 + 16U * t + 8U * h + e, dense_a8_canonical(acc[t][u][e]));
-        }
-}
-
-// Staged rows for the 4 x 2 WMMA form below: a block's 64 rows (codes of one block pair, plane-major
-// [K quarter q][A slot][16 bytes], A slot 16 t + i = the row lane i of tile t carries, so a tile's
-// operand is one conflict-free ds_load_b128 per K half) and their deltas, double-buffered.
-template <unsigned Buffers> struct DenseA8Stage {
-    dense_a8_v4i codes[Buffers][4][64];
-    float deltas[Buffers][2][64];
-};
-// 64 rows x 32 outputs per wave (4 x 2 tiles), rows staged in LDS. The Waves waves of a block share the
-// row tiles: each block pair's codes (64 rows x 64 bytes) and deltas (2 x 64) are loaded from memory
-// once per block, not once per wave (with per-wave loads the operand reads kept the memory and LDS
-// paths as busy as the WMMAs), and each row tile's codes and deltas are read from LDS once for two
-// output tiles. The row tiles run one after another (scheduling barriers keep the compiler from
-// hoisting every tile's operands, which spills): per row tile, 2 x 2 WMMAs, then its 2 x 8 chain steps.
-// Weights stream one block pair ahead per wave. Same WMMAs, epilogue expressions and block order as
-// project_rows_dense_a8_wmma_kernel; one barrier per block pair.
-template <class Site, unsigned Waves, bool SingleLds = false>
-__global__ __launch_bounds__(32U * Waves) void project_rows_dense_a8_wmma_lds2_kernel(Site site, const std::int8_t* codes,
-    const float* deltas) {
-#pragma clang fp contract(off)
-    constexpr unsigned Rows = Site::rows, TM = 4U, TN = 2U, Threads = 32U * Waves;
-    static_assert(Rows % 64U == 0U && Rows <= kDenseA8WideRows && Threads >= 128U);
-    constexpr std::uint32_t pitch = dense_a8_pitch<Rows>();
-    __shared__ DenseA8Stage<SingleLds ? 1U : 2U> stage;
-    const unsigned lane = threadIdx.x & 31U, wave = threadIdx.x / 32U, i = lane & 15U, h = lane >> 4U;
-    constexpr std::uint32_t row_tiles = Rows / 64U;
-    const std::uint32_t width = site.width, outputs = site.outputs, pairs = width / 64U;
-    const std::uint32_t m0 = blockIdx.x % row_tiles * 64U, n0 = (blockIdx.x / row_tiles * Waves + wave) * 16U * TN;
-    const bool active = n0 < outputs;
-    const unsigned char* w[TN];
-#pragma unroll
-    for (unsigned t = 0; t < TN; ++t) {
-        unsigned m; std::uint32_t row;
-        w[t] = segment_row(site.segments, min(min(n0, outputs - 1U) + 16U * t + i, outputs - 1U), width, m, row);
-    }
-    const unsigned slot = (threadIdx.x / 2U) % 64U, half = threadIdx.x % 2U;
-    const std::uint32_t slot_row = m0 + 16U * (slot / 16U) + 8U * (slot % 2U) + (slot % 16U) / 2U;
-    const auto* code_src = codes + static_cast<std::uint64_t>(slot_row) * width + 32U * half;
-    const unsigned dq = threadIdx.x % 32U;
-    const float* delta_src = deltas + (dq / 16U) * pitch + m0 + 4U * (dq % 16U);
-    const bool stage_codes = threadIdx.x < 128U, stage_deltas = Waves == 4U ? threadIdx.x < 32U : threadIdx.x >= 128U && threadIdx.x < 160U;
-    dense_a8_v4i sc[2];
-    float4 sd;
-    const auto load = [&](std::uint32_t p) {
-        if (stage_codes) {
-            const auto* x = reinterpret_cast<const dense_a8_v4i*>(code_src + 64U * p);
-            sc[0] = x[0]; sc[1] = x[1];
-        }
-        if (stage_deltas) sd = *reinterpret_cast<const float4*>(delta_src + 2U * p * pitch);
-    };
-    const auto store = [&](unsigned buffer) {
-        if (stage_codes) { stage.codes[buffer][2U * half][slot] = sc[0]; stage.codes[buffer][2U * half + 1U][slot] = sc[1]; }
-        if (stage_deltas) *reinterpret_cast<float4*>(&stage.deltas[buffer][dq / 16U][4U * (dq % 16U)]) = sd;
-    };
-    float acc[TM][TN][8];
-#pragma unroll
-    for (unsigned t = 0; t < TM; ++t)
-#pragma unroll
-        for (unsigned u = 0; u < TN; ++u)
-#pragma unroll
-            for (unsigned e = 0; e < 8U; ++e) acc[t][u][e] = 0.0F;
-    constexpr int kMagic = 0x4B400000;
-    constexpr float kMagicF = 12582912.0F;
-    const dense_a8_v8i magic{kMagic, kMagic, kMagic, kMagic, kMagic, kMagic, kMagic, kMagic};
-    unsigned next[TN][17];
-    const auto fetch = [&](std::uint32_t pair) {
-#pragma unroll
-        for (unsigned u = 0; u < TN; ++u) {
-            const auto* q4 = ::strix::weight::hip::Q8SignedSource::paired_blocks(w[u],pair);
-            const DenseA8Dword4 c0 = q4[0], c1 = q4[1], c2 = q4[2], c3 = q4[3];
-            const unsigned last = ::strix::weight::hip::Q8SignedSource::paired_last(w[u],pair);
-            const unsigned q[17]{c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w, c2.x, c2.y, c2.z, c2.w, c3.x, c3.y, c3.z, c3.w, last};
-#pragma unroll
-            for (unsigned k = 0; k < 17U; ++k) next[u][k] = q[k];
-        }
-    };
-    load(0U);
-    store(0U);
-    if (active) fetch(0U);
-    if (pairs > 1U) load(1U);
-    __syncthreads();
-    for (std::uint32_t p = 0; p < pairs; ++p) {
-        const unsigned buffer = SingleLds ? 0U : p & 1U;
-        if (active) {
-            dense_a8_v4i wb[2][TN][2];
-            float dw[2][TN];
-#pragma unroll
-            for (unsigned u = 0; u < TN; ++u) {
-                const unsigned (&q)[17] = next[u];
-                dw[0][u] = static_cast<float>(__ushort_as_half(static_cast<unsigned short>(q[0] & 0xffffU)));
-                dw[1][u] = static_cast<float>(__ushort_as_half(static_cast<unsigned short>(q[8] >> 16U)));
-                asm volatile("" : "+v"(dw[0][u]), "+v"(dw[1][u]));
-#pragma unroll
-                for (unsigned k = 0; k < 4U; ++k) {
-                    wb[0][u][0][k] = static_cast<int>(__builtin_amdgcn_alignbyte(q[k + 1U], q[k], 2U));
-                    wb[0][u][1][k] = static_cast<int>(__builtin_amdgcn_alignbyte(q[k + 5U], q[k + 4U], 2U));
-                    wb[1][u][0][k] = static_cast<int>(q[9U + k]);
-                    wb[1][u][1][k] = static_cast<int>(q[13U + k]);
-                }
-            }
-            fetch(p + 1U < pairs ? p + 1U : p);
-#pragma unroll
-            for (unsigned s = 0; s < 2U; ++s)
-#pragma unroll
-                for (unsigned t = 0; t < TM; ++t) {
-                    const dense_a8_v4i a0 = stage.codes[buffer][2U * s][16U * t + i], a1 = stage.codes[buffer][2U * s + 1U][16U * t + i];
-                    const float4 lo = *reinterpret_cast<const float4*>(&stage.deltas[buffer][s][16U * t + 8U * h]);
-                    const float4 hi = *reinterpret_cast<const float4*>(&stage.deltas[buffer][s][16U * t + 8U * h + 4U]);
-                    const float da[8]{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-                    dense_a8_v8i c[TN];
-#pragma unroll
-                    for (unsigned u = 0; u < TN; ++u) c[u] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, wb[s][u][0], magic, false);
-#pragma unroll
-                    for (unsigned u = 0; u < TN; ++u) c[u] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, wb[s][u][1], c[u], false);
-#pragma unroll
-                    for (unsigned u = 0; u < TN; ++u)
-#pragma unroll
-                        for (unsigned e = 0; e < 8U; ++e) {
-                            acc[t][u][e] = __builtin_fmaf(dw[s][u] * da[e], __int_as_float(c[u][e]) - kMagicF, acc[t][u][e]);
-#if defined(STRIX_WFMT_CAPTURE) && STRIX_WFMT_CAPTURE
-                            if constexpr (requires { site.capture_partial(acc[t][u][e]); }) site.capture_partial(acc[t][u][e]);
-#endif
-                        }
-                    __builtin_amdgcn_sched_barrier(0);
-                }
-        }
-        // A single LDS image must not be overwritten until every wave has read it.
-        // Register prefetch and the ascending per-Q8-block FMA chain are unchanged.
-        if constexpr (SingleLds) __syncthreads();
-        if (p + 1U < pairs) {
-            store(SingleLds ? 0U : buffer ^ 1U);
-            if (p + 2U < pairs) load(p + 2U);
-        }
-        __syncthreads();
-    }
-    if (!active) return;
-#pragma unroll
-    for (unsigned t = 0; t < TM; ++t)
-#pragma unroll
-        for (unsigned u = 0; u < TN; ++u) {
-            const std::uint32_t n = n0 + 16U * u + i;
-            if (n < outputs)
-#pragma unroll
-                for (unsigned e = 0; e < 8U; ++e) site.store(n, m0 + 16U * t + 8U * h + e, dense_a8_canonical(acc[t][u][e]));
-        }
-}
+#include "core/lowprec_hip/bound_q8_a8.hpp"
 
 // Persistent grids never exceed the blocks that are resident at once.
 template <auto Kernel, unsigned Threads> unsigned resident_blocks(std::uint32_t lds_bytes) {
@@ -1691,6 +1641,13 @@ template <class Site> bool q6_site(const Site& site, Site& result) {
     }
     return true;
 }
+// A decode-window replacement is selected for the whole site so the step, drafter, and verifier read one weight image.
+template <class Site> bool q6_decode_window_site(const Site& site) {
+    if (!q6p::registered_count()) return false;
+    const void* originals[kMaxSegments];
+    for (unsigned m = 0; m < site.segments.count; ++m) originals[m] = site.segments.weights[m];
+    return q6p::decode_window_copies(originals, site.segments.count);
+}
 
 // Rows > 8 tuning overrides: STRIX_Q8_ROWS_WIDE_KERNEL = 0 (one output group per wave,
 // project_wide_rows_kernel), 1 (shared coefficients, C++ FMA chains) or 2 (default:
@@ -1713,10 +1670,10 @@ template <class Site> unsigned stepped_span(const Site& site) {
     for (unsigned r = 0; r < Site::rows; ++r)
         if (reinterpret_cast<std::uintptr_t>(site.input[r]) % 16U) return 0U;
     if (stepped_policy() == 1) return Span;
-    // Measured admission (cold weights, the decode regime, gfx1151): FP32 rows of the
-    // 6144 -> 2560 output projections at 3, 6 and 7 rows (4 and 8 keep the VOPD kernels;
-    // 5 rows and BF16 rows measured no gain).
-    return sizeof(typename Site::Input) == 4U && site.width == 6144U && site.outputs == 2560U &&
+    // Measured admission (cold weights, the decode regime, gfx1151): FP32 rows of the output
+    // projection roles it was measured on (strix/projection_role_policy.hpp kQ8SteppedMeasured)
+    // at 3, 6 and 7 rows (4 and 8 keep the VOPD kernels; 5 rows and BF16 rows measured no gain).
+    return sizeof(typename Site::Input) == 4U && strix::projection_role::q8_stepped_measured(site.width, site.outputs) &&
         (Site::rows == 3U || Site::rows == 6U || Site::rows == 7U) ? Span : 0U;
 }
 inline unsigned narrow_vopd() { static const unsigned vopd = strix::env_number<unsigned>("STRIX_Q8_ROWS_VOPD", 1U); return vopd; }
@@ -1728,57 +1685,10 @@ inline unsigned narrow_fp32_min_width() { static const unsigned w = strix::env_n
 // the projection kernel (no quantizer launch; measured faster in 8-row MTP windows even at one
 // block per CU). STRIX_DENSE_A8_STAGE=0 never stages, =1 stages only up to kDenseA8StageBytes.
 inline unsigned dense_a8_stage_mode() {
-    static const unsigned mode = [] { const char* v = std::getenv("STRIX_DENSE_A8_STAGE"); return v ? static_cast<unsigned>(std::atoi(v)) : 2U; }();
+    static const unsigned mode = [] { const char* v = ::strix::levers::raw("STRIX_DENSE_A8_STAGE"); return v ? static_cast<unsigned>(std::atoi(v)) : 2U; }();
     return mode;
 }
 constexpr std::uint64_t kDenseA8StageBytes = 24U * 1024U;
-// The WMMA projection of 16..256 rows from a quantized slot (barrier-ordered).
-template <class Site> void launch_dense_a8_projection(const Site& site, const DenseA8Slot& slot, hipStream_t stream) {
-    static_assert(Site::rows % 16U == 0U && Site::rows <= kDenseA8WideRows);
-    // Tiles measured in prefill on gfx1151 (T = 1032, 64- and 256-row launches): 4 x 1 is the
-    // fastest for every site (GDN/QSA in and out, shared gate/up and down).
-    const auto tiled = [&]<unsigned TM, unsigned TN>() {
-        constexpr unsigned row_tiles = Site::rows / (16U * TM);
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(project_rows_dense_a8_wmma_kernel<Site, TM, TN>), dim3(row_tiles * ((site.outputs + 64U * TN - 1U) / (64U * TN))),
-            dim3(128U), 0, stream, site, slot.codes, slot.deltas);
-    };
-    constexpr unsigned TM = Site::rows >= 64U ? 4U : Site::rows / 16U;
-    // STRIX_DENSE_A8_TILE=11/12/21/22/41/42 (TM TN) forces one tile shape for every site (tuning).
-    static const unsigned forced = strix::env_number<unsigned>("STRIX_DENSE_A8_TILE", 0U);
-    // Launches of 64k rows take the LDS-staged 4 x 2 form when it still has at least 40 blocks of 8
-    // waves (one per CU): GDN/QSA input and the 256-row output launches; narrower launches (shared
-    // expert gate/up, 64-row QSA output) keep the 4 x 1 form.
-    // STRIX_DENSE_A8_LDS=0 never stages, =2 stages every 64k-row launch; STRIX_DENSE_A8_LDS_WAVES=4|8.
-    static const unsigned lds = strix::env_number<unsigned>("STRIX_DENSE_A8_LDS", 1U);
-    if constexpr (Site::rows % 64U == 0U) {
-        const auto lds_blocks = Site::rows / 64U * ((site.outputs + 255U) / 256U);
-        if (!forced && (lds == 2U || (lds == 1U && lds_blocks >= 40U))) {
-            static const unsigned lds_waves = strix::env_number<unsigned>("STRIX_DENSE_A8_LDS_WAVES", 8U);
-            const auto staged = [&]<unsigned Waves>() {
-                static const unsigned single = strix::env_number<unsigned>("STRIX_INTPREFILL_DENSE_A8_SINGLE_LDS", 0U);
-                const auto launch = [&]<bool Single>() {
-                    hipLaunchKernelGGL(HIP_KERNEL_NAME(project_rows_dense_a8_wmma_lds2_kernel<Site, Waves, Single>),
-                        dim3(Site::rows / 64U * ((site.outputs + 32U * Waves - 1U) / (32U * Waves))), dim3(32U * Waves), 0, stream,
-                        site, slot.codes, slot.deltas);
-                };
-                if (single == 1U) launch.template operator()<true>();
-                else launch.template operator()<false>();
-            };
-            if (lds_waves == 4U) staged.template operator()<4U>(); else staged.template operator()<8U>();
-            return;
-        }
-    }
-    const auto pick = [&]<unsigned M, unsigned N>() {
-        if constexpr (Site::rows % (16U * M) == 0U) { tiled.template operator()<M, N>(); return true; } else return false;
-    };
-    if (forced == 11U && pick.template operator()<1U, 1U>()) return;
-    if (forced == 12U && pick.template operator()<1U, 2U>()) return;
-    if (forced == 21U && pick.template operator()<2U, 1U>()) return;
-    if (forced == 22U && pick.template operator()<2U, 2U>()) return;
-    if (forced == 41U && pick.template operator()<4U, 1U>()) return;
-    if (forced == 42U && pick.template operator()<4U, 2U>()) return;
-    tiled.template operator()<TM, 1U>();
-}
 // GSQ-RCO dense A8 (opt-in by typed segments): the dense A8 quantizer and ascending
 // per-block FMA chain with segments of other GGUF types (gsq_a8_groups.hpp dense_group / dense_entry).
 // A one-scale type's block (32 weights) enters the chain as (s * delta, float(I)) exactly like Q8_0;
@@ -1788,7 +1698,7 @@ template <class Site> void launch_dense_a8_projection(const Site& site, const De
 // chain runs over the superchunk in ascending order; R1 and 2..8-row windows give a row the same bits.
 // Dense A8 admits Q8_0 and, with STRIX_GSQ_Q20_A8=1 (GSQ-RCO files), the GSQ dense types.
 inline bool gsq_dense_enabled() {
-    static const bool on = [] { const char* v = std::getenv("STRIX_GSQ_Q20_A8"); return v && v[0] == '1' && !v[1]; }();
+    static const bool on = [] { const char* v = ::strix::levers::raw("STRIX_GSQ_Q20_A8"); return v && v[0] == '1' && !v[1]; }();
     return on;
 }
 inline bool dense_a8_type(std::uint32_t type) { return type == 8U || (gsq_dense_enabled() && gsq_a8::dense_type(type)); }
@@ -1840,11 +1750,12 @@ __global__ __launch_bounds__(kThreads) void project_rows_dense_a8_gsq_kernel(Sit
 #pragma unroll
             for (unsigned o = 0; o < Outs; ++o) {
                 const std::uint32_t out = min(g * Outs + o, site.outputs - 1U);
-                unsigned m = 0;
-                while (m + 1U < site.segments.count && out >= site.segments.first[m + 1U]) ++m;
+                unsigned m;
+                std::uint32_t local;
+                ::strix::decode::locate(site.segments.first, site.segments.count, out, m, local);
                 const std::uint32_t type = site.segments.types[m] ? site.segments.types[m] : 8U;
                 const unsigned char* row = site.segments.weights[m] +
-                    static_cast<std::uint64_t>(out - site.segments.first[m]) * gsq_a8::dense_row_bytes(type, width);
+                    static_cast<std::uint64_t>(local) * gsq_a8::dense_row_bytes(type, width);
                 gsq_dense_dispatch(type, [&]<std::uint32_t T>() {
                     const auto x = gsq_a8::dense_group<T>(row, b);
 #pragma unroll
@@ -1872,7 +1783,7 @@ template <class Site> void launch_dense_a8_gsq(const Site& site, const DenseA8Sl
     constexpr unsigned Outs = dense_a8_outs_of<Site>();
     const unsigned groups = (site.outputs + Outs - 1U) / Outs;
     constexpr auto kernel = project_rows_dense_a8_gsq_kernel<Site, Outs>;
-    hipLaunchKernelGGL(kernel, dim3(std::min((groups + kWaves - 1U) / kWaves, resident_blocks<kernel, kThreads>(0U))), dim3(kThreads), 0,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(std::min((groups + kWaves - 1U) / kWaves, resident_blocks<kernel, kThreads>(0U))), dim3(kThreads), 0,
         stream, site, slot.codes, slot.deltas);
 }
 
@@ -1884,7 +1795,7 @@ template <class Site> void launch_dense_a8_gsq(const Site& site, const DenseA8Sl
 // 16/32/64).
 #include "moe_core/dense_a8_small.inc"
 // (hip_q8_rows_iu4.hpp: its core includes are at the top of this file)
-#include "hip_q8_rows_iu4.hpp"
+#include "core/lowprec_hip/bound_w4a16.hpp"
 
 template <class Site> void launch_dense_a8(const Site& site, hipStream_t stream, bool any_order) {
     static_assert(Site::rows <= 8U || (Site::rows % 16U == 0U && Site::rows <= kDenseA8WideRows));
@@ -1897,7 +1808,7 @@ template <class Site> void launch_dense_a8(const Site& site, hipStream_t stream,
         if constexpr (Site::rows <= 8U) {
             const auto slot = dense_a8_slot(a8_family_of<Site>());
             const auto items = Site::rows * (site.width / 8U);
-            hipLaunchKernelGGL(dense_a8_quantize_kernel<Site>, dim3((items + kThreads - 1U) / kThreads), dim3(kThreads), 0, stream,
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, dense_a8_quantize_kernel<Site>, dim3((items + kThreads - 1U) / kThreads), dim3(kThreads), 0, stream,
                 site, slot.codes, slot.deltas);
             launch_dense_a8_gsq(site, slot, stream);
             return;
@@ -1907,26 +1818,29 @@ template <class Site> void launch_dense_a8(const Site& site, hipStream_t stream,
         if (reinterpret_cast<std::uintptr_t>(site.segments.weights[m]) % 4U)
             throw std::invalid_argument("q8_rows: dense A8 requires dword-aligned Q8 weights");
     const auto run = [&](auto kernel, unsigned blocks, unsigned threads, std::uint32_t bytes, bool unordered, const std::int8_t* codes,
-                         const float* deltas, const Site& args) {
+                         const float* deltas, const auto& args) {
         if (unordered)
-            hipExtLaunchKernelGGL(kernel, dim3(blocks), dim3(threads), bytes, stream, nullptr, nullptr, hipExtAnyOrderLaunch, args,
+            STRIX_HIP_EXT_LAUNCH_GGL(Rdna3Layout, kernel, dim3(blocks), dim3(threads), bytes, stream, nullptr, nullptr, hipExtAnyOrderLaunch, args,
                 codes, deltas);
-        else hipLaunchKernelGGL(kernel, dim3(blocks), dim3(threads), bytes, stream, args, codes, deltas);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(blocks), dim3(threads), bytes, stream, args, codes, deltas);
     };
     // Rows <= 8 read the segments' Q6P32 copies when every one has a copy (same bits).
     Site q6 = site;
     const bool use_q6 = Site::rows <= 8U && q6_site(site, q6);
     if constexpr (Site::rows >= 2U && Site::rows <= 8U) {
-        if (dense_a8_small_enabled()) {
+        const bool small = dense_a8_small_enabled();
+        // The tile reads the Q8_0 segments: it was timed against dot4 on those, not on Q6P32 copies.
+        if (small || (!use_q6 && dense_a8_row_tile<Site>())) {
             const auto slot = dense_a8_slot(a8_family_of<Site>());
             const auto items = Site::rows * (site.width / 8U);
             // Match the existing direct path: the dependent projection is ordered.
             if (any_order)
-                hipExtLaunchKernelGGL(dense_a8_quantize_kernel<Site>, dim3((items + kThreads - 1U) / kThreads),
+                STRIX_HIP_EXT_LAUNCH_GGL(Rdna3Layout, dense_a8_quantize_kernel<Site>, dim3((items + kThreads - 1U) / kThreads),
                     dim3(kThreads), 0, stream, nullptr, nullptr, hipExtAnyOrderLaunch, site, slot.codes, slot.deltas);
-            else hipLaunchKernelGGL(dense_a8_quantize_kernel<Site>, dim3((items + kThreads - 1U) / kThreads),
+            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, dense_a8_quantize_kernel<Site>, dim3((items + kThreads - 1U) / kThreads),
                 dim3(kThreads), 0, stream, site, slot.codes, slot.deltas);
-            launch_dense_a8_small(site, slot, stream);
+            if (small) launch_dense_a8_small(site, slot, stream);
+            else { dense_a8_row_tile_note_active(Site::rows); launch_dense_a8_projection(site, slot, stream); }
             return;
         }
     }
@@ -1939,9 +1853,11 @@ template <class Site> void launch_dense_a8(const Site& site, hipStream_t stream,
         if (mode && stage + chain <= (mode == 2U ? kLdsBytes : kDenseA8StageBytes)) {
             const auto bytes = static_cast<std::uint32_t>(stage);
             const auto staged = [&]<bool Q6>() {
-                constexpr auto kernel = project_rows_dense_a8_kernel<Site, Outs, true, Q6>;
-                run(kernel, std::min((groups + kWaves - 1U) / kWaves, resident_blocks<kernel, kThreads>(bytes)), kThreads, bytes, any_order,
-                    nullptr, nullptr, Q6 ? q6 : site);
+                launch_dense_a8_cache_policy<Q6>(Q6 ? q6 : site, [&]<class ProjectionSite>(const ProjectionSite& args) {
+                    constexpr auto kernel = project_rows_dense_a8_kernel<ProjectionSite, Outs, true, Q6>;
+                    run(kernel, std::min((groups + kWaves - 1U) / kWaves, resident_blocks<kernel, kThreads>(bytes)),
+                        kThreads, bytes, any_order, nullptr, nullptr, args);
+                });
             };
             if (use_q6) staged.template operator()<true>(); else staged.template operator()<false>();
             return;
@@ -1951,16 +1867,18 @@ template <class Site> void launch_dense_a8(const Site& site, hipStream_t stream,
     const auto items = Site::rows * (site.width / 8U);
     const auto quantizer_blocks = dim3((items + kThreads - 1U) / kThreads);
     if (any_order)
-        hipExtLaunchKernelGGL(dense_a8_quantize_kernel<Site>, quantizer_blocks, dim3(kThreads), 0, stream, nullptr, nullptr,
+        STRIX_HIP_EXT_LAUNCH_GGL(Rdna3Layout, dense_a8_quantize_kernel<Site>, quantizer_blocks, dim3(kThreads), 0, stream, nullptr, nullptr,
             hipExtAnyOrderLaunch, site, slot.codes, slot.deltas);
-    else hipLaunchKernelGGL(dense_a8_quantize_kernel<Site>, quantizer_blocks, dim3(kThreads), 0, stream, site, slot.codes, slot.deltas);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, dense_a8_quantize_kernel<Site>, quantizer_blocks, dim3(kThreads), 0, stream, site, slot.codes, slot.deltas);
     if constexpr (Site::rows <= 8U) {
         constexpr unsigned Outs = dense_a8_outs_of<Site>();
         const unsigned groups = (site.outputs + Outs - 1U) / Outs;
         const auto direct = [&]<bool Q6>() {
-            constexpr auto kernel = project_rows_dense_a8_kernel<Site, Outs, false, Q6>;
-            run(kernel, std::min((groups + kWaves - 1U) / kWaves, resident_blocks<kernel, kThreads>(0U)), kThreads, 0U, false, slot.codes,
-                slot.deltas, Q6 ? q6 : site);
+            launch_dense_a8_cache_policy<Q6>(Q6 ? q6 : site, [&]<class ProjectionSite>(const ProjectionSite& args) {
+                constexpr auto kernel = project_rows_dense_a8_kernel<ProjectionSite, Outs, false, Q6>;
+                run(kernel, std::min((groups + kWaves - 1U) / kWaves, resident_blocks<kernel, kThreads>(0U)),
+                    kThreads, 0U, false, slot.codes, slot.deltas, args);
+            });
         };
         if (use_q6) direct.template operator()<true>(); else direct.template operator()<false>();
     } else launch_dense_a8_projection(site, slot, stream);
@@ -1980,22 +1898,35 @@ template <class Site> void launch_dense_a8_quantized(const Site& site, const Den
     for (unsigned m = 0; m < site.segments.count; ++m)
         if (reinterpret_cast<std::uintptr_t>(site.segments.weights[m]) % 4U)
             throw std::invalid_argument("q8_rows: dense A8 requires dword-aligned Q8 weights");
-    if constexpr (Site::rows <= 8U && iu4_group_of<Site>() != 0U)
+    if constexpr (Site::rows <= 8U && iu4_group_of<Site>() != 0U) {
         if (launch_iu4_rows(site, stream, false, &slot)) return;
+        if constexpr (iu4_partial_segments_of<Site>()) {
+            Site rest = site;
+            if (launch_iu4_partial(site, stream, false, &slot, rest)) { launch_dense_a8_quantized(rest, slot, stream); return; }
+        }
+    }
     if (gsq_segments(site.segments)) {
         if constexpr (Site::rows <= 8U) { launch_dense_a8_gsq(site, slot, stream); return; }
         else throw std::invalid_argument("q8_rows: GSQ dense A8 supports 1..8 rows");
     }
     if constexpr (Site::rows >= 2U && Site::rows <= 8U) {
         if (dense_a8_small_enabled()) { launch_dense_a8_small(site, slot, stream); return; }
+        if (dense_a8_row_tile<Site>()) {
+            dense_a8_row_tile_note_active(Site::rows);
+            launch_dense_a8_projection(site, slot, stream);
+            return;
+        }
     }
     if constexpr (Site::rows > 8U) { launch_dense_a8_projection(site, slot, stream); return; } else {
     constexpr unsigned Outs = dense_a8_outs_of<Site>();
     const unsigned groups = (site.outputs + Outs - 1U) / Outs;
-    const auto project = [&]<bool Q6>(const Site& args) {
-        constexpr auto kernel = project_rows_dense_a8_kernel<Site, Outs, false, Q6>;
-        hipLaunchKernelGGL(kernel, dim3(std::min((groups + kWaves - 1U) / kWaves, resident_blocks<kernel, kThreads>(0U))), dim3(kThreads), 0,
-            stream, args, slot.codes, slot.deltas);
+    const auto project = [&]<bool Q6>(const Site& selected) {
+        launch_dense_a8_cache_policy<Q6>(selected, [&]<class ProjectionSite>(const ProjectionSite& args) {
+            constexpr auto kernel = project_rows_dense_a8_kernel<ProjectionSite, Outs, false, Q6>;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel,
+                dim3(std::min((groups + kWaves - 1U) / kWaves, resident_blocks<kernel, kThreads>(0U))),
+                dim3(kThreads), 0, stream, args, slot.codes, slot.deltas);
+        });
     };
     Site q6;
     if (q6_site(site, q6)) project.template operator()<true>(q6); else project.template operator()<false>(site);
@@ -2003,21 +1934,28 @@ template <class Site> void launch_dense_a8_quantized(const Site& site, const Den
 }
 
 // Lane-output prompt kernel (project_wide_rows_lane_kernel): STRIX_Q8_ROWS_LANE=0 keeps the VOPD
-// kernels above. Its repacked weights are cached per site type in two slots keyed by the weight
-// pointers and shape: an engine's weights never change, and a prefill block runs a site's launches of
-// one layer back to back, so each matrix is repacked once per (layer, block). Code that rewrites weight
-// bytes in place (the projection probes) calls invalidate_lane_weights() first.
+// kernels above. Its repacked weights are keyed by the weight pointers and shape (the image depends on
+// nothing else): weights are immutable until their backing is retired. Images stay resident under one process budget
+// (strix/core/pack_residency.hpp: the capacity owner's grant, else the free-memory share at first use;
+// STRIX_Q8_ROWS_LANE_RESIDENT_MIB requests a cap, 0 = off),
+// so a decode round, which visits every layer once, repacks nothing after its first
+// use; images past the budget use two scratch slots per site type, where a prefill block runs a site's
+// launches of one layer back to back (one repack per (layer, block)). Code that rewrites weight bytes in
+// place (the projection probes) calls invalidate_lane_weights() first. Model residency retires the device ranges.
 inline bool lane_enabled() { static const bool on = strix::env_number<unsigned>("STRIX_Q8_ROWS_LANE", 1U) != 0U; return on; }
 inline std::atomic<unsigned>& lane_epoch() { static std::atomic<unsigned> epoch{0U}; return epoch; }
 inline void invalidate_lane_weights() { lane_epoch().fetch_add(1U, std::memory_order_relaxed); }
 template <class Site> constexpr bool lane_site() {
     return Site::rows >= 16U && Site::rows % 16U == 0U && fused_fma_of<Site>();
 }
-// Even chunk counts (two steps per asm block) and at least 32 output groups (one block per group: the
-// 1280-output shared gate/up launch, 20 blocks, is slower than the VOPD kernel; STRIX_Q8_ROWS_LANE_MIN_OUTPUTS).
+// Even chunk counts (two steps per asm block), at least 32 output groups and at least 32 rows: the shared rule and
+// its measured regimes are in strix/core/q8_lane_policy.hpp (STRIX_Q8_ROWS_LANE_MIN_OUTPUTS, STRIX_Q8_ROWS_LANE_MIN_ROWS;
+// 16-row decode windows take the VOPD kernels, same bits).
 template <class Site> bool lane_admits(const Site& site) {
-    static const unsigned min_outputs = strix::env_number<unsigned>("STRIX_Q8_ROWS_LANE_MIN_OUTPUTS", 2048U);
-    return lane_enabled() && site.width % 512U == 0U && site.outputs >= min_outputs;
+    namespace lane = strix::core::q8_lane;
+    static const unsigned min_outputs = strix::env_number<unsigned>("STRIX_Q8_ROWS_LANE_MIN_OUTPUTS", lane::kMinOutputs);
+    static const unsigned min_rows = strix::env_number<unsigned>("STRIX_Q8_ROWS_LANE_MIN_ROWS", lane::kMinRows);
+    return lane::admits(lane_enabled(), Site::rows, site.width, site.outputs, min_rows, min_outputs);
 }
 struct LaneBuffer {
     void* base = nullptr;
@@ -2032,36 +1970,118 @@ struct LaneBuffer {
     }
 };
 struct LaneWeights { const unsigned char* codes; const std::uint16_t* scales; };
+// What a repacked image depends on (lane_pack_weights_kernel reads only these and the weight bytes).
+struct LaneKey {
+    const unsigned char* weights[kMaxSegments]{};
+    std::uint32_t first[kMaxSegments + 1U]{}, width = 0, outputs = 0;
+    unsigned count = 0;
+    bool operator==(const LaneKey& o) const {
+        bool same = width == o.width && outputs == o.outputs && count == o.count;
+        for (unsigned m = 0; same && m < count; ++m) same = weights[m] == o.weights[m] && first[m + 1U] == o.first[m + 1U];
+        return same;
+    }
+    bool uses(strix::core::PackWeightRange range) const noexcept {
+        for (unsigned m = 0; m < count; ++m)
+            if (range.contains(weights[m])) return true;
+        return false;
+    }
+};
 template <class Site> LaneWeights lane_weights(const Site& site, hipStream_t stream) {
     struct Slot {
         LaneBuffer buffer;
-        const unsigned char* weights[kMaxSegments]{};
-        std::uint32_t first[kMaxSegments + 1U]{}, width = 0, outputs = 0;
-        unsigned count = 0, epoch = ~0U;
+        std::optional<LaneKey> key;
+        unsigned epoch = ~0U;
         std::uint64_t used = 0;
     };
-    static Slot slots[2];
-    static std::uint64_t clock = 0;
+    using Retirement = strix::core::PackWeightRetirement;
+    struct Cache {
+        Slot slots[2];
+        strix::core::ResidentPackTable<LaneKey> resident;
+        std::uint64_t clock = 0;
+        Retirement retirement{this, [](void* opaque, strix::core::PackWeightRange range) noexcept {
+            auto& cache = *static_cast<Cache*>(opaque);
+            const auto uses = [&](const LaneKey& key) noexcept { return key.uses(range); };
+            cache.resident.retire_if(uses);
+            for (auto& slot : cache.slots)
+                if (slot.key && uses(*slot.key)) slot.key.reset();
+        }};
+    };
+    static Cache cache;
+    const auto lock = Retirement::lock_cache();
+    auto& slots = cache.slots;
+    auto& resident = cache.resident;
+    auto& clock = cache.clock;
     const std::uint32_t groups = (site.outputs + kLaneOutputs - 1U) / kLaneOutputs, chunks = site.width / 256U;
     const std::uint64_t code_bytes = static_cast<std::uint64_t>(groups) * kLaneOutputs * site.width;
-    const auto split = [&](Slot& s) {
-        return LaneWeights{static_cast<const unsigned char*>(s.buffer.base),
-            reinterpret_cast<const std::uint16_t*>(static_cast<const unsigned char*>(s.buffer.base) + code_bytes)};
+    const std::uint64_t image_bytes = code_bytes + static_cast<std::uint64_t>(groups) * chunks * kLaneOutputs * 8U * 2U;
+    const auto split = [&](void* base) {
+        return LaneWeights{static_cast<const unsigned char*>(base),
+            reinterpret_cast<const std::uint16_t*>(static_cast<const unsigned char*>(base) + code_bytes)};
     };
+    LaneKey key;
+    key.width = site.width; key.outputs = site.outputs; key.count = site.segments.count;
+    for (unsigned m = 0; m < key.count; ++m) { key.weights[m] = site.segments.weights[m]; key.first[m + 1U] = site.segments.first[m + 1U]; }
     const unsigned epoch = lane_epoch().load(std::memory_order_relaxed);
-    for (auto& s : slots) {
-        bool same = s.buffer.base && s.epoch == epoch && s.width == site.width && s.outputs == site.outputs && s.count == site.segments.count;
-        for (unsigned m = 0; same && m < s.count; ++m)
-            same = s.weights[m] == site.segments.weights[m] && s.first[m + 1U] == site.segments.first[m + 1U];
-        if (same) { s.used = ++clock; return split(s); }
+    auto& budget = strix::core::q8_lane_residency_budget();
+    auto& arena = strix::core::q8_lane_residency_arena();
+    const auto eager = [&] {
+        hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(stream, &capture) != hipSuccess) { (void)hipGetLastError(); return false; }
+        return capture == hipStreamCaptureStatusNone;
+    };
+    if (resident.has_stale(epoch) && eager()) {
+        if (hipDeviceSynchronize() != hipSuccess) throw std::runtime_error("q8_rows: lane resident release");
+        for (const auto& e : resident.take_stale(epoch, budget)) {
+            const auto address = reinterpret_cast<std::uintptr_t>(e.base);
+            if (arena.owns(address)) arena.release(address, e.bytes);
+            else if (hipFree(e.base) != hipSuccess) throw std::runtime_error("q8_rows: lane resident release");
+        }
     }
-    Slot& s = slots[0].used <= slots[1].used ? slots[0] : slots[1];
-    s.buffer.reserve(code_bytes + static_cast<std::uint64_t>(groups) * chunks * kLaneOutputs * 8U * 2U);
-    s.width = site.width; s.outputs = site.outputs; s.count = site.segments.count; s.epoch = epoch; s.used = ++clock;
-    for (unsigned m = 0; m < s.count; ++m) { s.weights[m] = site.segments.weights[m]; s.first[m + 1U] = site.segments.first[m + 1U]; }
-    const auto result = split(s);
+    if (void* hit = resident.find(key, epoch)) return split(hit);
+    for (auto& s : slots)
+        if (s.buffer.base && s.epoch == epoch && s.key && *s.key == key) { s.used = ++clock; return split(s.buffer.base); }
+    void* base = nullptr;
+    if (!budget.resolved() && !budget.owner_managed() && eager()) {
+        // No capacity owner bound (every engine except a DeepSeek pair rank): the incumbent first-use share.
+        std::size_t free_bytes = 0, total_bytes = 0;
+        if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) { (void)hipGetLastError(); free_bytes = 0; }
+        static const std::uint64_t request =
+            strix::env_number<std::uint64_t>("STRIX_Q8_ROWS_LANE_RESIDENT_MIB", strix::core::PackResidencyBudget::kAuto);
+        budget.resolve_first_use(free_bytes, request);
+    }
+    if (budget.can_admit(image_bytes) && eager()) {
+        // Capture and allocation failure use the same scratch path as a capacity decline. Images go into shared slabs
+        // (strix/core/pack_residency.hpp PackSlabArena): one allocation per slab, not one per image.
+        std::uintptr_t at = arena.take(image_bytes);
+        if (at == 0U) {
+            if (const auto slab = arena.slab_for(image_bytes, budget.budget()); slab != 0U) {
+                void* p = nullptr;
+                if (hipMalloc(&p, slab) == hipSuccess) {
+                    arena.add(reinterpret_cast<std::uintptr_t>(p), slab);
+                    at = arena.take(image_bytes);
+                } else {
+                    (void)hipGetLastError();
+                }
+            }
+        }
+        if (at != 0U) {
+            if (budget.admit(image_bytes)) {
+                base = reinterpret_cast<void*>(at);
+                resident.add(key, base, image_bytes, epoch);
+            } else {
+                arena.release(at, image_bytes);
+            }
+        }
+    }
+    if (!base) {
+        Slot& s = slots[0].used <= slots[1].used ? slots[0] : slots[1];
+        s.buffer.reserve(image_bytes);
+        s.key = key; s.epoch = epoch; s.used = ++clock;
+        base = s.buffer.base;
+    }
+    const auto result = split(base);
     const std::uint64_t threads = static_cast<std::uint64_t>(groups) * chunks * kLaneOutputs * 16U;
-    hipLaunchKernelGGL(lane_pack_weights_kernel<Site>, dim3(static_cast<unsigned>((threads + 255U) / 256U)), dim3(256U), 0, stream, site,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, lane_pack_weights_kernel<Site>, dim3(static_cast<unsigned>((threads + 255U) / 256U)), dim3(256U), 0, stream, site,
         const_cast<unsigned char*>(result.codes), const_cast<std::uint16_t*>(result.scales), groups);
     return result;
 }
@@ -2071,7 +2091,7 @@ template <class Site, unsigned W> void launch_lane_waves(const Site& site, hipSt
     rows.reserve(static_cast<std::uint64_t>(Site::rows) * site.width * 4U);
     auto* x = static_cast<float*>(rows.base);
     // Barrier-ordered: the packed rows are shared by every launch of this site type.
-    hipLaunchKernelGGL(lane_pack_rows_kernel<Site>, dim3((Site::rows * site.width + 255U) / 256U), dim3(256U), 0, stream, site, x);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, lane_pack_rows_kernel<Site>, dim3((Site::rows * site.width + 255U) / 256U), dim3(256U), 0, stream, site, x);
     const unsigned blocks = (site.outputs + kLaneOutputs - 1U) / kLaneOutputs * (Site::rows / (kLaneRows * W));
     // STRIX_Q8_ROWS_LANE_STAGE = 2 | 4 | 8 (default) steps per barrier; STRIX_Q8_ROWS_LANE_PREFETCH=0 drops the
     // scalar-cache prefetch; STRIX_Q8_ROWS_LANE_EXP: timing ablations of builds with -DSTRIX_Q8_ROWS_LANE_ABLATIONS.
@@ -2079,12 +2099,12 @@ template <class Site, unsigned W> void launch_lane_waves(const Site& site, hipSt
     static const unsigned exp = strix::env_number<unsigned>("STRIX_Q8_ROWS_LANE_EXP", 0U);
     const auto run = [&]<unsigned Exp>() {
         if (stage == 2U)
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(project_wide_rows_lane_kernel<Site, W, 2U, Exp>), dim3(blocks), dim3(32U * W), 0, stream, site,
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_wide_rows_lane_kernel<Site, W, 2U, Exp>), dim3(blocks), dim3(32U * W), 0, stream, site,
                 weights.codes, weights.scales, x);
         else if (stage == 4U)
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(project_wide_rows_lane_kernel<Site, W, 4U, Exp>), dim3(blocks), dim3(32U * W), 0, stream, site,
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_wide_rows_lane_kernel<Site, W, 4U, Exp>), dim3(blocks), dim3(32U * W), 0, stream, site,
                 weights.codes, weights.scales, x);
-        else hipLaunchKernelGGL(HIP_KERNEL_NAME(project_wide_rows_lane_kernel<Site, W, 8U, Exp>), dim3(blocks), dim3(32U * W), 0, stream, site,
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_wide_rows_lane_kernel<Site, W, 8U, Exp>), dim3(blocks), dim3(32U * W), 0, stream, site,
                 weights.codes, weights.scales, x);
     };
 #ifdef STRIX_Q8_ROWS_LANE_ABLATIONS
@@ -2116,15 +2136,34 @@ template <class Site> void launch_lane(const Site& site, hipStream_t stream) {
 // packet's barrier bit: the caller guarantees the projection neither reads nor writes what
 // the previously queued kernel touches, so it may start while that kernel still runs.
 // a8 selects the dense A8 profile arithmetic (launch_dense_a8).
+// Paired-store Sites (paired_store_of): the interleaved walk exists in the direct Q8_0 form only, so this overload
+// launches that form and nothing else (no A8 / Q6P32 / staged / VOPD / IU4 path is instantiated for them).
+template <class Site>
+    requires(paired_store_of<Site>())
+void launch(const Site& site, bool a8, hipStream_t stream, bool any_order = false) {
+    constexpr unsigned Outs = outs_of<Site, false>();
+    if (a8) throw std::invalid_argument("q8_rows paired store: no dense A8 form");
+    if (site.pair_first % 2U != 0U || site.pair_first + 2U * site.pair_half != site.outputs)
+        throw std::invalid_argument("q8_rows paired store: pair_first even and pair_first + 2 pair_half == outputs");
+    const unsigned blocks = ((site.outputs + Outs - 1U) / Outs + kWaves - 1U) / kWaves;
+    constexpr auto kernel = project_rows_kernel<Site, Outs, false>;
+    if (any_order)
+        STRIX_HIP_EXT_LAUNCH_GGL(Rdna3Layout, kernel, dim3(blocks), dim3(kThreads), 0U, stream, nullptr, nullptr, hipExtAnyOrderLaunch, site);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(blocks), dim3(kThreads), 0U, stream, site);
+}
 template <class Site> void launch(const Site& site, bool a8, hipStream_t stream, bool any_order = false) {
+    static_assert(!head_input_of<Site>(), "q8_rows: head-input Sites launch through launch_heads");
 #if defined(STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS)
     if constexpr (Site::rows <= 8U && requires { Site::dense_trellis_inputs; }) {
         if (hip_dense_trellis_active() && hip_dense_trellis_permitted()) {
             Site remaining = site;
             remaining.segments = {}; remaining.outputs = 0U;
+            if constexpr (requires { site.compact_segments; }) remaining.compact_segments = 0U;
             bool replaced = false;
             for (unsigned m = 0; m < site.segments.count; ++m) {
                 HipDenseTrellisRows views{};
+                if constexpr (requires { site.compact_segments; })
+                    views.compact_output = compact_prefill_segment(site.compact_segments, m);
                 for (unsigned r = 0; r < Site::rows; ++r) {
                     views.input[r] = static_cast<const std::uint16_t*>(site.input[r]);
                     views.output[r] = site.output[m][r];
@@ -2134,6 +2173,8 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
                     replaced = true;
                 } else {
                     const auto n = remaining.segments.count++;
+                    if constexpr (requires { site.compact_segments; })
+                        remaining.compact_segments |= static_cast<unsigned>(views.compact_output) << n;
                     remaining.segments.weights[n] = site.segments.weights[m];
                     remaining.segments.first[n + 1U] = remaining.segments.first[n] + outputs;
                     remaining.outputs += outputs;
@@ -2147,18 +2188,24 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
         }
     }
 #endif
-    if constexpr (Site::rows <= 8U && iu4_group_of<Site>() != 0U)
+    if constexpr (Site::rows <= 8U && iu4_group_of<Site>() != 0U) {
         if (launch_iu4_rows(site, stream, any_order, nullptr)) return;
+        if constexpr (iu4_partial_segments_of<Site>()) {
+            Site rest = site;  // the uncopied segments; disjoint outputs, same inputs as the INT4 launch
+            if (launch_iu4_partial(site, stream, any_order, nullptr, rest)) { launch(rest, a8, stream, any_order); return; }
+        }
+    }
     if (a8) { launch_dense_a8(site, stream, any_order); return; }
-    const auto start = [&](auto kernel, unsigned blocks, unsigned threads, std::uint32_t bytes, const Site& args) {
+    const auto start = [&](auto kernel, unsigned blocks, unsigned threads, std::uint32_t bytes, const auto& args) {
         if (any_order)
-            hipExtLaunchKernelGGL(kernel, dim3(blocks), dim3(threads), bytes, stream, nullptr, nullptr, hipExtAnyOrderLaunch, args);
-        else hipLaunchKernelGGL(kernel, dim3(blocks), dim3(threads), bytes, stream, args);
+            STRIX_HIP_EXT_LAUNCH_GGL(Rdna3Layout, kernel, dim3(blocks), dim3(threads), bytes, stream, nullptr, nullptr, hipExtAnyOrderLaunch, args);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(blocks), dim3(threads), bytes, stream, args);
     };
     const auto groups_for = [&](unsigned outs, unsigned waves) { return ((site.outputs + outs - 1U) / outs + waves - 1U) / waves; };
-    // Q6P32 copies are looked up only on the project_rows_kernel paths (the VOPD and wide
-    // kernels keep the Q8_0 tensors; the bits are the same either way).
+    // Decode-window replacements extend Q6P32 dispatch to FP32 VOPD and bypass the BF16 VOPD body.
+    // Other Q6P32 registrations retain their existing row-kernel admission.
     Site q6;
+    [[maybe_unused]] const bool lossy = Site::rows <= 8U && q6_decode_window_site(site) && q6_site(site, q6);
     // Verify windows of 4 and 8 rows: the 4-output x 4-row VOPD kernels with 1 or 2 waves per
     // block. Default: FP32 inputs of width >= 1024 (GDN and QSA output projections), which are
     // compute-bound at T = 4/8. BF16 inputs are at DRAM bandwidth there and the staged
@@ -2170,16 +2217,37 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
             constexpr unsigned waves = Site::rows / 4U;
             const unsigned blocks = (site.outputs + 3U) / 4U;
             if constexpr (sizeof(typename Site::Input) == 2U) {
-                if (narrow_vopd() == 2U) {
+                if (narrow_vopd() == 2U && !lossy) {
                     constexpr auto kernel = project_wide_rows_vopd_bf16_kernel<Site>;
                     start(kernel, blocks, 32U * waves, 0U, site);
                     return;
                 }
             } else if (site.width >= narrow_fp32_min_width()) {
-                constexpr auto kernel = project_wide_rows_coef_kernel<Site, 4U, 4U, 4U, true>;
-                start(kernel, blocks, 32U * waves, 0U, site);
+                if (lossy) start(project_wide_rows_coef_kernel<Site, 4U, 4U, 4U, true, true>, blocks, 32U * waves, 0U, q6);
+                else start(project_wide_rows_coef_kernel<Site, 4U, 4U, 4U, true>, blocks, 32U * waves, 0U, site);
                 return;
             }
+        }
+    }
+    if constexpr (short_k_q8_of<Site>()) {
+        if (site.width == ShortQ8::width && site.segments.count == 1U && site.segments.types[0] == 0U &&
+            site.segments.first[1] == site.outputs && short_k_q8_enabled() && !lossy && !q6_site(site, q6)) {
+            using Short = ShortQ8Site<Site>;
+            start(project_rows_kernel<Short, 1U, false>, groups_for(1U, ShortQ8::waves),
+                  Short::short_k_threads, 0U, Short{site});
+            return;
+        }
+    }
+    // Verify windows of 6 and 7 rows, FP32 inputs from kPaddedMinWidth up: the 8-row VOPD kernel over PaddedRows (the
+    // last row read again for the missing rows, never stored); it also replaces the stepped kernel there.
+    // STRIX_Q8_ROWS_VOPD=0 disables this with the 4/8-row path.
+    if constexpr (fused_fma_of<Site>() && sizeof(typename Site::Input) == 4U && (Site::rows == 6U || Site::rows == 7U)) {
+        if (!a8 && narrow_vopd() != 0U && site.width >= std::max(kPaddedMinWidth, narrow_fp32_min_width())) {
+            PaddedRows<Site, 8U> padded{};
+            static_cast<Site&>(padded) = lossy ? q6 : site;
+            if (lossy) start(project_wide_rows_coef_kernel<PaddedRows<Site, 8U>, 4U, 4U, 4U, true, true>, (site.outputs + 3U) / 4U, 64U, 0U, padded);
+            else start(project_wide_rows_coef_kernel<PaddedRows<Site, 8U>, 4U, 4U, 4U, true>, (site.outputs + 3U) / 4U, 64U, 0U, padded);
+            return;
         }
     }
     if constexpr (Site::rows > 8U) {
@@ -2254,7 +2322,63 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
     }
 }
 
-#include "hip_dense_a8g64.hpp"
+// Prefer the alternate weight view for narrow decode. Other schedules and
+// externally prepared weights keep the ordinary operands and launch policy.
+template <class Site>
+void launch_resident_q8_rows(const Site& site, const std::array<std::uintptr_t, kMaxSegments>& planes4,
+    bool a8, hipStream_t stream, const DenseA8Slot* quantized = nullptr) {
+    if constexpr (Site::rows <= 2U) {
+        if ((!a8 || Site::rows == 1U) && std::ranges::any_of(planes4, [](auto address) { return address != 0U; }) &&
+            !q6p::registered_count() && !q6p::iu4::count() &&
+            !q6p::iu4::tap_active() && !gsq_segments(site.segments)) {
+#if defined(STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS)
+            if constexpr (requires { Site::dense_trellis_inputs; }) {
+                if (hip_dense_trellis_active() && hip_dense_trellis_permitted()) {
+                    launch(site, a8, stream);
+                    return;
+                }
+            }
+#endif
+            RowsPlanes4Site<Site> packed{site, 0U};
+            for (unsigned segment = 0U; segment < site.segments.count; ++segment) {
+                const auto address = planes4[segment];
+                if (address) {
+                    packed.segments.weights[segment] = reinterpret_cast<const unsigned char*>(address);
+                    packed.packed_segments |= 1U << segment;
+                }
+            }
+            if (packed.packed_segments) {
+                if (quantized) launch_dense_a8_quantized(packed, *quantized, stream);
+                else if (a8) launch_dense_a8(packed, stream, false);
+                else launch_planes4_rows(packed, stream);
+                return;
+            }
+        }
+    }
+    if (quantized) launch_dense_a8_quantized(site, *quantized, stream);
+    else launch(site, a8, stream);
+}
+
+// Head rows (strix/decode_head_rows.hpp): the H GEMVs of a head-input Site in ONE launch of the direct kernel (no
+// Q6P32 copy / A8 / IU4 / staging), so every output has the same loads, products and tree as the per-head launches
+// (bitwise). Site: head_input, head_outputs, input_stride (elements between two heads' input rows), one segment of
+// heads * head_outputs rows. Rows 1..8 (verify windows): every (output, row) accumulator visits the same columns in
+// the same order with the same products whatever Rows and Outs are, and the reduce-scatter adds the same operands in
+// the same lane order for any number of pairs, so a row of an R-row launch has the bits of the one-row launch while
+// the weight is read once for all R rows.
+template <class Site> void launch_heads(const Site& site, hipStream_t stream) {
+    static_assert(head_input_of<Site>() && Site::rows >= 1U && Site::rows <= 8U, "q8_rows heads: 1..8 rows, head-input Site");
+    constexpr unsigned Outs = outs_of<Site, false>();
+    const ::strix::decode::HeadRows plan{site.outputs / (site.head_outputs ? site.head_outputs : 1U), site.head_outputs,
+                                         site.input_stride};
+    if (const char* refusal = ::strix::decode::head_rows_refusal(plan, site.width, Outs)) throw std::invalid_argument(refusal);
+    if (plan.heads * site.head_outputs != site.outputs || site.width % 32U != 0U)
+        throw std::invalid_argument("q8_rows heads: outputs must be heads x head_outputs, width a multiple of 32");
+    const unsigned blocks = ((site.outputs + Outs - 1U) / Outs + kWaves - 1U) / kWaves;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_kernel<Site, Outs, false>), dim3(blocks), dim3(kThreads), 0, stream, site);
+}
+
+#include "core/lowprec_hip/bound_q8_a8_g64.hpp"
 #include "hip_dense_f16_wmma.hpp"
 
 } // namespace strix::q8_rows

@@ -9,3 +9,7 @@ endif()
 strix_servespec_host_test(NAME strix-row-budget-tests
     SOURCES tests/row_budget_tests.cpp
     LIBS strix_serve)
+
+strix_servespec_host_test(NAME strix-resident-lane-pool-tests
+    SOURCES tests/serve/resident_lane_pool_tests.cpp
+    LIBS strix_serve Threads::Threads)

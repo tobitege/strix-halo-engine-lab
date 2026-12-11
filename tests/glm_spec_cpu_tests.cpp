@@ -10,6 +10,8 @@
 // usage: glm_spec_cpu_tests [tokens=2300] [seed=7] [mutant=0]   (mutant 1..3 must FAIL: the checks are not vacuous)
 #include "glm/spec/glm_spec_host.hpp"
 #include "glm/spec/glm_spec_merge.hpp"
+#include "serve/pair_verify_device.hpp"
+#include "strix/spec/selector/drafting.hpp"
 
 #include <bit>
 #include <cmath>
@@ -20,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <span>
 #include <limits>
 #include <string>
 #include <vector>
@@ -36,6 +39,36 @@ int g_mutant = 0;  // negative controls: 1 commit one row too many, 2 rows see t
 void check(bool ok, const std::string& what) {
     std::printf("%s %s\n", ok ? "OK  " : "FAIL", what.c_str());
     if (!ok) ++failures;
+}
+
+void head_argmax_adapter() {
+    const std::array first{-2.0F, -0.0F, 0.0F};
+    const std::array second{0.0F, -1.0F};
+    const auto a = host::argmax_local(first, 77'440U);
+    const auto b = host::argmax_local(second, 77'443U);
+    const auto ab = host::argmax_merge(a, b);
+    const auto ba = host::argmax_merge(b, a);
+    check(a.id == 77'441U && b.id == 77'443U && ab.id == a.id && ba.id == a.id &&
+              std::bit_cast<std::uint32_t>(ab.value) == 0x80000000U &&
+              std::bit_cast<std::uint32_t>(ba.value) == 0x80000000U,
+          "host head argmax preserves shard offsets, first max and signed zero");
+
+    const std::array invalid{5.0F, std::numeric_limits<float>::quiet_NaN(),
+                             std::numeric_limits<float>::infinity()};
+    try {
+        (void)host::argmax_local(invalid, 77'440U);
+        check(false, "host head argmax rejects the first non-finite logit");
+    } catch (const host::NonFinite& e) {
+        check(std::string(e.what()) == "non-finite at C5 logits index 1",
+              "host head argmax rejects the first non-finite logit");
+    }
+
+    try {
+        (void)host::argmax_local({}, 0U);
+        check(false, "host head argmax rejects an empty vocabulary slice");
+    } catch (const std::invalid_argument&) {
+        check(true, "host head argmax rejects an empty vocabulary slice");
+    }
 }
 
 std::uint16_t to_f16(float f) {  // round-to-nearest F16 of a small finite value (test weights only)
@@ -245,6 +278,29 @@ void test_accept() {
     const std::uint32_t d1[] = {5, 6, 7}, t1[] = {5, 6, 7, 8};
     auto a = accept_greedy(d1, t1);
     check(a.m == 3 && a.bonus == 8, "accept_greedy: all drafts accepted, bonus = last target");
+    // sampled windows commit by the sampler's accepted count: row 0 rejected with its token equal to the draft (5)
+    // ends the window at row 0, although row 1's (undecided) token equals draft 2
+    a = accept_decided(d1, t1, 0);
+    check(a.m == 0 && a.has_bonus && a.bonus == 5 && a.rows == 1, "accept_decided: same-token rejection at row 0 commits one row");
+    a = accept_decided(d1, t1, 2, kNoFlag, Terminal{kNoFlag, 9});
+    check(a.m == 2 && a.has_bonus && a.bonus == 7 && a.rows == 3, "accept_decided: two accepted, row 2 decides the last token");
+    a = accept_decided(d1, t1, 3, kNoFlag, Terminal{kNoFlag, 2});
+    check(a.m == 2 && a.stop && a.rows == 2, "accept_decided: the budget still ends the window");
+    // a sampled window that decided a stop id (the cycle passes it as the terminal): an accepted stop draft at row 0
+    // ends the request there (one row committed, no bonus), and row 1's non-finite flag is never required, as plain
+    // sampling never processes the stop token as input; without the terminal the same window aborts the request
+    const std::uint32_t d_stop[] = {154820, 6}, t_stop[] = {154820, 6};
+    a = accept_decided(d_stop, t_stop, 1, 1, Terminal{154820, 9});
+    check(!a.abort && a.stop && a.m == 1 && !a.has_bonus && a.rows == 1, "accept_decided: accepted stop at row 0 ends before a flagged row 1");
+    a = accept_decided(d_stop, t_stop, 1, 1, Terminal{kNoFlag, 9});
+    check(a.abort && a.rows == 1, "accept_decided: without the stop terminal the flagged row 1 aborts");
+    bool refused = false;
+    try { (void)accept_decided(d1, std::span<const std::uint32_t>(t1), 4); } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "accept_decided: more accepted rows than drafts refused");
+    refused = false;
+    const std::uint32_t t_bad[] = {5, 9, 7, 8};
+    try { (void)accept_decided(d1, t_bad, 2); } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "accept_decided: an accepted row whose token is not its draft refused");
     const std::uint32_t t2[] = {5, 9, 7, 8};
     a = accept_greedy(d1, t2);
     check(a.m == 1 && a.bonus == 9, "accept_greedy: first mismatch at depth 2 (later equal drafts ignored)");
@@ -734,6 +790,74 @@ void test_adaptive() {
 }
 
 
+// GLM binding of the shared strix::spec Arbiter (glm_spec_run.cpp, resolver row STRIX_SPEC_ARBITER=1): each TP2 rank runs
+// its own Arbiter and both must take the same decision every cycle with no exchange. learn_costs = false plus costs
+// seeded from the replicated CostTable every cycle make decide() a pure function of replicated data, so rank-local walls
+// given to observe() (deliberately different here) never change a decision. Lookup windows stay <= 7 drafts (8 rows:
+// the Engine::mtp catch-up bound), and on a verbatim copy run the byte-priced arbiter does choose lookup.
+void test_arbiter_replica() {
+    namespace ss = strix::spec;
+    std::mt19937_64 rng(11);
+    std::vector<std::uint32_t> truth;  // the target's greedy stream: prompt, then the output
+    for (int i = 0; i < 1500; ++i) truth.push_back(static_cast<std::uint32_t>(rng() % 40U));
+    const std::size_t prompt = truth.size(), copy_end = prompt + 400;
+    for (std::size_t i = 0; i < 400; ++i) truth.push_back(truth[200 + i]);  // verbatim copy of a prompt span
+    for (int i = 0; i < 400; ++i) truth.push_back(static_cast<std::uint32_t>(1000U + rng() % 5000U));  // new text
+    const CostTable table = seeded_cost_table();
+    ss::ArbiterConfig config;
+    config.learn_costs = false;
+    ss::Arbiter rank0(config), rank1(config);
+    ss::ContextProposer prop0, prop1;
+    prop0.commit(std::span<const std::uint32_t>(truth.data(), prompt));
+    prop1.commit(std::span<const std::uint32_t>(truth.data(), prompt));
+    std::mt19937_64 accept_rng(5);
+    std::size_t p = prompt;
+    unsigned cycles = 0, lookup_copy = 0, lookup_new = 0;
+    bool same = true, bounded = true;
+    while (p + 9 < truth.size()) {
+        for (std::uint32_t r = 1; r <= 8; ++r) {
+            rank0.seed_cost(r, static_cast<double>(table.verify_ms[r] + table.catchup_ms));
+            rank1.seed_cost(r, static_cast<double>(table.verify_ms[r] + table.catchup_ms));
+        }
+        const ss::Proposal q0 = prop0.propose({}, 7), q1 = prop1.propose({}, 7);
+        ss::StepInput in0;
+        in0.lookup = &q0;
+        in0.max_rows = 8;
+        in0.context = p;
+        in0.model_max_k = 3;
+        in0.model_pass_tokens = 2.0;
+        in0.model_pass_ms = static_cast<double>(table.verify_ms[3] + table.step_ms + table.catchup_ms);
+        ss::StepInput in1 = in0;
+        in1.lookup = &q1;
+        const ss::Decision d0 = rank0.decide(in0), d1 = rank1.decide(in1);
+        same = same && d0.source == d1.source && d0.k == d1.k && d0.rows == d1.rows;
+        bounded = bounded && d0.k <= 7 && d0.rows <= 8;
+        std::uint32_t m = 0;  // accepted drafts: computed once (both ranks see the same merged argmax)
+        if (d0.source == ss::Source::lookup) {
+            while (m < d0.k && m < q0.tokens.size() && q0.tokens[m] == truth[p + m]) ++m;
+            if (p < copy_end) ++lookup_copy;
+            else ++lookup_new;
+        } else if (d0.source == ss::Source::model) {
+            m = static_cast<std::uint32_t>(accept_rng() % (d0.k + 1U));
+        }
+        const std::span<const std::uint32_t> emitted(truth.data() + p, m + 1U);
+        ss::Outcome o0{d0.source, q0.bucket(), d0.k, m, d0.k + 1U, 40.0 + d0.k, 0.0, p};
+        ss::Outcome o1 = o0;
+        o1.bucket = q1.bucket();
+        o1.verify_ms = 90.0 + 7.0 * d0.k;  // the other rank's local wall differs
+        rank0.observe(o0, emitted);
+        rank1.observe(o1, emitted);
+        prop0.commit(emitted);
+        prop1.commit(emitted);
+        p += m + 1U;
+        ++cycles;
+    }
+    check(same, "arbiter replica: both ranks decide the same in all " + std::to_string(cycles) + " cycles (local walls differ)");
+    check(bounded, "arbiter replica: lookup windows <= 7 drafts / 8 rows");
+    check(lookup_copy > 0, "arbiter replica: lookup chosen on the verbatim copy run (" + std::to_string(lookup_copy) + " cycles)");
+    std::printf("     arbiter replica: lookup cycles on new text %u\n", lookup_new);
+}
+
 // Retained CommExchange inline arithmetic: an independent oracle for the extracted helper.
 void old_inline_merge(std::span<MergeRow> rows, MergeCtl& ctl, std::span<const MergeRow> peer,
                       const MergeCtl& pc, std::uint32_t rank) {
@@ -755,6 +879,22 @@ void old_inline_merge(std::span<MergeRow> rows, MergeCtl& ctl, std::span<const M
 }
 
 void test_merge_rank_order() {
+    // A wide target is still one control and a single packed row span.
+    std::array<MergeRow, 512> wide0{}, wide1{};
+    for (unsigned row = 0; row < wide0.size(); ++row) {
+        wide0[row] = {1.0F, 2U * row + 1U, 2U};
+        wide1[row] = {1.0F, 2U * row, 4U};
+    }
+    MergeCtl c0_wide{}, c1_wide{};
+    c0_wide.replay_flag = 1U;
+    c1_wide.replay_flag = 2U;
+    auto oracle_wide = wide0;
+    auto expected_ctl = c0_wide;
+    old_inline_merge(oracle_wide, expected_ctl, wide1, c1_wide, 0U);
+    merge_rank_order(wide0, c0_wide, wide1, c1_wide, 0U);
+    check(std::memcmp(wide0.data(), oracle_wide.data(), sizeof(wide0)) == 0 &&
+          std::memcmp(&c0_wide, &expected_ctl, sizeof(c0_wide)) == 0, "wide target merge inline oracle");
+
     // All candidates are NaN-free; infinities are excluded here too (head checkpoint owns C5).
     const std::array<MergeRow, 8> r0{{{1, 9, 1}, {2, 8, 2}, {3, 7, 4}, {0.0F, 5, 8},
                                     {-0.0F, 6, 16}, {-4, 3, 32}, {0.0F, 2, 64}, {-0.0F, 1, 128}}};
@@ -815,13 +955,52 @@ void test_merge_rank_order() {
     }
 }
 
+void test_verify_reply() {
+    struct Output {
+        std::vector<std::uint32_t> id, flag;
+        bool replay_flag = false;
+    };
+    strix::spec::PairVerifyReply<MergeCtl, 8> reply{};
+    reply.control.replay_flag = 3U;
+    reply.control.table_version = 12U;
+    reply.picks[0] = {23, 1};
+    reply.picks[1] = {42, 4};
+    MergeCtl control{};
+    const auto out = strix::serve::reply_to_verify<Output>(reply, 2U, control);
+    check(out.id == std::vector<std::uint32_t>{23, 42} && out.flag == std::vector<std::uint32_t>{1, 4} &&
+              out.replay_flag && std::memcmp(&reply.control, &control, sizeof(control)) == 0,
+          "device verify reply preserves picks in row order and the zero normalizer");
+
+    reply.control.mtp_max = -0.0F;
+    reply.control.mtp_sum = 1.234567F;
+    reply.rank1_max = 1.25F;
+    reply.rank1_sum = 5.432101F;
+    MergeCtl oracle = reply.control;
+    MergeCtl peer{};
+    peer.mtp_max = reply.rank1_max;
+    peer.mtp_sum = reply.rank1_sum;
+    old_inline_merge({}, oracle, {}, peer, 0U);
+    (void)strix::serve::reply_to_verify<Output>(reply, 2U, control);
+    check(std::memcmp(&oracle, &control, sizeof(control)) == 0, "scored verify reply matches the rank-order oracle");
+
+    reply.mismatch = 1U;
+    bool threw = false;
+    try { (void)strix::serve::reply_to_verify<Output>(reply, 2U, control); }
+    catch (const std::runtime_error&) { threw = true; }
+    check(threw && std::memcmp(&oracle, &control, sizeof(control)) == 0,
+          "device verify mismatch never publishes control");
+}
+
 int main(int argc, char** argv) {
     const unsigned total = argc > 1 ? static_cast<unsigned>(std::stoul(argv[1])) : 2300;
     const std::uint64_t seed = argc > 2 ? std::stoull(argv[2]) : 7;
     g_mutant = argc > 3 ? std::stoi(argv[3]) : 0;
     try {
+        head_argmax_adapter();
         test_merge_rank_order();
+        test_verify_reply();
         test_adaptive();
+        test_arbiter_replica();
         test_accept();
         test_equivalence(total, seed);
         test_mtp(seed + 1);

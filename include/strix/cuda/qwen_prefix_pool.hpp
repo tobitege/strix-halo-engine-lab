@@ -17,8 +17,8 @@ class SlabPool {
         std::uint64_t budget, row_slot_bytes, row_slots, reserved = 0, live = 0;
         PrefixCacheAllocator allocator;
         std::vector<std::shared_ptr<Slab>> slabs;
-        State(std::uint64_t budget, std::uint64_t row_bytes, std::uint64_t slots, PrefixCacheAllocator allocator)
-            : budget(budget), row_slot_bytes(row_bytes), row_slots(slots), allocator(std::move(allocator)) {}
+        State(std::uint64_t budget_bytes, std::uint64_t row_bytes, std::uint64_t slots, PrefixCacheAllocator alloc)
+            : budget(budget_bytes), row_slot_bytes(row_bytes), row_slots(slots), allocator(std::move(alloc)) {}
     };
     std::shared_ptr<State> state_;
 

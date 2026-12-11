@@ -39,7 +39,7 @@ inline bool prefill_down_lds() {
 inline bool prefill_down_lds_admitted(const PrefillRows& rows) {
     // The scalar contract permits dword-aligned row views. Only vector-store
     // views may use the 16-byte epilogue; other views retain scalar stores.
-    return prefill_down_lds()&&reinterpret_cast<std::uintptr_t>(rows.rawdots.base)%16U==0U&&rows.rawdots.stride%16U==0U;
+    return strix::moe_route_organizations(rows.route_i8,false,prefill_down_lds(),false).lds_epilogue&&reinterpret_cast<std::uintptr_t>(rows.rawdots.base)%16U==0U&&rows.rawdots.stride%16U==0U;
 }
 template<auto Kernel> void prefill_tier_resources() {
     static const bool once=[] {
@@ -70,14 +70,14 @@ __global__ void build_prefill_tiers(PrefillRows view,unsigned* narrow,unsigned* 
     }
 }
 template<bool Q5K,unsigned Tune,bool Reuse>
-__global__ __launch_bounds__(F16Tile<Tune>::Threads) void project_prefill_da16_tier(const unsigned char* gate,const unsigned char* up,
+__global__ __launch_bounds__(F16Tile<Tune>::Threads) void project_quantized_prefill_da16_tier(const unsigned char* gate,const unsigned char* up,
     PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image,const unsigned* list) {
     if constexpr(Tune==88U) {
         using L=F16LdsOf<F16TileX<Tune,0U>>;
         static_assert(F16Tile<Tune>::Batch==64U);
         static_assert(sizeof(typename L::Stage)+sizeof(typename L::Rows)+64U*sizeof(float)+sizeof(unsigned)<=128U*1024U/3U);
     }
-    project_prefill_f16x_da16_entry<Q5K,Tune,Reuse,true,2U>(gate,up,view,hidden,outputs,a16,arrive,image,list);
+    project_quantized_prefill_f16x_da16_entry<Q5K,Tune,Reuse,true,2U>(gate,up,view,hidden,outputs,a16,arrive,image,list);
 }
 template<bool Q51,unsigned Tune,bool Certificate,bool RouteBF16,bool LdsEpi>
 __global__ __launch_bounds__(F16Tile<Tune>::Threads) void down_prefill_da16_tier(const unsigned char* weights,PrefillRows view,
@@ -116,8 +116,8 @@ void launch_prefill_tier(const unsigned char* gate,const unsigned char* up,Prefi
     bool q5k,bool reuse,hipStream_t stream) {
     const dim3 gu(width/(F16Tile<Tune>::Columns/2U),batches);
     const auto project=[&]<bool Q5K,bool Reuse>() {
-        prefill_tier_resources<project_prefill_da16_tier<Q5K,Tune,Reuse>>();
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(project_prefill_da16_tier<Q5K,Tune,Reuse>),gu,dim3(F16Tile<Tune>::Threads),0,stream,
+        prefill_tier_resources<project_quantized_prefill_da16_tier<Q5K,Tune,Reuse>>();
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(project_quantized_prefill_da16_tier<Q5K,Tune,Reuse>),gu,dim3(F16Tile<Tune>::Threads),0,stream,
             gate,up,rows,hidden,width,a16,arrive,image,list);
     };
     if(q5k){if(reuse)project.template operator()<true,true>();else project.template operator()<true,false>();}

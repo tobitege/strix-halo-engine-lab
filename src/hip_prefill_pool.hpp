@@ -60,7 +60,7 @@ class HipPrefillPool {
     int device_ = -1;
 public:
     // Only setup may allocate. Execution always checks the existing reservation.
-    void* get(std::uint64_t need, const char* label, bool setup = false, bool zero = false) {
+    void* get(std::uint64_t need, const char* label, bool setup = false, bool zero = false, bool allow_oom = false) {
         const std::lock_guard lock(mutex_);
         const auto device = hip_prefill_device();
         if (data_ && (device != device_ || (need > bytes_ && !setup)))
@@ -71,7 +71,9 @@ public:
                 if (status != hipSuccess) throw std::runtime_error(std::string(label) + ": " + hipGetErrorString(status));
             };
             void* allocation = nullptr;
-            check(hipMalloc(&allocation, need));
+            const auto allocation_status = hipMalloc(&allocation, need);
+            if (allow_oom && allocation_status == hipErrorOutOfMemory) return nullptr;
+            check(allocation_status);
             if (zero) {
                 const auto status = hipMemset(allocation, 0, need);
                 if (status != hipSuccess) { (void)hipFree(allocation); check(status); }
@@ -86,6 +88,15 @@ public:
             data_ = allocation; bytes_ = need; device_ = device; ++generation_;
         }
         return data_;
+    }
+    // Execution-side lookup that never allocates or throws: the reservation if it holds `need` bytes on this device.
+    void* reserved(std::uint64_t need) const {
+        const std::lock_guard lock(mutex_);
+        return data_ && need <= bytes_ && hip_prefill_device() == device_ ? data_ : nullptr;
+    }
+    bool empty() const {
+        const std::lock_guard lock(mutex_);
+        return data_ == nullptr;
     }
     std::uint64_t generation() const {
         const std::lock_guard lock(mutex_);

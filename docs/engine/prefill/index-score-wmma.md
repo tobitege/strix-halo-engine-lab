@@ -58,6 +58,28 @@ The existing selector and its descending-score/ascending-block tie rule are
 unchanged. Changed FP32 score reductions can change the selected set, including
 ties at the cutoff. Group maxima are produced from the candidate scores.
 
+## Score forms and the mixed threshold band
+
+The scorer's forms are traits (`include/strix/qsa_index_score_form.hpp`); every
+default keeps the `idxscore16` single-panel kernel, byte-identical machine code.
+
+| Control | Form | Class | Identity |
+|---|---|---|---|
+| `STRIX_QSA_INDEX_PAIRED=1` (default 0) | paired schedule: one CTA owns two 16-row panels of a 32/64-row group and reuses one 64-key strip's B fragments for both (half the pooled-key reads); the chained form also reads head h + 1's A fragments while head h issues | EXACT schedule; off under the baseline, `STRIX_QPF2K_DEFAULTS=0` and GSQ checkpoints; 16-row groups keep one panel per CTA (the startup line prints panels per CTA by group height) | unchanged (same bits as single for either accumulate form) |
+| `STRIX_PREFILL_INDEX_SCORE_WMMA=3` (`4` = with tall) | chained accumulate: each head's running sum is the C operand of the next K16 WMMA | FAST/TURBO candidate (`--profile fast|turbo`) | `idxscore16c-v1` / `idxscore16c-tall-v1` |
+| `STRIX_PREFILL_QSA_THRESHOLD=2` | mixed band: a batch whose rows span the 16K-64K threshold band runs the threshold scorer on admitted rows only; short rows report an empty state and are scored by the dense fallback pass | EXACT selection (same IDs as dense + `select_batch`) | `qsa-threshold-mixed-v1` |
+
+The paired schedule keeps per-element products, the K16 order, the per-head
+ReLU and the head order; `tests/qsa_index_score_wmma.hip` compares it bitwise
+with the single schedule (scores, guards, maxima, FP32 and packed keys, batch and
+threshold routes). Its CTA uses 35 KB LDS and up to 241 VGPRs without scratch
+(single: 18 KB), so the occupancy trade is measured before any default change.
+The chained form is deterministic and schedule-independent, and stays within
+1e-3 of `idxscore16` on the fixture; it changes score bits and therefore can
+change selected sets, which is why it needs the FAST quality gate.
+`run_mixed` checks the mixed band at position `16384 * 4 - 128` with short and
+below-band rows in every group.
+
 ## Fixture and bounded node ticket
 
 Build this standalone fixture without linking or rebuilding the full engine:
@@ -65,20 +87,20 @@ Build this standalone fixture without linking or rebuilding the full engine:
 Build the binary outside the timed GPU turn (no GPU needed):
 
 ```sh
-mkdir -p build-index-score
-c++ -O2 -std=c++20 -ffp-contract=off -Iinclude tests/qsa_index_score_host_tests.cpp -o build-index-score/host
-build-index-score/host
-timeout 180 amdclang++ -O3 -std=gnu++20 -mno-wavefrontsize64 -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee --offload-arch=gfx1151 -Iinclude -x hip tests/qsa_index_score_wmma.hip -o build-index-score/device
+mkdir -p score-sparse-index-blocks
+c++ -O2 -std=c++20 -ffp-contract=off -Iinclude tests/qsa_index_score_host_tests.cpp -o score-sparse-index-blocks/host
+score-sparse-index-blocks/host
+timeout 180 amdclang++ -O3 -std=gnu++20 -mno-wavefrontsize64 -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee --offload-arch=gfx1151 -Iinclude -x hip tests/qsa_index_score_wmma.hip -o score-sparse-index-blocks/device
 ```
 
 The GPU ticket itself (run by the operator under `timeout -k 10 470`):
 
 ```sh
 uname -r
-sha256sum build-index-score/device
+sha256sum score-sparse-index-blocks/device
 git rev-parse HEAD
-STRIX_QPF2K_SCORE_ROWS=auto timeout -k 5 220 build-index-score/device --time
-STRIX_QPF2K_SCORE_ROWS=auto timeout -k 5 200 build-index-score/device --time --packed
+STRIX_QPF2K_SCORE_ROWS=auto timeout -k 5 220 score-sparse-index-blocks/device --time
+STRIX_QPF2K_SCORE_ROWS=auto timeout -k 5 200 score-sparse-index-blocks/device --time --packed
 ```
 
 `--time` runs every correctness check and prints the `INDEX_SCORE` line before

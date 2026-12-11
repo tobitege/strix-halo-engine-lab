@@ -169,6 +169,7 @@ void tests(bool full) {
 // probe != nullptr: run only that shape, at probe_rows rows, variant probe_variant
 // (gate shapes: split schedule), ten times, for hardware counter collection.
 const char* probe = nullptr;
+const char* bench_shape = nullptr; // bench SHAPE: time one shape only
 unsigned probe_rows = 512;
 int probe_variant = -1;
 void bench() {
@@ -188,7 +189,7 @@ void bench() {
                             {"q4_ple_projection", WeightFormat::q4_k, 2560, 256, false},
                             {"bf16_ple_model", WeightFormat::bf16, 10752, 2560, false}};
     for (const auto& s : shapes) {
-        if (probe && std::string_view(probe) != s.name)
+        if ((probe && std::string_view(probe) != s.name) || (bench_shape && std::string_view(bench_shape) != s.name))
             continue;
         const Matrix w(s.format, s.outputs, s.inputs, 3), up(s.format, s.outputs, s.inputs, 4);
         if (probe) {
@@ -250,7 +251,8 @@ void bench() {
 int main(int argc, char** argv) {
     try {
         require_device();
-        if (argc == 2 && std::string_view(argv[1]) == "bench") {
+        if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "bench") {
+            bench_shape = argc == 3 ? argv[2] : nullptr;
             bench();
             return 0;
         }

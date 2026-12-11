@@ -21,7 +21,7 @@ namespace qsa_fast {
 typedef _Float16 f16x16 __attribute__((ext_vector_type(16)));
 typedef float f32x8 __attribute__((ext_vector_type(8)));
 typedef unsigned u32x4 __attribute__((ext_vector_type(4)));
-constexpr unsigned kDim = 256U, kPitch = kDim + 8U, kChunk = 16U, kRangeBlocks = 8192U, kPartial = kDim + 2U;
+constexpr unsigned kDim = qsa_shape::kHeadDim, kPitch = kDim + 8U, kChunk = 16U, kRangeBlocks = 8192U, kPartial = kDim + 2U;
 
 template <unsigned Rows> struct Views {
     const float* q_gate[Rows];
@@ -31,10 +31,24 @@ template <unsigned Rows> struct Views {
     std::uint32_t count[Rows];
     std::uint32_t visible[Rows];
     bool compact_output = false;
+    bool compact_query = false; // host launch dispatch and batch compatibility
     const float* block_scores[Rows]{}; // cap only: valid until the score-ring lease ends
     std::uint32_t score_blocks[Rows]{}; // dense rows were not scored; their score ties at -inf
+    template <bool Compact = false>
+    __device__ __forceinline__ ConstRoundedStageImage query(unsigned r) const { return {q_gate[r], Compact}; }
     __device__ __forceinline__ RoundedStageImage image(unsigned r) const { return {output[r], compact_output}; }
 };
+// The tuned query readers consume four adjacent values at a time.
+template <bool Compact = false>
+__device__ __forceinline__ float4 query4(ConstRoundedStageImage q, std::uint64_t i) {
+    if constexpr (Compact) {
+        using U16x4 = std::uint16_t __attribute__((ext_vector_type(4)));
+        const auto bits = *reinterpret_cast<const U16x4*>(static_cast<const std::uint16_t*>(q.data) + i);
+        return make_float4(bf16_to_float(bits[0]), bf16_to_float(bits[1]), bf16_to_float(bits[2]), bf16_to_float(bits[3]));
+    } else {
+        return *reinterpret_cast<const float4*>(static_cast<const float*>(q.data) + i);
+    }
+}
 // Floats of a row's scratch the fast path needs (union_at + union) for TR-row tiles.
 inline std::uint64_t scratch_floats(unsigned tile_rows, unsigned splits, unsigned heads, unsigned maximum_selected) {
     const auto blocks = static_cast<std::uint64_t>(tile_rows) * (maximum_selected / 4U + 2U) + 4U;
@@ -55,13 +69,28 @@ __device__ __forceinline__ unsigned bf16x2_to_f16x2(unsigned w) {
 // 16n + c of one fragment read fall in different bank groups.
 __device__ __forceinline__ unsigned v_row(unsigned d) { return d ^ ((d >> 3U) & 7U); }
 __device__ __forceinline__ float swap16(float v) { // lane L ^ 16
-    return __uint_as_float(__builtin_amdgcn_permlanex16(__float_as_uint(v), __float_as_uint(v), 0x76543210U, 0xfedcba98U, false, false));
+    return __uint_as_float(STRIX_HIP_EXCHANGE16(__float_as_uint(v), __float_as_uint(v), false, false));
 }
 // Exponent s with peak * 2^s in [2^13, 2^14) (0 for a zero or non-finite peak), 2^+-s normal.
 __device__ __forceinline__ int q_exponent(float peak) {
     if (!(peak > 0.0F) || !isfinite(peak)) return 0;
     int e; (void)frexpf(peak, &e);
     return min(120, max(-120, 14 - e));
+}
+// The same value through an empty assembly statement (no instruction). Called after the key loop: values derived from
+// it are formed there, instead of being kept from the query load across the loop in vector registers the loop needs.
+// Not for use inside the loop (the statement would order the loop's schedule).
+__device__ __forceinline__ unsigned rederive_here(unsigned x) {
+    asm volatile("" : "+v"(x));
+    return x;
+}
+// A pointer every lane of the wave holds (the block's row group), read into scalar registers so it crosses the key loop
+// there rather than in vector registers. The same address.
+template <class T> __device__ __forceinline__ const T* wave_uniform_pointer(const T* p) {
+    const auto bits = reinterpret_cast<std::uintptr_t>(p);
+    const auto lo = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<unsigned>(bits))));
+    const auto hi = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<unsigned>(bits >> 32U))));
+    return reinterpret_cast<const T*>((static_cast<std::uintptr_t>(hi) << 32U) | lo);
 }
 [[maybe_unused]] __device__ unsigned block_exclusive(unsigned v, unsigned* waves, unsigned& total) {
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
@@ -437,7 +466,7 @@ struct SelectedFlashPolicy {
     __device__ static __forceinline__ unsigned value_row(unsigned d) { return v_row(d); }
 };
 
-template <unsigned Rows, unsigned TR, unsigned G, unsigned D, bool Int8, bool Capture = false>
+template <bool Compact, unsigned Rows, unsigned TR, unsigned G, unsigned D, bool Int8, bool Capture = false>
 __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uint16_t* kv, std::uint32_t kv_heads,
     std::uint32_t heads, std::uint32_t union_at, std::uint32_t splits, std::uint32_t debug, unsigned tile, unsigned yb) {
     constexpr unsigned HPW = 16U / TR, HG = G * HPW, Loaders = 128U, Compute = 2U * G;
@@ -607,10 +636,10 @@ __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uin
     float score_scale;
     f16x16 qf[8];
     {
-        const float* q = v.q_gate[r] + static_cast<std::uint64_t>(head) * 2U * kDim;
+        const auto q = v.template query<Compact>(r) + static_cast<std::uint64_t>(head) * 2U * kDim;
         float peak = 0.0F;
         for (unsigned i = half * (kDim / 2U); i < (half + 1U) * (kDim / 2U); i += 4U) {
-            const float4 x = *reinterpret_cast<const float4*>(q + i);
+            const float4 x = query4<Compact>(q, i);
             peak = fmaxf(peak, fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
         }
         peak = fmaxf(peak, swap16(peak));
@@ -622,7 +651,7 @@ __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uin
         for (unsigned k = 0; k < 8U; ++k)
 #pragma unroll
             for (unsigned i = 0; i < 16U; i += 4U) {
-                const float4 x = *reinterpret_cast<const float4*>(q + fh * (kDim / 2U) + 16U * k + i);
+                const float4 x = query4<Compact>(q, fh * (kDim / 2U) + 16U * k + i);
                 qf[k][i] = static_cast<_Float16>(x.x * scale); qf[k][i + 1U] = static_cast<_Float16>(x.y * scale);
                 qf[k][i + 2U] = static_cast<_Float16>(x.z * scale); qf[k][i + 3U] = static_cast<_Float16>(x.w * scale);
             }
@@ -652,7 +681,7 @@ __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uin
     }
     if (splits == 1U) {
         // One slice: combine_kernel's arithmetic for one split, in place.
-        const float* gate_in = v.q_gate[r] + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
+        const auto gate_in = v.template query<Compact>(r) + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
         auto out = v.image(r) + static_cast<std::uint64_t>(head) * kDim;
 #pragma unroll
         for (unsigned n = 0; n < 8U; ++n)
@@ -673,31 +702,67 @@ __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uin
         for (unsigned e = 0; e < 8U; ++e) partial[2U + fh * (kDim / 2U) + 16U * n + 2U * e + half] = acc[n][e];
 }
 
+template <bool Compact, unsigned Rows, unsigned TR, unsigned G, unsigned D, bool Int8>
+__device__ __forceinline__ void attend_form(const Views<Rows>& v, const std::uint16_t* kv, std::uint32_t kv_heads,
+    std::uint32_t heads, std::uint32_t union_at, std::uint32_t splits, std::uint32_t debug) {
+    attend_body<Compact, Rows, TR, G, D, Int8>(v, kv, kv_heads, heads, union_at, splits, debug, blockIdx.x, blockIdx.y);
+}
+
 template <unsigned Rows, unsigned TR, unsigned G, unsigned D = 3U, bool Int8 = false>
 __global__ __launch_bounds__((2U * G + 4U) * 32U) void attend_kernel(Views<Rows> v, const std::uint16_t* kv, std::uint32_t kv_heads,
     std::uint32_t heads, std::uint32_t union_at, std::uint32_t splits, std::uint32_t debug = 0U) {
-    attend_body<Rows, TR, G, D, Int8>(v, kv, kv_heads, heads, union_at, splits, debug, blockIdx.x, blockIdx.y);
+    attend_form<false, Rows, TR, G, D, Int8>(v, kv, kv_heads, heads, union_at, splits, debug);
+}
+
+template <unsigned Rows, unsigned TR, unsigned G, unsigned D = 3U, bool Int8 = false>
+__global__ __launch_bounds__((2U * G + 4U) * 32U) void attend_kernel_compact(Views<Rows> v, const std::uint16_t* kv, std::uint32_t kv_heads,
+    std::uint32_t heads, std::uint32_t union_at, std::uint32_t splits, std::uint32_t debug = 0U) {
+    attend_form<true, Rows, TR, G, D, Int8>(v, kv, kv_heads, heads, union_at, splits, debug);
 }
 // FP16 KV only (the launcher queues no Int8 group).
+template <bool Compact, unsigned Rows, unsigned TR, unsigned G, unsigned D>
+__device__ __forceinline__ void attend_multi_form(const Views<Rows>* groups, const std::uint16_t* kv,
+    std::uint32_t kv_heads, std::uint32_t heads, std::uint32_t union_at) {
+    attend_body<Compact, Rows, TR, G, D, false>(groups[blockIdx.x / (Rows / TR)], kv, kv_heads, heads, union_at, 1U, 0U, blockIdx.x % (Rows / TR), blockIdx.y);
+}
+
 template <unsigned Rows, unsigned TR, unsigned G, unsigned D = 3U>
 __global__ __launch_bounds__((2U * G + 4U) * 32U) void attend_multi_kernel(const Views<Rows>* groups, const std::uint16_t* kv,
     std::uint32_t kv_heads, std::uint32_t heads, std::uint32_t union_at) {
-    attend_body<Rows, TR, G, D, false>(groups[blockIdx.x / (Rows / TR)], kv, kv_heads, heads, union_at, 1U, 0U, blockIdx.x % (Rows / TR), blockIdx.y);
+    attend_multi_form<false, Rows, TR, G, D>(groups, kv, kv_heads, heads, union_at);
+}
+
+template <unsigned Rows, unsigned TR, unsigned G, unsigned D = 3U>
+__global__ __launch_bounds__((2U * G + 4U) * 32U) void attend_multi_kernel_compact(const Views<Rows>* groups, const std::uint16_t* kv,
+    std::uint32_t kv_heads, std::uint32_t heads, std::uint32_t union_at) {
+    attend_multi_form<true, Rows, TR, G, D>(groups, kv, kv_heads, heads, union_at);
 }
 // qpf2k/attn candidate I (STRIX_QPF2K_QSA bit 6): attend_multi_kernel's body under a one-dimensional grid ordered
 // group-major, x = (group * ys + y) * (Rows / TR) + tile with ys = kv_heads * head groups: the workgroups resident at a
 // time cover as few row groups (whose unions overlap) as possible, so the KV blocks they gather stay in the last-level
 // cache. Scheduling only: every workgroup runs the same (group, tile, y) body, so the outputs are bitwise the same.
-template <unsigned Rows, unsigned TR, unsigned G, unsigned D = 3U>
-__global__ __launch_bounds__((2U * G + 4U) * 32U) void attend_order_kernel(const Views<Rows>* groups, const std::uint16_t* kv,
+template <bool Compact, unsigned Rows, unsigned TR, unsigned G, unsigned D>
+__device__ __forceinline__ void attend_order_form(const Views<Rows>* groups, const std::uint16_t* kv,
     std::uint32_t kv_heads, std::uint32_t heads, std::uint32_t union_at, std::uint32_t ys) {
     constexpr unsigned tiles = Rows / TR;
     const unsigned bx = blockIdx.x, tile = bx % tiles, y = (bx / tiles) % ys, g = bx / (tiles * ys);
-    attend_body<Rows, TR, G, D, false>(groups[g], kv, kv_heads, heads, union_at, 1U, 0U, tile, y);
+    attend_body<Compact, Rows, TR, G, D, false>(groups[g], kv, kv_heads, heads, union_at, 1U, 0U, tile, y);
+}
+
+template <unsigned Rows, unsigned TR, unsigned G, unsigned D = 3U>
+__global__ __launch_bounds__((2U * G + 4U) * 32U) void attend_order_kernel(const Views<Rows>* groups, const std::uint16_t* kv,
+    std::uint32_t kv_heads, std::uint32_t heads, std::uint32_t union_at, std::uint32_t ys) {
+    attend_order_form<false, Rows, TR, G, D>(groups, kv, kv_heads, heads, union_at, ys);
+}
+
+template <unsigned Rows, unsigned TR, unsigned G, unsigned D = 3U>
+__global__ __launch_bounds__((2U * G + 4U) * 32U) void attend_order_kernel_compact(const Views<Rows>* groups, const std::uint16_t* kv,
+    std::uint32_t kv_heads, std::uint32_t heads, std::uint32_t union_at, std::uint32_t ys) {
+    attend_order_form<true, Rows, TR, G, D>(groups, kv, kv_heads, heads, union_at, ys);
 }
 // Occ-only copy: keep attend_body and the non-occ kernels unchanged. Floating-point
 // statements are identical; the query-fragment fence below bounds load live ranges.
-template <unsigned Rows, unsigned TR, unsigned G, unsigned D, bool Int8, bool Share = false>
+template <bool Compact, unsigned Rows, unsigned TR, unsigned G, unsigned D, bool Int8, bool Share = false>
 __device__ __forceinline__ void attend_occ_body(const Views<Rows>& v, const std::uint16_t* kv, std::uint32_t kv_heads,
     std::uint32_t heads, std::uint32_t union_at, std::uint32_t splits, std::uint32_t debug, unsigned tile, unsigned yb) {
     constexpr unsigned HPW = 16U / TR, HG = G * HPW, Loaders = 128U, Compute = 2U * G;
@@ -861,6 +926,7 @@ __device__ __forceinline__ void attend_occ_body(const Views<Rows>& v, const std:
         return;
     }
 
+    const Views<Rows>& rows = *wave_uniform_pointer(&v); // the epilogue's row-group pointer
     const unsigned grp = w / 2U, fh = w % 2U; // column group, feature half
     const unsigned row = col % TR, head = kvh * per_kv + hg * HG + grp * HPW + col / TR, r = r0 + row;
     // Q of this lane's column: a power-of-two scale from the largest |q| of the 256 features (the lane pair
@@ -868,10 +934,10 @@ __device__ __forceinline__ void attend_occ_body(const Views<Rows>& v, const std:
     float score_scale;
     f16x16 qf[8];
     {
-        const float* q = v.q_gate[r] + static_cast<std::uint64_t>(head) * 2U * kDim;
+        const auto q = v.template query<Compact>(r) + static_cast<std::uint64_t>(head) * 2U * kDim;
         float peak = 0.0F;
         for (unsigned i = half * (kDim / 2U); i < (half + 1U) * (kDim / 2U); i += 4U) {
-            const float4 x = *reinterpret_cast<const float4*>(q + i);
+            const float4 x = query4<Compact>(q, i);
             peak = fmaxf(peak, fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
         }
         peak = fmaxf(peak, swap16(peak));
@@ -883,7 +949,7 @@ __device__ __forceinline__ void attend_occ_body(const Views<Rows>& v, const std:
         for (unsigned k = 0; k < 8U; ++k) {
 #pragma unroll
             for (unsigned i = 0; i < 16U; i += 4U) {
-                const float4 x = *reinterpret_cast<const float4*>(q + fh * (kDim / 2U) + 16U * k + i);
+                const float4 x = query4<Compact>(q, fh * (kDim / 2U) + 16U * k + i);
                 qf[k][i] = static_cast<_Float16>(x.x * scale); qf[k][i + 1U] = static_cast<_Float16>(x.y * scale);
                 qf[k][i + 2U] = static_cast<_Float16>(x.z * scale); qf[k][i + 3U] = static_cast<_Float16>(x.w * scale);
             }
@@ -909,10 +975,13 @@ __device__ __forceinline__ void attend_occ_body(const Views<Rows>& v, const std:
         strix::attn_core::selected_flash_step<SelectedFlashPolicy<Int8>, Share>(qf, acc, k_lds[buf], v_lds[buf], xch[grp], col, half,
             fh, lane, m_run, l_run, SelectedFlashPolicy<Int8>{meta, bit, visible, weights, half, score_scale, scale_lds[Int8 ? buf : 0U]});
     }
+    // r and head again from col (live in the loop) and wave-uniform terms: nothing else is held across the loop.
+    const unsigned out_col = rederive_here(col);
+    const unsigned out_r = r0 + out_col % TR, out_head = kvh * per_kv + hg * HG + grp * HPW + out_col / TR;
     if (splits == 1U) {
         // One slice: combine_kernel's arithmetic for one split, in place.
-        const float* gate_in = v.q_gate[r] + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
-        auto out = v.image(r) + static_cast<std::uint64_t>(head) * kDim;
+        const auto gate_in = rows.template query<Compact>(out_r) + static_cast<std::uint64_t>(out_head) * 2U * kDim + kDim;
+        auto out = rows.image(out_r) + static_cast<std::uint64_t>(out_head) * kDim;
 #pragma unroll
         for (unsigned n = 0; n < 8U; ++n)
 #pragma unroll
@@ -924,7 +993,7 @@ __device__ __forceinline__ void attend_occ_body(const Views<Rows>& v, const std:
             }
         return;
     }
-    float* partial = v.scratch[r] + (static_cast<std::uint64_t>(split) * heads + head) * kPartial;
+    float* partial = rows.scratch[out_r] + (static_cast<std::uint64_t>(split) * heads + out_head) * kPartial;
     if (fh == 0U && half == 0U) { partial[0] = m_run; partial[1] = l_run; }
 #pragma unroll
     for (unsigned n = 0; n < 8U; ++n)
@@ -936,17 +1005,31 @@ __device__ __forceinline__ void attend_occ_body(const Views<Rows>& v, const std:
 // WGP can hold three 10-wave workgroups (3 x 39,936 B LDS fits) instead of two. Register allocation only: the same body
 // and grid, with an occ-only query load fence; every workgroup runs the same floating-point statements.
 // Share (STRIX_QSA_ATTEND_SHARED_SOFTMAX): one softmax per wave pair (attn_core::selected_flash_step ShareSoftmax), bitwise.
-template <unsigned Rows, unsigned TR, unsigned G, unsigned D = 3U, bool Share = false>
-__global__ __launch_bounds__((2U * G + 4U) * 32U) __attribute__((amdgpu_waves_per_eu(8))) void attend_order_occ_kernel(
+template <bool Compact, unsigned Rows, unsigned TR, unsigned G, unsigned D, bool Share>
+__device__ __forceinline__ void attend_order_occ_form(
     const Views<Rows>* groups, const std::uint16_t* kv, std::uint32_t kv_heads, std::uint32_t heads, std::uint32_t union_at,
     std::uint32_t ys) {
     constexpr unsigned tiles = Rows / TR;
     const unsigned bx = blockIdx.x, tile = bx % tiles, y = (bx / tiles) % ys, g = bx / (tiles * ys);
-    attend_occ_body<Rows, TR, G, D, false, Share>(groups[g], kv, kv_heads, heads, union_at, 1U, 0U, tile, y);
+    attend_occ_body<Compact, Rows, TR, G, D, false, Share>(groups[g], kv, kv_heads, heads, union_at, 1U, 0U, tile, y);
 }
 
-template <unsigned Rows>
-__global__ __launch_bounds__(256) void combine_kernel(Views<Rows> v, std::uint32_t heads, std::uint32_t splits) {
+template <unsigned Rows, unsigned TR, unsigned G, unsigned D = 3U, bool Share = false>
+__global__ __launch_bounds__((2U * G + 4U) * 32U) __attribute__((amdgpu_waves_per_eu(8))) void attend_order_occ_kernel(
+    const Views<Rows>* groups, const std::uint16_t* kv, std::uint32_t kv_heads, std::uint32_t heads, std::uint32_t union_at,
+    std::uint32_t ys) {
+    attend_order_occ_form<false, Rows, TR, G, D, Share>(groups, kv, kv_heads, heads, union_at, ys);
+}
+
+template <unsigned Rows, unsigned TR, unsigned G, unsigned D = 3U, bool Share = false>
+__global__ __launch_bounds__((2U * G + 4U) * 32U) __attribute__((amdgpu_waves_per_eu(8))) void attend_order_occ_kernel_compact(
+    const Views<Rows>* groups, const std::uint16_t* kv, std::uint32_t kv_heads, std::uint32_t heads, std::uint32_t union_at,
+    std::uint32_t ys) {
+    attend_order_occ_form<true, Rows, TR, G, D, Share>(groups, kv, kv_heads, heads, union_at, ys);
+}
+
+template <bool Compact, unsigned Rows>
+__device__ __forceinline__ void combine_form(const Views<Rows>& v, std::uint32_t heads, std::uint32_t splits) {
     const unsigned head = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
     const float* partial = v.scratch[r] + static_cast<std::uint64_t>(head) * kPartial;
     const auto stride = static_cast<std::uint64_t>(heads) * kPartial;
@@ -962,7 +1045,17 @@ __global__ __launch_bounds__(256) void combine_kernel(Views<Rows> v, std::uint32
             o += partial[s * stride + 2U + d] * f;
         }
     const float attn = round_bf16(l > 0.0F ? o / l : 0.0F);
-    const float gate = round_bf16(1.0F / (1.0F + expf(-v.q_gate[r][static_cast<std::uint64_t>(head) * 2U * kDim + kDim + d])));
+    const float gate = round_bf16(1.0F / (1.0F + expf(-v.template query<Compact>(r)[static_cast<std::uint64_t>(head) * 2U * kDim + kDim + d])));
     v.image(r)[static_cast<std::uint64_t>(head) * kDim + d] = round_bf16(attn * gate);
+}
+
+template <unsigned Rows>
+__global__ __launch_bounds__(256) void combine_kernel(Views<Rows> v, std::uint32_t heads, std::uint32_t splits) {
+    combine_form<false, Rows>(v, heads, splits);
+}
+
+template <unsigned Rows>
+__global__ __launch_bounds__(256) void combine_kernel_compact(Views<Rows> v, std::uint32_t heads, std::uint32_t splits) {
+    combine_form<true, Rows>(v, heads, splits);
 }
 } // namespace qsa_fast

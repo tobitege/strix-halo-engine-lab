@@ -279,6 +279,9 @@ Transport message sizes SHOULD be derived from real execution boundaries such as
 
 ## A/B discipline
 
+Discard the first request after each model load from timed A/B comparisons.
+Keep the binary and workload fixed and change the lever through its runtime switch.
+
 Comparisons MUST change one material factor at a time where practical.
 
 Order SHOULD be alternated to reduce thermal, cache and background-load bias.

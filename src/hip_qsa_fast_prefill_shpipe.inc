@@ -81,7 +81,7 @@ __device__ __forceinline__ void attend_shpipe_body(const Views<Rows>& v, const s
             if (lt < 4U) meta_lds[buf][lt] = m;
         };
         const auto stage = [&](const R& g, uint2 m, unsigned buf) {
-            if (__builtin_amdgcn_ballot_w32(g.valid != all_valid) == 0U) stage_with.template operator()<false>(g, m, buf);
+            if (STRIX_HIP_BALLOT32(g.valid != all_valid) == 0U) stage_with.template operator()<false>(g, m, buf);
             else stage_with.template operator()<true>(g, m, buf);
         };
         if (c0 < c1) {
@@ -121,10 +121,10 @@ __device__ __forceinline__ void attend_shpipe_body(const Views<Rows>& v, const s
     float score_scale;
     f16x16 qf[8];
     {
-        const float* q = v.q_gate[r] + static_cast<std::uint64_t>(head) * 2U * kDim;
+        const auto q = v.query(r) + static_cast<std::uint64_t>(head) * 2U * kDim;
         float peak = 0.0F;
         for (unsigned i = half * (kDim / 2U); i < (half + 1U) * (kDim / 2U); i += 4U) {
-            const float4 x = *reinterpret_cast<const float4*>(q + i);
+            const float4 x = query4(q, i);
             peak = fmaxf(peak, fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
         }
         peak = fmaxf(peak, swap16(peak));
@@ -135,7 +135,7 @@ __device__ __forceinline__ void attend_shpipe_body(const Views<Rows>& v, const s
         for (unsigned k = 0; k < 8U; ++k)
 #pragma unroll
             for (unsigned i = 0; i < 16U; i += 4U) {
-                const float4 x = *reinterpret_cast<const float4*>(q + fh * (kDim / 2U) + 16U * k + i);
+                const float4 x = query4(q, fh * (kDim / 2U) + 16U * k + i);
                 qf[k][i] = static_cast<_Float16>(x.x * scale); qf[k][i + 1U] = static_cast<_Float16>(x.y * scale);
                 qf[k][i + 2U] = static_cast<_Float16>(x.z * scale); qf[k][i + 3U] = static_cast<_Float16>(x.w * scale);
             }
@@ -152,7 +152,7 @@ __device__ __forceinline__ void attend_shpipe_body(const Views<Rows>& v, const s
 #pragma unroll
         for (unsigned k = 0; k < 8U; ++k) {
             const f16x16 a = *reinterpret_cast<const f16x16*>(&k_lds[buf][col][fh * (kDim / 2U) + 16U * k]);
-            part[k % 2U] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, qf[k], part[k % 2U]);
+            part[k % 2U] = STRIX_HIP_WMMA_F16(a, qf[k], part[k % 2U]);
         }
         const f32x8 mine = part[0] + part[1];
         *reinterpret_cast<f32x8*>(&xch[c % 2U][grp][fh][lane][0]) = mine;
@@ -195,7 +195,7 @@ __device__ __forceinline__ void attend_shpipe_body(const Views<Rows>& v, const s
             sum += swap16(sum);
             l_run = l_run * alpha + sum;
             m_run = m_new;
-            if (__builtin_amdgcn_ballot_w32(alpha != 1.0F))
+            if (STRIX_HIP_BALLOT32(alpha != 1.0F))
 #pragma unroll
                 for (unsigned n = 0; n < 8U; ++n) acc[n] *= alpha;
             f16x16 pb;
@@ -209,7 +209,7 @@ __device__ __forceinline__ void attend_shpipe_body(const Views<Rows>& v, const s
 #pragma unroll
             for (unsigned n = 0; n < 8U; ++n) {
                 const f16x16 a = *reinterpret_cast<const f16x16*>(&v_lds[buf][v_row(fh * (kDim / 2U) + 16U * n + col)][0]);
-                acc[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, pb, acc[n]);
+                acc[n] = STRIX_HIP_WMMA_F16(a, pb, acc[n]);
             }
             if (c + 1U < c1) {
                 const f32x8 mine = partial(c + 1U);
@@ -218,7 +218,7 @@ __device__ __forceinline__ void attend_shpipe_body(const Views<Rows>& v, const s
             } else lds_barrier();
         }
     }
-    const float* gate_in = v.q_gate[r] + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
+    const auto gate_in = v.query(r) + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
     float* out = v.output[r] + static_cast<std::uint64_t>(head) * kDim;
 #pragma unroll
     for (unsigned n = 0; n < 8U; ++n)

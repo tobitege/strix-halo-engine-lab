@@ -86,17 +86,17 @@ std::unique_ptr<HipQsaCommittedAccess> HipQsaCommittedPool::before_rewrite(bool 
     std::uint32_t norm_type,const ModelContract& model,std::uint64_t first,std::uint32_t rows,void* raw_stream,bool certified) {
     auto& p=*impl_;const auto epoch=p.epoch.load();int device=-1;check_hip(hipGetDevice(&device),"MTP QSA lease device");
     if (!raw_stream || !raw || !generation || !norm.address || !norm.allocation_generation || norm.bytes<256 ||
-        raw_bytes>UINTPTR_MAX-raw || device!=p.device || p.stopped.load() || model.indexer_head_dim!=128 ||
-        model.indexer_n_heads!=4 || model.indexer_compress_ratio!=4 || raw_bytes/256U<p.plan.capacity)
+        raw_bytes>UINTPTR_MAX-raw || device!=p.device || p.stopped.load() || !qsa_shape::index_compiled(model.indexer_n_heads,model.indexer_head_dim) ||
+        model.indexer_compress_ratio!=qsa_shape::kCompressRatio || raw_bytes/qsa_shape::kPoolEntryBytes<p.plan.capacity)
         throw std::invalid_argument("MTP QSA lease owner/geometry is invalid");
     auto a=std::make_unique<HipQsaCommittedAccess::Impl>();a->owner=shared_from_this();a->service=&p;
     a->stream=static_cast<hipStream_t>(raw_stream);a->exceptions=std::uncaught_exceptions();
     {
         const std::lock_guard registry(p.registration);
-        unsigned role=predictor?12U:0U;
+        unsigned role=predictor?kMtpQsaTargetRoles:0U;
         if (!predictor) {
-            for (;role<12U;++role) if (!p.entries[role].raw || p.entries[role].raw==raw) break;
-            if (role==12U) throw std::invalid_argument("MTP QSA has more than twelve target roles");
+            for (;role<kMtpQsaTargetRoles;++role) if (!p.entries[role].raw || p.entries[role].raw==raw) break;
+            if (role==kMtpQsaTargetRoles) throw std::invalid_argument("MTP QSA has more than twelve target roles");
         }
         a->role=role;a->entry=&p.entries[role];a->lock=std::unique_lock<std::mutex>(a->entry->mutex);
         if(p.stopped.load() || p.epoch.load()!=epoch) throw std::invalid_argument("MTP QSA lease crossed cancel/epoch boundary");
@@ -146,6 +146,7 @@ HipQsaKeyDescriptor HipQsaCommittedAccess::key() const {
     const auto& a=*impl_;check_hip(hipEventRecord(a.entry->ready,a.stream),"MTP QSA key producer fence");
     return {a.entry->pool.packed,a.service->epoch.load(),a.role,128,a.entry->pool.capacity,a.entry->ready};
 }
+std::uint32_t HipQsaCommittedPool::maxima_stride() const noexcept {return impl_->plan.maxima_stride;}
 float* HipQsaCommittedAccess::scratch() const noexcept {
     return impl_->role==13?reinterpret_cast<float*>(static_cast<unsigned char*>(impl_->service->allocation)+impl_->service->plan.key_bytes):nullptr;
 }

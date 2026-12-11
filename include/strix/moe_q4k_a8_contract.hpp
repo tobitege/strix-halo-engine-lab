@@ -1,4 +1,7 @@
 #pragma once
+
+#include "strix/known_prefill_limits.hpp"
+#include "strix/moe/activation_policy.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -6,9 +9,91 @@
 #include <span>
 #include <string_view>
 #include <vector>
+#include "strix/levers.hpp"
 
 namespace strix::moe_q4k_a8 {
 inline constexpr std::uint32_t max_hidden = 2560, max_rows = 640, max_experts = 512, max_top_k = 10;
+// max_rows / max_top_k bound the multi-row forms (window, prefill): LDS [Rows][max_rows] and admit_csr's 8 x 10
+// assignment table. The C1 forms (project, down_activation_quantize, down_rawdots*) take their grid from the shape and
+// size LDS by max_hidden (gate/up) or c1_max_rows (K-quant down), so their envelope is the geometry presets below.
+struct Geometry { std::uint32_t hidden, intermediate, experts, top_k; };
+inline constexpr Geometry qwen_geometry{2560, 640, 512, 10};  // Qwen MoE canonical H/I/E/K
+inline constexpr std::uint32_t c1_max_rows = 1536, c1_max_top_k = 16;
+static_assert(qwen_geometry.intermediate <= max_rows && qwen_geometry.top_k <= max_top_k);
+// A geometry fits the C1 envelope when this holds (a model package static-asserts its own geometry with it).
+[[nodiscard]] constexpr bool fits_c1(const Geometry& g) {
+    return g.hidden <= max_hidden && g.intermediate <= c1_max_rows && g.top_k <= c1_max_top_k && g.experts <= max_experts;
+}
+// FP16 WMMA K-quant prefill envelope (known_rows::enqueue_prefill form 3 with a K-quant down): its contract traits. Weights:
+// gate/up Q4_K or Q5_K (one type), down Q4_K / Q5_K / Q6_K, per layer. Geometry: the C1 envelope with whole superblocks
+// (H % 256, I % 256). The envelope and every route that selects it admit through these two predicates.
+[[nodiscard]] constexpr bool kquant_f16_weights_supported(unsigned gate, unsigned up, unsigned down) noexcept {
+    return (gate == 12U || gate == 13U) && up == gate && (down == 12U || down == 13U || down == 14U);
+}
+[[nodiscard]] constexpr bool kquant_f16_geometry_supported(const Geometry& g) noexcept {
+    return fits_c1(g) && g.hidden > 0U && g.hidden % 256U == 0U && g.intermediate > 0U && g.intermediate % 256U == 0U &&
+           g.experts > 0U && g.top_k > 0U && g.top_k <= g.experts;
+}
+// The prompt envelope (known_rows::enqueue_kquant_prompt) also takes Q4_K gate/up with a Q5_1 down: enqueue_prefill form 3
+// runs that triplet on the f16x Q5_1 down body (the C1 FP16 WMMA prefill form, PrefillKernelForm::f16_wmma), whose own
+// geometry gate is the multi-row envelope (H <= max_hidden, H % 256, I <= max_rows, I % 128, K <= max_top_k). That body
+// has no BF16 code operand, BF16 slot image (without the certificate), W4A4 gate/up-only image or SwiGLU clamp; the
+// caller declines those for this triplet.
+[[nodiscard]] constexpr bool prompt_q51_down_weights(unsigned gate, unsigned up, unsigned down) noexcept {
+    return gate == 12U && up == 12U && down == 7U;
+}
+[[nodiscard]] constexpr bool prompt_q51_down_geometry(const Geometry& g) noexcept {
+    return g.hidden > 0U && g.hidden <= max_hidden && g.hidden % 256U == 0U && g.intermediate > 0U &&
+           g.intermediate <= max_rows && g.intermediate % 128U == 0U && g.experts > 0U && g.experts <= max_experts &&
+           g.top_k > 0U && g.top_k <= max_top_k && g.top_k <= g.experts;
+}
+// Weights and geometry the prompt envelope admits: the K-quant set, or the Q5_1 down triplet in its own geometry.
+[[nodiscard]] constexpr bool prompt_envelope_supported(unsigned gate, unsigned up, unsigned down, const Geometry& g) noexcept {
+    return kquant_f16_weights_supported(gate, up, down) ? kquant_f16_geometry_supported(g) :
+           prompt_q51_down_weights(gate, up, down) && prompt_q51_down_geometry(g);
+}
+static_assert(prompt_envelope_supported(12U, 12U, 7U, {2048U, 512U, 256U, 8U}) &&
+                  prompt_envelope_supported(12U, 12U, 14U, {2048U, 512U, 256U, 8U}) &&
+                  !prompt_envelope_supported(13U, 13U, 7U, {2048U, 512U, 256U, 8U}) &&
+                  !prompt_envelope_supported(12U, 12U, 7U, {2048U, 1024U, 256U, 8U}) &&
+                  !prompt_envelope_supported(12U, 12U, 7U, {2048U, 512U, 256U, 12U}),
+              "Q5_1 down joins the prompt envelope only with Q4_K gate/up inside the multi-row geometry");
+inline constexpr int kquant_gate_a8_form = 67;
+inline constexpr int kquant_bf16_code_form = 68;
+inline constexpr int kquant_bf16_activation_form = 69;
+inline constexpr std::string_view kquant_gate_a8_identity = "moe-q4k-a8g32-iu8-kquant-prefill-v1";
+[[nodiscard]] constexpr bool kquant_down_uses_a8(unsigned down) noexcept { return down == 12U; }
+[[nodiscard]] constexpr bool kquant_gate_a8_supported(unsigned hidden, unsigned intermediate, unsigned experts,
+                                                      unsigned top_k, unsigned rows, unsigned gate, unsigned up,
+                                                      unsigned down) noexcept {
+    return gate == 12U && up == 12U && (down == 12U || down == 14U) &&
+           hidden > 0U && hidden <= max_hidden && hidden % 256U == 0U &&
+           intermediate > 0U && intermediate <= c1_max_rows && intermediate % 256U == 0U &&
+           experts > 0U && experts <= max_experts && top_k > 0U && top_k <= c1_max_top_k && top_k <= experts &&
+           rows >= 16U && rows <= known_prefill_max_rows && rows % 8U == 0U;
+}
+
+// Integer WMMA windows use whole gate/up and down tiles and the same A8
+// groups and accumulators as the independent-row window. The existing
+// statically unrolled down chains support widths 512 and 640.
+inline constexpr unsigned wmma_window_hidden_tile = 256U;
+inline constexpr unsigned wmma_window_intermediate_tile = 128U;
+inline constexpr unsigned wmma_window_min_rows = 16U;
+[[nodiscard]] constexpr bool wmma_window_shape(unsigned hidden, unsigned intermediate, unsigned active) noexcept {
+    return active >= wmma_window_min_rows && hidden > 0U && hidden <= max_hidden &&
+        hidden % wmma_window_hidden_tile == 0U &&
+        (intermediate == 512U || intermediate == max_rows);
+}
+[[nodiscard]] constexpr bool wmma_window_supported(unsigned hidden, unsigned intermediate, unsigned active,
+                                                   unsigned gate, unsigned up, unsigned down) noexcept {
+    return wmma_window_shape(hidden, intermediate, active) && up == gate &&
+        ((down == 0U && gate == 12U) || ((down == 7U || down == 8U) && (gate == 12U || gate == 13U)));
+}
+[[nodiscard]] inline bool wmma_window_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_MOE_WINDOW_WMMA", false);
+    return enabled;
+}
+
 inline constexpr std::string_view numerical_identity =
     "strix-moe-q4k-a8g32-probe-v2:f32-div-rne:g32-sym127-zero1-finite-noflush:"
     "dot-s8xu8-i32:combine-separate-f32:pair-ascending-sb-tree4:writer-c0:wave32:proj-nonfinite=propagate-unqualified";
@@ -22,7 +107,7 @@ inline constexpr std::string_view q20_numerical_identity =
     "strix-moe-q20-a8g32-probe-v1:f32-div-rne:g32-sym127-zero1-finite-noflush:"
     "dot-s8xu2-i32:delta*(d*(I-S)):lanes8-groups-mod8-ascending:tree-xor1-xor2-xor4:writer-c0:wave32:proj-nonfinite=propagate-unqualified";
 [[nodiscard]] inline bool q20_a8_enabled() {  // STRIX_GSQ_Q20_A8=1
-    const char* value = std::getenv("STRIX_GSQ_Q20_A8");
+    const char* value = ::strix::levers::raw("STRIX_GSQ_Q20_A8");
     return value != nullptr && value[0] == '1' && value[1] == 0;
 }
 // GSQ-RCO routed experts in the fast prefill profile (fast-prefill-f16wmma-v1, "moe" component): every GSQ gate/up type
@@ -30,7 +115,7 @@ inline constexpr std::string_view q20_numerical_identity =
 // STRIX_GSQ_PREFILL_F16=0, which keeps the A8 forms (iu8 WMMA == dot4 bytes for Q2_0, dot4 for the IQ types). The choice
 // changes the prefill bytes, so it is part of the prefill arithmetic identity (gsq_fast_prefill_moe_name / _identity).
 [[nodiscard]] inline bool gsq_prefill_f16_enabled() {
-    const char* value = std::getenv("STRIX_GSQ_PREFILL_F16");
+    const char* value = ::strix::levers::raw("STRIX_GSQ_PREFILL_F16");
     return value == nullptr || value[0] != '0';
 }
 [[nodiscard]] inline std::string_view gsq_fast_prefill_moe_name() {
@@ -97,6 +182,10 @@ struct Request {
     Shape shape;
     std::uint32_t gate_type = 12, up_type = 12;
     bool fused_gate_up = false;
+    // SwiGLU clamp of the routed experts (strix::moe::swiglu_clamp; +inf = none = every incumbent identity). Finite: only the
+    // K-quant prefill envelope (known_rows enqueue_prefill) and the C1 down trait (DownRequest) apply it; every other
+    // form refuses it.
+    float swiglu_limit = moe::kSwigluNoClamp;
 };
 struct DeviceBytes { std::uintptr_t address = 0; std::uint64_t bytes = 0; };
 struct Bindings {
@@ -104,4 +193,19 @@ struct Bindings {
 };
 // Pure host admission; no allocation, HIP call or buffer mutation.
 void validate(const Request& request, const Bindings& bindings);
+// Union rows form (strix/moe/expert_union.hpp) of the C1 probe: shape.logical_rows = R (1..8). input / routes / codes /
+// deltas / sums / output are R contiguous C1 extents (each row slice passes validate() with logical_rows 1); gate / up /
+// status are shared; plan is the expert_union plan (expert_union::plan_bytes, written by the probe). Q4_K gate / up only and
+// hidden <= c1_max_rows (the kernel stages one weight row in registers). Pure host admission, like validate().
+// Why not the family's window form (strix/hip_moe_q4k_a8_known_rows.hpp, CSR of (row, slot) per expert): that form is
+// bounded by max_rows / max_top_k above (LDS staging, top-k <= 10), so a top-16 geometry is admitted only by the C1
+// bounds (c1_max_rows / c1_max_top_k). The union form is a trait of this family for that wide geometry, not a second
+// family. Convergence (open): one plan for both forms, and one window form once a receipt at the top-8 geometry says
+// which is faster.
+// The compact layout groups token and slot indices into bounded expert tiles.
+enum class UnionPlanLayout { row_mask, compact };
+
+[[nodiscard]] std::uint64_t compact_union_plan_bytes(unsigned rows, unsigned top_k, unsigned experts) noexcept;
+void validate_union(const Request& request, const Bindings& bindings, DeviceBytes plan,
+                    UnionPlanLayout layout = UnionPlanLayout::row_mask);
 }  // namespace strix::moe_q4k_a8

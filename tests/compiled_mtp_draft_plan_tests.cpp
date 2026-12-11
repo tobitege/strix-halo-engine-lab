@@ -1,4 +1,4 @@
-#include "strix/compiled_mtp_draft_plan.hpp"
+#include "strix/spec/mtp/compiled_mtp_draft_plan.hpp"
 
 #include <iostream>
 #include <stdexcept>

@@ -1,7 +1,8 @@
 #pragma once
 #include "strix/file_snapshot.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
-#include "strix/ds41_dspark_context.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_context.hpp"
+#include "strix/session/prefix_cache.hpp"
 #include <cstddef>
 #include <functional>
 #include <map>
@@ -122,15 +123,12 @@ class PrefixCache::Sessions {
     static void agree(bool success, const SessionExchange &, const std::string &phase);
 
   private:
-    struct Entry {
-        SessionBytes bytes;
-        std::uint64_t used = 0;
-    };
     SessionCompat compat_;
     std::uint32_t rank_;
-    std::uint64_t budget_, max_parked_, disk_budget_, clock_ = 0;
+    std::uint64_t budget_, disk_budget_;
     std::filesystem::path dir_;
-    std::map<std::string, Entry> ram_;
+    // RAM tier: the shared named-state owner (byte + entry bound, deterministic LRU, leases survive eviction).
+    strix::session::NamedStateCache ram_;
     SessionCacheStats stats_;
     std::set<std::string> dirty_;
     SessionRestoreTiming restore_timing_;

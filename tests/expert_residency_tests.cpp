@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 using namespace strix::residency;
@@ -124,6 +125,24 @@ void test_resolve() {
         Decision d3 = resolve(o, m, {96 * GiB, 96 * GiB}, sessions(), {110 * GiB});
         REQUIRE(d3.ok);
     }
+    {
+        Options o;
+        o.promotion_budget_bytes = 0;
+        const CardBytes card{96 * GiB, 96 * GiB};
+        const auto full = resolve(o, m, card, sessions(), big_host());
+        REQUIRE(full.ok && full.mode == Mode::full);
+        REQUIRE(has(decision_json(full), "\"expert_promotion_budget_active\":false"));
+        o.vram_budget = 12 * GiB;
+        const auto tiered = resolve(o, m, card, sessions(), big_host());
+        REQUIRE(tiered.ok && tiered.mode == Mode::tiered);
+        REQUIRE(has(decision_json(tiered), "\"expert_promotion_budget_bytes\":0"));
+        REQUIRE(has(decision_json(tiered), "\"expert_promotion_budget_active\":true"));
+        const auto declined = resolve(o, m, card, sessions(), {60 * GiB});
+        REQUIRE(!declined.ok && declined.mode == Mode::tiered);
+        REQUIRE(has(decision_json(declined), "\"expert_promotion_budget_active\":false"));
+        o.promotion_budget_bytes.reset();
+        REQUIRE(!has(decision_json(resolve(o, m, card, sessions(), big_host())), "expert_promotion_budget"));
+    }
     {  // json carries every field
         Options o;
         o.vram_budget = 12 * GiB;
@@ -134,6 +153,12 @@ void test_resolve() {
             REQUIRE(has(j, k));
         REQUIRE(has(j, std::to_string(d.slots_per_layer).c_str()));
         REQUIRE(j.front() == '{' && j.back() == '}');
+        // Intel Clang treats char as signed: JSON must escape controls while preserving UTF-8 bytes.
+        d.reason = std::string("q\"\\\n") + "\xC3\xA9";
+        const std::string escaped = decision_json(d);
+        constexpr auto escaped_reason = R"("reason":"q\"\\\n)";
+        REQUIRE(has(escaped, escaped_reason));
+        REQUIRE(has(escaped, "\xC3\xA9"));
     }
     {  // device profile cap (route_budget) is a residency input: same plan as the equal explicit budget, smaller cap wins
         const CardBytes card{96 * GiB, 96 * GiB};
@@ -214,6 +239,11 @@ void test_flags() {
     REQUIRE(rejects({"--vram-budget-gib", "abc"}));
     REQUIRE(rejects({"--vram-budget-gib", "8x"}));
     REQUIRE(rejects({"--expert-residency", "some"}));
+    REQUIRE(parse({"--expert-promotion-mib", "0"}).promotion_budget_bytes == 0);
+    REQUIRE(parse({"--expert-promotion-mib", "17592186044415"}).promotion_budget_bytes ==
+            (std::numeric_limits<std::uint64_t>::max() >> 20) << 20);
+    for (const auto* value : {"", "-1", "2.5", "3m", "17592186044416", "18446744073709551616"})
+        REQUIRE(rejects({"--expert-promotion-mib", value}));
     Options unused;
     REQUIRE(!parse_flag("--other", [] { return std::string(); }, unused));
 
@@ -261,6 +291,76 @@ std::size_t apply(Planner& p) {
     auto mv = p.plan();
     for (const Move& m : mv) p.commit(m);
     return mv.size();
+}
+
+void test_weighted_histogram() {
+    ModelBytes m = small_model();
+    m.top_k = 2;
+    PlannerConfig cfg;
+    cfg.margin_reuses = 0.0; // isolate eviction protection from promotion hysteresis
+    cfg.promotion_budget_bytes = m.expert_bytes[0];
+    std::uint32_t counts[16]{};
+    counts[0] = 1;
+    counts[3] = 4;
+    counts[5] = 3;
+    Planner legacy(m, 1, cfg), binary(m, 1, cfg), weighted(m, 1, cfg);
+    const std::uint32_t ids[]{0, 3, 5};
+    legacy.observe(0, ids, 3U);
+    binary.observe_counts(0, counts, false);
+    weighted.observe_counts(0, counts, true);
+    legacy.end_step();
+    binary.end_step();
+    weighted.end_step();
+    REQUIRE(legacy.plan().size() == 1 && binary.plan().size() == 1 && weighted.plan().size() == 1);
+    if (legacy.plan().empty() || binary.plan().empty() || weighted.plan().empty()) return;
+    REQUIRE(legacy.plan()[0].expert == binary.plan()[0].expert && binary.plan()[0].expert == 0);
+    REQUIRE(weighted.plan()[0].expert == 3);
+    REQUIRE(receipt_json(legacy.receipt()) == receipt_json(binary.receipt()));
+    REQUIRE(weighted.receipt().active_bytes == binary.receipt().active_bytes);
+    REQUIRE(weighted.receipt().active_bytes == 3 * m.expert_bytes[0]);
+    weighted.commit(weighted.plan()[0]);
+    // One rare hit is enough to protect the resident even after a stronger competing demand.
+    counts[0] = 16;
+    counts[3] = 1;
+    counts[5] = 15;
+    weighted.observe_counts(0, counts, true);
+    weighted.end_step();
+    REQUIRE(weighted.plan().empty() && weighted.receipt().hit_bytes == m.expert_bytes[0]);
+    REQUIRE(weighted.receipt().active_bytes == 6 * m.expert_bytes[0]);
+    const std::uint32_t zero[16]{};
+    weighted.observe_counts(0, zero, true);
+    weighted.end_step();
+    REQUIRE(weighted.receipt().hit_bytes == m.expert_bytes[0]);
+    REQUIRE(weighted.receipt().active_bytes == 6 * m.expert_bytes[0]);
+    const auto released = weighted.plan();
+    REQUIRE(released.size() == 1);
+    if (!released.empty()) REQUIRE(released[0].expert == 5 && released[0].evict == 3);
+}
+
+void test_multirow_copy_order() {
+    const auto m = small_model();
+    PlannerConfig cfg;
+    cfg.promotion_budget_bytes = m.expert_bytes[0];
+    Planner control(m, 1U, cfg);
+    cfg.multirow_first = true;
+    Planner prioritized(m, 1U, cfg);
+    std::uint32_t counts[16]{};
+    counts[0] = 1U;
+    counts[5] = 4U;
+    for (auto* p : {&control, &prioritized}) {
+        p->observe_counts(0U, counts, false);
+        p->end_step();
+    }
+    const auto a = control.plan(), b = prioritized.plan();
+    REQUIRE(a.size() == 1U && b.size() == 1U);
+    if (a.empty() || b.empty()) return;
+    REQUIRE(a.front().expert == 0U && b.front().expert == 5U);
+    REQUIRE(prioritized.plan().front().expert == 5U);  // pure, before commit
+    prioritized.commit(b.front());
+    counts[0] = 4U; counts[5] = 1U;
+    prioritized.observe_counts(0U, counts, false);
+    prioritized.end_step();
+    REQUIRE(prioritized.plan().empty());  // a routed resident is protected
 }
 
 void test_planner() {
@@ -362,12 +462,59 @@ void test_planner() {
             REQUIRE(has(j, k));
     }
 }
+
+void test_explicit_promotion_budget() {
+    constexpr std::uint64_t MiB = 1ull << 20;
+    auto model = small_model(3);
+    model.expert_bytes = {65 * MiB, 2 * MiB, MiB};
+    PlannerConfig config;
+    Planner legacy(model, 2, config);
+    config.promotion_budget_bytes = 3 * MiB;
+    Planner capped(model, 2, config);
+    step(legacy, 3, {4, 5});
+    step(capped, 3, {4, 5});
+    const auto old_moves = legacy.plan();
+    REQUIRE(old_moves.size() == 1 && old_moves.front().layer == 0);
+    REQUIRE(!has(receipt_json(legacy.receipt()), "expert_promotion_budget"));
+    const auto moves = capped.plan();
+    REQUIRE(moves.size() == 2);
+    std::uint64_t copied_bytes = 0;
+    for (const auto& move : moves) {
+        REQUIRE(move.layer != 0);
+        REQUIRE(capped.table(move.layer)[move.expert] == -1);
+        copied_bytes += model.expert_bytes[move.layer];
+        capped.commit(move);
+        REQUIRE(capped.table(move.layer)[move.expert] == static_cast<std::int32_t>(move.slot));
+    }
+    REQUIRE(copied_bytes == 3 * MiB);
+    REQUIRE(capped.receipt().promoted_bytes == copied_bytes);
+    REQUIRE(has(receipt_json(capped.receipt()), "\"expert_promotion_budget_bytes\":3145728"));
+
+    config.promotion_budget_bytes = 0;
+    Planner seed_only(model, 1, config);
+    std::uint32_t counts[16] = {};
+    counts[4] = 30;
+    for (std::uint32_t layer = 0; layer < 3; ++layer) seed_only.seed(layer, counts);
+    seed_only.fill_from_seed();
+    for (int i = 0; i < 40; ++i) {
+        step(seed_only, 3, {5});
+        REQUIRE(seed_only.plan().empty());
+    }
+    for (std::uint32_t layer = 0; layer < 3; ++layer) REQUIRE(seed_only.table(layer)[4] == 0);
+    const auto receipt = seed_only.receipt();
+    REQUIRE(receipt.steps == 40 && receipt.active_bytes == 40 * 68 * MiB && receipt.hit_bytes == 0);
+    REQUIRE(receipt.promotions == 0 && receipt.resident_bytes == 68 * MiB);
+    REQUIRE(has(receipt_json(receipt), "\"expert_promotion_budget_bytes\":0"));
+}
 }  // namespace
 
 int main() try {
     test_resolve();
     test_flags();
     test_planner();
+    test_weighted_histogram();
+    test_multirow_copy_order();
+    test_explicit_promotion_budget();
     if (failures) {
         std::cerr << failures << " residency check(s) failed\n";
         return 1;

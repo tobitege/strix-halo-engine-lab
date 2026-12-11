@@ -1,4 +1,6 @@
-# MoE route pruning: `moe_route_prune` (optional FAST toggle, default OFF)
+# MoE route pruning
+
+## Qwen prefill
 
 Status: optional, bit-changing prefill toggle. It is in no profile: `--profile fast` does not apply it and
 `STRIX_QWEN_ALLON` does not switch it on. Unset, `off` or `0` keeps the route plan and the identity bytes unchanged.
@@ -23,7 +25,7 @@ further appends to that writer; discard a failed capture before restarting.
 
 After the router has picked the top-k experts of every prefill row, the policy drops the lowest-weight assignments of
 each row before the shared CSR route plan is built. Every gate/up/down kernel walks the plan, so a dropped assignment
-costs nothing; the ordered merge treats a dropped slot as a zero contribution. Decode rows and window rows never see it.
+costs nothing; the ordered merge treats a dropped slot as a zero contribution. The Qwen toggle applies only to prefill.
 
 | spec | keeps |
 |---|---|
@@ -87,3 +89,18 @@ token are the request time per token times the mean sampled GPU clock of the ses
 
 `strix-hip-route-prune-tests` (no model): the prune kernel against an independent host reference for every mode, the
 pruned CSR plan against a host CSR of the kept assignments, and the unpruned plan unchanged.
+
+## Inkling 2 Mini decode and verify
+
+`STRIX_INK_ROUTE_PRUNE=1` and `--profile turbo` select the explicit packed decode candidate on HIP and CUDA. The
+model's `[moe.route_prune]` band keeps six of eight experts on logical visits 30 through 41, the final pass of the
+repeated core. The kept slots retain their order and their weights are rescaled to the original row sum. The packed
+expert kernels consume only those six slots, including when HIP builds a union of experts over verify rows.
+
+The full eight slots remain the route capture and replay interface. Pruning runs after route replay or free routing
+and before the expert kernels. Prefill, earlier visits and the final physical layers keep the incumbent route.
+The candidate uses the CUDA resident decoder for both plain rows and verify, and requires the packed decode form.
+`STRIX_INK_ROUTE_PRUNE=0` restores the incumbent route. EXACT and FAST cannot select the lever.
+
+The candidate is off by default pending its own gate v2 decode and timing receipts. The Inkling gate kit accepts
+`STRIX_INKLING_GATE_ROUTE=route-prune` to compare the candidate with a BF16 EXACT reference and evaluation-order null.

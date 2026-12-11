@@ -14,11 +14,25 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace strix::serve {
+
+// A wider logical cohort shares the incumbent physical pass's context budget.
+// Explicit zero keeps dedicated per-slot storage.
+[[nodiscard]] constexpr std::uint32_t cohort_pool_positions(std::optional<std::uint32_t> requested,
+    std::uint32_t slots, std::uint32_t pass_rows, std::uint32_t context) {
+    if (requested) return *requested;
+    if (slots <= pass_rows) return 0U;
+    const auto budget = std::uint64_t{pass_rows} * context;
+    if (budget > std::numeric_limits<std::uint32_t>::max())
+        throw std::invalid_argument("cohort position pool exceeds the supported size");
+    return static_cast<std::uint32_t>(budget);
+}
 
 struct ReservationRule {
     std::uint64_t max_positions = 0;  // context cap: no session is larger

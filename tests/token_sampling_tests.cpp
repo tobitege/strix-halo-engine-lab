@@ -1,7 +1,10 @@
 #include "strix/token_sampling.hpp"
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <limits>
 #include <cstdint>
 #include <iostream>
 #include <map>
@@ -116,6 +119,25 @@ std::vector<std::uint32_t> generate(const strix::TokenSamplingPolicy& policy, st
     return out;
 }
 
+void test_history_point_draft() {
+    using namespace strix;
+    TokenSampler sampler({1.0F,0,1.0F,0.0F,0},TokenSamplerOptions{SampledAcceptance::rejection});
+    const auto draft=sampler.draft_point(1U,13U);
+    expect(draft.position==13U && draft.token==1U && sampler.stats().drafts==1U,
+        "history candidate binds its position and counts as one draft");
+    expect(draft.distribution.probability(1U)==1.0 && draft.distribution.probability(0U)==0.0,
+        "proposal law is a point mass");
+    const std::uint32_t tokens[]={0U,1U,2U};
+    const double masses[]={0.125,0.25,0.625};
+    const auto target=make_token_distribution_from_probabilities(tokens,masses);
+    const auto accept=decide_token(target,&draft,0.0,0.24,0.0);
+    const auto reject_low=decide_token(target,&draft,0.0,0.25,0.16);
+    const auto reject_high=decide_token(target,&draft,0.0,0.25,0.17);
+    expect(accept.accepted && accept.token==1U, "point draft accepted with its target mass");
+    expect(reject_low.residual && reject_low.token==0U && reject_high.residual && reject_high.token==2U,
+        "rejection draws from the complete target remainder normalized without the proposed token");
+}
+
 void test_policy_and_distribution() {
     strix::TokenSamplingPolicy greedy;
     expect(!strix::token_sampling_enabled(greedy), "temperature 0 is greedy");
@@ -124,6 +146,19 @@ void test_policy_and_distribution() {
     expect(strix::token_sampling_policy_identity(a) != strix::token_sampling_policy_identity(b), "policy identity covers top-k");
     b = a; b.seed = 99;
     expect(strix::token_sampling_policy_identity(a) == strix::token_sampling_policy_identity(b), "policy identity excludes the seed");
+    b = a; b.min_p = -0.0F;
+    expect(strix::token_sampling_policy_identity(a) != strix::token_sampling_policy_identity(b),
+        "legacy sampled policies retain the signed-zero stream");
+    auto positive = a;
+    positive.identity = b.identity = strix::SamplingPolicyIdentity::canonical_zero_v2;
+    expect(strix::token_sampling_rng(positive).sampling_policy_identity == strix::token_sampling_rng(b).sampling_policy_identity,
+        "explicit sampling-v2 selects the same RNG stream for both signs of zero");
+    expect(strix::token_sampling_policy_identity(a) != strix::token_sampling_policy_identity(positive),
+        "canonical-zero identity is versioned");
+    positive.temperature = 0.0F;
+    b.temperature = -0.0F;
+    expect(strix::token_sampling_policy_identity(positive) == strix::token_sampling_policy_identity(b),
+        "explicit sampling-v2 canonicalizes a zero temperature too");
     bool threw = false;
     try { strix::validate_token_sampling_policy({1.0F, 0, 0.0F, 0.0F, 0}); } catch (const std::invalid_argument&) { threw = true; }
     expect(threw, "top-p zero is rejected");
@@ -243,16 +278,64 @@ void test_reproducible() {
     expect(generate(policy, 1, 24, 3, nullptr) != generate(other, 1, 24, 3, nullptr), "a different seed changes tokens");
 }
 
+// A whole row (no ids, no top-k, no top-p) at or above 65536 entries takes the internal row path; explicit ids
+// 0..N-1 take the general path. Both must give the same entries and the same probability bits.
+void test_whole_row_matches_general() {
+    for (const std::size_t vocab : {65535U, 65536U, 200003U}) {
+        std::vector<float> logits(vocab);
+        std::vector<std::uint32_t> ids(vocab);
+        std::uint64_t state = 0x9E3779B97F4A7C15ULL ^ vocab;
+        for (std::size_t i = 0; i < vocab; ++i) {
+            state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+            // Spread of ~[-60, 12): some entries fall under the e^-40 tail; a few tie at the maximum.
+            logits[i] = static_cast<float>(static_cast<double>(state >> 40) / 16777216.0 * 72.0 - 60.0);
+            if (i % 50021U == 7U) logits[i] = 12.0F;
+            ids[i] = static_cast<std::uint32_t>(i);
+        }
+        const std::array<strix::TokenSamplingPolicy, 7> policies{{
+            {1.0F, 0, 1.0F, 0.0F, 0}, {0.6F, 0, 1.0F, 0.1F, 0}, {1.7F, 0, 1.0F, 0.0F, 0},
+            // min-p through the one-pass row filter: tiny, mid and extreme thresholds, odd temperatures
+            {0.7F, 0, 1.0F, 0.001F, 0}, {1.3F, 0, 1.0F, 0.5F, 0}, {0.37F, 0, 1.0F, 0.9F, 0},
+            {2.9F, 0, 1.0F, 0.0003F, 0}}};
+        for (const auto& policy : policies) {
+            const auto row = strix::make_token_distribution(logits, {}, policy);
+            const auto general = strix::make_token_distribution(logits, ids, policy);
+            const bool same_tokens = std::equal(row.tokens().begin(), row.tokens().end(),
+                general.tokens().begin(), general.tokens().end());
+            const bool same_bits = std::equal(row.probabilities().begin(), row.probabilities().end(),
+                general.probabilities().begin(), general.probabilities().end(),
+                [](double a, double b) { return std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b); });
+            expect(!row.empty() && same_tokens, "whole row: same kept entries as the general path");
+            expect(same_bits, "whole row: same probability bits as the general path");
+            bool same_draws = true;
+            for (const double u : {0.0, 1e-9, 0.25, 0.5, 0.731, 0.999999}) same_draws = same_draws && row.sample(u) == general.sample(u);
+            for (const double u : {0.0, 1e-9, 0.25, 0.5, 0.731, 0.999999})  // selection without the distribution
+                same_draws = same_draws && strix::sample_token_row(logits, {}, policy, u) == general.sample(u) &&
+                             strix::sample_token_row(logits, ids, policy, u) == general.sample(u);
+            for (const std::uint32_t token : {0U, 7U, 50028U, static_cast<std::uint32_t>(vocab - 1U)})
+                same_draws = same_draws && row.probability(token) == general.probability(token);
+            expect(same_draws, "whole row: same samples and per-token probabilities");
+        }
+        auto bad = logits;
+        bad[vocab / 2U] = std::numeric_limits<float>::quiet_NaN();
+        bool threw = false;
+        try { (void)strix::make_token_distribution(bad, {}, policies[0]); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "whole row: non-finite logits are rejected");
+    }
+}
+
 }  // namespace
 
 int main() {
     test_policy_and_distribution();
+    test_history_point_draft();
     test_single_decision();
     test_sequences({1.0F, 0, 1.0F, 0.0F, 0}, "T=1");
     test_sequences({0.7F, 5, 1.0F, 0.0F, 0}, "T=0.7 top-k 5");
     test_sequences({1.0F, 0, 0.8F, 0.0F, 0}, "T=1 top-p 0.8");
     test_sequences({0.6F, 0, 1.0F, 0.1F, 0}, "T=0.6 min-p 0.1");
     test_reproducible();
+    test_whole_row_matches_general();
     if (failures) {
         std::cerr << failures << " token sampling check(s) failed\n";
         return 1;

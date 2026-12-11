@@ -29,6 +29,24 @@ void parser() {
         const auto q = parse_route_prune(route_prune_tag(p));
         check(p.mode == q.mode && p.value == q.value && p.renorm == q.renorm, "canonical roundtrip");
     }
+    // Inert specs resolve off for the model's top_k; live ones pass through unchanged.
+    check(!route_prune_for_top_k(parse_route_prune("cap9"), 8U).active(), "cap9 on top-8 is inert");
+    check(!route_prune_for_top_k(parse_route_prune("cap8n"), 8U).active(), "cap8 on top-8 is inert");
+    check(route_prune_for_top_k(parse_route_prune("cap9"), 10U).value == 9.0F, "cap9 on top-10 stays");
+    check(route_prune_for_top_k(parse_route_prune("cap7n"), 8U).renorm == 1U, "cap7 on top-8 stays");
+    check(route_prune_for_top_k(parse_route_prune("cap9"), 0U).active(), "unknown top_k keeps the request");
+    check(!route_prune_for_top_k(parse_route_prune("rel0.5"), 1U).active(), "top-1 keeps its only slot");
+    check(route_prune_for_top_k(parse_route_prune("topp0.9"), 8U).mode == RoutePrune::top_p, "top-p stays");
+    // The resolved-off claim is a keep-mask fact: every slot survives a cap >= k, so the full mask equals off.
+    const std::array<float, 8> w{0.31F, 0.02F, 0.17F, 0.09F, 0.11F, 0.05F, 0.2F, 0.05F};
+    for (unsigned k : {1U, 2U, 8U}) {
+        float sum = 0.0F, kept = 0.0F;
+        const unsigned all = (1U << k) - 1U;
+        check(route_prune_keep(w.data(), k, parse_route_prune("cap9"), sum, kept) == all && kept == sum,
+              "cap >= k keeps every slot");
+    }
+    float sum = 0.0F, kept = 0.0F;
+    check(route_prune_keep(w.data(), 1U, parse_route_prune("rel0.9"), sum, kept) == 1U, "top-1 keeps its slot");
 }
 
 // Deterministic failures at each record boundary, including buffered flush failure.

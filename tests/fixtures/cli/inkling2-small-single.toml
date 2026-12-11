@@ -1,0 +1,6 @@
+schema = "strix-devices-v1"
+
+[devices.node]
+profile = "custom"
+vendor = "amd"
+memory_gib = 512

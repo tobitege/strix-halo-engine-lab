@@ -1,6 +1,7 @@
 # Shared-expert down cache-policy pilot
 
-`STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT` is a CMake option, disabled by default.
+`STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT=1` enables the policy at runtime. It is
+off by default. Restart the process to change the setting.
 It selects non-temporal Q8_0 weight reads only in the shared-expert dense-A8
 down projection for one through eight decode rows. Gate/up, other projection
 sites, Q6 copies and wide prefill retain their existing read policies.
@@ -8,7 +9,7 @@ sites, Q6 copies and wide prefill retain their existing read policies.
 On gfx1151 the selected builtin emits SLC+DLC, not DLC alone. The switch
 preserves loaded bits, activation reads, arithmetic, reduction order and
 output conversion. It changes neither the numerical profile nor the tensor
-format. Record the executable hash and CMake option when comparing builds.
+format. Record the executable hash and environment value for a comparison.
 
 Native OFF/ON checks passed on the 48-layer model for code with a 1K prefix
 and prose with an 8K prefix: 64 generated tokens per prompt and 44 window
@@ -23,7 +24,7 @@ enabling the option is not evidence of a model speedup.
 
 ## Native production-base port
 
-The production-base port retains the OFF-by-default CMake option. Native
+The production-base port used an OFF-by-default CMake option. Native
 Release gfx1151 builds pass warnings-as-errors and the CPU A8 contracts.
 A production prose prompt of 8192 tokens has identical complete prefix receipts
 and terminal full-vocabulary logits with the option OFF and ON. The retained

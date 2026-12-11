@@ -37,6 +37,15 @@ std::string exported(const pd::Resolved& r, const char* key) {
 }
 int main() {
     try {
+        for (const auto app : {pd::App::prefill, pd::App::serve}) {
+            const auto turbo = pd::resolve(app, {"--profile", "turbo", "--allow-pending"},
+                                           [](const char*) -> const char* { return nullptr; }, {}, {});
+            const auto* i4 = turbo.profile->find("moe_iu4");
+            require(i4 && i4->status == strix::profile::Status::builtin && i4->value == "0",
+                    "IU4 must stay off even with --allow-pending");
+            require(i4->lever->value[3].empty() && i4->lever->source.find("slower than FAST") != std::string_view::npos,
+                    "IU4 has no TURBO cell and its source states the measured loss");
+        }
         const auto off = resolve({});
         const auto dense = resolve({{"STRIX_DS41_FAST_DENSE", "1"}});
         require(!agrees(off, dense) && !agrees(dense, off), "asymmetric dense peers admitted");

@@ -1,4 +1,6 @@
 #include "auto_policy.hpp"
+#include "strix/serve/row_budget.hpp"
+#include "strix/serve/cohort_decode.hpp"
 
 #include "strix/env_flags.hpp"
 #include <algorithm>
@@ -159,23 +161,32 @@ strix::serve::Json AutoPolicy::receipt() const {
     }
     return result;
 }
+bool wide_lane_speculation() {
+    return strix::envcfg::flag("STRIX_G4_LANE_SPEC", false);
+}
+std::size_t coordinator_slots() {
+    return wide_lane_speculation() ? strix::serve::kCohortServingSlots : kDecodePassRows;
+}
 MultiStreamConfig MultiStreamConfig::from_environment() {
     MultiStreamConfig c;
-    if (const auto* v = std::getenv("STRIX_G4_DRAFT_MULTI")) c.enabled = std::string(v) != "0";
+    c.shared_rows = wide_lane_speculation();
+    if (c.shared_rows) c.max_k = 7;
+    if (const auto* v = strix::envcfg::lookup_unrecorded("STRIX_G4_DRAFT_MULTI")) c.enabled = std::string(v) != "0";
     const double k = strix::env_number<double>("STRIX_G4_DRAFT_MULTI_K",c.max_k,1,7);
     if (k != std::floor(k)) throw std::invalid_argument("STRIX_G4_DRAFT_MULTI_K must be an integer 1..7");
     c.max_k = std::uint32_t(k);
     c.max_draft_share = strix::env_number<double>("STRIX_G4_DRAFT_MULTI_COST",c.max_draft_share,0,1);
     c.min_gain = strix::env_number<double>("STRIX_G4_DRAFT_MULTI_GAIN",c.min_gain,1,4);
+    c.max_streams = std::min(c.max_streams, strix::serve::lane_spec_regime_max_live());
     return c;
 }
 strix::serve::Json MultiStreamConfig::json() const {
-    return strix::serve::Json(strix::serve::Json::Object{{"enabled",enabled},{"max_k",std::uint64_t(max_k)},
-        {"max_draft_share",max_draft_share},{"min_gain",min_gain}});
+    return strix::serve::Json(strix::serve::Json::Object{{"enabled",enabled},{"shared_rows",shared_rows},{"max_k",std::uint64_t(max_k)},
+        {"max_draft_share",max_draft_share},{"min_gain",min_gain},{"max_streams",std::uint64_t(max_streams)}});
 }
 ConfidenceConfig ConfidenceConfig::from_environment() {
     ConfidenceConfig c;
-    const auto* v = std::getenv("STRIX_G4_MTP_CONF");
+    const auto* v = strix::envcfg::lookup_unrecorded("STRIX_G4_MTP_CONF");
     if (v && (std::string(v) == "0" || std::string(v) == "off")) return c; // the OFF switch
     if (!v || !*v || std::string(v) == "auto") { c.tau = builtin_tau; c.source = Source::builtin; c.per_drafter = true; } // default ON, per drafter
     else {
@@ -188,13 +199,13 @@ ConfidenceConfig ConfidenceConfig::from_environment() {
         if (x != std::floor(x)) throw std::invalid_argument(std::string(name)+" must be an integer 1..7");
         return std::uint32_t(x);
     };
-    const auto set = [](const char* name) { const auto* e = std::getenv(name); return e && *e; };
+    const auto set = [](const char* name) { const auto* e = strix::envcfg::lookup_unrecorded(name); return e && *e; };
     c.max_k_env = set("STRIX_G4_MTP_CONF_K"); c.first_env = set("STRIX_G4_MTP_CONF_FIRST");
     c.max_k = integer("STRIX_G4_MTP_CONF_K",c.max_k);
     c.first = integer("STRIX_G4_MTP_CONF_FIRST",c.first);
     c.step = integer("STRIX_G4_MTP_CONF_STEP",c.step);
     c.min1 = strix::env_number<double>("STRIX_G4_MTP_CONF_MIN1",c.min1,0,1);
-    if (const auto* l = std::getenv("STRIX_G4_MTP_CONF_LONG"); l && *l && std::string(l) != "auto")
+    if (const auto* l = strix::envcfg::lookup_unrecorded("STRIX_G4_MTP_CONF_LONG"); l && *l && std::string(l) != "auto")
         c.long_ratio = std::string(l) == "off" ? 0 : strix::env_number<double>("STRIX_G4_MTP_CONF_LONG",c.long_ratio,0,1);
     return c;
 }
@@ -252,9 +263,71 @@ BatchPlan MultiStreamPolicy::plan(std::span<const StreamCandidate> streams, doub
     p.tokens += double(streams.size()-drafting);
     return p;
 }
+BatchPlan MultiStreamPolicy::plan_shared(std::span<const StreamCandidate> streams, const Row& evidence,
+                                         double plain_ms, bool probe) const {
+    // Pool survival at each depth. The shared planner takes conditional
+    // probabilities, so divide successive increments of expected tokens.
+    AutoPolicy::Survival pooled;
+    for (const auto& stream : streams) {
+        if (!stream.policy || stream.limit == 0U) continue;
+        const auto survival = stream.policy->survival(stream.position);
+        for (std::size_t d = 0; d < pooled.eligible.size(); ++d) {
+            pooled.eligible[d] += survival.eligible[d];
+            pooled.accepted[d] += survival.accepted[d];
+        }
+    }
+    std::array<float, kDecodePassRows> accept{1.0F};
+    double previous = 1.0;
+    for (std::uint32_t d = 1; d < accept.size(); ++d) {
+        const double extra = AutoPolicy::expected_tokens(pooled, d) - AutoPolicy::expected_tokens(pooled, d - 1U);
+        accept[d] = static_cast<float>(previous > 0.0 ? std::clamp(extra / previous, 0.0, 1.0) : 0.0);
+        previous = extra;
+    }
+    std::array<strix::serve::LaneDemand, kDecodePassRows> demands{};
+    for (std::uint32_t i = 0; i < streams.size(); ++i) {
+        const auto& stream = streams[i];
+        auto& demand = demands[i];
+        demand = {.lane = i, .remaining_tokens = 1, .accept = accept};
+        if (!stream.policy) continue;
+        const auto depth = std::min(config_.max_k, stream.limit);
+        demand.max_rows = demand.remaining_tokens = depth + 1U;
+    }
+    const auto width = static_cast<std::uint32_t>(streams.size());
+    const auto room = static_cast<std::uint32_t>(kDecodePassRows) - width;
+    if (room == 0U) return {};
+    std::array<double, kDecodePassRows> measured{};
+    for (std::uint32_t d = 0; d <= room; ++d)
+        if (evidence.step[d].n >= 1.5) measured[width + d - 1U] = evidence.step[d].bound(d != 0U);
+    // Cold probes explore different total depths. Steady state considers
+    // only totals with complete batch walls including draft and commit.
+    std::array<std::uint32_t, kDecodePassRows> totals{width};
+    std::size_t count = 1;
+    auto row_limit = static_cast<std::uint32_t>(kDecodePassRows);
+    if (probe) {
+        row_limit = width + 1U + static_cast<std::uint32_t>((evidence.probes / 2U) % room);
+        accept.fill(0.9F);
+        accept[0] = 1.0F;
+    } else {
+        for (std::uint32_t d = 1; d <= room; ++d)
+            if (measured[width + d - 1U] > 0.0) totals[count++] = width + d;
+    }
+    const auto plan = strix::serve::plan_rows(std::span(demands).first(width),
+        {.fixed_ms = plain_ms, .row_ms = 0.0,
+         .measured_verify_ms = probe ? std::span<const double>{} : std::span<const double>(measured)},
+        {.rows_per_forward = row_limit,
+         .totals = probe ? std::span<const std::uint32_t>{} : std::span<const std::uint32_t>(totals).first(count)});
+    BatchPlan result;
+    result.tokens = plan.expected_tokens;
+    for (std::uint32_t i = 0; i < width; ++i) {
+        result.k[i] = plan.rows[i] - 1U;
+        result.extra += result.k[i];
+    }
+    return result;
+}
+
 BatchPlan MultiStreamPolicy::choose(std::span<const StreamCandidate> streams) const {
     const auto c = streams.size();
-    if (!config_.enabled || c < 2 || c > 8) return {};
+    if (!config_.enabled || c < 2 || c > std::min<std::size_t>(8, config_.max_streams)) return {};
     const auto& row = rows_[c-1];
     if (row.step[0].n < 3) return {};
     const double plain = row.step[0].bound(false);
@@ -262,7 +335,7 @@ BatchPlan MultiStreamPolicy::choose(std::span<const StreamCandidate> streams) co
     // Refresh the plain batch baseline at least every sixteen steps.
     if (row.cycles%16 == 15) return {};
     BatchPlan result;
-    const auto admitted = plan(streams,plain,false);
+    const auto admitted = config_.shared_rows ? plan_shared(streams,row,plain,false) : plan(streams,plain,false);
     const double plain_rate = double(c)/plain;
     if (admitted.extra && row.step[admitted.extra].n >= 1.5) {
         const double cost = row.step[admitted.extra].bound(true), rate = admitted.tokens/cost;
@@ -273,7 +346,7 @@ BatchPlan MultiStreamPolicy::choose(std::span<const StreamCandidate> streams) co
     const bool bootstrap = row.cycles >= 4 && row.probes < 6 && row.cycles%2 == 0;
     const bool refresh = row.cycles >= 16 && (row.pending_probe || row.cycles%(result.extra ? 32 : 16) == 0);
     if (bootstrap || refresh) {
-        auto probe = plan(streams,plain,true);
+        auto probe = config_.shared_rows ? plan_shared(streams,row,plain,true) : plan(streams,plain,true);
         if (probe.extra) {
             probe.probe = true; probe.cost_ms = row.step[probe.extra].bound(true);
             return probe;

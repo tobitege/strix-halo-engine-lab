@@ -15,7 +15,7 @@ void transaction(bool capture, bool replay) {
     const unsigned depth = 2, pending = 7;
     const int dexec = replay ? 1 : 0;
     const unsigned k0 = 0, k1 = depth;  // one draft segment (the second segment reuses the same capture path)
-''' + driver[start:body] + '''
+''' + driver[start:body].replace('impl_->geometry.model.qsa_layers()', 'kQsaLayers') + '''
     ck(step(), "device work");
     if (capture) {
         cudaGraph_t graph = nullptr;

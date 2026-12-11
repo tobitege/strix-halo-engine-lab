@@ -3,9 +3,13 @@
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/registered_backing_lifetime.hpp"
+#include "strix/levers.hpp"
 #if defined(STRIX_BUILD_MODEL_RESIDENCY_DIAGNOSTIC)
 #include "strix/hip_model_residency_diagnostic.hpp"
 #endif
+#include "strix/lever.hpp"
+#include "strix/core/pack_residency.hpp"
+#include "strix/residency/copy_source.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -69,7 +73,7 @@ bool inject(model_residency_diagnostic::Fault fault, std::uint64_t occurrence) {
 // coarse-grained was measured slower on the decode window (44.3 vs 45.0 tok/s).
 // STRIX_WEIGHTS_COARSE_GRAINED=1 selects it for experiments.
 unsigned model_register_flags() {
-    static const unsigned flags = std::getenv("STRIX_WEIGHTS_COARSE_GRAINED") ?
+    static const unsigned flags = ::strix::levers::raw("STRIX_WEIGHTS_COARSE_GRAINED") ?
         hipHostRegisterMapped | hipExtHostRegisterCoarseGrained : hipHostRegisterMapped;
     return flags;
 }
@@ -232,6 +236,45 @@ void check_hip(
     }
 }
 
+// Keep each upload bounded and end every slab on a planes4 group boundary.
+constexpr std::uint32_t kQ8Planes4UploadRows = 64U;
+static_assert(kQ8Planes4UploadRows % q8_decode::Matrix::tile_rows == 0U);
+constexpr auto kQ8Planes4Alignment = q8_decode::Matrix::codes_per_block;
+
+q8_decode::Matrix planes4_matrix(const ManifestTensor& tensor) {
+    if (tensor.ggml_type != 8U || tensor.dimensions.size() != 2U ||
+        tensor.dimensions[0] > UINT32_MAX || tensor.dimensions[1] > UINT32_MAX)
+        throw std::invalid_argument("invalid Q8 planes4 manifest: " + tensor.name);
+    const auto matrix = q8_decode::Matrix::from_shape(
+        static_cast<std::uint32_t>(tensor.dimensions[0]), static_cast<std::uint32_t>(tensor.dimensions[1]));
+    if (matrix.bytes() != tensor.byte_size || tensor.placement.kind != PlacementKind::local ||
+        tensor.residency != ResidencyPolicy::resident)
+        throw std::invalid_argument("Q8 planes4 requires a complete resident tensor: " + tensor.name);
+    return matrix;
+}
+
+std::size_t planes4_slab_bytes(q8_decode::Matrix matrix) {
+    matrix.rows = std::min(matrix.rows, kQ8Planes4UploadRows);
+    return matrix.bytes();
+}
+
+void copy_planes4_as_native(void* device, const std::uint8_t* source, q8_decode::Matrix matrix,
+                           std::span<std::uint8_t> staging) {
+    auto slab = staging.first(planes4_slab_bytes(matrix));
+    auto scratch = staging.subspan(slab.size(), matrix.staging_bytes());
+    std::size_t offset = 0;
+    for (auto rows_left = matrix.rows; rows_left != 0U;) {
+        const q8_decode::Matrix batch{matrix.blocks, std::min(rows_left, kQ8Planes4UploadRows)};
+        const auto image = slab.first(batch.bytes());
+        std::memcpy(image.data(), source + offset, image.size());
+        q8_decode::repack_in_place(batch, image, scratch, q8_decode::Layout::native);
+        check_hip(hipMemcpy(static_cast<std::uint8_t*>(device) + offset, image.data(), image.size(),
+                            hipMemcpyHostToDevice), "hipMemcpy(Q8 planes4 prepared range)");
+        rows_left -= batch.rows;
+        offset += image.size();
+    }
+}
+
 std::uint64_t checked_add(
     std::uint64_t left,
     std::uint64_t right) {
@@ -306,6 +349,30 @@ struct HostRange {
     std::uint64_t end = 0;
 };
 
+// STRIX_MODEL_PREFAULT=0: registration faults its own pages (one thread) as before. Page residency only.
+inline constexpr lever::Decl registration_prefault_lever{
+    .name = "model_registration_prefault", .env = "STRIX_MODEL_PREFAULT", .exactness = lever::Exactness::bitwise,
+    .default_on = true, .source = "docs/optimizations.md#registration-prefault: cold Qwen MoE GGUF load ON vs OFF"};
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> prefault_spans(const std::vector<HostRange>& ranges) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    spans.reserve(ranges.size());
+    for (const auto& range : ranges) spans.emplace_back(range.begin, range.end - range.begin);
+    return spans;
+}
+
+// STRIX_MODEL_REGISTER_CHUNK_BYTES=N (default 268435456 = 256 MiB; 0 = one registration per merged range): register
+// each merged range as page-aligned pieces of at most N bytes. An invalidated page of a userptr registration makes the
+// driver revalidate the whole registration while every queue of the process is evicted; smaller pieces bound that
+// stall. The temporary source registrations of a resident copy use the same pieces.
+std::uint64_t registration_piece_bytes() {
+    static const std::uint64_t chunk = [] {
+        const char* v = ::strix::levers::raw("STRIX_MODEL_REGISTER_CHUNK_BYTES");
+        return v ? std::strtoull(v, nullptr, 10) : 268435456ULL;
+    }();
+    return chunk;
+}
+
 std::vector<HostRange> build_registration_ranges(
     const MappedModelFile& mapped,
     const ModelManifest& manifest,
@@ -315,14 +382,8 @@ std::vector<HostRange> build_registration_ranges(
     std::vector<HostRange> merged;
     for (const auto range : build_registered_residency_ranges(manifest,policy,mapped.bytes(),page))
         merged.push_back({range.begin,range.end});
-    // STRIX_MODEL_REGISTER_CHUNK_BYTES=N (default 268435456 = 256 MiB; 0 = one registration per merged range): register each merged range as page-aligned
-    // pieces of at most N bytes. An invalidated page of a userptr registration makes the driver revalidate the
-    // whole registration while every queue of the process is evicted; smaller pieces bound that stall. A tensor
-    // may then span pieces: binding requires their device aliases to be contiguous (checked after registering).
-    static const std::uint64_t chunk = [] {
-        const char* v = std::getenv("STRIX_MODEL_REGISTER_CHUNK_BYTES");
-        return v ? std::strtoull(v, nullptr, 10) : 268435456ULL;
-    }();
+    // A tensor may span pieces: binding requires their device aliases to be contiguous (checked after registering).
+    const std::uint64_t chunk = registration_piece_bytes();
     if (chunk == 0U) return merged;
     const auto piece = std::max<std::uint64_t>(align_down(chunk, page), page);
     std::vector<HostRange> pieces;
@@ -369,6 +430,42 @@ std::vector<HostRange> build_copy_ranges(
     return ranges;
 }
 
+// STRIX_MODEL_COPY_REGISTERED: unset = the measured rule of strix/residency/copy_source.hpp (register the copy
+// source on HIP >= 7.17 integrated GPUs), 1 = always register it, 0 = always copy straight from the mapping.
+inline constexpr lever::Decl copy_registered_source_lever{
+    .name = "model_copy_registered_source", .env = "STRIX_MODEL_COPY_REGISTERED", .exactness = lever::Exactness::bitwise,
+    .default_on = true, .source = "docs/optimizations.md#resident-copy-registered-source: 3 GiB fresh GGUF regions, HIP 7.16 vs 7.17"};
+
+bool copy_registers_source() {
+    const auto choice = lever::select(copy_registered_source_lever, {});
+    if (!choice.on || choice.origin == lever::Origin::explicit_switch) return choice.on;
+    int runtime = 0, device = 0, integrated = 0;
+    if (hipRuntimeGetVersion(&runtime) != hipSuccess || hipGetDevice(&device) != hipSuccess ||
+        hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, device) != hipSuccess) {
+        (void)hipGetLastError();
+        return false;  // unknown runtime or device: the incumbent direct copy
+    }
+    return model_copy::register_source(runtime, integrated != 0);
+}
+
+// Copies the mapping range [range.begin, range.end) to `device`, each piece through a temporary registration of its
+// pages (released right after its copy). A piece the runtime refuses to register is copied straight from the mapping.
+void copy_through_registered_source(void* device, const MappedModelFile& mapped, HostRange range) {
+    for (const auto& piece : model_copy::source_pieces(range.begin, range.end, registration_piece_bytes(), page_size(),
+             mapped.bytes())) {
+        auto* pages = reinterpret_cast<void*>(mapped.base_address() + static_cast<std::uintptr_t>(piece.register_begin));
+        const auto page_bytes = static_cast<std::size_t>(piece.register_end - piece.register_begin);
+        const bool registered = hipHostRegister(pages, page_bytes, hipHostRegisterMapped) == hipSuccess;
+        if (!registered) (void)hipGetLastError();
+        const auto copied = hipMemcpy(static_cast<unsigned char*>(device) + (piece.begin - range.begin),
+            reinterpret_cast<const void*>(mapped.base_address() + static_cast<std::uintptr_t>(piece.begin)),
+            static_cast<std::size_t>(piece.end - piece.begin), hipMemcpyHostToDevice);
+        const auto released = registered ? hipHostUnregister(pages) : hipSuccess;
+        check_hip(copied, "hipMemcpy(model range copy, registered source)");
+        check_hip(released, "hipHostUnregister(model range copy source)");
+    }
+}
+
 }  // namespace
 
 HipModelResidencyReservation plan_hip_model_residency_reservation(const MappedModelFile& mapped,
@@ -407,9 +504,27 @@ HipModelResidencyReservation plan_hip_model_residency_reservation(const MappedMo
             result.registered_alias_bytes = checked_add(result.registered_alias_bytes, range.end - range.begin);
         else result.copied_reserved_bytes = checked_add(result.copied_reserved_bytes, range.end - range.begin);
     }
+    result.setup_staging_reserved_bytes = expert_staging_capacity(selective, policy.copy_tier);
+    for (const auto& tensor : manifest.tensors) {
+        if (tensor.ggml_type == gguf::type_strix_q8_0_planes4)
+            throw std::invalid_argument("Q8 planes4 requires explicit logical tensor admission");
+        if (tensor.source_q8_layout != q8_decode::Layout::planes4) continue;
+        if (policy.mode != HipModelResidencyMode::resident_copy || policy.copy_tier != HipModelCopyTier::none)
+            throw std::invalid_argument("Q8 planes4 requires resident copy without a selective copy tier");
+        const auto matrix = planes4_matrix(tensor);
+        result.setup_staging_reserved_bytes = std::max(result.setup_staging_reserved_bytes,
+            checked_add(planes4_slab_bytes(matrix), matrix.staging_bytes()));
+        if (policy.keep_q8_planes4)
+            result.q8_planes4_reserved_bytes = checked_add(result.q8_planes4_reserved_bytes,
+                align_up(matrix.bytes(), kQ8Planes4Alignment));
+    }
+    if (policy.keep_q8_planes4 && !result.q8_planes4_reserved_bytes)
+        throw std::invalid_argument("Q8 planes4 residency requires a labeled tensor");
+    if (result.q8_planes4_reserved_bytes > std::numeric_limits<std::size_t>::max())
+        throw std::overflow_error("Q8 planes4 bank exceeds the allocation size type");
+    result.copied_reserved_bytes = checked_add(result.copied_reserved_bytes, result.q8_planes4_reserved_bytes);
     // Registration aliases the source mapping; only a real copy adds backing.
     result.retained_reserved_bytes = checked_add(result.mapped_reserved_bytes, result.copied_reserved_bytes);
-    result.setup_staging_reserved_bytes = expert_staging_capacity(selective, policy.copy_tier);
     // Driver-internal memory and physical-page residency remain unobserved.
     result.setup_peak_reserved_bytes = checked_add(result.retained_reserved_bytes, result.setup_staging_reserved_bytes);
     if (policy.reservation_limits.retained_bytes && result.retained_reserved_bytes > *policy.reservation_limits.retained_bytes)
@@ -565,7 +680,8 @@ UmaOwnerInventory HipModelResidency::owner_inventory(std::shared_ptr<const HipMo
         if (!range.allocation_identity || !covers_device_range(range.device_base, range.bytes))
             throw std::invalid_argument("HIP residency copy lacks its actual owned backing lease");
         views.push_back({next_uma_owner_view_identity(), {0x484950434f505931ULL, range.allocation_identity, generation_},
-            UmaBackingKind::allocated_storage, "weights.copy", range.bytes, 0, range.bytes, pin,
+            UmaBackingKind::allocated_storage,
+            range.file_offset == UINT64_MAX ? "weights.q8-planes4" : "weights.copy", range.bytes, 0, range.bytes, pin,
             UmaAddressSpace::device, range.device_base});
     }
     if (copy_arena_base_) {
@@ -689,6 +805,14 @@ HipModelResidency HipModelResidency::create_impl(const MappedModelFile& mapped,
                 policy);
         if (!ranges.empty() && !result.selective_guard_)
             result.selective_guard_ = std::make_shared<const HipSetupQuiescenceGuard>();
+        // The driver pins a registered range by faulting every page from the registering thread: on a cold page
+        // cache that reads the file through one thread with the default read-around (Qwen MoE, 82.5 GB on
+        // gfx1151: 35.2 s). Read the same ranges into the page cache from parallel threads first, before any
+        // lock or registration; registration then maps resident pages. Same file bytes, same pages pinned.
+        if (!ranges.empty() && lever::select(registration_prefault_lever, {}).on) {
+            startup::Phase prefault_marker("registration_prefault");
+            (void)mapped.prefault_parallel(prefault_spans(ranges));
+        }
 
 #if defined(__linux__) && defined(MLOCK_ONFAULT)
         // Registered pages are kept off the reclaim LRU by default. A reclaimed or migrated page invalidates its
@@ -696,7 +820,7 @@ HipModelResidency HipModelResidency::create_impl(const MappedModelFile& mapped,
         // revalidated; under startup memory pressure that restore can stall indefinitely. Needs RLIMIT_MEMLOCK >=
         // the registered bytes. Automatic failures warn as before; explicit =1 must succeed.
         // Off: STRIX_MODEL_REGISTER_MLOCK=0.
-        RegisteredPageLockPolicy lock(std::getenv("STRIX_MODEL_REGISTER_MLOCK"));
+        RegisteredPageLockPolicy lock(::strix::levers::raw("STRIX_MODEL_REGISTER_MLOCK"));
         if (lock.enabled) {
             std::uint64_t planned = 0;
             for (const auto range : ranges) planned = checked_add(planned, range.end - range.begin);
@@ -715,25 +839,47 @@ HipModelResidency HipModelResidency::create_impl(const MappedModelFile& mapped,
                 reserve(
                     ranges.size());
 
-            for (const auto range :
-                 ranges) {
-                const auto bytes =
-                    range.end -
-                    range.begin;
-                const auto host =
-                    mapped.base_address() +
-                    static_cast<
-                        std::uintptr_t>(
-                            range.begin);
-
+            const auto host_of = [&](const HostRange& range) {
+                return mapped.base_address() + static_cast<std::uintptr_t>(range.begin);
+            };
+            // Every piece is locked before the first is registered (registered_backing_lifetime.hpp ORDER): a lock
+            // splits the VMA at the piece boundary, which must not happen next to a registered piece.
+            acquire_locked_backings(ranges, [&](const HostRange& range) {
+#if defined(__linux__) && defined(MLOCK_ONFAULT)
+                // With vm.compact_unevictable_allowed=0 compaction does not migrate locked pages either.
+                if (!lock.enabled) return false;
+                const auto bytes = range.end - range.begin;
+                if (mlock2(reinterpret_cast<const void*>(host_of(range)), static_cast<std::size_t>(bytes), MLOCK_ONFAULT) == 0)
+                    return true;
+                const int lock_errno = errno;
+                lock.failed(std::string("model residency: requested registered-page lock failed; refusing unlocked userptr backing: ") + std::strerror(lock_errno), [&] {
+                    std::fprintf(stderr, "model residency: mlock of %llu registered bytes failed (%s); continuing unlocked\n",
+                        static_cast<unsigned long long>(bytes), std::strerror(lock_errno));
+                });
+                return false;
+#else
+                (void)range;
+                return false;
+#endif
+            }, [&](const HostRange& range) {
+#if defined(__linux__) && defined(MLOCK_ONFAULT)
+                (void)munlock(reinterpret_cast<const void*>(host_of(range)), static_cast<std::size_t>(range.end - range.begin));
+#else
+                (void)range;
+#endif
+            }, [&](const HostRange& range, bool locked, const auto& handed) {
+                const auto bytes = range.end - range.begin;
+                const auto host = host_of(range);
                 startup::Phase registration_marker("registration_chunk", range.begin);
                 acquire_registered_backing([&] {
                     check_hip(selective_enabled ? selective_register(reinterpret_cast<void*>(host), static_cast<std::size_t>(bytes)) :
                         hipHostRegister(reinterpret_cast<void*>(host), static_cast<std::size_t>(bytes), model_register_flags()),
                         "hipHostRegister(model range)");
                 }, [&] {
-                    // Track before querying the alias so failure retains the backing.
-                    result.registered_ranges_.push_back(RegisteredRange{host,0,bytes});
+                    // Track before querying the alias so failure retains the backing (and its lock).
+                    result.registered_ranges_.push_back(RegisteredRange{host,0,bytes,locked});
+                    if (locked) result.registered_locked_bytes_ = checked_add(result.registered_locked_bytes_, bytes);
+                    handed();
                 }, [&] {
                     void* device = nullptr;
                     check_hip(selective_enabled ? selective_alias(&device, reinterpret_cast<void*>(host)) :
@@ -741,26 +887,8 @@ HipModelResidency HipModelResidency::create_impl(const MappedModelFile& mapped,
                         "hipHostGetDevicePointer(model range)");
                     result.registered_ranges_.back().device_base = reinterpret_cast<std::uintptr_t>(device);
                 });
-                result.registered_bytes_ =
-                    checked_add(
-                        result.registered_bytes_,
-                        bytes);
-#if defined(__linux__) && defined(MLOCK_ONFAULT)
-                // With vm.compact_unevictable_allowed=0 compaction does not migrate locked pages either.
-                if (lock.enabled) {
-                    if (mlock2(reinterpret_cast<const void*>(host), static_cast<std::size_t>(bytes), MLOCK_ONFAULT) == 0) {
-                        result.registered_ranges_.back().locked = true;
-                        result.registered_locked_bytes_ = checked_add(result.registered_locked_bytes_, bytes);
-                    } else {
-                        const int lock_errno = errno;
-                        lock.failed(std::string("model residency: requested registered-page lock failed; refusing unlocked userptr backing: ") + std::strerror(lock_errno), [&] {
-                            std::fprintf(stderr, "model residency: mlock of %llu registered bytes failed (%s); continuing unlocked\n",
-                                static_cast<unsigned long long>(bytes), std::strerror(lock_errno));
-                        });
-                    }
-                }
-#endif
-            }
+                result.registered_bytes_ = checked_add(result.registered_bytes_, bytes);
+            });
 
             for (std::size_t index = 0;
                  index <
@@ -946,10 +1074,18 @@ HipModelResidency HipModelResidency::create_impl(const MappedModelFile& mapped,
                 policy);
 
         const HipSetupQuiescenceGuard setup_guard;
+        const bool register_source = copy_registers_source();
+        std::vector<const ManifestTensor*> planes4;
+        for (const auto& tensor : manifest.tensors)
+            if (tensor.source_q8_layout == q8_decode::Layout::planes4) planes4.push_back(&tensor);
+        std::ranges::sort(planes4, {}, &ManifestTensor::absolute_offset);
+        std::vector<std::uint8_t> staging(planes4.empty() ? 0U
+            : static_cast<std::size_t>(reservation.setup_staging_reserved_bytes));
+        auto next_plane = planes4.begin();
 
         try {
-            result.copied_ranges_.reserve(
-                ranges.size());
+            startup::Phase copy_marker(register_source ? "resident_copy_registered" : "resident_copy_direct");
+            result.copied_ranges_.reserve(ranges.size() + (policy.keep_q8_planes4 ? 1U : 0U));
 
             for (const auto range : ranges) {
                 const auto bytes =
@@ -964,6 +1100,33 @@ HipModelResidency HipModelResidency::create_impl(const MappedModelFile& mapped,
                     "hipMalloc(model range copy)");
                 try {
                     setup_guard.run([&] {
+                        if (next_plane != planes4.end() && (*next_plane)->absolute_offset < range.end) {
+                            auto cursor = range.begin;
+                            const auto copy_native = [&](std::uint64_t end) {
+                                if (cursor == end) return;
+                                auto* destination = static_cast<std::uint8_t*>(device) + (cursor - range.begin);
+                                if (register_source) copy_through_registered_source(destination, mapped, {cursor, end});
+                                else check_hip(hipMemcpy(destination, reinterpret_cast<const void*>(mapped.base_address() + cursor),
+                                    static_cast<std::size_t>(end - cursor), hipMemcpyHostToDevice), "hipMemcpy(model native range)");
+                            };
+                            do {
+                                const auto& tensor = **next_plane;
+                                if (tensor.absolute_offset < cursor || tensor.byte_size > range.end - tensor.absolute_offset)
+                                    throw std::invalid_argument("Q8 planes4 tensor outside its copy range: " + tensor.name);
+                                copy_native(tensor.absolute_offset);
+                                copy_planes4_as_native(static_cast<std::uint8_t*>(device) + (tensor.absolute_offset - range.begin),
+                                    reinterpret_cast<const std::uint8_t*>(mapped.base_address() + tensor.absolute_offset),
+                                    planes4_matrix(tensor), staging);
+                                cursor = tensor.absolute_offset + tensor.byte_size;
+                                ++next_plane;
+                            } while (next_plane != planes4.end() && (*next_plane)->absolute_offset < range.end);
+                            copy_native(range.end);
+                            return;
+                        }
+                        if (register_source) {
+                            copy_through_registered_source(device, mapped, range);
+                            return;
+                        }
                         check_hip(
                             hipMemcpy(
                                 device,
@@ -994,6 +1157,8 @@ HipModelResidency HipModelResidency::create_impl(const MappedModelFile& mapped,
                         bytes);
             }
 
+            if (next_plane != planes4.end())
+                throw std::logic_error("Q8 planes4 tensors were not covered by resident copy");
             for (std::size_t index = 0;
                  index < manifest.tensors.size();
                  ++index) {
@@ -1040,6 +1205,34 @@ HipModelResidency HipModelResidency::create_impl(const MappedModelFile& mapped,
                 runtime.allocation_generation =
                     generation;
             }
+            if (const auto bytes = reservation.q8_planes4_reserved_bytes) {
+                const auto allocation_identity = residency_identity();
+                void* bank = nullptr;
+                check_hip(hipMalloc(&bank, static_cast<std::size_t>(bytes)), "hipMalloc(Q8 planes4 bank)");
+                const auto base = reinterpret_cast<std::uintptr_t>(bank);
+                // This copy has no source-file range. The primary file-offset
+                // lookup above is complete before the bank is published.
+                result.copied_ranges_.push_back({UINT64_MAX, base, bytes, allocation_identity});
+                result.copied_bytes_ = checked_add(result.copied_bytes_, bytes);
+                setup_guard.run([&] {
+                    std::uint64_t cursor = 0;
+                    for (std::size_t index = 0; index < manifest.tensors.size(); ++index) {
+                        const auto& tensor = manifest.tensors[index];
+                        if (tensor.source_q8_layout != q8_decode::Layout::planes4) continue;
+                        const auto extent = align_up(tensor.byte_size, kQ8Planes4Alignment);
+                        if (extent > bytes - cursor)
+                            throw std::logic_error("Q8 planes4 bank exceeds its reservation");
+                        const auto address = base + static_cast<std::uintptr_t>(cursor);
+                        check_hip(hipMemcpy(reinterpret_cast<void*>(address),
+                            reinterpret_cast<const void*>(mapped.base_address() + tensor.absolute_offset),
+                            static_cast<std::size_t>(tensor.byte_size), hipMemcpyHostToDevice),
+                            "hipMemcpy(Q8 planes4 bank)");
+                        result.binding_.tensors[index].q8_planes4_address = address;
+                        cursor += extent;
+                    }
+                    if (cursor != bytes) throw std::logic_error("Q8 planes4 bank reservation differs from upload");
+                });
+            }
         } catch (...) {
             result.release();
             throw;
@@ -1053,6 +1246,13 @@ HipModelResidency HipModelResidency::create_impl(const MappedModelFile& mapped,
 }
 
 void HipModelResidency::release() noexcept {
+    // The device aliases and arena addresses can be recycled as soon as the runtime releases them.
+    for (const auto& range : registered_ranges_)
+        core::PackWeightRetirement::retire({range.device_base, range.bytes});
+    for (const auto& range : copied_ranges_)
+        core::PackWeightRetirement::retire({range.device_base, range.bytes});
+    core::PackWeightRetirement::retire({copy_arena_base_, copy_arena_bytes_});
+
     const auto drain = [&] {
         if (selective_guard_) {
             try { selective_guard_->run([] {}); }
@@ -1064,6 +1264,14 @@ void HipModelResidency::release() noexcept {
 #if defined(STRIX_BUILD_MODEL_RESIDENCY_DIAGNOSTIC)
     std::vector<std::uintptr_t> failed_registrations;
 #endif
+    // One munlock per contiguous locked run (registered_backing_lifetime.hpp CoalescedUnlock): never split a locked VMA.
+    CoalescedUnlock unlock_runs([](std::uintptr_t base, std::uint64_t bytes) {
+#if defined(__linux__) && defined(MLOCK_ONFAULT)
+        (void)munlock(reinterpret_cast<const void*>(base), static_cast<std::size_t>(bytes));
+#else
+        (void)base; (void)bytes;
+#endif
+    });
     const bool retired = retire_registered_backings(registered_ranges_, drain, [&](const auto& range) {
         const auto error = copy_tier_ != HipModelCopyTier::none ?
             selective_unregister(reinterpret_cast<void*>(range.host_base)) : hipHostUnregister(reinterpret_cast<void*>(range.host_base));
@@ -1074,13 +1282,10 @@ void HipModelResidency::release() noexcept {
 #endif
         }
         return error == hipSuccess;
-    }, [](const auto& range) {
-#if defined(__linux__) && defined(MLOCK_ONFAULT)
-        if (range.locked) (void)munlock(reinterpret_cast<const void*>(range.host_base), static_cast<std::size_t>(range.bytes));
-#else
-        (void)range;
-#endif
+    }, [&](const auto& range) {
+        if (range.locked) unlock_runs.add(range.host_base, range.bytes);
     });
+    unlock_runs.flush();
     if (!retired) unregister_failed = true;
     if (unregister_failed && !mapping_owner_) {
         std::fputs("model residency: unregister failed on borrowed backing; terminating without unmapping\n",stderr);

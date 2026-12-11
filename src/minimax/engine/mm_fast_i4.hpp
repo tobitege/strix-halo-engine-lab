@@ -1,18 +1,21 @@
 #pragma once
 // Host-only model scheduling glue. All conversion and arithmetic stay in the library.
+#include "moe_core/int4_layer_policy.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 namespace strix::minimax::engine::fast_i4 {
 enum class Scope { all, gate_up };
+// The shared IU4 projection-scope words (moe_core::parse_int4_scope); this engine's default is all.
 inline Scope scope(const char* value) {
     const std::string_view s = value == nullptr ? "" : value;
-    if (s.empty() || s == "all") return Scope::all;
-    if (s == "gate_up") return Scope::gate_up;
-    throw std::invalid_argument("STRIX_MMX_FAST_I4_SCOPE must be all or gate_up");
+    if (s.empty()) return Scope::all;
+    return moe_core::parse_int4_scope(std::string(s), "STRIX_MMX_FAST_I4_SCOPE") == 3U ? Scope::all : Scope::gate_up;
 }
 
 // Default quality policy of FAST_I4 (wave4/deep1111/MMI4-FABLE.md): the MoE layers that keep the exact EXL3 operator

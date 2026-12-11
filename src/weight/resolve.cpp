@@ -1,10 +1,202 @@
-#include <strix/weight/resolve.hpp>
+#include "strix/weight/tensor_launch_plan.hpp"
+#include "strix/serve/json.hpp"
 #include <strix/weight/admission.hpp>
+#include <strix/weight/levers.hpp>
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <sstream>
 namespace strix::weight {
+std::optional<StrixPackLoad> bind_strixpack_load(profile::Resolution& resolution) {
+    std::optional<StrixPackLoad> selected;
+    unsigned selected_priority = 0U;
+    for (auto& entry : resolution.entries) {
+        if (!entry.lever) continue;
+        const auto* policy = find_weight_load_policy(entry.lever->name);
+        if (!policy || !is_strixpack_storage(policy->target)) continue;
+        const bool active = entry.value == entry.lever->target;
+        if (!active && entry.status != profile::Status::pending) continue;
+        const bool explicit_request = active && (entry.status == profile::Status::explicit_cli ||
+                                                 entry.status == profile::Status::explicit_env);
+        const StrixPackLoad candidate{policy->id, explicit_request};
+        const unsigned priority = explicit_request ? 3U : active ? 2U : 1U;
+        if (priority > selected_priority) {
+            selected = candidate;
+            selected_priority = priority;
+        }
+        // A receipt can name the candidate, but the profile's effective receipt must agree with load admission.
+        if (active) {
+            entry.status = profile::Status::pending;
+            entry.value = entry.lever->builtin;
+            entry.target = entry.lever->target;
+            entry.reason = candidate.reason();
+            entry.ladder.clear();
+            entry.ladder_lowered = false;
+        }
+    }
+    return selected;
+}
+
+WeightLoadPlan resolve_weight_load(const Registry& registry, const WeightLoadPolicy& policy,
+                                   const WeightLoadRequest& request,
+                                   std::span<const WeightLoadDecision> decisions) {
+    WeightLoadPlan plan{policy.id, kBf16WeightStorage, profile::Status::builtin, "BF16 tier"};
+    if (is_strixpack_storage(policy.target) || is_strixpack_storage(policy.head_target())) {
+        plan.strixpack = StrixPackLoad{policy.id, request.allow_pending};
+        plan.status = profile::Status::pending;
+        plan.reason = plan.strixpack->reason();
+        return plan;
+    }
+    if (request.tier != profile::Name::fast && request.tier != profile::Name::turbo) return plan;
+    if (!request.enabled) {
+        plan.status = profile::Status::off;
+        plan.reason = "weight load lever disabled";
+        return plan;
+    }
+    // Each compact role class needs a target the registry knows and every consumer of the request runs; a role class
+    // kept BF16 needs none (a head-only row). At least one class is compact.
+    const auto consumed = [&](FormatId format) {
+        return format == kBf16WeightStorage ||
+               (find_format(registry, format) &&
+                std::ranges::find(request.consumer_formats, format) != request.consumer_formats.end());
+    };
+    const bool compact = policy.target != kBf16WeightStorage || policy.head_target() != kBf16WeightStorage ||
+        policy.gate_target() != kBf16WeightStorage;
+    const bool runnable = !policy.id.name.empty() && policy.id.revision && compact && consumed(policy.target) &&
+        consumed(policy.head_target()) && consumed(policy.gate_target());
+    // TURBO inherits the actual FAST image. The current policy has one alternative storage per role class,
+    // so when FAST already chose it there is no further storage change to qualify.
+    auto lower = plan;
+    if (request.tier == profile::Name::turbo) {
+        auto fast = request;
+        fast.tier = profile::Name::fast;
+        fast.allow_pending = false;
+        lower = resolve_weight_load(registry, policy, fast, decisions);
+        if (lower.storage == policy.target && lower.head_storage == policy.head_target() &&
+            lower.gate_storage == policy.gate_target())
+            return lower;
+    }
+    // A fixed image must be faster in every regime that will consume it.
+    const std::string_view single[] = {request.scope.regime};
+    const auto regimes = request.regimes.empty() ? std::span<const std::string_view>(single) : request.regimes;
+    const WeightLoadDecision* decision = nullptr;
+    bool missing = false;
+    if (regimes.size() > plan.regimes.size()) {
+        plan.status = profile::Status::pending;
+        plan.reason = "more regimes than a weight load plan records";
+        return plan;
+    }
+    for (const auto regime : regimes) {
+        auto& entry = plan.regimes[plan.regime_count++];
+        entry.regime = regime;
+        if (!runnable) continue;
+        auto scope = request.scope;
+        scope.regime = regime;
+        match_weight_load_evidence(policy, scope, decisions, request, lower.storage, entry);
+        if (!entry.row) {
+            missing = true;
+            continue;
+        }
+        const bool full = entry.faster;
+        entry.qualification = full ? RegimeQualification::full : RegimeQualification::gate_only;
+        if (!full) missing = true;  // a gate-only regime would run the lossy image with no measured gain
+        if (full && !decision) decision = entry.row;
+    }
+    const WeightLoadDecision* turbo_row = nullptr;
+    bool every_regime_faster = true;
+    for (const auto& entry : plan.regime_rows()) {
+        if (!turbo_row && entry.row && entry.row->gate_v2_pass == Digest256{}) turbo_row = entry.row;
+        every_regime_faster &= entry.qualification == RegimeQualification::full;
+    }
+    // A new TURBO image replaces FAST throughout the requested regimes. Each replacement needs its own gain.
+    const bool turbo_without_gain = turbo_row && !every_regime_faster;
+    if (missing || turbo_without_gain) decision = nullptr;
+    plan.status = profile::admit_column(decision != nullptr, runnable, request.allow_pending);
+    if (plan.status == profile::Status::pending) {
+        plan.reason = !runnable ? "shared format consumer unavailable"
+            : turbo_without_gain ? "TURBO image requires a measured gain in every regime"
+            : regimes.size() > 1U ? "a regime of the image has no qualifying row with a measured ladder gain"
+            : "no matching qualifying row with a measured ladder gain";
+        return plan;
+    }
+    plan.storage = policy.target;
+    plan.head_storage = policy.head_target();
+    plan.gate_storage = policy.gate_target();
+    plan.scope = policy.scope;
+    plan.reason = "unqualified weight load arm";
+    if (decision) {
+        plan.gate_v2_pass = decision->gate_v2_pass;
+        plan.measured_gain = decision->measured_gain;
+        plan.reason = turbo_row ? "TURBO row: measured gain, measured quality below the FAST gate"
+            : regimes.size() > 1U ? "gate v2 PASS in every regime and a measured gain"
+                                  : "gate v2 PASS and measured gain";
+        if (turbo_row) plan.turbo_quality = turbo_row->turbo_quality;
+    }
+    return plan;
+}
+
+std::string weight_load_scope_receipt(const WeightLoadScope& scope) {
+    const auto hex = [](const Digest256& d) {
+        std::string out;
+        for (const auto byte : d.bytes) {
+            out += "0123456789abcdef"[byte >> 4U];
+            out += "0123456789abcdef"[byte & 15U];
+        }
+        return out;
+    };
+    std::string out = "strix-weight-load-scope/v1 device ";
+    out += scope.device_class;
+    out += " compiler ";
+    out += scope.compiler_id;
+    out += " regime ";
+    out += scope.regime;
+    out += " build ";
+    out += hex(scope.build);
+    out += " checkpoint ";
+    out += hex(scope.checkpoint);
+    return out;
+}
+
+std::string weight_load_regime_receipt(const WeightLoadPlan& plan) {
+    const auto put = [](std::string& out, Id id) {
+        out += id.name;
+        out += '@';
+        out += std::to_string(id.revision);
+    };
+    std::string out = "strix-weight-load-regimes/v1 ";
+    put(out, plan.policy);
+    out += ' ';
+    put(out, plan.storage);
+    out += ' ';
+    out += profile::status_name(plan.status);
+    for (const auto& entry : plan.regime_rows()) {
+        out += ' ';
+        out += entry.regime;
+        out += '=';
+        out += regime_qualification_name(entry.qualification);
+        if (entry.row && !entry.row->evidence.receipt.empty()) {
+            out += ':';
+            out += entry.row->evidence.receipt;
+        }
+        if (entry.row && entry.gain_outside_lanes) {
+            const auto& evidence = entry.row->evidence;
+            if (evidence.min_lanes == 1U && evidence.max_lanes != 0U) {
+                out += ":gain-lanes<=" + std::to_string(evidence.max_lanes);
+            } else {
+                out += ":gain-lanes=" + std::to_string(evidence.min_lanes) + ".." +
+                       (evidence.max_lanes ? std::to_string(evidence.max_lanes) : "*");
+            }
+        } else if (!entry.row && entry.outside_band) {
+            const auto& evidence = entry.outside_band->evidence;
+            out += ":outside-band context=" + std::to_string(evidence.min_context) + ".." +
+                   (evidence.max_context ? std::to_string(evidence.max_context) : "*") +
+                   " lanes=" + std::to_string(evidence.min_lanes) + ".." +
+                   (evidence.max_lanes ? std::to_string(evidence.max_lanes) : "*");
+        }
+    }
+    return out;
+}
+
 bool operator==(const Digest256& a, const Digest256& b) noexcept { return a.bytes == b.bytes; }
 bool operator==(const ImageKey& a, const ImageKey& b) noexcept {
     return a.source == b.source && a.sidecars == b.sidecars && a.metadata == b.metadata &&
@@ -120,5 +312,19 @@ std::string effective_config(const WeightMap& map, std::span<const Plan> plans) 
         out << '\n';
     }
     return out.str();
+}
+
+std::string tensor_launch_plans_json(const TensorLaunchPlans& plans) {
+    serve::Json::Array entries;
+    for (const auto& [name, plan] : plans) {
+        const auto& launch = plan.launch.selected;
+        entries.emplace_back(serve::Json::Object{
+            {"tensor", name}, {"storage", serialize_id(launch.storage)}, {"image", serialize_id(launch.image)},
+            {"arithmetic", serialize_id(launch.arithmetic)}, {"kernel", static_cast<std::uint64_t>(launch.kernel)},
+            {"bytes", plan.payload.bytes}, {"block_elements", static_cast<std::uint64_t>(plan.layout.block_elements)},
+            {"block_bytes", static_cast<std::uint64_t>(plan.layout.block_bytes)}, {"reason", plan.launch.reason},
+        });
+    }
+    return serve::Json(std::move(entries)).dump();
 }
 }

@@ -91,7 +91,7 @@ clears the separate deferred first-error record.
 
 The shared backend's source and output validation surrounds the same score,
 softmax and value/gate computation used by the component diagnostic. A publisher
-uses the distinct `qsa_attention` domain and preserves any earlier selection or
+uses the distinct `indexed_key_attention` domain and preserves any earlier selection or
 MoE error. The existing token completion fence rejects a failed token before
 host publication. Metadata admission checks all source, writable and record
 ranges before the first projection is submitted; actual capture is rejected.

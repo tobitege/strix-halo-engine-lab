@@ -107,7 +107,12 @@ void rejects_before_creation() {
         }
         expect(rejects([&] { RawBaselineRecording rejected(p.output(), m, bounds, state_layout); }) && !std::filesystem::exists(p.output()), "invalid enum/native metadata/geometry/budget rejected before any artifact creation");
     }
-    Private p; std::filesystem::create_directory(p.parent / ".git"); expect(rejects([&] { validate_raw_baseline_output_directory(p.output()); }), "Git ancestor rejected");
+    Private p;
+    const auto marker = p.parent / ".git";
+    std::filesystem::create_directory(marker);
+    validate_raw_baseline_output_directory(p.output());
+    { std::ofstream head(marker / "HEAD"); head << "ref: refs/heads/main\n"; }
+    expect(rejects([&] { validate_raw_baseline_output_directory(p.output()); }), "Git ancestor rejected");
     expect(rejects([&] { validate_raw_baseline_output_directory("relative-recording"); }), "relative output rejected");
     Private existing; std::filesystem::create_directory(existing.output()); expect(rejects([&] { RawBaselineRecording rejected(existing.output(), metadata(), policy(), layout()); }), "existing recording never overwritten");
 }

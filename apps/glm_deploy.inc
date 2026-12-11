@@ -9,7 +9,7 @@ struct GlmDeployment {
     std::uint64_t prefix_keep = 0;  // requested kept-prefix bytes per rank; resolve_live lowers it to the plan grant
     bool prefix_keep_pinned = false;
     static strix::deploy::DeviceFacts observe() {
-        const char* selected = std::getenv("STRIX_GLM_DRM_DEVICE");
+        const char* selected = ::strix::levers::raw("STRIX_GLM_DRM_DEVICE");
         return strix::deploy::probe_device("", selected ? selected : strix::deploy::first_drm_device());
     }
     void prepare(ge::Options& opt, const rd::Effective& eff, const std::string& transport, std::string refusal = {}) {
@@ -43,7 +43,7 @@ struct GlmDeployment {
         std::uint64_t configuration = 14695981039346656037ULL;
         for (const char c : rd::print(eff)) configuration = (configuration ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
         po.configuration_id = std::to_string(configuration);
-        if (const char* p = std::getenv("STRIX_GLM_KV_SHARD")) po.kv_shard = p;
+        if (const char* p = ::strix::levers::raw("STRIX_GLM_KV_SHARD")) po.kv_shard = p;
         const unsigned rows = static_cast<unsigned>(std::stoul(eff.max_rows.value));
         const bool mtp = opt.mtp;
         const bool chunked = eff.prefill != "ref";

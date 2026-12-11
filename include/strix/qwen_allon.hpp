@@ -9,6 +9,8 @@
 // the profile. The profile exports plain environment variables before main, exactly as a user would, so every lever keeps
 // its own admission, decline notice and off switch. Build-time levers (STRIX_DPP_REDUCE) and levers that replace one
 // another (TILE64 instead of the tier split, TIERS=2 instead of 1) are not part of the profile; they are separate arms.
+#include "strix/profile/member_override.hpp"
+
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -41,19 +43,22 @@ inline constexpr std::array levers{
         "narrow routed MoE tier in a 3-CTA LDS budget; byte gate and timing pending"},
     Lever{"moe_down_lds_epilogue", "STRIX_QPF2K_MOE_DOWN_LDS_EPI", "1", false,
         "down LDS-backed vector stores; byte gate and timing pending"},
-    Lever{"moe_direct_b", "STRIX_QPF2K_MOE_DIRECT_B", "1", false,
-        "Q4_K gate/up direct-B fragments (plain CLI prefill only); native gate pending"},
     Lever{"qsa_kv_pair", "STRIX_QSA_FAST_KV_PAIR", "1", false,
-        "single-image paired QSA attend loader; fixture byte-equal, native pending"},
+        "Adjacent four-row tiles keep separate unions. Eight-head and twelve-head forms use the paired loader when it "
+        "passes resource admission. Eight-head device identity and timing pending."},
     Lever{"mtp_device_handoff", "STRIX_MTP_DEVICE_HANDOFF", "1", false,
-        "MTP cycle without a host fence; same launches and stream order"},
+        "default on (off under YaRN, STRIX_MTP_DEVICE_HANDOFF=0 off; with STRIX_MTP_DEVICE_ACCEPT and STRIX_MTP_CONTINUATION, same default): MTP cycle without a host fence; same launches and stream order; g32f Q4_K C1 256 tokens 5457 vs 5471 ms, ids identical"},
     Lever{"decode_fuse", "STRIX_QWEN_DECODE_FUSE", "1", false,
         "single-row GDN preparation fusion; host and fixture checks"},
     Lever{"router_bf16", "STRIX_QWEN_ROUTER_BF16", "1", false,
-        "exact BF16 router weight copy (120 MiB); device gate pending"},
+        "exact BF16 router weight copy (120 MiB); default on except Flash Next width 2560 and >= 262,143 prompt rows"},
     Lever{"sampled_coupled_accept", "STRIX_MTP_SAMPLED_ACCEPT", "coupled", false,
         "sampled MTP: drafted output equals plain sampled output per seed (3,456 runs)"},
     // FAST levers (bit-changing; named identities, qualification in progress).
+    // direct-B is bit-changing (all-on 32.5K ids differ from default; removing it alone restores them) and
+    // data/profile/all_on.json classes it fast, so the exact profile must not inject it.
+    Lever{"moe_direct_b", "STRIX_QPF2K_MOE_DIRECT_B", "1", true,
+        "Q4_K gate/up direct-B fragments (plain CLI prefill only); ids differ at 32.5K, prefill slower 8K-32.5K"},
     Lever{"gdn_fp16_chunk", "STRIX_QPF2K_GDN_FP16_CHUNK", "1", true,
         "262,144-token prefill 177.9 -> 170.0 s; relL2 3.3-4.4e-4 against FP64"},
     Lever{"moe_route_bf16", "STRIX_QPF2K_MOE_ROUTE_BF16", "1", true,
@@ -89,7 +94,7 @@ inline bool selected(const Lever& lever, Mode value) noexcept {
     return value == Mode::fast || (value == Mode::exact && !lever.fast);
 }
 
-// Startup provenance, like qpf2k::pre_injected: never infer automatic ownership
+// Startup provenance: never infer automatic ownership
 // merely from ALLON being present. Explicit per-lever values retain their contract.
 inline std::array<bool, levers.size()> injected{};
 inline bool injected_by_profile(std::string_view name) {
@@ -129,8 +134,9 @@ unsigned apply(Get get, Put put) {
     unsigned set = 0U;
     for (const auto& lever : levers) {
         if (!selected(lever, value)) continue;
-        if (get(lever.env)) continue;
-        if (put(lever.env, lever.on)) {
+        const auto choice = profile::resolve_member_override(get(lever.env), profile::EmptyOverride::present,
+                                                             [&] { return lever.on; });
+        if (!choice.explicit_value && put(lever.env, choice.value)) {
             injected[static_cast<std::size_t>(&lever - levers.data())] = true;
             ++set;
         }

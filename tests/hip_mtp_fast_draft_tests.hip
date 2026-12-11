@@ -1,9 +1,9 @@
 // Draft-only MTP kernels: the 2-launch Q8 MoE and the fused input projection
 // against the exact launch sequences and a double host reference at the
 // canonical sidecar geometry, plus a per-draft benchmark (--bench).
-#include "strix/hip_mtp_fast_draft.hpp"
-#include "strix/hip_mtp_input_fusion.hpp"
-#include "strix/hip_mtp_attention.hpp"
+#include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/hip_mtp_input_fusion.hpp"
+#include "strix/spec/mtp/hip_mtp_attention.hpp"
 #include "strix/hip_ple_launcher.hpp"
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -259,7 +259,7 @@ void ple_cases(){
         hipLaunchKernelGGL(fill_q8,dim3(512),dim3(256),0,s,w.p,static_cast<std::uint64_t>(w.n/34),in*7U+out,-9);check(hipStreamSynchronize(s));
         std::mt19937 r(in+out);std::normal_distribution<float> n(0,1);std::vector<std::uint16_t> v(in);
         for(std::uint32_t i=0;i<in;++i)v[i]=i%17==3?static_cast<std::uint16_t>(0x0001U):bf16(n(r)*std::ldexp(1.0F,static_cast<int>(r()%40)-20));x.write(v);
-        strix::testing::enqueue_ple_q8_projection(false,x.p,w.p,in,out,a.p,s);strix::testing::enqueue_ple_q8_projection(true,x.p,w.p,in,out,b.p,s);
+        strix::testing::enqueue_ple_q8_weight_projection(false,x.p,w.p,in,out,a.p,s);strix::testing::enqueue_ple_q8_weight_projection(true,x.p,w.p,in,out,b.p,s);
         check(hipStreamSynchronize(s));
         const auto ra=a.read(),rb=b.read();
         char name[96];std::snprintf(name,sizeof(name),"PLE wave8 Q8 projection bit-exact %ux%u",out,in);
@@ -289,8 +289,8 @@ void bench(){
     Device<std::uint8_t> pk(static_cast<std::size_t>(10240)*2560/32*34),pv(static_cast<std::size_t>(2560)*2560/32*34);Device<std::uint16_t> px(2560);Device<float> po(10240);
     hipLaunchKernelGGL(fill_q8,dim3(1024),dim3(256),0,hc.s,pk.p,static_cast<std::uint64_t>(pk.n/34),1U,-9);
     hipLaunchKernelGGL(fill_q8,dim3(1024),dim3(256),0,hc.s,pv.p,static_cast<std::uint64_t>(pv.n/34),2U,-9);
-    const auto ple=[&](bool wave){strix::testing::enqueue_ple_q8_projection(wave,px.p,pk.p,2560,10240,po.p,hc.s);
-        strix::testing::enqueue_ple_q8_projection(wave,px.p,pv.p,2560,2560,po.p,hc.s);};
+    const auto ple=[&](bool wave){strix::testing::enqueue_ple_q8_weight_projection(wave,px.p,pk.p,2560,10240,po.p,hc.s);
+        strix::testing::enqueue_ple_q8_weight_projection(wave,px.p,pv.p,2560,2560,po.p,hc.s);};
     const double pg=time_gpu(hc.s,[&]{ple(false);}),pw=time_gpu(hc.s,[&]{ple(true);});
     Device<std::uint16_t> iq(static_cast<std::size_t>(640)*2560);Device<float> io(640);
     const double ix=time_gpu(hc.s,[&]{strix::enqueue_hip_mtp_attention_bf16_linear(px.p,iq.p,2560,512,io.p,hc.s);

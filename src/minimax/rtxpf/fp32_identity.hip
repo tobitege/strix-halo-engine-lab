@@ -46,8 +46,8 @@ __global__ __launch_bounds__(256) void transform_kernel(const F32Job* jobs, unsi
 }
 template <unsigned TR>
 __global__ __launch_bounds__(256) void core_kernel(const F32Job* jobs, unsigned njobs, const float* xt, float* raw) {
-    __shared__ alignas(16) float as[16][TR + 4];
-    __shared__ alignas(16) float ws[16][kF32TileCols + 4];
+    alignas(16) __shared__ float as[16][TR + 4];
+    alignas(16) __shared__ float ws[16][kF32TileCols + 4];
     __shared__ std::uint32_t wsrc[8][64];
     const unsigned j = find_job(jobs, njobs, blockIdx.x, true);
     const F32Job& jb = jobs[j];

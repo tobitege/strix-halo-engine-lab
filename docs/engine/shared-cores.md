@@ -1,6 +1,8 @@
 # Shared cores: a map of the code
 
-*[Español](shared-cores.es.md)*
+See the [generated shared-component consumer table](../support-matrix.md#shared-component-consumers).
+
+*[EspaÃƒÂ±ol](shared-cores.es.md)*
 
 The engine builds each mechanism once, in a shared home, and a model family only binds it: it picks a policy,
 supplies a small adapter or traits class, or reads a table row. This page maps the shared homes to the code and
@@ -11,6 +13,23 @@ Engines named below: Qwen (Qwen 3.8, `src/` top level and `include/strix/qwen_*`
 `*deepseek41*`, `src/deepseek41/`), GLM-5.3 (`src/glm/`), MiniMax M3.1 (`src/minimax/`), Gemma 4 / Nemotron
 (`src/gemma4/`), and the vision tower (`src/vision/`). "Users" lists the files that include the shared header on
 the main branch; it is a starting point for reading, not a full call graph.
+
+## Execution and weight admission
+
+The [exec catalogue](../../include/strix/exec/catalog.hpp) describes shared
+operation forms for HIP and CUDA. The model's TOML graph and family data provide
+stage, tensor and state information. Backend bindings select launchers and bind
+buffers. Shared operator bodies live in their common HIP and CUDA kernel homes.
+[Model specifications](../model-specification.md)
+
+GGUF, safetensors and Strix pack container readers live in
+[`src/weight/readers/`](../../src/weight/readers/). Shared admission maps tensor
+roles to shapes and storage formats. `include/strix/weight/formats/` defines format
+semantics, while the [low-precision capability table](../../include/strix/lowprec/capability.hpp)
+describes the instruction classes and tiles available on each architecture. A route
+needs a readable container, an admitted format and a compatible backend operation.
+Existing family adapters can retain their loaded views while sharing reader and
+admission logic. [Weight formats](weight-formats.md)
 
 ## Summary
 
@@ -40,8 +59,8 @@ the main branch; it is a starting point for reading, not a full call graph.
 | Session layer | `src/session`, `include/strix/session` | `engine.hpp`, `kv.hpp`, `backend.hpp`, `prefix_cache.hpp`, `parallel_job.hpp`, `embed_rows.hpp`, `embed_splice.hpp` | identity fields of a prefix, embed rows of a prompt | prefix cache: MiniMax session cache, shared serve runtime; embed splice: DeepSeek V4.1 | [session layer](session-layer.md), [prefix state cache](serving/prefix-state-cache.md) |
 | Serve front doors | `src/serve`, `include/strix/serve` | `api.hpp`, `http_server.hpp`, `media.hpp`, `run.hpp`, `session_runtime.hpp` | an adapter (assets, engine, queue, handler) | every served engine | [serving](../serving.md), [serving internals](serving/serving.md) |
 | Serve scheduling helpers | `include/strix/serve` | `prefill_interleave.hpp`, `prefill_group.hpp`, `token_memo.hpp`, `cycle_receipt.hpp` (`RunReceipt`), `row_budget.hpp` | plan calls from the scheduler | interleave: GLM serve; prefill group: DeepSeek V4.1 serve; token memo: MiniMax API, shared API; receipt: DeepSeek V4.1 serve, Qwen MTP runtime, shared API | [token memo](serving/token-memo.md), [cycle receipt](serving/cycle-receipt.md), [row budget](serving/row-budget.md) |
-| Server / CLI parity gate | `include/strix` | `serve_cli_parity.hpp`, test `tests/serve_cli_parity_tests.cpp` | the key=value config of both entry points and the named differences | GLM (`apps/glm_rank_defaults.hpp`) | - |
-| Vision runtime | `src/vision`, `include/strix/vision` | `preprocess.hpp`, `encoder.hpp` / `encoder.hip`, `api_media.hpp`, `embed_cache.hpp` (`EmbedCache`), `adapter.hpp` (`VisionAdapter`) | one `VisionAdapter` | DeepSeek V4.1 (`src/deepseek41/vision_adapter.hpp`, `apps/deepseek41_serve_main.cpp`) | [image input](vision.md), [vision adapters](vision-adapters.md) |
+| Server / CLI parity gate | `include/strix` | `serve_cli_parity.hpp`, test `tests/serve_cli_parity_tests.cpp` | the key=value config of both entry points and the named differences | GLM (`src/glm/load/glm_rank_defaults.hpp`) | - |
+| Vision runtime | `src/vision`, `include/strix/vision` | `preprocess.hpp`, `encoder.hpp` / `encoder.hip`, `api_media.hpp`, `embed_cache.hpp` (`EmbedCache`), `adapter.hpp` (`VisionAdapter`) | one `VisionAdapter` | DeepSeek V4.1 (`src/deepseek41/vision_adapter.hpp`, `apps/deepseek41_serve_main.cpp`), GLM-5.3 Flash (`src/glm/vision/glm_vision.hpp`, `apps/glm_vision_main.cpp`; host reference tower) | [image input](vision.md), [vision adapters](vision-adapters.md) |
 | Speculative drafting | `src/spec`, `include/strix/spec` | `drafting.hpp` (`Source`, `Proposal`, `ContextProposer`, `ArbiterConfig`), `drafting.cpp` | draft sources (serial, lookup, model) | Gemma 4 (`src/gemma4/engine/lookup.hpp`) | [speculative decoding](../architecture/09-speculative-decoding.md), [prompt lookup](speculative/prompt-lookup.md) |
 | Quality gate | `tools/strix-gate` | `gate.py` (scoped A/B runner), `fast_logit_gate.py` (FAST logit gate, `--dnll-rule floor`) | a job description per engine | every FAST lever; the floor rule is for DeepSeek V4.1 FAST prefill only | [gate README](../../tools/strix-gate/README.md), [methodology](../methodology.md) |
 
@@ -62,7 +81,7 @@ packed weights and, from 2,048 rows, x pre-rounded into k-tile-major FP16 tiles.
 the index projections (`STRIX_MM_PF_IDX_WMMA=1`, layers `STRIX_MM_PF_IDX_WMMA_LAYERS`, default 40-59, opt-in until its
 gate), GLM for the WMMA groups of x in `kda_wmma::dense_group` (KDA f_a | g_a | b; `STRIX_GLM_PF_X16=0` = direct form)
 and its FAST indexer projections `glm-pf-idxproj-wmma-v1` (`STRIX_GLM_PF_IDXPROJ_WMMA=1`, opt-in until its gate). Kit:
-`STRIX_MMATTN_BENCH=wmma` on `src/minimax/attn/index_proj_tests.hip` (strict ABAB, series `x16` / `diag` / `orders`
+`STRIX_MMATTN_BENCH=wmma` on `tools/bench/minimax/index_proj_tests.hip` (strict ABAB, series `x16` / `diag` / `orders`
 in `STRIX_MMATTN_WMMA_SERIES`; build line in the file header).
 
 **Tiled core and integer mainloops** ([`src/core/tiled_core.hpp`](../../src/core/tiled_core.hpp)). The library
@@ -84,7 +103,7 @@ one device operand source every engine reads trellis weights through ([trellis c
 
 **Engine profiles and the FAST bundle** ([`include/strix/engine_profile.hpp`](../../include/strix/engine_profile.hpp),
 [`include/strix/fast_profile.hpp`](../../include/strix/fast_profile.hpp)). One switch `--profile
-default|fast|quality` selects every lever's value; each lever is one row of the engine's `*_profile_table.hpp`.
+exact|fast|turbo` selects a tier; the resolver applies explicit overrides and scoped receipts; each lever is one row of the engine's `*_profile_table.hpp`.
 `fast_profile.hpp` is the shared FAST prefill bundle: one switch (for example `STRIX_DS41_FAST_PREFILL=1`,
 `STRIX_MM_FAST_PREFILL=1`) selects named member levers, and a set member variable wins over the bundle. Its two
 readers, `lever()` on the device side and `expand()` in the host resolver, share the same rules.
@@ -137,7 +156,7 @@ named.
 Preprocessing, one data-driven ViT encoder, the bridge to the API media layer and an LRU of projected image rows
 (`EmbedCache`). A family supplies a `VisionAdapter` ([vision adapters](vision-adapters.md)).
 
-**Speculative drafting** ([`include/strix/spec/drafting.hpp`](../../include/strix/spec/drafting.hpp)). Context
+**Speculative drafting** ([`include/strix/spec/selector/drafting.hpp`](../../include/strix/spec/selector/drafting.hpp)). Context
 proposals, one arbiter and one stats line for every engine; sources are `serial`, `lookup` and `model`.
 
 **Quality gate** ([`tools/strix-gate`](../../tools/strix-gate/README.md)). `gate.py` runs scoped A/B jobs and
@@ -170,8 +189,30 @@ MiniMax binds the grouped core the same way:
 ## Adding a new user of a core
 
 Bind the existing core through its policy, adapter or traits; do not copy a kernel into an engine. A new model on
-an existing family needs only its description and registry row
-([adding a model](adding-a-model.md)); a new architecture is described in its
-["New architecture"](adding-a-model.md#new-architecture) section. A default stays bitwise; anything that changes
+an existing family needs a description and registry row. A changed checkpoint contract also needs a family adapter that
+supports it. See the [model guide](adding-a-model.md) and [engine binding guide](../adding-an-engine.md). A default stays bitwise; anything that changes
 bits ships under a named FAST policy and passes the [quality gate](../../tools/strix-gate/README.md)
 ([toggles: profiles](../toggles.md#profiles-exact-vs-fast)).
+
+### Qwen decode catalogue and CUDA model geometry
+
+With `STRIX_HIP_CATALOGUE_STEP=1`, every compiled serial HIP schedule binds its stages through the shared
+executable catalogue in every tier. The switch covers the decode step, the
+known-prefix window rows, the MTP prompt prefill plan and the cohort request
+stacks, on CLI and HTTP. Each stage has one catalogue key per rows class; the
+catalogue hands back the retained typed launcher, so the launch plan (steps,
+functions, user data, plan identity) is the registry plan field for field and
+the machine code is unchanged. Startup reports the bound stage count and the
+two plan identities. The registry-only plan remains the default.
+The existing arithmetic and workspace selection remain with each
+operator.
+
+The CUDA driver resolves its host geometry from the first GGUF shard and the
+model rows generated from the TOML specifications. It checks declared geometry
+in continuation shards before binding storage. Shape-specific CUDA kernels
+still require a matching build. A checkpoint that selects a different geometry
+is refused before the driver allocates device state.
+
+The shared Qwen prefill resolver binds its selected values to the HIP
+runtime at startup. The supplied switches remain resolver inputs, and
+session compatibility includes the applied settings.

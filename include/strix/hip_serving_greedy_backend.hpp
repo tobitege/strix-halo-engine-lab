@@ -100,7 +100,7 @@ private:
     // Internal production seam for HipServingCohort. Caller excludes all other
     // accesses until completion/drain. Admission does not consume or publish.
     struct CohortKey { std::uint64_t execution_identity=0; const ModelRuntimeBinding* weights=nullptr;
-        const SerialSessionContext* session=nullptr; int device=-1; };
+        const SerialSessionContext* session=nullptr; int device=-1; const ModelContract* model=nullptr; };
     [[nodiscard]] CohortKey cohort_key() const noexcept;
     [[nodiscard]] HipServingCohortMember admit_cohort_target(const SerialGreedyTargetInput&);
     void begin_cohort_target() noexcept;

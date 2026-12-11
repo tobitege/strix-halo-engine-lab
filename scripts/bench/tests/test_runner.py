@@ -3,6 +3,7 @@
 served-decode receipts and prompt files. CPU only, standard library only."""
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 COMMON = os.path.join(HERE, "..", "common")
 sys.path.insert(0, COMMON)
 import abab  # noqa: E402
+import host_preflight  # noqa: E402
 import receipt  # noqa: E402
 import serve_receipts  # noqa: E402
 
@@ -68,6 +70,49 @@ class Receipts(unittest.TestCase):
         # busy 0.9 x 2.9 GHz x 0.8 s / 8192 tokens
         self.assertAlmostEqual(r["gpu_clocks_per_token"], 0.9 * 2.9e9 * r["window_s"] / 8192, delta=1.0)
 
+    def test_cpu_temperature_accepts_old_and_unavailable_samples(self):
+        d = os.path.join(self.out, "tctl")
+        lines = [(3, "prefill-wall-ms=2000")]
+        make_run(d, lines, [sample(0), sample(1) + [65100], sample(2) + ["-"], sample(3) + [69200]])
+        r = self.summarize(d, "--need-prefill")
+        self.assertTrue(r["valid"], r["invalid_reasons"])
+        self.assertEqual(r["tctl_max_c"], 69.2)
+
+    def test_clocks_follow_busy_and_frequency_in_each_sample(self):
+        d = os.path.join(self.out, "clocks")
+        make_run(d, [(3, "prefill-wall-ms=2000")],
+                 [sample(0), sample(1, busy=100, sclk=3e9), sample(2, busy=0, sclk=1e9), sample(3)])
+        r = self.summarize(d)
+        self.assertEqual(r["gpu_clocks_per_token"], round(3e9 / r["tokens"], 1))
+        self.assertEqual([obs["phase"] for obs in r["prefill_observations"]], ["cold"])
+
+    def test_distribution_keeps_repeats_and_excludes_cold_eviction(self):
+        d = os.path.join(self.out, "observations")
+        lines = [(2, "prefill-wall-ms=1000"), (4, "prefill-wall-ms=500"), (6, "prefill-wall-ms=800")]
+        make_run(d, lines, [sample(t, ev=10 if t >= 2 else 0) for t in range(7)])
+        rec = self.summarize(d)
+        self.assertTrue(rec["valid"], rec["invalid_reasons"])
+        cold, first, last = rec["prefill_observations"]
+        self.assertEqual((cold["phase"], cold["evicted_ms"]), ("cold", 10))
+        self.assertEqual([(obs["phase"], obs["prefill_ms"]) for obs in (first, last)],
+                         [("repeat", 500), ("repeat", 800)])
+        self.assertAlmostEqual(first["gpu_clocks_per_token"], 0.9 * 2.9e9 * 0.5 / 8192, delta=0.1)
+        result = subprocess.run([sys.executable, "-I", os.path.join(COMMON, "abab.py"), "summary", self.out,
+                                 "--prefill-distribution"], capture_output=True, text=True, check=True)
+        self.assertNotIn("| cold |", result.stdout)
+        self.assertIn("| repeat | 2 | 650.000 | 800.000 | 800.000 |", result.stdout)
+
+    def test_host_preflight_reports_failed_guard_in_receipt(self):
+        d = os.path.join(self.out, "guard")
+        make_run(d, [], [], rc=2)
+        path = Path(d) / "preflight.json"
+        path.write_text(json.dumps({"tctl_c": 98, "failures": ["Tctl exceeds limit"]}), encoding="utf-8")
+        receipt.main(["meta", d, "--rc", "2", "--wall-ms", "0", "--mem", "avail=100"])
+        r = self.summarize(d)
+        self.assertFalse(r["valid"])
+        self.assertEqual(r["host_preflight"]["tctl_c"], 98)
+        self.assertIn("Tctl exceeds limit", r["invalid_reasons"])
+
     def test_eviction_inside_window_invalidates_load_eviction_warns(self):
         lines = [(100.0, "load"), (105.0, "prefill-wall-ms=2000.0")]
         d = os.path.join(self.out, "in")
@@ -106,6 +151,52 @@ class Receipts(unittest.TestCase):
         self.assertTrue(any("not sampled" in w for w in r["warnings"]))
 
 
+class Teardown(unittest.TestCase):
+    def test_kit_stop_after_client_is_teardown_not_failure(self):
+        cases = [(0, False, "exit"), (143, True, "term"), (137, True, "kill"),
+                 (137, False, "failed"), (143, False, "failed"), (1, True, "failed"), (124, True, "failed")]
+        for rc, intentional, cls in cases:
+            meta = dict(rc=rc, intentional_shutdown=intentional)
+            self.assertEqual(receipt.teardown_class(meta), cls, meta)
+            self.assertEqual(receipt.process_reasons(meta), [] if cls != "failed" else ["rc=%d" % rc], meta)
+
+
+class HostPreflight(unittest.TestCase):
+    def test_collects_labelled_temperature_and_link_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, value in {
+                "sys/class/hwmon/hwmon4/temp3_label": "Tctl\n",
+                "sys/class/hwmon/hwmon4/temp3_input": "87500\n",
+                "sys/class/hwmon/hwmon1/temp1_label": "edge\n",
+                "sys/class/hwmon/hwmon1/temp1_input": "103000\n",
+                "sys/bus/thunderbolt/devices/0-1/rx_lanes": "2\n",
+                "proc/cmdline": "quiet amdgpu.iommu_perfopt=1\n",
+                "proc/meminfo": "MemAvailable:  2097152 kB\n",
+            }.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(value, encoding="utf-8")
+            data = host_preflight.collect(root)
+        self.assertEqual(data["tctl_c"], 87.5)
+        self.assertEqual(data["mem_available_bytes"], 2**31)
+        self.assertEqual(data["iommu_perfopt"], "1")
+        self.assertEqual(data["usb4_links"]["0-1"]["rx_lanes"], "2")
+        self.assertIsNone(data["usb4_clx_policy"])
+
+    def test_missing_measurements_and_active_build_fail_declared_guards(self):
+        data = {"tctl_c": None, "mem_available_bytes": None, "filesystems": {}}
+        self.assertEqual(host_preflight.assess(data, {}), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "build.lock"
+            lock.touch()
+            failures = host_preflight.assess(data, {"KIT_MAX_TCTL_C": "95", "KIT_MIN_MEM_GIB": "4",
+                                                    "KIT_MAX_SHM_USED_GIB": "1", "KIT_BUILD_LOCK": str(lock)})
+        self.assertEqual(len(failures), 4)
+        self.assertIn("Build lock is held", failures)
+        self.assertEqual(len(host_preflight.assess(data, {"KIT_MAX_TCTL_C": "nan"})), 1)
+
+
 class Abab(unittest.TestCase):
     def test_order_and_summary(self):
         with tempfile.TemporaryDirectory() as out:
@@ -137,18 +228,25 @@ class Served(unittest.TestCase):
             with open(os.path.join(s, "meta.json"), "w") as f:
                 json.dump(meta, f)
             burst = dict(concurrency=8, client=dict(end_to_end_tok_s=120.5, per_request_tok_s_p50=15.0, ttft_p50_s=0.2,
+                                                     ttft_p95_s=0.3, ttft_p99_s=0.4, latency_p99_s=0.8,
                                                      failed=0, requests=8, output_tokens=16), steady=dict(aggregate_tok_s=130.0))
-            with open(os.path.join(d, "json-0.json"), "w") as f:
-                json.dump(dict(bursts=[burst]), f)
+            for n in (0, 1):
+                with open(os.path.join(d, f"json-{n}.json"), "w") as f:
+                    json.dump(dict(bursts=[burst]), f)
             with open(os.devnull, "w") as null:
                 old, sys.stdout = sys.stdout, null
                 try:
-                    serve_receipts.main([d, "--tag", "t", "--arm", "ctl", "--round-base", "2", "--client-rc", "0", "--expected", "json-0", "--concurrency", "8"])
+                    serve_receipts.main([d, "--tag", "t", "--arm", "ctl", "--round-base", "2", "--client-rc", "0",
+                                         "--expected", "json-0,json-1", "--concurrency", "8", "--capture-cold"])
                 finally:
                     sys.stdout = old
             r = load(os.path.join(d, "json-0"))
             self.assertTrue(r["valid"], r["invalid_reasons"])
-            self.assertEqual((r["arm"], r["round"], r["metrics"]["e2e_C8"], r["metrics"]["agg_C8"]), ("ctl-json", 2, 120.5, 130.0))
+            self.assertEqual((r["phase"], load(os.path.join(d, "json-1"))["phase"]), ("cold", "repeat"))
+            self.assertEqual((r["arm"], r["round"], r["metrics"]["e2e_C8"], r["metrics"]["agg_C8"]),
+                             ("ctl-json-cold", 2, 120.5, 130.0))
+            self.assertEqual([r["metrics"][key] for key in ("ttft_p95_s_C8", "ttft_p99_s_C8", "latency_p99_s_C8")],
+                             [0.3, 0.4, 0.8])
 
 
 class Prompts(unittest.TestCase):

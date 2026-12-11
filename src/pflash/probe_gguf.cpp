@@ -1,11 +1,10 @@
 #include "strix/serve/prompt_scorer.hpp"
 
-#include "strix/gguf_reader.hpp"
+#include "strix/weight/admission.hpp"
 
 #include <bit>
 #include <cmath>
 #include <cstddef>
-#include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -24,7 +23,10 @@ constexpr std::uint64_t kMaxTensorBytes = 256ULL * 1024ULL * 1024ULL;
 class WeightFile {
 public:
     WeightFile(const std::filesystem::path& path, std::string_view prefix, std::string_view architecture)
-        : path_(path), prefix_(prefix), info_(gguf::read_file(path)) {
+        : path_(path), prefix_(prefix) {
+        auto status = weight::open_source_path(path, source_);
+        if (status) status = weight::load_gguf(source_, info_);
+        if (!status) fail(status.detail);
         if (text("general.architecture") != architecture) {
             fail("general.architecture is not " + std::string(architecture));
         }
@@ -135,10 +137,8 @@ public:
             fail(key(name) + " has an unexpected size");
         }
         std::vector<float> values(static_cast<std::size_t>(elements));
-        std::ifstream input(path_, std::ios::binary);
-        input.seekg(static_cast<std::streamoff>(info.absolute_offset));
-        input.read(reinterpret_cast<char*>(values.data()), static_cast<std::streamsize>(info.byte_size));
-        if (!input || static_cast<std::uint64_t>(input.gcount()) != info.byte_size) {
+        if (!weight::read_slice({source_, {info.absolute_offset, info.byte_size}},
+                                std::as_writable_bytes(std::span(values)))) {
             fail(key(name) + " could not be read");
         }
         for (const float value : values) {
@@ -157,6 +157,7 @@ public:
 private:
     std::filesystem::path path_;
     std::string prefix_;
+    std::shared_ptr<const weight::Source> source_;
     gguf::FileInfo info_;
 };
 

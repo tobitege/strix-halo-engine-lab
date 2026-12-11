@@ -183,10 +183,15 @@ struct FastAttentionPolicy {
     }
 };
 
-template <unsigned Cpb, unsigned H>
+struct ResidualFastAttentionPolicy : FastAttentionPolicy {
+    static constexpr bool kQueryTwo = true;
+};
+
+template <unsigned Cpb, unsigned H, bool QueryTwo>
 __global__ __launch_bounds__(256) void attention_f16wmma_kernel(AttentionView v) {
     DS41_TIMED(5U);
-    strix::attn_core::banded_flash_prefill<FastAttentionPolicy, Cpb, H>(v);
+    using Policy = std::conditional_t<QueryTwo, ResidualFastAttentionPolicy, FastAttentionPolicy>;
+    strix::attn_core::banded_flash_prefill<Policy, Cpb, H>(v);
 }
 
 // Combine without tickets: the row's blocks (ceil(chunks / Cpb) partials) in order.

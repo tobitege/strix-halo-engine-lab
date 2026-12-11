@@ -6,9 +6,9 @@
   receipt.py summarize DIR --tag TAG [--arm ARM] [--round N] [--tokens N] [--metric NAME=REGEX] ...
       parses one run directory into DIR/receipt.json and prints one line.
 
-Timing. Prefill wall is the LAST match of --prefill-regex (default: the engines' `prefill-wall-ms=` and the
-pair `prefill-handoff-seconds=` lines). With two or more prefills in one process the FIRST is reported as cold
-and the LAST as warm (methodology: never compare a warm figure with a cold one). --metric adds any other number
+Timing. The `prefill_observations` array records the first prefill as cold and subsequent prefills as repeats.
+The legacy timing fields still expose the first and last match of --prefill-regex (default: the engines'
+`prefill-wall-ms=` and the pair `prefill-handoff-seconds=` lines). --metric adds any other number
 (last match of a regex with one group), e.g. decode tok/s.
 
 Power, clock and GPU busy are integrated over the warm prefill window [anchor - prefill, anchor], anchor = the
@@ -22,8 +22,10 @@ Each has evicted_ms and valid_<window>; --scope (default request) picks `valid`.
 duration must use request scope. Power/clock telemetry is labelled as an estimated prefill envelope.
 
 Validity (a receipt with valid=false is excluded by abab.py and its reasons are printed):
-  rc != 0; kfd evicted_ms grew inside the timed window (memory pressure moved our buffers while timing; growth
-  during model load is a warning, --evict-whole-run makes it fatal); MemAvailable fell below --min-avail-gb;
+  rc != 0 (a kit stop after the client finished, --intentional-shutdown with rc 143 = TERM or 137 = KILL after
+  the stop grace, is a teardown: valid, recorded in "teardown", 137 warns); kfd evicted_ms grew inside the timed
+  window (memory pressure moved our buffers while timing; growth during model load is a warning, --evict-whole-run
+  makes it fatal); MemAvailable fell below --min-avail-gb;
   kernel log events (amdgpu / kfd / thunderbolt / oom / reset) in the run are a warning (--strict-klog: fatal);
   --require REGEX lines missing from both streams; --reject REGEX lines present.
 """
@@ -36,24 +38,42 @@ import sys
 
 KIT_EVICT_PAD_S = 0.25  # retain the sample preceding the window, including boundary uncertainty
 DEFAULT_PREFILL = [r"prefill-handoff-seconds=([\d.]+)@s", r"prefill-wall-ms=([\d.]+)"]
-DEFAULT_REJECT = [r"what\(\)", r"\btimed out\b", r"^(?!.*cache policy).*\bdeclined\b"]
+# A decline line fails the run, except the profile resolver's own records (the "profile {...}" JSON line with its
+# "declined" list and strix-decline/v1 lines): a lever the tier does not admit is reported there by design.
+DEFAULT_REJECT = [r"what\(\)", r"\btimed out\b", r"^(?!.*cache policy)(?!profile \{)(?!strix-decline/v1 ).*\bdeclined\b"]
 # Producer formats; timing, row counts and agreement evidence share the same matched rows.
 FAMILY_PREFILL = {
     "ds41": r"^ttft run (?P<key>\d+): (?P<tokens>\d+) rows, wall (?P<ms>[\d.]+) ms .*logits_fnv (?P<logits>[0-9a-f]{16})$",
     "glm": r"^rank (?P<rank>[01]) pf (?P<key>\S+-ttft): (?P<tokens>\d+) tokens (?P<seconds>[\d.]+) s .*logits fnv (?P<logits>[0-9a-f]{16}), state fnv (?P<state>[0-9a-f]{16})$",
     "minimax": r"^rank (?P<rank>[01]) (?P<key>\S+): prompt (?P<tokens>\d+) tokens, TTFT (?P<seconds>[\d.]+) s, prefill .*$",
+    # GLM --prompt A,B,.. --decode N: one line per prompt after its greedy decode; the prompt's prefill is the timing row,
+    # the decoded tokens fnv is the rank evidence (both ranks emit the merged greedy tokens) and ms/token a metric.
+    "glm-decode": r"^rank (?P<rank>[01]) decode: prompt (?P<tokens>\d+) tokens prefill (?P<seconds>[\d.]+) s, "
+                  r"(?P<decoded>\d+) tokens, (?P<ms_token>[\d.]+) ms/token \([\d.]+ tok/s\), tokens fnv (?P<fnv>[0-9a-f]{16})$",
 }
+# Families whose rows are decode lines: their timing window is the whole run (see cmd_summarize).
+DECODE_FAMILIES = ("glm-decode",)
 
 
 def family_rows(text, family):
     return [m.groupdict() for m in re.finditer(FAMILY_PREFILL[family], text, re.M)]
 
 
-def process_reasons(meta):
+def teardown_class(meta):
+    """How the run ended: 'exit' (rc 0), 'term' / 'kill' (stopped by the kit after its client finished: TERM, or KILL
+    after the KIT_STOP_GRACE_S grace) or 'failed' (any other rc, or a signal the kit did not send)."""
     rc = meta.get("rc")
-    if rc == 0 or (meta.get("intentional_shutdown") and rc == 143):
+    if rc == 0:
+        return "exit"
+    if meta.get("intentional_shutdown") and rc in (143, 137):
+        return "term" if rc == 143 else "kill"
+    return "failed"
+
+
+def process_reasons(meta):
+    if teardown_class(meta) != "failed":
         return []
-    return ["rc=%s" % rc]
+    return ["rc=%s" % meta.get("rc")]
 
 
 def telemetry_reasons(rows, min_avail_gb, evictions, klog=(), sampler_error=""):
@@ -72,10 +92,10 @@ def telemetry_reasons(rows, min_avail_gb, evictions, klog=(), sampler_error=""):
     return reasons
 
 
-def pair_receipts(paths, expected=0):
+def pair_receipts(paths, expected=0, failure=None):
     """Fail both ranks closed, preserving ordered, full-width evidence and peer validity."""
     recs = [json.loads(read_text(p) or "{}") for p in paths]
-    reasons = []
+    reasons = [failure] if failure else []
     if not all(r.get("valid") for r in recs):
         reasons.append("pair rank invalid or missing receipt")
     if expected:
@@ -92,6 +112,14 @@ def pair_receipts(paths, expected=0):
         with open(p, "w") as stream:
             json.dump(rec, stream, indent=1)
     return reasons
+
+
+def evidence_line(path):
+    """valid=BOOL then KEY/TOKENS/... per rank-evidence row (the producer's identity values, in order)."""
+    rec = json.loads(read_text(path) or "{}")
+    rows = ["/".join(str(e[k]) for k in ("key", "tokens", "decoded", "logits", "state", "fnv") if k in e)
+            for e in rec.get("rank_evidence", [])]
+    return "valid=%s %s" % (bool(rec.get("valid")), " ".join(rows) or "no-evidence")
 
 
 def pair_verdict_line(paths):
@@ -142,7 +170,10 @@ def samples(path):
         part = line.split()
         if len(part) >= 9:
             try:
-                rows.append([float(x) for x in part[:9]])
+                row = [float(x) for x in part[:9]]
+                if len(part) >= 10 and re.fullmatch(r"-?[0-9]+", part[9]):
+                    row.append(float(part[9]))
+                rows.append(row)
             except ValueError:
                 pass
     return rows
@@ -215,17 +246,37 @@ def request_windows(rows, anchor, request_ms, out, out_tl):
 
 
 def integrate(rows, t0, t1):
-    joules = cycles = busy = span = temp = 0.0
+    joules = cycles = active_cycles = busy = span = temp = 0.0
     for a, b in zip(rows, rows[1:]):
         lo, hi = max(a[0], t0), min(b[0], t1)
         if hi > lo:
             dt = hi - lo
             joules += a[1] / 1e6 * dt
             cycles += a[2] * dt
+            active_cycles += a[2] * (a[4] / 100) * dt
             busy += a[4] * dt
             span += dt
             temp = max(temp, a[3] / 1e3)
-    return joules, cycles, busy, span, temp
+    return joules, cycles, active_cycles, busy, span, temp
+
+
+def prefill_observations(rows, durations, counts, anchors):
+    """Keep the first prefill and actual repeats, with clocks only for covered windows."""
+    observations = []
+    for index, (ms, tokens) in enumerate(zip(durations, counts)):
+        t1 = anchors[index] if len(anchors) == len(durations) else 0.0
+        t0 = t1 - ms / 1e3
+        window, covered = window_rows(rows, t0, t1)
+        covered = t1 > 0 and ms > 0 and covered
+        clocks = None
+        if covered and tokens > 0:
+            _, _, active_cycles, _, _, _ = integrate(rows, t0, t1)
+            clocks = round(active_cycles / tokens, 1)
+        observations.append(dict(phase="cold" if index == 0 else "repeat",
+                                 prefill_ms=ms, tokens=tokens, gpu_clocks_per_token=clocks,
+                                 covered=covered,
+                                 evicted_ms=growth([row[8] for row in window]) if covered else None))
+    return observations
 
 
 def cmd_meta(args):
@@ -235,12 +286,18 @@ def cmd_meta(args):
     bindings = list(dict.fromkeys(line for line in logs.splitlines() if line.startswith("device: id=")))
     meta = dict(rc=args.rc, wall_ms=args.wall_ms, mem=args.mem.strip(), host=args.host_tag, bin_sha=args.bin_sha,
                 intentional_shutdown=args.intentional_shutdown, device_bindings=bindings)
+    preflight = read_text(os.path.join(args.dir, "preflight.json"))
+    if preflight:
+        meta["host_preflight"] = json.loads(preflight)
     with open(os.path.join(args.dir, "meta.json"), "w") as stream:
         json.dump(meta, stream)
 
 
 def cmd_summarize(args):
     d = args.dir
+    if args.family in DECODE_FAMILIES:
+        # The matched line ends a decode, so a prefill-anchored window would cover decode samples: judge the whole run.
+        args.evict_whole_run = True
     meta = json.loads(read_text(os.path.join(d, "meta.json")) or "{}")
     err = read_text(os.path.join(d, "stderr"))
     out = read_text(os.path.join(d, "stdout"))
@@ -267,30 +324,35 @@ def cmd_summarize(args):
     cold = pf[0] if pf else 0.0
     tl = stamps(os.path.join(d, stream_name + ".ts"))
     anchor = 0.0
+    observation_anchors = []
     if pat:
         # stderr.ts holds one stamp per stderr line (same order), so the line index gives the arrival time.
         rx = re.compile(pat)
         idx = [i for i, line in enumerate(timing.splitlines()) if rx.search(line)]
+        observation_anchors = [tl[i][0] for i in idx if i < len(tl)]
         if idx and idx[-1] < len(tl):
             anchor = tl[idx[-1]][0]
     if args.anchor_regex:
         # The figure came from a JSON field (or a line without a usable stamp): anchor on the named end-of-prefill line.
         rx = re.compile(args.anchor_regex)
         idx = [i for i, line in enumerate(err.splitlines()) if rx.search(line)]
-        if idx and idx[-1] < len(tl):
-            anchor = tl[idx[-1]][0]
+        stderr_tl = stamps(os.path.join(d, "stderr.ts"))
+        observation_anchors = [stderr_tl[i][0] for i in idx if i < len(stderr_tl)]
+        if idx and idx[-1] < len(stderr_tl):
+            anchor = stderr_tl[idx[-1]][0]
     rows = samples(os.path.join(d, "samples.tsv"))
     req = request_windows(rows, anchor, request_ms, out, stamps(os.path.join(d, "stdout.ts"))) if req_key else None
     telemetry_t0, telemetry_t1 = anchor - warm / 1e3, anchor
     if req is not None:
         telemetry_t0, telemetry_t1 = (req["windows"]["prefill"][key] for key in ("t0", "t1"))
-    joules, cyc, busy, span, temp = integrate(rows, telemetry_t0, telemetry_t1)
+    joules, cyc, active_cycles, busy, span, temp = integrate(rows, telemetry_t0, telemetry_t1)
     sp = span or 1.0
     ev = [r[8] for r in rows]
     t0w = anchor - warm / 1e3
     window, covered = window_rows(rows, t0w, anchor) if pf else (rows, True)
     evw = [r[8] for r in window]
     avail = [r[6] for r in rows]
+    tctl = max((r[9] / 1000 for r in rows if len(r) > 9), default=None)
     klog = [l for l in read_text(os.path.join(d, "klog.txt")).splitlines() if l.strip()]
     metrics = {}
     if "generation_request_elapsed_ms" in out_json:
@@ -301,6 +363,9 @@ def cmd_summarize(args):
         if found:
             last = found[-1]
             metrics[name] = float(last[0] if isinstance(last, tuple) else last)
+    for i, v in enumerate(fr):
+        if "ms_token" in v:
+            metrics["decode_ms_p%d" % i] = float(v["ms_token"])
     gen = out_json.get("generated_tokens")
     counts = [int(v["tokens"]) for v in fr] or [args.tokens] * len(pf)
     tokens = counts[-1] if counts else args.tokens
@@ -310,21 +375,29 @@ def cmd_summarize(args):
         rc=meta.get("rc"), wall_ms=meta.get("wall_ms"), mem_start=meta.get("mem"),
         device_bindings=meta.get("device_bindings", []),
         workload=args.workload, prefills=len(pf), prefill_ms_cold=cold, prefill_ms_warm=warm, tokens=tokens,
-        prefill_tokens=counts, rank_evidence=[{k: v[k] for k in ("key", "tokens", "logits", "state") if k in v} for v in fr],
+        prefill_tokens=counts, rank_evidence=[{k: v[k] for k in ("key", "tokens", "logits", "state", "decoded", "fnv") if k in v} for v in fr],
         tok_s_cold=(cold_tokens / (cold / 1e3) if cold_tokens and cold else 0.0),
         tok_s_warm=(tokens / (warm / 1e3) if tokens and warm else 0.0),
         window_s=round(span, 3), joules=round(joules, 1), watts=round(joules / sp, 1),
-        sclk_mhz=round(cyc / sp / 1e6, 0), busy_pct=round(busy / sp, 1), temp_max_c=round(temp, 0),
-        gpu_clocks_per_token=(round((busy / sp / 100.0) * (cyc / sp) * span / tokens, 1) if tokens and span else None),
+        sclk_mhz=round(cyc / sp / 1e6, 0), busy_pct=round(busy / sp, 1), temp_max_c=round(temp, 0), tctl_max_c=tctl,
+        gpu_clocks_per_token=(round(active_cycles / tokens, 1) if tokens and span else None),
         logits_sha=sha_file(os.path.join(d, "logits.f32")),
         gen_sha=(hashlib.sha256(json.dumps(gen).encode()).hexdigest()[:12] if gen is not None else "-"),
         identity=out_json.get("prefill_identity"), metrics=metrics,
         evicted_ms_run=(growth(ev) if ev else -1), evicted_ms_window=(growth(evw) if len(evw) > 1 else -1),
         avail_min_gb=(round(min(avail) / 2 ** 20, 1) if avail else -1),
         klog_events=len(klog))
+    if not req_key:
+        rec["prefill_observations"] = prefill_observations(rows, pf, counts, observation_anchors)
     sampler_error = read_text(os.path.join(d, "sampler.error"))
     warnings = []
     common = process_reasons(meta)
+    rec["teardown"] = teardown_class(meta)
+    if rec["teardown"] == "kill":
+        warnings.append("teardown needed KILL after the stop grace (rc=137, after the client finished)")
+    if "host_preflight" in meta:
+        rec["host_preflight"] = meta["host_preflight"]
+        common.extend(meta["host_preflight"]["failures"])
     if klog:
         (common if args.strict_klog else warnings).append("klog %d events: %s" % (len(klog), klog[0][-80:]))
     if rows and not any(r[6] for r in rows):
@@ -407,6 +480,9 @@ def main(argv=None):
     pair = sub.add_parser("pair")
     pair.add_argument("paths", nargs=2)
     pair.add_argument("--expected", type=int, default=0)
+    pair.add_argument("--failure", help="pair failure independent of either rank's receipt")
+    show = sub.add_parser("show-evidence", help="one line: valid flag and every rank-evidence row of a receipt")
+    show.add_argument("path")
     s = sub.add_parser("summarize")
     s.add_argument("dir")
     s.add_argument("--tag", required=True)
@@ -431,10 +507,13 @@ def main(argv=None):
     s.add_argument("--strict-klog", action="store_true", help="kernel-log events invalidate instead of warning")
     args = p.parse_args(argv)
     if args.cmd == "pair":
-        reasons = pair_receipts(args.paths, args.expected)
+        reasons = pair_receipts(args.paths, args.expected, args.failure)
         # The per-rank '== tag VALID' lines are printed before this fold; this line is the pair arm's verdict.
         print(pair_verdict_line(args.paths))
         return bool(reasons)
+    if args.cmd == "show-evidence":
+        print(evidence_line(args.path))
+        return 0
     {"meta": cmd_meta, "summarize": cmd_summarize}[args.cmd](args)
 
 

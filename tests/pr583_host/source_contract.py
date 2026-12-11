@@ -31,8 +31,12 @@ def extract(comm, forward):
 
 if __name__ == "__main__":
     try:
-        methods, startup = extract(Path(sys.argv[1]).read_text(encoding="utf-8"),
-                                   Path(sys.argv[2]).read_text(encoding="utf-8"))
+        forward_path = Path(sys.argv[2])
+        forward = forward_path.read_text(encoding="utf-8")
+        loader = forward_path.parent / "deepseek41/serve/batch_forward_load.hip"
+        if loader.is_file() and "BatchForward::BatchForward(" not in forward:
+            forward = loader.read_text(encoding="utf-8") + "\n" + forward
+        methods, startup = extract(Path(sys.argv[1]).read_text(encoding="utf-8"), forward)
         if len(sys.argv) == 4:
             out = Path(sys.argv[3])
             (out / "admission.inc").write_text(methods + "\n", encoding="utf-8")

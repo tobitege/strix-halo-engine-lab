@@ -107,7 +107,7 @@ bool norm_residual(const float* branch, LinearView weight, float* residual, std:
 bool ffn_ple_gate(const float* branch, LinearView weight, float* residual, LinearView gate, const float* ple,
                   std::uint32_t product_stride, std::uint32_t rows, std::uint32_t width, float* out,
                   std::uint32_t* failure, std::uint32_t* ticket, Queue queue = nullptr);
-void head_norm_rope(float* x, LinearView weight, std::uint32_t rows, std::uint32_t count, std::uint32_t dim,
+void normalize_and_rotate_heads(float* x, LinearView weight, std::uint32_t rows, std::uint32_t count, std::uint32_t dim,
                     const std::uint64_t* positions, const float* table, bool global, Queue queue = nullptr,
                     std::uint32_t* failure = nullptr);
 void embedding(LinearView table, const std::uint32_t* tokens, std::uint32_t rows, float* out, float scale,
@@ -144,6 +144,7 @@ STRIX_G4_HD inline float coefficient(LinearView v, std::uint32_t row, std::uint3
         return q6_k_value(p + (col / 256U) * 210ULL, col % 256U);
     case WeightFormat::exl3_mul1:
         return exl3::rotated_at(v, col, row); // rotated panels only; linear dispatch applies transforms
+        default: break;
     }
     return bit_cast<float>(0x7fc00000U);
 }

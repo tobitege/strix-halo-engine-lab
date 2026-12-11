@@ -31,6 +31,9 @@ struct CompiledSerialExecution {
     std::uint32_t non_graph_safe_steps = 0;
     bool whole_plan_graph_safe = false;
     bool device_graph_inputs = false;
+    // The indexed-attention row workspace ends with the decode split-K partial extent
+    // (ExecutionBufferRequest::qsa_split_partials); packed prefill rows drop it.
+    bool qsa_split_partials = false;
 
     std::uint32_t logical_rows = 1;
     std::uint32_t request_concurrency = 1;

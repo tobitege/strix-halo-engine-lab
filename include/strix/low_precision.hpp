@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/weight/decoder_format.hpp"
 #include "strix/iq4_xs.hpp"
 
 #include <cstddef>
@@ -70,7 +71,7 @@ struct QuantizedRow {
 [[nodiscard]] double iq4_xs_quantized_dot(std::span<const std::byte> weights,
                                         const QuantizedRow& activations);
 
-enum class StorageEncoding { q4_0, iq4_nl, iq4_xs };
+using StorageEncoding = ::strix::weight::DecoderFormat;
 enum class ExecutionPath { packed_float, integer8, integer4, two_integer4 };
 [[nodiscard]] std::string_view name(StorageEncoding encoding);
 [[nodiscard]] std::string_view name(ActivationEncoding encoding);

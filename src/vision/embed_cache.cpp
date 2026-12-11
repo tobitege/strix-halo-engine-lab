@@ -1,4 +1,5 @@
 #include "strix/vision/embed_cache.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/vision/image.hpp"
 
@@ -12,7 +13,7 @@ namespace strix::vision {
 EmbedCache::EmbedCache(std::size_t budget_bytes) { stats_.budget = budget_bytes; }
 
 std::size_t EmbedCache::budget_from_env() {
-    const char* v = std::getenv("STRIX_VISION_CACHE_MIB");
+    const char* v = ::strix::levers::raw("STRIX_VISION_CACHE_MIB");
     if (!v || !*v) return kDefaultBudget;
     char* end = nullptr;
     const unsigned long long mib = std::strtoull(v, &end, 10);

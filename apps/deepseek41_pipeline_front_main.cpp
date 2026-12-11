@@ -9,6 +9,7 @@
 #include "strix/serve/engine.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -41,7 +42,8 @@
 //       [--close]  end the TAIL session at the end (CLOSE)
 //       [--tail-layers N]  the TAIL's end layer when it runs a trimmed model (default: every layer)
 //   HTTP (instead of --prompt-ids): --http HOST:PORT [--context N] [--model-id ID] [--http-api-key-file F]
-//       [--default-max-tokens N]: the OpenAI/Anthropic routes of strix_serve (one request at a time, greedy), GET /health
+//       [--default-max-tokens N] [--http-sampling reject|greedy]: the OpenAI/Anthropic routes of strix_serve (one
+//       request at a time, greedy; temperature > 0 answers 400, or runs greedy and says so with greedy), GET /health
 //       ({"status","stage":"connected|disconnected","layers"}), POST /admin/drain, POST /admin/export-state (the merged
 //       FRONT [0, K) + TAIL [K, n) state after the last request: application/octet-stream, X-State-Format,
 //       X-State-Sha256, X-State-Position, X-State-Next-Token); READY {json} once the listener is up.
@@ -58,6 +60,7 @@ struct Args {
     std::uint32_t context = 4096, default_max_tokens = 1024;
     std::uint32_t layers = 0, tail_layers = 0, generate = 8, max_positions = 4096, fill = 0, export_at = 0;
     bool op_hashes = false, stream_experts = false, close = false;
+    bool http_sampling_greedy = false;  // --http-sampling greedy: temperature > 0 runs greedy (stated) instead of 400
 };
 
 // The HIP backend: DeviceForward over layers [0, K) without the head.
@@ -103,7 +106,7 @@ public:
         o.max_positions = a.max_positions;
         o.head = false;
         // the requantization overlay of the device forward's STRIX_DS41_OVERLAY (the TAIL's weights must be the same)
-        if (const char* e = std::getenv("STRIX_DS41_OVERLAY"); e != nullptr && *e != 0) o.weights_overlay = e;
+        if (const char* e = ::strix::levers::raw("STRIX_DS41_OVERLAY"); e != nullptr && *e != 0) o.weights_overlay = e;
         fwd_ = std::make_unique<ds::HostForward>(a.model, o);
         if (!fwd_->overlay_description().empty()) std::printf("FRONT host overlay: %s\n", fwd_->overlay_description().c_str());
     }
@@ -261,7 +264,7 @@ int serve_http(const Args& a, pipe::FrontBackend& front, pipe::StageClient& clie
     config.model_id = a.model_id;
     config.default_max_tokens = a.default_max_tokens;
     config.default_thinking = false;
-    config.sampling_policy = "greedy";
+    config.sampling_policy = a.http_sampling_greedy ? "greedy" : "reject";
     config.engine_description = "deepseek41 pipeline: FRONT layers [0, " + std::to_string(front.cut()) + ") (" + front.backend() + ") + TAIL " + a.connect +
                                 ", greedy, one request at a time";
     config.stop_tokens = {tokenizer->eos_token()};
@@ -529,6 +532,11 @@ int main(int argc, char** argv) try {
         else if (s == "--model-id") a.model_id = next();
         else if (s == "--http-api-key-file") a.api_key_file = next();
         else if (s == "--default-max-tokens") a.default_max_tokens = u32();
+        else if (s == "--http-sampling") {
+            const auto v = next();
+            if (v != "reject" && v != "greedy") throw std::invalid_argument(s + " requires reject|greedy");
+            a.http_sampling_greedy = v == "greedy";
+        }
         else if (a.model.empty()) a.model = s;
         else throw std::invalid_argument("unknown argument " + s);
     }

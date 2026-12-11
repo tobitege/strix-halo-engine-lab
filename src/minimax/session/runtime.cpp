@@ -188,7 +188,7 @@ std::uint32_t Runtime::draft() {
                      nullptr);
   const auto range = eng_.vocab_range();
   auto base = eng_.head_logits(dd_->y(), dspark::block);
-  auto mine = dd_->markov_step_host(*frontier_.pending, base, range.first,
+  auto mine = dd_->apply_transition_bias_host(*frontier_.pending, base, range.first,
                                     range.first + range.second, nullptr);
   auto other = eng_.peer2(std::bit_cast<std::uint32_t>(mine.value), mine.id);
   return dspark::combine(mine, {std::bit_cast<float>(other[0]), other[1]}).id;

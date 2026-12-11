@@ -1,6 +1,8 @@
 #include "internal.hpp"
+#include "strix/levers.hpp"
 #include "a8_device.hpp"
 #include "chunk.hpp"
+#include "core/head_argmax_ordered_hip.hpp"
 #include "weight_policy.hpp"
 #include <cstdlib>
 #include <string_view>
@@ -9,35 +11,35 @@ namespace strix::gemma4::gpu {
 namespace {
 bool stage_norm(unsigned width) {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_STAGE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_STAGE");
         return !p || std::string_view(p) != "0";
     }();
     return enabled && width <= 4096U;
 }
 bool register_heads() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_HEAD_REGISTERS");
+        const auto* p = ::strix::levers::raw("STRIX_G4_HEAD_REGISTERS");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool prefetch_norm() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_PREFETCH");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_PREFETCH");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool parallel_search() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_SEARCH");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_SEARCH");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool bounded_search() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_BOUNDS");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_BOUNDS");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -45,14 +47,14 @@ bool bounded_search() {
 // Default on: seeded exact rsqrt in the fast epilogue and attention kernels.
 bool seeded_rsqrt() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_SEEDED_RSQRT");
+        const auto* p = ::strix::levers::raw("STRIX_G4_SEEDED_RSQRT");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool interval_search() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_INTERVALS");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_INTERVALS");
         return p && std::string_view(p) == "1";
     }();
     return enabled;
@@ -301,7 +303,7 @@ __global__ void __launch_bounds__(256) norm_residual_fast_kernel(const float* __
 // Each gate output is then the chunk kernel's lane-chunk dot over those values
 // (the same inputs, visits and order) followed by the fused activation store.
 template <NormWeights F, unsigned W, unsigned Rows, WeightFormat Format, bool WideHeader, bool Streaming>
-__global__ void __launch_bounds__(128) ffn_ple_gate_kernel(const float* __restrict__ branch, LinearView norm,
+__global__ void __launch_bounds__(128) ffn_gate_layer_embedding_kernel(const float* __restrict__ branch, LinearView norm,
                                                            float* __restrict__ residual, LinearView gate,
                                                            const float* __restrict__ ple, unsigned product_stride,
                                                            float* __restrict__ out, unsigned* failure, unsigned* ticket,
@@ -528,7 +530,7 @@ __global__ void ple_kernel(float* p, LinearView table, LinearView w, const unsig
             finite_flag(x[i], failure);
     }
 }
-__global__ void ple_gate_kernel(float* gate, const float* ple, unsigned layer_count, unsigned layer, unsigned width,
+__global__ void gate_layer_embedding_kernel(float* gate, const float* ple, unsigned layer_count, unsigned layer, unsigned width,
                                unsigned* failure) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (i < width) {
@@ -568,78 +570,9 @@ __global__ void finite_kernel(const float* x, std::size_t n, unsigned* failure) 
     if (i < n)
         finite_flag(x[i], failure);
 }
-__global__ void candidate_kernel(const float* x, unsigned vocabulary, Candidate* candidates) {
-    if (threadIdx.x != 0)
-        return;
-    const auto row = blockIdx.y, begin = blockIdx.x * 256U, end = min(vocabulary, begin + 256U);
-    Candidate a{bit_cast<float>(0xff800000U), UINT32_MAX};
-    for (auto i = begin; i < end; ++i) {
-        const float v = x[std::size_t(row) * vocabulary + i];
-        if (better(v, i, a.value, a.id))
-            a = {v, i};
-    }
-    candidates[std::size_t(row) * gridDim.x + blockIdx.x] = a;
-}
-__global__ void merge_kernel(const Candidate* candidates, unsigned count, Candidate* result) {
-    if (threadIdx.x != 0)
-        return;
-    Candidate a{bit_cast<float>(0xff800000U), UINT32_MAX};
-    for (unsigned i = 0; i < count; ++i) {
-        const auto b = candidates[std::size_t(blockIdx.x) * count + i];
-        if (better(b.value, b.id, a.value, a.id))
-            a = b;
-    }
-    result[blockIdx.x] = a;
-}
-// (value, id) under better() is a total order on non-NaN values with distinct
-// ids, and NaN never wins, so any reduction tree selects the same candidate as
-// the ordered scan.
-__device__ void keep_better(float& value, unsigned& id, float other, unsigned other_id) {
-    if (better(other, other_id, value, id)) {
-        value = other;
-        id = other_id;
-    }
-}
-__device__ void block_select(float value, unsigned id, Candidate* out) {
-    __shared__ float values[8];
-    __shared__ unsigned ids[8];
-    for (unsigned d = 16; d; d >>= 1U)
-        keep_better(value, id, __shfl_down(value, d, 32), unsigned(__shfl_down(int(id), d, 32)));
-    if (threadIdx.x % 32U == 0) {
-        values[threadIdx.x / 32U] = value;
-        ids[threadIdx.x / 32U] = id;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        for (unsigned w = 1; w < blockDim.x / 32U; ++w)
-            keep_better(value, id, values[w], ids[w]);
-        *out = {value, id};
-    }
-}
-__global__ void block_candidate_kernel(const float* x, unsigned vocabulary, Candidate* candidates) {
-    const auto row = blockIdx.y, begin = blockIdx.x * 2048U;
-    float value = bit_cast<float>(0xff800000U);
-    unsigned id = UINT32_MAX;
-#pragma unroll
-    for (unsigned j = 0; j < 8; ++j) {
-        const auto i = begin + threadIdx.x + 256U * j;
-        if (i < vocabulary)
-            keep_better(value, id, x[std::size_t(row) * vocabulary + i], i);
-    }
-    block_select(value, id, candidates + std::size_t(row) * gridDim.x + blockIdx.x);
-}
-__global__ void block_merge_kernel(const Candidate* candidates, unsigned count, Candidate* result) {
-    float value = bit_cast<float>(0xff800000U);
-    unsigned id = UINT32_MAX;
-    for (unsigned i = threadIdx.x; i < count; i += blockDim.x) {
-        const auto c = candidates[std::size_t(blockIdx.x) * count + i];
-        keep_better(value, id, c.value, c.id);
-    }
-    block_select(value, id, result + blockIdx.x);
-}
 bool fast_epilogue() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_FAST_EPILOGUE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_FAST_EPILOGUE");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -698,7 +631,7 @@ template <NormWeights F, unsigned Rows, WeightFormat Format, bool Streaming>
 void launch_ffn_ple_gate(const float* branch, LinearView norm, float* residual, LinearView gate, const float* ple,
                          unsigned product_stride, float* out, unsigned* failure, unsigned* ticket, bool hardware_half,
                          Queue q) {
-    hipLaunchKernelGGL((ffn_ple_gate_kernel<F, 10, Rows, Format, true, Streaming>), dim3((gate.outputs + 3U) / 4U),
+    hipLaunchKernelGGL((ffn_gate_layer_embedding_kernel<F, 10, Rows, Format, true, Streaming>), dim3((gate.outputs + 3U) / 4U),
                        dim3(128), 0, static_cast<hipStream_t>(q), branch, norm, residual, gate, ple, product_stride,
                        out, failure, ticket, prefetch_norm(), bounded_search(), interval_search(), seeded_rsqrt(),
                        hardware_half);
@@ -745,11 +678,11 @@ bool norm(const float* x, LinearView w, float* out, unsigned vectors, unsigned w
     if (!vectors || !width || (w.data && (w.outputs != 1 || w.inputs != width)))
         throw std::runtime_error("device norm geometry");
     static const bool grouped = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_GROUP");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_GROUP");
         return !p || std::string_view(p) != "0";
     }();
     static const bool parallel = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_SEARCH");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_SEARCH");
         return !p || std::string_view(p) != "0";
     }();
     // Quantized output only from the staged parallel schedule; otherwise the plain norm runs and the caller
@@ -782,7 +715,7 @@ bool norm(const float* x, LinearView w, float* out, unsigned vectors, unsigned w
     launch_checked();
     return false;
 }
-void head_norm_rope(float* x, LinearView w, unsigned rows, unsigned count, unsigned dim, const std::uint64_t* p,
+void normalize_and_rotate_heads(float* x, LinearView w, unsigned rows, unsigned count, unsigned dim, const std::uint64_t* p,
                     const float* t, bool global, Queue q, unsigned* failure) {
     valid_rows(rows);
     if (!count || !dim || dim % 2 || dim > (global ? 512U : 256U) || (w.data && (w.inputs != dim || w.outputs != 1)))
@@ -805,12 +738,12 @@ bool norm_residual(const float* branch, LinearView w, float* residual, unsigned 
         (next && (!next_weight.data || next_weight.outputs != 1 || next_weight.inputs != width)))
         throw std::runtime_error("device norm residual geometry");
     static const bool parallel = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_SEARCH");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_SEARCH");
         return !p || std::string_view(p) != "0";
     }();
     static const bool early = [] {
         // Opt-in: measured neutral to slightly slower at C1.
-        const auto* p = std::getenv("STRIX_G4_EPILOGUE_EARLY_LOADS");
+        const auto* p = ::strix::levers::raw("STRIX_G4_EPILOGUE_EARLY_LOADS");
         return p && std::string_view(p) == "1";
     }();
     if (!early && stage_norm(width) && parallel && fast_epilogue() &&
@@ -856,7 +789,7 @@ bool norm_residual_rows(const float* branch, LinearView w, float* residual, unsi
         throw std::runtime_error("device norm residual rows geometry");
     // The schedule norm() selects for these widths: grouped, staged and parallel.
     static const bool grouped = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_GROUP");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_GROUP");
         return !p || std::string_view(p) != "0";
     }();
     if (!grouped || !parallel_search() || !stage_norm(width))
@@ -877,20 +810,20 @@ bool ffn_ple_gate(const float* branch, LinearView w, float* residual, LinearView
                   unsigned* ticket, Queue q) {
     valid_rows(rows);
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_FFN_PLE_GATE");
-        const auto* fast = std::getenv("STRIX_G4_FAST_EPILOGUE");
-        const auto* early = std::getenv("STRIX_G4_EPILOGUE_EARLY_LOADS");
-        const auto* header = std::getenv("STRIX_G4_PACKED_HEADER");
-        const auto* chunks = std::getenv("STRIX_G4_CHUNK_DECODE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_FFN_PLE_GATE");
+        const auto* fast = ::strix::levers::raw("STRIX_G4_FAST_EPILOGUE");
+        const auto* early = ::strix::levers::raw("STRIX_G4_EPILOGUE_EARLY_LOADS");
+        const auto* header = ::strix::levers::raw("STRIX_G4_PACKED_HEADER");
+        const auto* chunks = ::strix::levers::raw("STRIX_G4_CHUNK_DECODE");
         const auto off = [](const char* v) { return v && std::string_view(v) == "0"; };
         return !off(p) && !off(fast) && !off(header) && !off(chunks) && !(early && std::string_view(early) == "1");
     }();
     static const bool hardware_half = [] {
-        const auto* p = std::getenv("STRIX_G4_HARDWARE_HALF");
+        const auto* p = ::strix::levers::raw("STRIX_G4_HARDWARE_HALF");
         return !p || std::string_view(p) != "0";
     }();
     static const bool parallel = [] {
-        const auto* p = std::getenv("STRIX_G4_NORM_SEARCH");
+        const auto* p = ::strix::levers::raw("STRIX_G4_NORM_SEARCH");
         return !p || std::string_view(p) != "0";
     }();
     const auto format = norm_weights(w);
@@ -939,7 +872,7 @@ void ple_gate(float* g, const float* p, unsigned rows, unsigned layer_count, uns
     valid_rows(rows);
     if (layer >= layer_count || !width)
         throw std::runtime_error("device PLE gate geometry");
-    hipLaunchKernelGGL(ple_gate_kernel, dim3((width + 255U) / 256U, rows), dim3(256), 0, static_cast<hipStream_t>(q), g,
+    hipLaunchKernelGGL(gate_layer_embedding_kernel, dim3((width + 255U) / 256U, rows), dim3(256), 0, static_cast<hipStream_t>(q), g,
                        p, layer_count, layer, width, failure);
     launch_checked();
 }
@@ -967,24 +900,24 @@ void argmax(const float* x, unsigned rows, unsigned vocabulary, Candidate* scrat
     if (!vocabulary)
         throw std::runtime_error("empty device vocabulary");
     static const bool parallel = [] {
-        const auto* p = std::getenv("STRIX_G4_FAST_ARGMAX");
+        const auto* p = ::strix::levers::raw("STRIX_G4_FAST_ARGMAX");
         return !p || std::string_view(p) != "0";
     }();
     if (parallel) {
         const auto groups = (vocabulary + 2047U) / 2048U;
-        hipLaunchKernelGGL(block_candidate_kernel, dim3(groups, rows), dim3(256), 0, static_cast<hipStream_t>(q), x,
+        hipLaunchKernelGGL(strix::argmax::ordered::block_candidate_kernel<Candidate>, dim3(groups, rows), dim3(256), 0, static_cast<hipStream_t>(q), x,
                            vocabulary, scratch);
         launch_checked();
-        hipLaunchKernelGGL(block_merge_kernel, dim3(rows), dim3(256), 0, static_cast<hipStream_t>(q), scratch, groups,
+        hipLaunchKernelGGL(strix::argmax::ordered::block_merge_kernel<Candidate>, dim3(rows), dim3(256), 0, static_cast<hipStream_t>(q), scratch, groups,
                            result);
         launch_checked();
         return;
     }
     const auto blocks = (vocabulary + 255U) / 256U;
-    hipLaunchKernelGGL(candidate_kernel, dim3(blocks, rows), dim3(32), 0, static_cast<hipStream_t>(q), x, vocabulary,
+    hipLaunchKernelGGL(strix::argmax::ordered::candidate_kernel<Candidate>, dim3(blocks, rows), dim3(32), 0, static_cast<hipStream_t>(q), x, vocabulary,
                        scratch);
     launch_checked();
-    hipLaunchKernelGGL(merge_kernel, dim3(rows), dim3(32), 0, static_cast<hipStream_t>(q), scratch, blocks, result);
+    hipLaunchKernelGGL(strix::argmax::ordered::merge_kernel<Candidate>, dim3(rows), dim3(32), 0, static_cast<hipStream_t>(q), scratch, blocks, result);
     launch_checked();
 }
 } // namespace strix::gemma4::gpu

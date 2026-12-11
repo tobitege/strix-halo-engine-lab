@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/engine_profile.hpp"
+#include "strix/session/kv_precision.hpp"
 
 #include <array>
 #include <functional>
@@ -18,7 +19,8 @@
 //   fast     default + every further exact lever and every bit-changing lever that has passed its quality qualification. Today none has:
 //            the fast-only rows are pending (listed in the receipt and --print-config, never silently used).
 //   quality  = default for DS on the RTX (no higher-precision expert pack exists for the replica).
-// The prefill service rows (App::prefill_service; the service resolves the default column, no --profile yet): host_promote
+// The prefill service rows (App::prefill_service; the service takes --profile / --allow-pending through the same resolve()
+// as the replica, one word for both apps): host_promote
 // (lazy host promotion of file-tier expert layers, exact) on, --baseline / STRIX_DS41_RTX_BASELINE=1 turn it off.
 // One table row per lever (ds41_rtx_profile.cpp): a value per profile, ready (qualified and present) and runnable (the
 // implementation is in this build) per profile, kind exact | bit-changing, the CLI options and the environment switch
@@ -29,6 +31,10 @@
 // (STRIX_DS41_PROFILE_ALLOW_PENDING=1) runs a pending column whose implementation is in this build, for benchmarks only,
 // and stamps the receipt "unqualified: <rows>".
 namespace strix::ds41::rtx::profile {
+// KV precision (--kv, strix/session/kv_precision.hpp): the model defines its KV numerics (FP8 sliding-window ring, FP4
+// compressed cache; strix/ds41_attention.hpp). fp8 is native in every tier; no other precision has a path.
+inline constexpr ::strix::session::kv_precision::Caps kKvCaps{"deepseek41-rtx", ::strix::session::kv_precision::Precision::fp8, 0U,
+    "ds41-fp8-ring+fp4-compressed (model-defined)", {}, "the KV format is defined by the model"};
 
 using strix::profile::Name;
 using strix::profile::name;
@@ -56,8 +62,12 @@ struct Lever {
     unsigned apps = 0;                      // mask of App values the lever concerns
     bool baseline = true;                   // --baseline / STRIX_DS41_RTX_BASELINE=1 turn it off
     std::string_view source;                // owner commit / branch; for a pending column, what it waits for
+    strix::profile::Identities identity{}; // declared identity per value (strix::profile::Lever::identity)
 };
 [[nodiscard]] std::span<const Lever> levers();
+// The same rows as strix::profile::Lever (first option as the CLI switch, a three-column value padded with an empty turbo
+// cell: turbo is refused by this adapter): lets the shared fast-set / table checks read this table. Built once.
+[[nodiscard]] std::span<const strix::profile::Lever> shared_rows();
 
 enum class Status { profile, explicit_cli, explicit_env, baseline_cli, baseline_env, pending, unqualified };
 [[nodiscard]] const char* status_name(Status status);
@@ -67,6 +77,8 @@ struct Entry {
     std::string value;   // the value the resolution asks for ("on", "off", an option's argument, ...)
     Status status = Status::profile;
     std::string wanted;  // pending / unqualified: the profile's value
+    std::string ladder{};
+    std::string ladder_reference{};  // the reference its timing rows must name (LadderRow::over)
 };
 
 struct Resolution {
@@ -75,6 +87,8 @@ struct Resolution {
     bool allow_pending = false;
     std::vector<Entry> entries;
     [[nodiscard]] const Entry* find(std::string_view lever) const;
+    // true when the resolved value of `lever` is "on" (absent lever: false)
+    [[nodiscard]] bool on(std::string_view lever) const;
     // "qualified", or "unqualified: <rows>" when --allow-pending ran pending columns
     [[nodiscard]] std::string qualification() const;
     [[nodiscard]] std::vector<std::string> pending() const;
@@ -92,6 +106,8 @@ using strix::profile::Lookup;
 struct Inputs {
     std::vector<std::string> args;  // the launch options (argv[2..])
     Lookup env;                     // environment lookup; empty: the process environment
+    strix::profile::Regime regime{};
+    std::span<const strix::profile::LadderRow> ladder{};
 };
 // --profile NAME (else STRIX_DS41_PROFILE, else default) and --allow-pending (or STRIX_DS41_PROFILE_ALLOW_PENDING=1) out
 // of the options; throws std::invalid_argument on a bad name or a missing value.

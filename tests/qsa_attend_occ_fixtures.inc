@@ -14,6 +14,7 @@ struct OccCase {
     Sel sel = Sel::small;
     bool timing = false, candidate = true;
     bool kv_pair = false; // single-image paired loader; direct fixture bypasses launcher resource admission
+    bool share = false; // the occ candidate with one softmax per wave pair (STRIX_QSA_ATTEND_SHARED_SOFTMAX)
     bool depth_boundary = false; // tile union sizes 0, 1, 4, 5, 8, 9, 12, 13: 0..4 chunks
     bool union_noop = false; // nonbinding cap + diagnostic reads must preserve complete attention bytes
 };
@@ -43,14 +44,17 @@ __global__ void occ_guard_kernel(const unsigned char* a, const unsigned char* b,
     }
     if (local) atomicAdd(mismatches, local);
 }
-// Capture specializes away in all production instantiations. Keep a default-body oracle at G=3.
-__global__ __launch_bounds__(320) void occ_state_reference_kernel(const qsa_fast::Views<64U>* groups,
+// Capture specializes away in all production instantiations.
+template <unsigned G>
+__global__ __launch_bounds__((2U * G + 4U) * 32U) void occ_state_reference_kernel(const qsa_fast::Views<64U>* groups,
     const std::uint16_t* kv, unsigned union_at) {
     const unsigned bx = blockIdx.x, tile = bx % 16U, y = bx / 16U % 2U, g = bx / 32U;
-    qsa_fast::attend_body<64U, 4U, 3U, 3U, false, true>(groups[g], kv, 2U, 24U, union_at, 1U, 0U, tile, y);
+    qsa_fast::attend_body<false, 64U, 4U, G, 3U, false, true>(groups[g], kv, 2U, 8U * G, union_at, 1U, 0U, tile, y);
 }
+template <unsigned G = 3U>
 static void run_occ_case(const OccCase& c, hipStream_t s) {
-    constexpr unsigned Rows = 64U, Heads = 24U, KV = 2U, Dim = 256U, TopK = 512U;
+    constexpr unsigned Rows = 64U, Heads = 8U * G, KV = 2U, Dim = 256U, TopK = 512U;
+    constexpr unsigned Threads = (2U * G + 4U) * 32U, PairThreads = (4U * G + 4U) * 32U;
     const bool late = c.sel != Sel::small, timing = c.timing;
     const unsigned total = c.total, ng = total / Rows, prefix = c.prefix;
     const unsigned visible_max = late ? prefix + total : 769U;
@@ -314,10 +318,10 @@ static void run_occ_case(const OccCase& c, hipStream_t s) {
                 check(hipMemsetAsync(scratch, 0xA5, scratch_words * sizeof(float), s), "pair state poison");
                 hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_fast::union_multi_kernel<Rows, 4U>), dim3(ng * 16U), dim3(256), 0, s, ring[slot], union_at);
                 if (which && c.candidate)
-                    hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_fast::attend_order_kv_pair_kernel<Rows, true>), dim3(ng * 8U * KV), dim3(512), 0, s,
+                    hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_fast::attend_order_kv_pair_kernel<Rows, true, G>), dim3(ng * 8U * KV), dim3(PairThreads), 0, s,
                         ring[slot], dk, KV, Heads, union_at, KV);
                 else
-                    hipLaunchKernelGGL(occ_state_reference_kernel, dim3(ng * 16U * KV), dim3(320), 0, s, ring[slot], dk, union_at);
+                    hipLaunchKernelGGL(occ_state_reference_kernel<G>, dim3(ng * 16U * KV), dim3(Threads), 0, s, ring[slot], dk, union_at);
                 check(hipGetLastError(), "pair state launch"); check(hipStreamSynchronize(s), "pair state sync");
                 check(hipMemcpy(states[which].data(), scratch, states[which].size(), hipMemcpyDeviceToHost), "pair online state bytes");
                 check(hipMemcpy(captured.data(), which ? ob : oa, captured.size(), hipMemcpyDeviceToHost), "pair captured output");
@@ -331,7 +335,13 @@ static void run_occ_case(const OccCase& c, hipStream_t s) {
                 hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_fast::union_multi_kernel<Rows, 4U>), dim3(ng * 16U), dim3(256), 0, s, ring[slot], union_at);
             check(hipEventRecord(mid, s), "occ time union");
             if (which && c.candidate && c.kv_pair)
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_fast::attend_order_kv_pair_kernel<Rows>), dim3(ng * 8U * KV), dim3(512), 0, s,
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_fast::attend_order_kv_pair_kernel<Rows, false, G>), dim3(ng * 8U * KV), dim3(PairThreads), 0, s,
+                    ring[slot], dk, KV, Heads, union_at, KV);
+            else if constexpr (G == 2U)
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_fast::attend_multi_kernel<Rows, 4U, G>), dim3(ng * 16U, KV),
+                    dim3(Threads), 0, s, ring[slot], dk, KV, Heads, union_at);
+            else if (which && c.candidate && c.share)
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_fast::attend_order_occ_kernel<Rows, 4U, 3U, 3U, true>), dim3(ng * 16U * KV), dim3(320), 0, s,
                     ring[slot], dk, KV, Heads, union_at, KV);
             else if (which && c.candidate)
                 hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa_fast::attend_order_occ_kernel<Rows, 4U, 3U>), dim3(ng * 16U * KV), dim3(320), 0, s,
@@ -386,7 +396,7 @@ static void run_occ_case(const OccCase& c, hipStream_t s) {
             "mismatch_vectors_or_guard_bytes %u nan_outputs %zu\n",
             sel_name(c.sel), prefix, total, dense_rows, sparse_rows, min_shared == ~0U ? 0U : min_shared, max_shared, overlap,
             padded_tiles, seeds[0].size(), seeds[1].size(), seeds[2].size(), seeds[3].size(), c.numeric,
-            timing ? "timing" : "exact", c.candidate ? (c.kv_pair ? "A=production B=kv-pair" : "A=production B=occ-D3") : "A/A production", equal ? "PASS" : "FAIL",
+            timing ? "timing" : "exact", c.candidate ? (c.kv_pair ? "A=production B=kv-pair" : c.share ? "A=production B=occ-D3-share" : "A=production B=occ-D3") : "A/A production", equal ? "PASS" : "FAIL",
             elapsed[0] / k, elapsed[1] / k, attend[0] / k, attend[1] / k, median(samples[0]), median(samples[1]),
             spread(samples[0]), spread(samples[1]), mismatches, nan_outputs);
         if (c.numeric == 1U) {
@@ -398,7 +408,7 @@ static void run_occ_case(const OccCase& c, hipStream_t s) {
         }
     } else
         std::printf("occ pattern %u padding %u numeric %u prefix %u rows %u %s: %s union+attend %.3f / %.3f ms\n",
-            c.pattern, c.padding, c.numeric, prefix, total, c.candidate ? (c.kv_pair ? "A=production B=kv-pair" : "A=production B=occ-D3") : "A/A production",
+            c.pattern, c.padding, c.numeric, prefix, total, c.candidate ? (c.kv_pair ? "A=production B=kv-pair" : c.share ? "A=production B=occ-D3-share" : "A=production B=occ-D3") : "A/A production",
             equal ? "PASS" : "FAIL", elapsed[0] / k, elapsed[1] / k);
     expect(equal, c.kv_pair ? "pair complete output/state/scratch bytes including guards" : "occ complete output bytes including guards");
     if (union_stats) {
@@ -412,6 +422,7 @@ static void run_occ_case(const OccCase& c, hipStream_t s) {
 }
 
 // Occupancy candidate: production attend vs attend_order_occ_kernel, complete output bytes (exact) and ABBA attend times.
+template <unsigned G = 3U>
 static int run_occ_fixtures(hipStream_t s, bool timing, bool kv_pair = false) {
     int device = 0;
     hipDeviceProp_t props{};
@@ -424,21 +435,33 @@ static int run_occ_fixtures(hipStream_t s, bool timing, bool kv_pair = false) {
         return 2;
     }
     hipFuncAttributes prod{}, occ{};
-    check(hipFuncGetAttributes(&prod, reinterpret_cast<const void*>(&qsa_fast::attend_order_kernel<64U, 4U, 3U>)), "production attributes");
-    const void* occ_fn = kv_pair ? reinterpret_cast<const void*>(&qsa_fast::attend_order_kv_pair_kernel<64U>) :
-        reinterpret_cast<const void*>(&qsa_fast::attend_order_occ_kernel<64U, 4U, 3U>);
+    const auto* prod_fn = G == 2U ? reinterpret_cast<const void*>(&qsa_fast::attend_multi_kernel<64U, 4U, G>) :
+        reinterpret_cast<const void*>(&qsa_fast::attend_order_kernel<64U, 4U, G>);
+    check(hipFuncGetAttributes(&prod, prod_fn), "production attributes");
+    const void* occ_fn = kv_pair ? reinterpret_cast<const void*>(&qsa_fast::attend_order_kv_pair_kernel<64U, false, G>) :
+        reinterpret_cast<const void*>(&qsa_fast::attend_order_occ_kernel<64U, 4U, G>);
     check(hipFuncGetAttributes(&occ, occ_fn), "occ attributes");
     int resident_prod = 0, resident_occ = 0;
-    check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&resident_prod,
-        reinterpret_cast<const void*>(&qsa_fast::attend_order_kernel<64U, 4U, 3U>), 320, 0U), "production occupancy");
-    check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&resident_occ, occ_fn, kv_pair ? 512 : 320, 0U), "occ occupancy");
+    constexpr int threads = static_cast<int>((2U * G + 4U) * 32U);
+    constexpr int pair_threads = static_cast<int>((4U * G + 4U) * 32U);
+    check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&resident_prod, prod_fn, threads, 0U), "production occupancy");
+    check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&resident_occ, occ_fn, kv_pair ? pair_threads : threads, 0U), "occ occupancy");
     std::printf("occ D%u resources production LDS %zu registers %d local %zu resident %d | occ LDS %zu registers %d local %zu resident %d\n",
         3U, prod.sharedSizeBytes, prod.numRegs, prod.localSizeBytes, resident_prod, occ.sharedSizeBytes, occ.numRegs, occ.localSizeBytes,
         resident_occ);
     if (kv_pair) std::printf("kv-pair admission %s; direct tests run even when launcher would decline\n",
         occ.localSizeBytes == 0U && occ.sharedSizeBytes <= 48U * 1024U && resident_prod > 0 &&
             resident_occ >= resident_prod ? "PASS" : "DECLINE");
-    const auto run_case = [&](OccCase item) { item.kv_pair = kv_pair; run_occ_case(item, s); };
+    hipFuncAttributes share_attr{};
+    check(hipFuncGetAttributes(&share_attr, reinterpret_cast<const void*>(&qsa_fast::attend_order_occ_kernel<64U, 4U, 3U, 3U, true>)),
+        "occ share attributes");
+    std::printf("occ share registers %d local %zu\n", share_attr.numRegs, share_attr.localSizeBytes);
+    // Correctness mode: every occ case also runs the share form against production (complete output bytes).
+    const auto run_case = [&](OccCase item) {
+        item.kv_pair = kv_pair;
+        run_occ_case<G>(item, s);
+        if (!kv_pair && !timing && item.candidate) { item.share = true; run_occ_case<G>(item, s); }
+    };
     OccCase c;
     if (timing) {
         c.total = 8192U; c.timing = true;

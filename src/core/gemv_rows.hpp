@@ -22,7 +22,10 @@
 #include <cstddef>
 #include <cstdint>
 #if defined(__HIP__) || defined(__HIPCC__)
-#include <hip/hip_runtime.h>
+#include "lds_barrier.hpp"
+#include "strix/hip_wave32_dpp.hpp"
+#elif defined(__CUDACC__)
+#include "cuda/core/reduce.cuh"
 #endif
 
 namespace strix::core::gemv_rows {
@@ -31,6 +34,82 @@ inline constexpr unsigned max_rows = 16U;
 inline constexpr std::size_t lds_limit = 65536U;
 // LDS bytes of the staged sweep: rows x 4 float4 groups x 32 lanes per buffer.
 constexpr std::size_t stage_bytes(unsigned rows, unsigned buffers) { return std::size_t(buffers) * rows * 4U * 32U * 16U; }
+
+// Two full virtual-256 chunks. One wave owns one output and retains its two
+// coefficient vectors while walking activation row pairs.
+struct ShortQ8 {
+    static constexpr unsigned leaves = 8U, lanes = 32U, chunk = leaves * lanes;
+    static constexpr unsigned chunks = 2U, width = chunks * chunk, waves = 4U, row_batch = 2U;
+
+    static constexpr bool row_count(unsigned rows) {
+        return rows == 1U || rows == 2U || rows == 4U || rows == 8U;
+    }
+
+    template <class Fma>
+#if defined(__HIP__) || defined(__HIPCC__) || defined(__CUDACC__)
+    __device__ __forceinline__
+#endif
+    static void accumulate(float* partial, const float (&coefficient)[chunks][leaves],
+                           const float (&activation)[chunks][leaves], Fma fma) {
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+#pragma unroll
+#endif
+        for (unsigned leaf = 0; leaf < leaves; ++leaf) {
+            fma(partial[leaf], coefficient[0][leaf], activation[0][leaf]);
+            fma(partial[leaf], coefficient[1][leaf], activation[1][leaf]);
+        }
+    }
+};
+
+#if defined(__HIP__) || defined(__HIPCC__) || defined(__CUDACC__)
+inline constexpr unsigned wave_size = 32U;
+
+// Direct sweeps can bind a different chunk width and arithmetic. Each lane's
+// visitor keeps its own accumulators and visits its chunks in ascending K.
+template <unsigned Chunk, class Visit>
+__device__ __forceinline__ void lane_chunks(unsigned width, unsigned lane, const Visit& visit) {
+    for (unsigned k = Chunk * lane; k < width; k += Chunk * wave_size) visit(k);
+}
+
+#if defined(__HIP__) || defined(__HIPCC__)
+// peer + own with the partner lane's value as src0 on gfx1151. A plain add is
+// commutative to the compiler, which picks the operand order per kernel (VOPD
+// pairing, register allocation; the xor 1 exchange does not always fold into a
+// DPP add). On NaN + NaN the hardware keeps one operand's payload, so that order
+// decides the result bits. Finite and infinite sums are unchanged (IEEE add
+// commutes). EXACT non-finite canonicalisation:
+// docs/architecture/06-quantization-and-numerics.md.
+__device__ __forceinline__ float add_peer_first(float peer, float own) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
+    float sum;
+    asm("v_add_f32 %0, %1, %2" : "=v"(sum) : "v"(peer), "v"(own));
+    return sum;
+#else
+    return peer + own;
+#endif
+}
+#endif
+
+// Lane sum xor 16, 8, 4, 2, 1. The R1 HIP host option may pin the otherwise compiler-chosen NaN order.
+__device__ __forceinline__ float butterfly_sum(float value, [[maybe_unused]] bool canonical_lanes = false) {
+#if defined(__HIP__) || defined(__HIPCC__)
+    if (canonical_lanes) {
+        value = add_peer_first(hip_wave32_dpp::xor32<16>(value), value);
+        value = add_peer_first(hip_wave32_dpp::xor32<8>(value), value);
+        value = add_peer_first(hip_wave32_dpp::xor32<4>(value), value);
+        value = add_peer_first(hip_wave32_dpp::xor32<2>(value), value);
+        return add_peer_first(hip_wave32_dpp::xor32<1>(value), value);
+    }
+    value += hip_wave32_dpp::xor32<16>(value);
+    value += hip_wave32_dpp::xor32<8>(value);
+    value += hip_wave32_dpp::xor32<4>(value);
+    value += hip_wave32_dpp::xor32<2>(value);
+    return value + hip_wave32_dpp::xor32<1>(value);
+#else
+    return cuda::core::butterfly(value);
+#endif
+}
+#endif
 
 #if defined(__HIP__) || defined(__HIPCC__)
 // LDS slot of vector v (16 bytes) of a row inside one step window: each row's

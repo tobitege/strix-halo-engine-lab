@@ -1,0 +1,8 @@
+schema = "strix-devices-v1"
+
+[devices.pair]
+profile = "custom"
+vendor = "amd"
+memory_gib = 256
+count = 2
+interconnect = "usb4"

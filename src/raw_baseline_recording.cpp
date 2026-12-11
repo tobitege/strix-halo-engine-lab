@@ -1,5 +1,6 @@
 #include "strix/raw_baseline_recording.hpp"
 #include "strix/model_content_hash.hpp"
+#include "git_checkout.hpp"
 
 #include <algorithm>
 #include <array>
@@ -69,7 +70,7 @@ std::string lineage_record(const ArithmeticLineage& lineage) {
 }
 void private_parent(std::filesystem::path path) {
     for (;;) {
-        if (std::filesystem::exists(path / ".git")) throw std::invalid_argument("raw recordings must remain outside Git");
+        if (has_git_checkout_marker(path)) throw std::invalid_argument("raw recordings must remain outside Git");
         const auto parent = path.parent_path(); if (parent == path || parent.empty()) break; path = parent;
     }
 }

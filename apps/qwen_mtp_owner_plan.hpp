@@ -1,11 +1,11 @@
 #pragma once
 #include "qwen_effective_config.hpp"
-#include "strix/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/q51_known_rows.hpp"
-#include "strix/mtp_payload_geometry.hpp"
-#include "strix/hip_mtp_draft_head.hpp"
-#include "strix/mtp_target_checkpoint_plan.hpp"
+#include "strix/spec/mtp/mtp_payload_geometry.hpp"
+#include "strix/spec/mtp/hip_mtp_draft_head.hpp"
+#include "strix/spec/verify/mtp_target_checkpoint_plan.hpp"
 namespace strix::decode_cli {
 // Setup, calibration, prompt, decode, and drain. Unspecified owners live in all phases.
 inline constexpr unsigned mtp_setup=1U,mtp_calibration=2U,mtp_prompt=4U,mtp_decode=8U,mtp_drain=16U,mtp_all=31U;
@@ -149,9 +149,9 @@ inline YarnMtpOwners yarn_mtp_owners(const Options& o,const ModelContract& m,con
     if(!dump) for(const auto& [r,arena]:geometry.window_arenas) {
         (void)arena;
         const auto csr=q51_known_rows::required_scratch_bytes(r,static_cast<std::uint32_t>(m.num_experts),static_cast<std::uint32_t>(m.num_experts_per_token));
-        const auto ple=add(mul(mul(r,PleHashContract::maximum_heads),1024U),
+        const auto ple=add(mul(mul(r,PleHistoryHashContract::maximum_heads),1024U),
             add(mul(mul(r,add(mul(m.hidden_size,add(m.hc_count,1U)),m.hc_count)),4U),
-                add(ple_conv_state_bytes_per_session(m),mul(r,sizeof(PleHashResult)))));
+                add(ple_conv_state_bytes_per_session(m),mul(r,sizeof(PleHistoryHashResult)))));
         external=add(external,add(gdn,add(csr,ple)));
     }
     b["mtp_window_external_ple_csr_gdn"]=external;

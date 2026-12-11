@@ -57,8 +57,8 @@ cmake --build build/packed-projection
 Run:
 
 ```bash
-./build/packed-projection/strix-q8-projection-w32
-./build/packed-projection/strix-q8-projection-w64
+./build/packed-projection/strix-q8-weight-projection-w32
+./build/packed-projection/strix-q8-weight-projection-w64
 ```
 
 The harness requires `gfx1151` and validates the compiled device wave size.

@@ -1,4 +1,4 @@
-#include "strix/speculative_verify_binding.hpp"
+#include "strix/spec/verify/speculative_verify_binding.hpp"
 
 #include <set>
 #include <stdexcept>

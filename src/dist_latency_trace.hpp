@@ -10,10 +10,11 @@
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include "strix/levers.hpp"
 
 namespace strix::dist::latency {
 inline const char* path() {
-    static const char* value = std::getenv("STRIX_DIST_LATENCY_TRACE");
+    static const char* value = ::strix::levers::process_raw("STRIX_DIST_LATENCY_TRACE");
     return value;
 }
 inline bool enabled() { return path() && *path(); }

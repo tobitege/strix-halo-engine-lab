@@ -180,7 +180,7 @@ void move_equivalence() {
             app::http_slot_should_grow(queued, active, built, capacity, memory_ok, spare));
     }
     for (const auto capacity : {0U, 1U, 3U, 4U, 5U, 16U, UINT32_MAX}) {
-        EXPECT(legacy::http_eager_slots(capacity) == s::eager_slots(capacity));
+        EXPECT(legacy::http_eager_slots(capacity, 4U) == s::eager_slots(capacity, 4U) && s::eager_slots(capacity) == capacity);
         for (const auto eager : {0U, 1U, 4U, 8U, UINT32_MAX})
             EXPECT(legacy::http_eager_slots(capacity, eager) == s::eager_slots(capacity, eager) &&
                 s::eager_slots(capacity, eager) == app::http_eager_slots(capacity, eager));
@@ -189,9 +189,9 @@ void move_equivalence() {
     // The growth check reads fresh observations at each call.
     Opt host = 1000, device = 1000;
     auto check = s::make_bridge_growth_check(10, s::ServingMemory{0, 0, 2, 2}, 100, 50, 20,
-        [&] { return s::BridgeGrowthObservation{host, device, 50, 20}; });
+        [&] { return s::BridgeGrowthObservation{host, device, 50, 20, {}, {}}; });
     auto old_name = app::make_http_bridge_growth_check(10, app::HttpServingMemory{0, 0, 2, 2}, 100, 50, 20,
-        [&] { return app::HttpBridgeGrowthObservation{host, device, 50, 20}; });
+        [&] { return app::HttpBridgeGrowthObservation{host, device, 50, 20, {}, {}}; });
     EXPECT(check() && old_name());
     host = 111;
     EXPECT(!check() && !old_name());

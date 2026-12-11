@@ -20,6 +20,7 @@
 #include "strix/deepseek41_batch_forward.hpp"
 #include "strix/ds41_pipeline_multi.hpp"
 #include "strix/ds41_pipeline_wire.hpp"
+#include "strix/handoff_transaction.hpp"
 
 #include <array>
 #include <chrono>
@@ -27,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -194,6 +196,7 @@ public:
     // The TAIL step of `rows` (submitted earlier, the oldest submission still pending) on both ranks.
     const std::vector<std::uint32_t>& step(std::span<const BatchRow> rows) {
         const auto segs = segments(rows);
+        std::exception_ptr receive_error;
         if (o_.local) {  // the FRONT half here, its boundaries through the wire's encode / decode
             auto front = fwd_.step_front(rows, o_.cut);
             payloads_.clear();
@@ -205,29 +208,34 @@ public:
         } else if (o_.rank == 0U) {
             const auto t0 = std::chrono::steady_clock::now();
             payloads_.clear();
-            for (const auto& g : segs) {
-                for (;;) {  // the acknowledgements of earlier resets / imports first
-                    if (pending_.empty()) throw std::logic_error("hetero: a step whose rows were not submitted");
-                    const auto want = pending_.front();
-                    auto m = conn_->receive();
-                    bytes_in_ += pipe::kHeaderBytes + m.payload.size();
-                    if (m.header.type == pipe::MsgType::error) throw std::runtime_error("hetero: FRONT error: " + pipe::decode_text(m.payload));
-                    if (m.header.request != want.request) throw pipe::WireError("hetero: FRONT answer out of order");
-                    pending_.pop_front();
-                    if (want.type != pipe::MsgType::seq_step) {
-                        if (m.header.type != pipe::MsgType::ack) throw pipe::WireError("hetero: expected ACK from the FRONT");
-                        continue;
+            try {
+                for (const auto& g : segs) {
+                    for (;;) {  // the acknowledgements of earlier resets / imports first
+                        if (pending_.empty()) throw std::logic_error("hetero: a step whose rows were not submitted");
+                        const auto want = pending_.front();
+                        auto m = conn_->receive();
+                        bytes_in_ += pipe::kHeaderBytes + m.payload.size();
+                        if (m.header.type == pipe::MsgType::error) throw std::runtime_error("hetero: FRONT error: " + pipe::decode_text(m.payload));
+                        if (m.header.request != want.request) throw pipe::WireError("hetero: FRONT answer out of order");
+                        pending_.pop_front();
+                        if (want.type != pipe::MsgType::seq_step) {
+                            if (m.header.type != pipe::MsgType::ack) throw pipe::WireError("hetero: expected ACK from the FRONT");
+                            continue;
+                        }
+                        if (m.header.type != pipe::MsgType::seq_boundary || m.header.flags != g.slot || want.slot != g.slot || want.position != g.position ||
+                            want.rows != g.tokens.size())
+                            throw pipe::WireError("hetero: the FRONT's boundary is not the step's segment of slot " + std::to_string(g.slot));
+                        payloads_.push_back(std::move(m.payload));
+                        break;
                     }
-                    if (m.header.type != pipe::MsgType::seq_boundary || m.header.flags != g.slot || want.slot != g.slot || want.position != g.position ||
-                        want.rows != g.tokens.size())
-                        throw pipe::WireError("hetero: the FRONT's boundary is not the step's segment of slot " + std::to_string(g.slot));
-                    payloads_.push_back(std::move(m.payload));
-                    break;
                 }
+            } catch (...) {
+                if (o_.world != 2U) throw;
+                receive_error = std::current_exception();
             }
             stats_.wait_seconds += seconds_since(t0);
         }
-        if (!o_.local && o_.world == 2U) forward();
+        if (!o_.local && o_.world == 2U) forward(segs.size(), receive_error);
         boundaries_.clear();
         for (const auto& p : payloads_) {
             auto sm = pipe::decode_step(p, geo_, BatchForward::max_rows, true);
@@ -285,7 +293,7 @@ private:
         return out;
     }
     // rank 0 -> rank 1: the step's boundary payloads (header: magic, count, total bytes, every payload's size)
-    void forward() {
+    void forward(std::size_t segments, std::exception_ptr receive_error) {
         const auto t0 = std::chrono::steady_clock::now();
         struct Head {
             std::uint32_t magic = 0x31464248U;  // "HBF1"
@@ -294,7 +302,10 @@ private:
             std::uint32_t sizes[12] = {};
         } head;
         static_assert(sizeof(Head) == 64U);
-        if (o_.rank == 0U) {
+        if (receive_error) {
+            // Use the existing header exchange to release the peer before either rank starts the tail.
+            head.magic = 0;
+        } else if (o_.rank == 0U) {
             if (payloads_.size() > 12U) throw std::logic_error("hetero: more than 12 segments in a step");
             head.count = static_cast<std::uint32_t>(payloads_.size());
             for (std::size_t i = 0; i < payloads_.size(); ++i) {
@@ -305,11 +316,13 @@ private:
         std::array<std::byte, 64> out{}, in{};
         std::memcpy(out.data(), &head, 64);
         exchange_(out, in);
-        if (o_.rank == 1U) {
-            std::memcpy(&head, in.data(), 64);
-            if (head.magic != 0x31464248U || head.count > 12U) throw std::runtime_error("hetero: bad forward header from rank 0");
-        }
-        std::vector<std::byte> send(o_.rank == 0U ? head.bytes : head.bytes), recv(o_.rank == 1U ? head.bytes : 0U);
+        if (receive_error) std::rethrow_exception(receive_error);
+        if (o_.rank == 1U) std::memcpy(&head, in.data(), 64);
+        if (head.magic == 0) throw pipe::WireError("hetero: rank 0 failed to receive the boundary");
+        if (head.magic != 0x31464248U || head.count > std::size(head.sizes) ||
+            !handoff::valid_piece_directory(std::span(head.sizes).first(head.count), segments, head.bytes, pipe::kMaxMessageBytes))
+            throw pipe::WireError("hetero: bad forward boundary directory");
+        std::vector<std::byte> send(static_cast<std::size_t>(head.bytes)), recv(o_.rank == 1U ? send.size() : 0U);
         if (o_.rank == 0U) {
             std::size_t at = 0;
             for (const auto& p : payloads_) {

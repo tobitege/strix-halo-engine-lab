@@ -10,11 +10,14 @@
 #include "strix/serve/media.hpp"
 #include "strix/session/embed_rows.hpp"
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
+
+namespace strix::dist { class Transport; }
 
 namespace strix::serve {
 
@@ -91,6 +94,8 @@ struct ApiChatPrompt {
     // Resolves the virtual ids of tokens; null for a prompt without media rows.
     std::shared_ptr<const session::EmbedTable> embeds = {};
     bool tools_off = false;  // tool_choice "none" (set by the shared layer): a call the model still emits is withheld
+    std::vector<std::uint32_t> message_starts = {}; // proven against the final text/tokenizer binding
+    std::uint32_t session_anchor = 0;               // GenerationJob::session_anchor
 };
 
 // Terminal domain data is frozen after the accepted ticket finishes. Hooks never
@@ -113,15 +118,22 @@ struct ApiConfig {
     DeploymentCallbacks deployment;
     std::shared_ptr<const ServeHealthRecord> health_record;
     HealthProvider health_provider;
+    const dist::Transport* pair_transport = nullptr; // outlives ApiService
     std::string model_id = "qwen3.8-flash-next";
     std::uint32_t default_max_tokens = 4096;
     std::uint32_t http_slots = 0; // resolved capacity; zero leaves engine-specific headers unset
     bool default_thinking = true;            // the template's default (enable_thinking unset)
+    // reasoning_effort values the family template renders with the reasoning block already closed (e.g. "no_think"):
+    // like "none", they turn thinking off for the output parse; the effort itself still reaches the renderer.
+    std::vector<std::string> thinking_off_efforts;
     std::string api_key;                     // empty: no authentication
-    // Requests with temperature > 0 on an engine without sampling: "greedy" runs them greedy and
-    // says so in the response, "reject" answers 400.
-    std::string sampling_policy = "greedy";
+    // Requests with temperature > 0 on an engine without sampling: "reject" (default) answers 400 naming the
+    // field; "greedy" is the explicit server-side fallback that runs them greedy and says so in the response
+    // (strix.sampling_requested / sampling_effective / note). A route sets "greedy" only from an operator flag.
+    std::string sampling_policy = "reject";
     std::optional<double> default_temperature, default_top_p, default_min_p;
+    // Serial-generation families infer sampling from non-neutral filters when temperature is omitted.
+    bool infer_filter_temperature = false;
     std::optional<std::uint32_t> default_top_k;
     bool capabilities = true;
     bool responses = true;
@@ -142,8 +154,24 @@ struct ApiConfig {
     bool engine_prompt_logprobs = false;
     bool engine_constraints = false;
     bool engine_thinking_budget = false;
+    // These opt in to combining positive temperature with the corresponding engine feature.
+    // Sample constraints within the allowed IDs and apply logit transforms before sampling.
+    bool engine_sampled_constraints = false;
+    // Publish one TokenScore to job.constraint->scores before emitting each token, in emission order.
+    // TokenScore::logprob and ::top contain natural log probabilities from the actual sampling
+    // distribution after masking, transforms, temperature, top-k, top-p and min-p. The sampled ID
+    // is in the kept support. Omit excluded IDs from ::top, which can have fewer entries than requested.
+    // An injected thinking-closure token has forced_control set, a null logprob and an empty ::top.
+    bool engine_sampled_logprobs = false;
+    bool engine_sampled_transforms = false;
+    bool engine_sampled_thinking_budget = false;
+    // Adapters with partial filter support can narrow the capabilities of a sampling engine.
+    struct SamplingFilters {
+        bool temperature = true, top_k = true, top_p = true, min_p = true, seed = true;
+    } engine_sampling_filters;
     // Anthropic thinking.budget_tokens: false (default) = accepted and stated as not enforced (the request keeps speculative
-    // decoding); true = enforced as thinking-budget-v1 (the request decodes on the serial host route).
+    // decoding); true = enforced as thinking-budget-v1 on the resolved selection route (resolve_mtp_selection_route:
+    // "mtp-host" keeps MTP windows and caps each window's commit at the forced closure; "serial-host" only as fallback).
     bool enforce_anthropic_thinking_budget = false;
     // From GenerationEngine::constraint_execution_routes(); the first route handles new requests.
     std::vector<std::string> constraint_execution_routes;
@@ -156,6 +184,12 @@ struct ApiConfig {
     std::string engine_description;          // free text for /api/status
     // Model family hooks; unset: the Qwen3.8 chat template, its output parser and its <tool_call> marker.
     std::function<std::string(const ChatTemplateInput&)> chat_renderer;
+    std::optional<std::uint64_t> prefix_intermediate_limit = {};
+    std::uint32_t prefix_mark_block = 0; // 0: no verified message cuts requested by the engine
+    // The engine keeps a second session state before the generation header (GenerationJob::session_anchor): chat
+    // requests that name a session carry that mark. Off: no mark is computed and jobs are as before.
+    bool session_anchor = false;
+    std::string prefix_mark_salt = {};  // renderer/cache namespace of this binding, when one is assigned
     std::function<AssistantOutput(const std::string& text, bool thinking, const Json& tools)> output_parser;
     std::string tool_call_marker = "<tool_call>";  // streaming: content from this marker on is kept for the tool parse
     // tool_choice "none" after a history with tool calls: the closing instruction added to the prompt.
@@ -176,6 +210,7 @@ struct ApiConfig {
     // Further engine routes (authenticated), tried before the built-in POST routes: true when the hook answered.
     // Unset: nothing changes.
     bool sessions_enabled = false;
+    bool full_history_sessions = false; // session ID is a prefix-retention key for an ordinary request
     std::function<std::string()> state_cache_stats;
     std::function<bool(const HttpRequest&, HttpResponseWriter&)> engine_routes;
     // Hooks are host-only, before queue admission. prepare_chat renders once and
@@ -185,6 +220,11 @@ struct ApiConfig {
     std::function<void(const HttpRequest&, const Json&)> validate_request = {};
     std::function<void(const HttpRequest&, const Json&, GenerationJob&)> prepare_job = {};
     std::optional<std::uint64_t> default_seed = {};
+    // A sampled request (temperature > 0) without "seed" and without default_seed: true (default) draws a fresh
+    // seed per request, echoed as strix.seed with strix.seed_source "random", so a repeated request differs and the
+    // echoed seed replays it exactly; false keeps the command line's omitted seed (0). STRIX_SERVE_RANDOM_SEED=0
+    // selects false process-wide. An explicit seed (0 included) and temperature 0 are never affected.
+    bool random_omitted_seed = true;
     double maximum_temperature = 2.0;
     bool float_sampling_parameters = false;
     bool strict_context_limit = false;
@@ -195,6 +235,10 @@ struct ApiConfig {
     // Historical OpenAI convention: timings after usage, optional IDs only,
     // no role-only SSE event, content-only live chat, cancelled => stop.
     bool timed_completion_envelope = false;
+    // Adds `timings` {prompt_n, cache_n, prompt_ms, prompt_per_second, predicted_n, predicted_ms, predicted_per_second,
+    // queue_ms} (the plain per-request wall split of the generation queue) to the chat / completion replies that
+    // otherwise carry no timing block. Ignored when timed_completion_envelope already adds its own `timings`.
+    bool request_timings = false;
     bool exact_max_tokens = false; // exact integer spelling; clamp to full context
     bool minimal_metadata = false;
     std::optional<std::uint64_t> status_slots = {}; // capacity metadata without queue response headers
@@ -232,6 +276,8 @@ public:
     // The same prompt with what owns it: tokens, stable prefix and, for media, the EmbedTable of its virtual ids.
     [[nodiscard]] ApiChatPrompt prepare_chat_prompt(const Json& body) const;
     void set_state(std::string state);
+    // Leave a bounded window for the failed health response before the listener stops.
+    void wait_for_failed_health(std::chrono::milliseconds timeout);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

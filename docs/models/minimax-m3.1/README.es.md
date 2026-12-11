@@ -16,7 +16,7 @@ todas las proyecciones de expertos (predeterminado) o solo gate/up. Por defecto 
 38-59 y las capas 3-37 siguen en EXL3 (`STRIX_MMX_FAST_I4_EXL3_LAYERS`, `none` = todas las capas), y los prompts de
 menos de 4096 filas hacen el prefill en EXL3 (`STRIX_MMX_FAST_I4_MIN_ROWS`): a 2K, KL 0.0139, coincidencia top-1
 96.5 %, dNLL +0.006 frente al formato exacto en cuatro prompts de chat. La conversión en serie es la predeterminada;
-`STRIX_MMX_FAST_I4_PREFETCH=1` activa la precarga ordenada por eventos, pendiente de cualificación de tiempos. Es una
+`STRIX_MMX_FAST_I4_PREFETCH=1` activa la precarga ordenada por eventos (mismos bits; neutra medida a 8K, por lo que la conversión en serie sigue por defecto). Es una
 identidad numérica con pérdida pendiente de las puertas nativas de tiempo y calidad; no hereda la cualificación de la
 ruta exacta de producción. Con el alcance `all`, la cadena MoE INT4 fusionada se ejecuta una vez por chunk de 4096
 filas por defecto (`STRIX_MOE_I4_CHAIN=0` selecciona las llamadas sin fusionar, mismos bits): prefill 8K 12.12 s
@@ -91,6 +91,51 @@ no tiempo transcurrido.
 
 ## Resultados medidos
 
+### Decode en Strix Halo
+
+Los nodos Strix Halo usados en estas pruebas tienen Radeon 8060S, 128 GB por nodo y límites de potencia
+de fábrica.
+
+Medido en `697e0a9296`, 2026-11-30. FAST con sus ajustes por defecto. Una petición HTTP (C1), hasta 256
+tokens de salida en modo voraz, tras el calentamiento. La tasa excluye el tiempo hasta el primer token
+(TTFT). Cada triplete sigue el orden de los tamaños de prompt.
+
+| Modelo | Hardware | Contenido | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| MiniMax M3.1 Flash | Par USB4 | Código | DSpark | 1,879 / 6,281 / 20,385 | 28.1 / 29.3 / 24.1 | 26.9 / 29.0 / — |
+| MiniMax M3.1 Flash | Par USB4 | Prosa | DSpark | 1,877 / 6,294 / 23,731 | 39.0 / 27.2 / 26.1 | 28.0 / 27.2 / — |
+| MiniMax M3.1 Flash | Par USB4 | Chat | DSpark | 1,852 / 6,635 / 24,360 | 27.7 / 23.2 / 22.3 | 25.6 / 23.3 / — |
+
+Medido en `42fd3c3f7e`, 2026-11-30. CLI en FAST con sus ajustes por defecto, una petición y hasta 128
+tokens de salida.
+
+| Modelo | Hardware | Especulación | Prompt (tokens) | Por defecto (tok/s) | Plano (tok/s) |
+| --- | --- | --- | --- | ---: | ---: |
+| MiniMax M3.1 Flash | Par USB4 | DSpark | 2,048 / 8,192 | 52.0 / 44.4 | — |
+
+### Prefill en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto salvo donde figura TURBO. Los pares
+medidos usaron transporte USB4 host-only en la configuración 2bq. Las filas CLI de 32,500 tokens proceden
+de una sola ejecución. En HTTP se descartó el calentamiento.
+
+| Modelo | Hardware | Ruta | Perfil | Prompt (tokens) | Prefill (tok/s) |
+| --- | --- | --- | --- | --- | ---: |
+| MiniMax M3.1 Flash | Par USB4 | CLI (TP2) | FAST | 2,048 / 8,192 / 32,500 | 319.0 / 720.1 / 720.7 |
+| MiniMax M3.1 Flash | Par USB4 | HTTP | FAST | 1,923 | 307.1 |
+
+### Cohortes HTTP en Strix Halo
+
+Medido en `42fd3c3f7e`, 2026-11-30. FAST con sus ajustes por defecto. C indica clientes concurrentes.
+Tasas agregadas en tok/s de pared, incluido TTFT, con hasta 128 tokens por petición tras el
+calentamiento. Se usaron prompts cortos y las plazas indicadas.
+
+| Modelo | Hardware | Servidor | C1 | C2 | C4 | C8 | C16 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| MiniMax M3.1 Flash | Par USB4 | 8 plazas | 20.4 | 29.4 | 41.8 | 57.6 | 58.3 |
+
+### Mediciones anteriores
+
 Fuentes: [registros de rendimiento](../../performance.md) y [pruebas actuales de optimización](../../optimizations.md#minimax).
 
 Todas las filas: pesos trellis EXL3 a 3.06 bpw, dos nodos Strix Halo TP2 sobre USB4, referencia greedy.
@@ -103,7 +148,8 @@ un tiempo de prefill un 2.3–2.6% menor con IDs de token completos idénticos; 
 |---|---|---|---|
 | Prefill combinado | 8K, valores por defecto (exacto), segunda sesión en caliente en el proceso, 3 ejecuciones | **12.24-12.25 s = 669 tok/s** (primera ejecución 13.30 s); 3.40 M ciclos de GPU por token por GPU. Medido antes de #626; cifras de proceso nuevo con los valores por defecto actuales en las filas siguientes | main `ae06f9466`; hashes de estado iguales en ambos ranks en cada ejecución |
 | Prefill, valores exactos por defecto, proceso nuevo (en frío): filas de cola del MoE en el kernel segmentado (por defecto; `STRIX_MMX_PREFILL_PIPE_TAIL=0` lo desactiva, mismos bits) | 8K / 32K, par, primer prefill de un proceso nuevo, solo ejecuciones válidas | **12,47 s = 657 tok/s / 50,91 s = 644 tok/s** frente a 12,68 / 51,81 s sin las filas de cola (-213 / -901 ms) | #626; logits idénticos con y sin (768 filas en 8K, 256 en 32K), digests de estado iguales en ambos ranks |
-| Prefill, perfil FAST `STRIX_MM_FAST_PREFILL=1` (opcional; atención flash BF16 en las capas 40-59, `msa-flash-bf16-l40-v1`) | 8K / 32K, mismo método, 1-2 ejecuciones válidas | **11,92 s = 687 tok/s / 48,06 s = 682 tok/s** (-6,0 / -7,2 % frente a exacto) | #626; puerta superada en 8K (KL 0,0012, top-1 99,7 %) y 32K (KL 0,0029, top-1 99,6 %); las capas 30-59 pasan solo en 8K (fallan en 32K), solo explícitas |
+| Prefill, perfil FAST `STRIX_MM_FAST_PREFILL=1`, también lo selecciona `--profile fast` si la variable no está fijada (opcional; atención flash BF16 en las capas 40-59, `msa-flash-bf16-l40-v1`) | 8K / 32K, mismo método, 1-2 ejecuciones válidas | **11,92 s = 687 tok/s / 48,06 s = 682 tok/s** (-6,0 / -7,2 % frente a exacto) | #626; puerta superada en 8K (KL 0,0012, top-1 99,7 %) y 32K (KL 0,0029, top-1 99,6 %); las capas 30-59 pasan solo en 8K (fallan en 32K), solo explícitas |
+| Prefill, atención flash por grupos de filas `STRIX_MM_PF_MSA_FLASH=3` en las capas 40-59 (opcional explícito; no forma parte del perfil FAST) | 8K (3 prompts, 768 filas) / 32K (2 prompts, 512 filas), par, referencia exacta con el mismo binario | **Puerta de calidad superada en 8K y 32K.** Modo 3 solo: KL 0,0057 / 0,0139, top-1 99,0 % / 98,6 %, dNLL -0,0019 / -0,0038. Modo 3 con `STRIX_MM_FAST_PREFILL=1`: KL 0,0063 / 0,0033, top-1 99,1 % / 98,4 %, dNLL +0,0018 / +0,0066. **Velocidad no establecida:** las nueve ejecuciones de tiempo en 8K frente al perfil FAST fueron rechazadas por la regla de validez del kit (desalojos de la cola del controlador de 9-770 ms dentro de la ventana cronometrada); las ejecuciones warm rechazadas dieron 11,08-12,21 s con el perfil FAST y 11,23-11,26 s con el modo 3, sin diferencia resuelta | Mecanismo de #725; puerta ejecutada el 2026-11-17 con la regla sin cambios (KL <= 0,02, top-1 >= 93 %, dNLL <= 0,01). El modo 3 sigue siendo explícito hasta que una medida válida muestre ganancia |
 | Decode greedy | prompts de benchmark de 1K / 8K, en frío | **43.30 / 45.06 ms/token** (23.10 / 22.19 tok/s); 44.57 / 46.10 ms/token en `8cc30ac0` (256 tokens) | árbol público del PR #59; los ranks coinciden, IDs de referencia iguales |
 | Prefill combinado | prompt de benchmark de 8K | **14.04 s**, 583 tok/s (brazos alternos en un proceso, 13.85–14.29 s); **45–50 %** del suelo de kernel calculado de 6.3–7.0 s; 17.731 s en `e0bad3d1` (línea base 21.874 s) | #334 `c225cdaa2`; estado y filas finales de ambos ranks iguales a las referencias |
 | Prefill combinado nuevo | prompt de benchmark de 32K | **63.48 s**, 516 tok/s (tres ejecuciones por brazo, en ambos órdenes); **41–46 %** del suelo de kernel calculado de 26–29 s; 91.508 s en `e0bad3d1` | #334 `c225cdaa2`; hash de resultado igual en las seis ejecuciones, los ranks coinciden |

@@ -1,5 +1,6 @@
 // Executes the production Lead loop with due-time arrivals and a control-channel sink.
 #include "minimax/serve/minimax_lead.hpp"
+#include <bit>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
@@ -22,7 +23,7 @@ struct FakeEngine {
     mm::PfProgress active{}, parked{};
     std::vector<ms::Control> controls;
     std::array<std::byte, 512> last_wire{};
-    bool session_peer = false, prefix_peer = false, conversation_peer = false;
+    bool session_peer = false, prefix_peer = false, conversation_peer = false, cohort_peer = false;
     std::uint64_t peer_alignment = 0;  // zero echoes; nonzero simulates a different peer configuration
     unsigned syncs = 0;
     unsigned quiesces = 0;
@@ -64,6 +65,7 @@ struct FakeEngine {
         if (session_peer) c.pflags |= ms::kHelloSessionVote;
         if (c.command == 0) c.pflags = (c.pflags & ~ms::kHelloPrefixVote) | (prefix_peer ? ms::kHelloPrefixVote : 0U);  // the peer's own vote
         if (c.command == 0) c.pflags = (c.pflags & ~ms::kHelloConversationVote) | (conversation_peer ? ms::kHelloConversationVote : 0U);
+        if (c.command == 0) c.pflags = (c.pflags & ~ms::kHelloCohortVote) | (cohort_peer ? ms::kHelloCohortVote : 0U);
         if (c.command == 0 && peer_alignment != 0) c.dpos[0] = peer_alignment;
         std::memset(in, 0, bytes);
         std::memcpy(in, &c, sizeof(c));
@@ -118,7 +120,6 @@ struct Scenario {
     std::atomic<bool> stop{false};
     std::vector<Event> events;
     std::map<unsigned, std::shared_ptr<sv::GenerationTicket>> tickets;
-    std::string prompt_text;
     double now = 0;
     std::size_t next = 0;
     explicit Scenario(ms::Sched mode) {
@@ -161,8 +162,7 @@ struct Scenario {
         events.push_back({end, [&] { stop.store(true); }});
         std::stable_sort(events.begin(), events.end(), [](const auto& a, const auto& b) { return a.at < b.at; });
         advance(0);
-        ml::Lead<FakeEngine, FakeEngine, FakeClock> lead(engine, engine, queue, shared, 4096, engine.taps, stop,
-            [&](const std::vector<std::uint32_t>&) { return prompt_text; }, session);
+        ml::Lead<FakeEngine, FakeEngine, FakeClock> lead(engine, engine, queue, shared, 4096, engine.taps, stop, session);
         lead.loop();
         return {engine.controls, queue.work};
     }
@@ -279,6 +279,18 @@ int main() {
               "a local OFF cancels the peer's conversation vote");
         check(!ms::session_hello(cx, false, false, &agreed, 4096, true, &conversation) && !conversation &&
               cx.controls.back().pflags == 0, "conversation never votes without the prefix vote");
+        // The shared multi-request decoder route: both ranks vote; with it off every byte is unchanged.
+        FakeEngine co;
+        bool cohort = true;
+        check(!ms::session_hello(co, false, false, nullptr, 1, false, nullptr, nullptr, false, &cohort) && !cohort &&
+              std::memcmp(co.last_wire.data(), legacy.data(), legacy.size()) == 0, "cohort OFF hello equals public main bytes");
+        check(!ms::session_hello(co, false, false, nullptr, 1, false, nullptr, nullptr, true, &cohort) && !cohort &&
+              co.controls.back().pflags == ms::kHelloCohortVote, "a cohort vote alone keeps the private lead");
+        co.cohort_peer = true;
+        check(!ms::session_hello(co, false, false, nullptr, 1, false, nullptr, nullptr, false, &cohort) && !cohort,
+              "the peer's cohort vote alone keeps the private lead");
+        check(!ms::session_hello(co, false, false, nullptr, 1, false, nullptr, nullptr, true, &cohort) && cohort,
+              "both cohort votes select the shared decoder route");
         // A follower accepts a mid-chunk resident restart only when conversation mode was agreed.
         FakeEngine rank;
         ms::Control rc; rc.command = 2; rc.task_id = 1; rc.slot_generation = 1; rc.pstart = 1000; rc.plen = 5;
@@ -319,8 +331,8 @@ int main() {
         if (it != r.controls.end()) for (unsigned i = 0; i < it->rows; ++i)
             if (slots.empty() || slots.back() != it->row[i].slot) slots.push_back(it->row[i].slot);
         check(slots == std::vector<unsigned>({0, 1, 2}), "cancelled OFF decoder stays in ordered step");
-        if (dspark) check(count(r, ms::Command::draft) > 0 && it != r.controls.end() && it->append == 7,
-                          "DSpark drafts and context appends include retained OFF decoder");
+        if (dspark) check(it != r.controls.end() && it->append == 7,
+                          "DSpark context appends include retained OFF decoder");
     }
     {
         const auto script = [](auto& s) { s.submit(0, 1, 10, 100); s.submit(800, 2, 2000); s.submit(1000, 3, 10); };
@@ -392,6 +404,7 @@ int main() {
     for (unsigned n : {1U, 2U, 4U}) {
         const auto run = [&](ml::ds::Mode mode) {
             Scenario s(ms::Sched::interleave); s.engine.dd = &s.engine; s.shared.policy.dspark_mode = mode;
+            s.shared.policy.dspark_prior = ml::ds::Prior::unqualified_v1;
             for (unsigned i = 0; i < n; ++i) s.submit(0, i + 1, i == 0 ? 6551 : 100, 6 + i);
             s.submit(12000, 20, 100, 3);  // drain, then slot reuse
             return s.run();
@@ -425,26 +438,25 @@ int main() {
     }
     {
         Scenario s(ms::Sched::interleave); s.engine.dd = &s.engine;
-        s.prompt_text = "```python\nprint(1)\n```";
-        s.submit(0, 1, 100, 100); s.submit(1800, 2, 100, 10);
+        s.shared.policy.lookup = false;
+        s.submit(0, 1, 100, 120); s.submit(1800, 2, 100, 120);
         const auto r = s.run();
-        check(count(r, ms::Command::draft) > 0, "structural C1 promotes into legacy controller");
-        bool retired = false, disabled = false, clean = true;
-        for (const auto& c : r.controls) {
-            if (c.command == static_cast<unsigned>(ms::Command::retire)) retired = true;
-            if (retired && c.command == static_cast<unsigned>(ms::Command::taps) && c.pflags == 0) disabled = true;
-            if (retired && ((c.command == static_cast<unsigned>(ms::Command::step) && c.append) || c.command == static_cast<unsigned>(ms::Command::draft))) clean = false;
+        check(count(r, ms::Command::draft) > 0, "the shared selector probes the default model arm");
+        unsigned context_lanes = 0;
+        for (const auto& c : r.controls)
+            if (c.command == static_cast<unsigned>(ms::Command::prefill) && (c.pflags & 1U))
+                context_lanes |= 1U << c.pslot;
+        check(std::popcount(context_lanes) == 2 && count(r, ms::Command::retire) == 0,
+              "admitting another request keeps both lane drafter contexts");
+        for (unsigned id : {1U, 2U}) {
+            bool done = false;
+            const auto tokens = s.tickets.at(id)->wait(std::chrono::milliseconds(0), done);
+            check(done && tokens.size() == 120 && std::ranges::all_of(tokens, [&](auto t) { return t == tokens.front(); }),
+                  "concurrent drafters preserve the target's greedy stream");
         }
-        check(retired && disabled && clean, "C1 to C2 retires auto with no drain reactivation");
     }
     {
-        Scenario s(ms::Sched::interleave); s.engine.dd = &s.engine; s.prompt_text = "```code```";
-        s.submit(0, 1, 100, 10); s.submit(0, 2, 100, 10);
-        const auto r = s.run();
-        check(count(r, ms::Command::draft) == 0 && count(r, ms::Command::taps) == 0, "structural burst stays plain from admission");
-    }
-    {
-        Scenario s(ms::Sched::interleave); s.engine.dd = &s.engine; s.prompt_text = "```code```";
+        Scenario s(ms::Sched::interleave); s.engine.dd = &s.engine;
         s.shared.policy.dspark_prior = ml::ds::Prior::unqualified_v1;
         s.submit(0, 1, 100, 10);
         const auto r = s.run();
@@ -560,6 +572,9 @@ int main() {
         std::cout << "lookup C4: windows " << ck.lookup_windows << " drafted " << ck.lookup_drafted << " accepted " << ck.lookup_accepted
                   << " rows " << rows_on << std::endl;
         check(ck.lookup_windows > 0 && rows_on > 0, "prompt lookup drafts windows with four requests in the step");
+        const auto eight = run(true, steps_on, rows_on, 0, 8, 128);
+        const auto eight_plain = run(false, steps_off, rows_off, 0, 8, 128);
+        check(eight.size() == 1024 && eight == eight_plain, "eight requests keep per-lane greedy identity");
     }
     {
         // Prefix reuse (both ranks voted): a second request sharing leading tokens with a finished slot's resident cache

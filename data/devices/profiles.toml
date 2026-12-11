@@ -1,9 +1,10 @@
-# Generated from src/device/profiles.cpp (strix::device::catalogue_toml); do not edit by hand.
-# Peaks are dense TFLOPS / TOPS; 0 = no tensor path or not stated. `measured` lists the fields read on our
-# own devices; everything else is the vendor's public specification.
+# Built-in device profiles, in catalogue display order.
+# Peaks are dense TFLOPS / TOPS; 0 = no tensor path or not stated. Fields listed in `measured`
+# come from runtime observations; the other fields use vendor specifications.
 schema = "strix-device-profiles-v1"
 
-[profiles.rtx-pro-6000-blackwell-96]
+[[profiles]]
+name = "rtx-pro-6000-blackwell-96"
 display = "NVIDIA RTX PRO 6000 Blackwell (96 GB)"
 vendor = "nvidia"
 arch = "sm_120"
@@ -18,7 +19,8 @@ unified = false
 measured = "memory_bytes,units"
 note = "our card; memory_bytes and units read from the runtime, peaks public spec"
 
-[profiles.rtx-5090-32]
+[[profiles]]
+name = "rtx-5090-32"
 display = "NVIDIA GeForce RTX 5090 (32 GB)"
 vendor = "nvidia"
 arch = "sm_120"
@@ -33,7 +35,8 @@ unified = false
 measured = ""
 note = "same SM generation as the RTX PRO 6000 with 170 of its 188 SMs: about 10 % less compute at equal memory speed"
 
-[profiles.rtx-5080-16]
+[[profiles]]
+name = "rtx-5080-16"
 display = "NVIDIA GeForce RTX 5080 (16 GB)"
 vendor = "nvidia"
 arch = "sm_120"
@@ -47,7 +50,8 @@ host_link = "pcie5x16"
 unified = false
 measured = ""
 
-[profiles.rtx-4090-24]
+[[profiles]]
+name = "rtx-4090-24"
 display = "NVIDIA GeForce RTX 4090 (24 GB)"
 vendor = "nvidia"
 arch = "sm_89"
@@ -62,22 +66,26 @@ unified = false
 measured = ""
 note = "profile only (planning); no FP4 tensor path on sm_89"
 
-[profiles.strix-halo-128]
+[[profiles]]
+name = "strix-halo-128"
 display = "AMD Ryzen AI Max+ 395 / Radeon 8060S (128 GB)"
 vendor = "amd"
 arch = "gfx1151"
 memory_bytes = 125829120000
-memory_gbytes_ps = 256
+memory_gbytes_ps = 243
 peaks = { fp32 = 29.7, fp16 = 59.4, bf16 = 59.4, fp8 = 0, fp4 = 0, int8 = 59.4 }
 units = 40
 unit_kind = "CU"
 pcie = { gen = 0, width = 0 }
 host_link = "integrated"
 unified = true
-measured = "memory_bytes"
-note = "our nodes; memory_bytes = GPU-visible memory as configured there (depends on the GTT setting); HIP reports 20 compute units (WGPs); measured stream read about 243 GB/s; WMMA FP16 = BF16 = IU8 rate"
+measured = "memory_bytes,memory_gbytes_ps,units"
+lowbit_rows = { small_rows = 64, wide_panels = 64 }
+legacy_hip_receipt_product = "AMD Radeon 8060S Graphics"
+note = "128 GB installed; memory_bytes is observed GPU-visible capacity and depends on GTT. The runtime reports 20 WGPs (40 CUs). Measured stream read: 243 GB/s (docs/architecture/backend-amd-arch.md)."
 
-[profiles.dgx-spark-gb10-128]
+[[profiles]]
+name = "dgx-spark-gb10-128"
 display = "NVIDIA DGX Spark GB10 (128 GB)"
 vendor = "nvidia"
 arch = "sm_121"
@@ -92,7 +100,8 @@ unified = true
 measured = ""
 note = "unified LPDDR5X shared with the CPU; usable GPU memory is lower than 128 GiB"
 
-[profiles.rx-9070-xt-16]
+[[profiles]]
+name = "rx-9070-xt-16"
 display = "AMD Radeon RX 9070 XT (16 GB, RDNA4)"
 vendor = "amd"
 arch = "gfx1201"
@@ -107,7 +116,8 @@ unified = false
 measured = ""
 note = "RDNA4 discrete; WMMA FP8 and IU8 at 2x FP16"
 
-[profiles.custom]
+[[profiles]]
+name = "custom"
 display = "custom device (every value from the declaration entry)"
 vendor = ""
 arch = ""
@@ -122,37 +132,196 @@ unified = false
 measured = ""
 note = "set memory_gib (and optionally bandwidth_gbytes_ps, units) in the entry"
 
-# Interconnect classes for `count = N` shapes: nominal one-direction GB/s and round trip (us).
-[interconnects."pcie5x16"]
-gbytes_ps = 50
-rtt_us = 5
-[interconnects."pcie4x16"]
-gbytes_ps = 25
-rtt_us = 5
-[interconnects."pcie4x4"]
-gbytes_ps = 7
-rtt_us = 5
-[interconnects."oculink4x4"]
-gbytes_ps = 7
-rtt_us = 5
-[interconnects."pcie3x4"]
-gbytes_ps = 3.2
-rtt_us = 5
-[interconnects."usb4"]
-gbytes_ps = 4.58
-rtt_us = 30
-[interconnects."100gbe"]
-gbytes_ps = 11.5
-rtt_us = 20
-[interconnects."25gbe"]
-gbytes_ps = 2.8
-rtt_us = 60
-[interconnects."10gbe"]
-gbytes_ps = 1.1
-rtt_us = 100
-[interconnects."2.5gbe"]
-gbytes_ps = 0.29
-rtt_us = 150
-[interconnects."1gbe"]
-gbytes_ps = 0.118
-rtt_us = 200
+# Unmeasured identities supply no throughput or schedule calibration. A capacity may be vendor-specified.
+
+[[profiles]]
+name = "strix-halo-32cu"
+display = "AMD Strix Halo (32 CU)"
+vendor = "amd"
+arch = "gfx1151"
+memory_bytes = 0
+memory_gbytes_ps = 0
+peaks = { fp32 = 0, fp16 = 0, bf16 = 0, fp8 = 0, fp4 = 0, int8 = 0 }
+units = 32
+unit_kind = "CU"
+pcie = { gen = 0, width = 0 }
+host_link = "integrated"
+unified = true
+measured = ""
+unmeasured = true
+note = "unmeasured; device capability or planning identity only"
+
+[[profiles]]
+name = "gorgon-gfx1152"
+display = "AMD Gorgon Point (gfx1152)"
+vendor = "amd"
+arch = "gfx1152"
+memory_bytes = 0
+memory_gbytes_ps = 0
+peaks = { fp32 = 0, fp16 = 0, bf16 = 0, fp8 = 0, fp4 = 0, int8 = 0 }
+units = 0
+unit_kind = "CU"
+pcie = { gen = 0, width = 0 }
+host_link = "integrated"
+unified = true
+measured = ""
+unmeasured = true
+note = "unmeasured; record device-visible bytes and CU count from runtime discovery, then measure sustained device stream-read GB/s and record the power state with the result"
+
+[[profiles]]
+name = "gorgon-gfx1153"
+display = "AMD Gorgon Point (gfx1153)"
+vendor = "amd"
+arch = "gfx1153"
+memory_bytes = 0
+memory_gbytes_ps = 0
+peaks = { fp32 = 0, fp16 = 0, bf16 = 0, fp8 = 0, fp4 = 0, int8 = 0 }
+units = 0
+unit_kind = "CU"
+pcie = { gen = 0, width = 0 }
+host_link = "integrated"
+unified = true
+measured = ""
+unmeasured = true
+note = "unmeasured; record device-visible bytes and CU count from runtime discovery, then measure sustained device stream-read GB/s and record the power state with the result"
+
+[[profiles]]
+name = "gorgon-halo-192"
+display = "AMD Gorgon Halo"
+vendor = "amd"
+arch = ""
+memory_bytes = 206158430208
+memory_source = "specified"
+memory_gbytes_ps = 0
+peaks = { fp32 = 0, fp16 = 0, bf16 = 0, fp8 = 0, fp4 = 0, int8 = 0 }
+units = 0
+unit_kind = "CU"
+pcie = { gen = 0, width = 0 }
+host_link = "integrated"
+unified = true
+measured = ""
+unmeasured = true
+note = "192 GiB specified total unified memory; set memory_gib per rank for a different usable budget. Bandwidth and CU count are unmeasured. The runtime architecture ID is unconfirmed."
+
+[[profiles]]
+name = "amd-gfx942"
+display = "AMD CDNA3 (gfx942)"
+vendor = "amd"
+arch = "gfx942"
+memory_bytes = 0
+memory_gbytes_ps = 0
+peaks = { fp32 = 0, fp16 = 0, bf16 = 0, fp8 = 0, fp4 = 0, int8 = 0 }
+units = 0
+unit_kind = "CU"
+pcie = { gen = 0, width = 0 }
+host_link = ""
+unified = false
+measured = ""
+unmeasured = true
+note = "unmeasured; device capability or planning identity only"
+
+[[profiles]]
+name = "amd-gfx950"
+display = "AMD CDNA4 (gfx950)"
+vendor = "amd"
+arch = "gfx950"
+memory_bytes = 0
+memory_gbytes_ps = 0
+peaks = { fp32 = 0, fp16 = 0, bf16 = 0, fp8 = 0, fp4 = 0, int8 = 0 }
+units = 0
+unit_kind = "CU"
+pcie = { gen = 0, width = 0 }
+host_link = ""
+unified = false
+measured = ""
+unmeasured = true
+note = "unmeasured; device capability or planning identity only"
+
+[[profiles]]
+name = "intel-arc-xe2"
+display = "Intel Arc Xe2"
+vendor = "intel"
+arch = "xe2"
+memory_bytes = 0
+memory_gbytes_ps = 0
+peaks = { fp32 = 0, fp16 = 0, bf16 = 0, fp8 = 0, fp4 = 0, int8 = 0 }
+units = 0
+unit_kind = ""
+pcie = { gen = 0, width = 0 }
+host_link = ""
+unified = false
+measured = ""
+unmeasured = true
+note = "unmeasured; device capability or planning identity only"
+
+[[profiles]]
+name = "apple-silicon"
+display = "Apple Silicon GPU"
+vendor = "apple"
+arch = ""
+memory_bytes = 0
+memory_gbytes_ps = 0
+peaks = { fp32 = 0, fp16 = 0, bf16 = 0, fp8 = 0, fp4 = 0, int8 = 0 }
+units = 0
+unit_kind = ""
+pcie = { gen = 0, width = 0 }
+host_link = "integrated"
+unified = true
+measured = ""
+unmeasured = true
+note = "unmeasured; device capability or planning identity only"
+
+[[profiles]]
+name = "generic-hip"
+display = "Generic AMD HIP device"
+vendor = "amd"
+arch = ""
+memory_bytes = 0
+memory_gbytes_ps = 0
+peaks = { fp32 = 0, fp16 = 0, bf16 = 0, fp8 = 0, fp4 = 0, int8 = 0 }
+units = 0
+unit_kind = ""
+pcie = { gen = 0, width = 0 }
+host_link = ""
+unified = false
+measured = ""
+unmeasured = true
+note = "unmeasured; device capability or planning identity only"
+
+# The entries reference the same link classes used by topology.
+
+[[interconnects]]
+name = "pcie5x16"
+note = "peer copies through the host bridge, no NVLink"
+
+[[interconnects]]
+name = "pcie4x16"
+note = "peer copies through the host bridge"
+
+[[interconnects]]
+name = "pcie4x4"
+
+[[interconnects]]
+name = "oculink4x4"
+
+[[interconnects]]
+name = "pcie3x4"
+
+[[interconnects]]
+name = "usb4"
+note = "measured between our two nodes"
+
+[[interconnects]]
+name = "100gbe"
+
+[[interconnects]]
+name = "25gbe"
+
+[[interconnects]]
+name = "10gbe"
+
+[[interconnects]]
+name = "2.5gbe"
+
+[[interconnects]]
+name = "1gbe"

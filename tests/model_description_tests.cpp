@@ -1,4 +1,5 @@
 #include "strix/qwen_model_description.hpp"
+#include "strix/pair/stage_map_policy.hpp"
 #include "../apps/qwen_model_description_hook.hpp"
 
 #include <algorithm>
@@ -16,6 +17,8 @@
 #include <type_traits>
 
 namespace md = strix::model_description;
+// Serving step rows ([speculation], generated model data) are launch metadata in every family, like [drafter].
+static_assert(md::is_launch_metadata("speculation") && md::is_launch_metadata("drafter") && !md::is_launch_metadata("dims"));
 namespace qd = strix::qwen_description;
 namespace {
 int checks = 0, failures = 0;
@@ -91,6 +94,12 @@ escaped = "a\n\t\"\\"
     expect(std::get<std::int64_t>(md::parse("a.b = 1\na.c = 2\n").find("a.c")->data) == 2, "sibling dotted assignments");
     expect(md::parse("[a.b]\nx=1\n[a]\ny=2\n").find("a.y") != nullptr, "implicit super-table declaration");
     expect(md::parse("a=1\r\nb=2\r\n").find("b") != nullptr, "CRLF input");
+    {  // quoted keys (basic and literal): names with dots, e.g. tensor names in [source.ignore]
+        const auto quoted = md::parse("[s.ignore]\n\"blk.42.*\" = 'drafter'\n'x.y' = \"z\"\n");
+        const auto& t = std::get<md::Value::Table>(quoted.find("s.ignore")->data);
+        expect(t.size() == 2 && std::get<std::string>(t.at("blk.42.*").data) == "drafter" &&
+                   std::get<std::string>(t.at("x.y").data) == "z", "quoted keys");
+    }
     const std::vector<std::string> bad = {
         "a", "=1", "a=", "a=1 junk", "a=1\nb", "a=1\ra=2", "[a", "[a] junk", "[]", "[[a]]",
         "a=\"unterminated", "a='unterminated", "a=\"line\nbreak\"", "a=\"\\q\"", "a=\"\\u0041\"",
@@ -100,7 +109,8 @@ escaped = "a\n\t\"\\"
         "a=[1", "a={x=1,}", "a={x=1 y=2}", "a={x=1\ny=2}", "a={x=1", "a=1\na=2",
         "a=1\na=1", "[a]\nx=1\n[a]\ny=2", "a.b=1\n[a]\nx=2", "a=1\na.b=2",
         "a.b=1\na=2", "a={x=1,x=2}", "a={x=1}\na.y=2", "a={x=1}\n[a]\ny=2",
-        "a={b={x=1}}\na.b.y=2", "a={b={x=1}, b.y=2}", "'quoted'=1", "a..b=1"
+        "a={b={x=1}}\na.b.y=2", "a={b={x=1}, b.y=2}", "''=1", "\"\"=1", "a..b=1",
+        "'x'=1\nx=2"
     };
     for (const auto& input : bad)
         expect(!refuses([&] { (void)md::parse(input); }).empty(), "strict parser refusal: " + input);
@@ -120,11 +130,13 @@ void contract_tests(const std::string& source) {
     qd::assert_matches(baked, description);
     const auto model = qd::contract_from_description(description);
     expect(model.validate().empty() && model.hidden_size == 2560 && model.num_experts == 512, "positive model construction");
-    // Mutation coverage must name every declared leaf, including fields whose
-    // values happen to remain semantically valid after the change.
+    // Mutation coverage must name every execution contract leaf, including
+    // values that remain semantically valid after the change.
     std::vector<std::string> leaves;
     const auto collect = [&](const auto& self, const md::Value::Table& table, const std::string& prefix) -> void {
         for (const auto& [key, value] : table) {
+            // [pair] is consumed through the generated state descriptors, not the tensor contract (read_contract skips it).
+            if (prefix.empty() && (md::is_launch_metadata(key) || key == "pair")) continue;
             const auto path = prefix + key;
             if (const auto* child = std::get_if<md::Value::Table>(&value.data)) self(self, *child, path + ".");
             else leaves.push_back(path);
@@ -230,6 +242,28 @@ void gguf_tests() {
     const auto errors = refuses([&] { (void)qd::assert_gguf_matches(baked, gguf(wrong)); });
     expect(errors.find("qwen4exp.embedding_length: expected 2560") != std::string::npos &&
         errors.find("qwen4exp.block_count: expected 48") != std::string::npos, "GGUF multiple dimension/type mismatches");
+    // A pack carrying the MTP layer (published llama.cpp-style file) counts it in block_count and says so with
+    // nextn_predict_layers; block_count = hidden + MTP is admitted only together with that key.
+    auto with_mtp = correct;
+    with_mtp[2] = integer("qwen4exp.block_count", 49);
+    with_mtp.push_back(integer("qwen4exp.nextn_predict_layers", 1));
+    expect(qd::assert_gguf_matches(baked, gguf(with_mtp)).size() == with_mtp.size(), "GGUF pack with its MTP layer admitted");
+    auto no_mtp = correct;
+    no_mtp.push_back(integer("qwen4exp.nextn_predict_layers", 0));
+    expect(qd::assert_gguf_matches(baked, gguf(no_mtp)).size() == no_mtp.size(), "GGUF nextn 0 keeps the hidden depth");
+    auto undeclared = correct;
+    undeclared[2] = integer("qwen4exp.block_count", 49);
+    expect(refuses([&] { (void)qd::assert_gguf_matches(baked, gguf(undeclared)); }).find("qwen4exp.block_count: expected 48") !=
+        std::string::npos, "GGUF extra block without nextn_predict_layers refused");
+    auto mtp_but_hidden = no_mtp;
+    mtp_but_hidden.back() = integer("qwen4exp.nextn_predict_layers", 1);
+    expect(refuses([&] { (void)qd::assert_gguf_matches(baked, gguf(mtp_but_hidden)); }).find("qwen4exp.block_count: expected 49") !=
+        std::string::npos, "GGUF nextn 1 requires the MTP layer in block_count");
+    auto two_mtp = with_mtp;
+    two_mtp[2] = integer("qwen4exp.block_count", 50);
+    two_mtp.back() = integer("qwen4exp.nextn_predict_layers", 2);
+    expect(refuses([&] { (void)qd::assert_gguf_matches(baked, gguf(two_mtp)); }).find("qwen4exp.nextn_predict_layers: expected 1") !=
+        std::string::npos, "GGUF MTP depth other than the contract's refused");
     expect(!refuses([&] { (void)qd::assert_gguf_matches(baked, gguf({integers("tokenizer.ggml.tokens", {1,2})})); }).empty(), "GGUF tokenizer element type/length refusal");
     auto duplicate = correct; duplicate.push_back(correct[1]);
     bool refused = false;
@@ -323,6 +357,44 @@ void hook_tests(const std::string& source) {
     check.set("0");
     expect(hook_refusal(baked, mismatching).empty(), "CHECK=0 avoids even loading missing TOML");
 }
+void pair_stage_policy_tests() {
+    using strix::pair::read_stage_map_policy;
+    expect(!read_stage_map_policy(md::parse("[multi_device]\nversion = 1\n"), 4U),
+        "pair stage policy is opt-in");
+    constexpr auto table = "[multi_device.prefill_stage_map]\nvirtual_stages = 3\nmin_layers = 4\nmax_windows = 4\n";
+    const auto policy = read_stage_map_policy(md::parse(std::string(table) + "layer_ms_per_row = [1, 0.25, 0.5, 2]\n"), 4U);
+    expect(policy && policy->virtual_stages == 3U && policy->min_layers == 4U && policy->max_windows == 4U,
+        "the three stage-map limits are read from TOML");
+    if (policy) {
+        const auto plan = [&](std::uint64_t windows) {
+            return strix::pair::default_stage_map(40U, windows, policy->virtual_stages, policy->min_layers,
+                2U, policy->max_windows).virtual_stages();
+        };
+        expect(plan(1U) == 1U && plan(2U) == 3U && plan(4U) == 3U && plan(5U) == 1U,
+            "the TOML cap preserves the admitted interleave band, including both boundaries");
+    }
+    strix::pair::StageCostModel costs;
+    costs.layers.resize(4U);
+    costs.layers[1].ms_per_pair = 0.125;
+    costs.hop_latency_ms = 2.0;
+    if (policy) policy->apply_layer_costs(costs);
+    expect(costs.layers[0].ms_per_row == 1.0 && costs.layers[1].ms_per_row == 0.25 &&
+        costs.layers[2].ms_per_row == 0.5 && costs.layers[3].ms_per_row == 2.0 &&
+        costs.layers[1].ms_per_pair == 0.125 && costs.hop_latency_ms == 2.0,
+        "per-layer row costs preserve causal and transfer costs");
+    expect(!refuses([&] { (void)read_stage_map_policy(md::parse(table), 4U); }).empty(),
+        "a present policy requires the complete cost vector");
+    expect(!refuses([&] {
+        (void)read_stage_map_policy(md::parse(std::string(table) + "layer_ms_per_row = [0.25, 0.5]\n"), 4U);
+    }).empty(), "a truncated cost vector is refused");
+    expect(!refuses([&] {
+        (void)read_stage_map_policy(md::parse(std::string(table) + "layer_ms_per_row = [1, 0.5, 0, 2]\n"), 4U);
+    }).empty(), "a zero row cost is refused");
+    expect(!refuses([&] {
+        (void)read_stage_map_policy(md::parse(replace(std::string(table), "max_windows = 4", "max_windows = 0") +
+            "layer_ms_per_row = [1, 0.25, 0.5, 2]\n"), 4U);
+    }).empty(), "a policy cannot accidentally request unbounded interleaving with zero max windows");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -331,7 +403,7 @@ int main(int argc, char** argv) {
         std::ifstream input(argv[1], std::ios::binary);
         if (!input) throw std::runtime_error("cannot open test fixture");
         const std::string source{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-        parser_tests(); contract_tests(source); gguf_tests(); hook_tests(source);
+        parser_tests(); contract_tests(source); gguf_tests(); hook_tests(source); pair_stage_policy_tests();
         expect(qd::contract_from_file(argv[1]).hidden_layers == 48, "load/contract_from_file round trip");
         bool io_refused = false;
         try { (void)md::load(std::string(argv[1]) + ".missing"); } catch (const std::runtime_error&) { io_refused = true; }

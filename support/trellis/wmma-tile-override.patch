@@ -1,0 +1,70 @@
+--- a/src/wmma_tiled.hip
++++ b/src/wmma_tiled.hip
+@@ -6,6 +6,7 @@
+ // into LDS ([n][k], two K16 tiles per stage) and every wave reuses A and B
+ // fragments across its MT x NT accumulators.
+ #include "wmma_tiled.hpp"
++#include "trellis_wmma_tile.hpp"
+ #include "trellis_device.hpp"
+ #include "packed_decoder.hpp"
+ #include "hadamard.hpp"
+@@ -14,6 +15,15 @@
+ #include <cstring>
+
+ namespace strix_trellis {
++
++extern "C" int strix_trellis_set_wmma_tile(int config) noexcept {
++    return strix::core::trellis_tile::wmma_tile_override.set(config);
++}
++
++extern "C" int strix_trellis_last_wmma_tile() noexcept {
++    return strix::core::trellis_tile::wmma_tile_override.applied;
++}
++
+ namespace wmma_tiled {
+ namespace {
+ using Half16 = _Float16 __attribute__((ext_vector_type(16)));
+@@ -348,6 +358,8 @@
+ // than wmma_core in every measured cell. -1 = keep wmma_core (fewer than 128 rows: unmeasured).
+ int policy_tile(const DeviceWeights& w, int rows, int splits) {
+     (void)splits;   // the split count is fixed by the numerics; every tile honours it
++    const int requested = strix::core::trellis_tile::wmma_tile_override.compatible(rows, w.output, configs);
++    if (requested >= 0) return requested;
+     if (rows < 128 || w.codebook != 2 || w.bits < 4 || w.bits > 6) return -1;
+     if (rows <= 128) return w.output % 256 == 0 && w.output < 16384 ? 6 : 0;
+     if (rows <= 1024) return 4;
+@@ -433,6 +445,8 @@
+ #endif
+ hipError_t launch_wmma_tiled(const DeviceWeights& w, const _Float16* input, float* partial, int rows,
+     int splits, hipStream_t stream, const WmmaFusedOutput* fused, int tile) {
++    auto& tile_override = strix::core::trellis_tile::wmma_tile_override;
++    tile_override.applied = -1;
+     if (!tiled_geometry_ok(w, rows, splits) || !input || (uintptr_t(input) & 15u)) return hipErrorNotSupported;
+     if (tile < 0) tile = wmma_tiled::policy_tile(w, rows, splits);
+     if (tile < 0 || tile >= wmma_tiled::config_count) return hipErrorNotSupported;
+@@ -440,15 +454,20 @@
+     if (fused && fused->output) {
+         if (!wmma_tiled_fuses_output(w, rows, splits, tile)) return hipErrorNotSupported;
+     } else if (!partial) return hipErrorNotSupported;
++    const auto launch = [&]() -> hipError_t {
+ #define BITS_CASE(B) case B: switch (w.codebook) { \
+         case 0: return wmma_tiled::launch_bits<B, 0>(w, input, partial, rows, splits, stream, fused, tile); \
+         case 1: return wmma_tiled::launch_bits<B, 1>(w, input, partial, rows, splits, stream, fused, tile); \
+         case 2: return wmma_tiled::launch_bits<B, 2>(w, input, partial, rows, splits, stream, fused, tile); } break
+-    switch (w.bits) {
+-        BITS_CASE(1); BITS_CASE(2); BITS_CASE(3); BITS_CASE(4);
+-        BITS_CASE(5); BITS_CASE(6); BITS_CASE(7); BITS_CASE(8);
+-    }
++        switch (w.bits) {
++            BITS_CASE(1); BITS_CASE(2); BITS_CASE(3); BITS_CASE(4);
++            BITS_CASE(5); BITS_CASE(6); BITS_CASE(7); BITS_CASE(8);
++        }
+ #undef BITS_CASE
+-    return hipErrorNotSupported;
++        return hipErrorNotSupported;
++    };
++    const hipError_t status = launch();
++    if (status == hipSuccess) tile_override.applied = tile;
++    return status;
+ }
+ } // namespace strix_trellis

@@ -207,14 +207,20 @@ MoeForkJoinArenaLayer inspect_layer(const CompiledSerialExecution& source, std::
     const auto& m = source.io.steps[index]; const auto& r = source.io.steps[index + 1U];
     const auto& s = source.io.steps[index + 2U]; const auto& e = source.io.steps[index + 3U];
     const auto& c = source.io.steps[index + 4U];
-    require(m.writes.size() == 2U && r.reads.size() == 1U && r.writes.size() == 2U &&
+    // FP32 router input (HipResidualPrecision): the mixer's third write is hidden slot 3, read by the router only.
+    const bool router_copy = m.writes.size() == 3U;
+    require((m.writes.size() == 2U || router_copy) && r.reads.size() == 1U && r.writes.size() == 2U &&
             s.reads.size() == 1U && s.writes.size() == 1U && s.temporaries.size() == 1U &&
             e.reads.size() == 3U && e.writes.size() == 1U && e.temporaries.size() == 1U &&
             c.reads.size() == 2U && c.writes.size() == 1U && c.temporaries.empty(),
             "fork/join MoE IO cardinality is unsupported");
-    const auto input = r.reads.front();
+    const auto input = s.reads.front();
+    const auto router_input = r.reads.front();
+    require(router_copy ? buffer_is(router_input, ExecutionBufferClass::hidden, 3U) && m.writes[2] == router_input
+                        : router_input == input,
+            "fork/join router input is neither the expert input nor the FP32 router-input slot");
     require(buffer_is(input, ExecutionBufferClass::hidden, 0U) &&
-            std::count(m.writes.begin(), m.writes.end(), input) == 1 && s.reads.front() == input &&
+            std::count(m.writes.begin(), m.writes.end(), input) == 1 &&
             buffer_is(r.writes[0], ExecutionBufferClass::route_indices, 0U) &&
             buffer_is(r.writes[1], ExecutionBufferClass::route_weights, 0U) &&
             buffer_is(s.writes.front(), ExecutionBufferClass::hidden, 1U) &&

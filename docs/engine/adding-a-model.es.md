@@ -7,6 +7,11 @@ del registro. Estos archivos no añaden soporte de inferencia para otro tamaño 
 contrato sigue requiriendo adaptar el motor de la familia y superar su cualificación, y una arquitectura nueva necesita
 además su propio módulo de familia; las partes comunes a las que se conecta están al final.
 
+Para un enlace ejecutable, declara el grafo de etapas en `models/spec/` y referéncialo
+con `[exec].spec`. Usa las formas del catálogo compartido de HIP o CUDA y cualifica
+cada enlace de backend. El registro de metadatos de dos archivos también se aplica
+a las rutas compiladas existentes. [Especificación del modelo](../model-specification.es.md)
+
 ## Contrato soportado: dos ficheros
 
 ### 1. La descripción, `models/<nombre>.toml`
@@ -25,6 +30,26 @@ Campos comunes a todos los ficheros: `schema = "strix-model/v1"` y un `name` ún
 `[dims]`, atención, MoE, formatos) las lee el adaptador de la familia, que es el único código que las interpreta. El
 fichero es descriptivo: no elige kernel, calendario ni interruptor y no imprime ninguna identidad. Qué se comprueba, y
 contra qué, cambia según la familia; véase la lista de alcance más abajo.
+
+La política opcional `[multi_device]` declara las formas de colocación y los regímenes
+ordenados. Puede describir `replica`, `layers`, `tensor`, `hybrid_ep_tp` y
+`speculation` además de `single`. El resolvedor compartido considera la fase, las
+filas del prompt, el contexto, las peticiones listas, el tier y el recibo exigido.
+`--print-effective-config` muestra la forma elegida y `executed_by`. Arranca cada
+réplica con `--device-count 1` y pasa sus direcciones a `strix-router`. Las rutas de
+rango nativas ejecutan las formas que enlazan. Se rechaza la ejecución de formas sin
+declarar o sin enlace. El formato de transferencia `reference` conserva el contrato
+nativo de unión. EXACT excluye los formatos de transferencia que cambian bits.
+El informe enumera los interruptores existentes de la familia bajo `multi_device.legacy_env`.
+[Topología y formas de partición](topology.es.md)
+
+Sin política activa de colocación, el lanzador genérico resuelve `single`. Un
+régimen solo puede cambiar `wire` para una forma declarada que acepte un formato
+de transferencia. La configuración efectiva conserva el `declared_wire` de la
+forma junto a la decisión. Las claves `legacy_env` del modelo relacionan los
+interruptores existentes con las claves previstas de la política, como
+`forms.layers.cut`. La salida enumera los que están definidos para el modelo
+elegido. Una sección con solo `legacy_env` aporta un inventario sin política de colocación.
 
 El lector (`src/model_description.cpp`) acepta un subconjunto de TOML: claves simples y con puntos, tablas, tablas en
 línea, arrays, cadenas de una línea, enteros y decimales, booleanos. Cualquier otra cosa es un error con línea y
@@ -45,8 +70,10 @@ Añade una tabla `[models.<id>]` (`schema = "strix-registry/v1"` se declara una 
 | `apps` | puntos de entrada (array, no vacío) |
 | `adapter` | cabecera del adaptador de la familia que valida la descripción (array) |
 
-El registro son datos. Ningún motor lo lee y no añade soporte de inferencia. `src/model_family_registry.cpp` es otro registro,
-en tiempo de ejecución (las arquitecturas GGUF que admite una familia); `models/registry.toml` solo lista lo que existe.
+La CLI y el lanzador compartido leen `models/registry.toml` para seleccionar el modelo
+y consultar sus presets. La admisión del checkpoint tiene su propio contrato. El registro
+GGUF de runtime (`src/model_family_registry.cpp`) recoge las arquitecturas que admiten
+los lectores de familia.
 
 ### Alcance de la comprobación de la descripción por familia
 
@@ -130,9 +157,13 @@ Las comprobaciones de host no prueban un resultado numérico. En el dispositivo:
 
 ## Arquitectura nueva
 
-Necesita su módulo de familia (kernels, recorrido de capas, mapeo de tensores, adaptador, tabla de valores por defecto)
-y los mismos dos ficheros. Lo que usa es común: las filas de perfil y de valores por defecto
-(`include/strix/engine_profile.hpp`, `strix::profile::DefaultItem`), el recibo de ejecución, el hash de host
-(`include/strix/fnv.hpp`) y la tabla de interruptores generada ([optimization-table.md](optimization-table.md)). Fuera
-de esta rama: una operación de intercambio compartida entre nodos, una biblioteca de operaciones compartida y una capa
-de especulación compartida; una familia nueva sigue llevando sus propias copias de esas partes.
+Sigue la [guía de integración de motores](../adding-an-engine.md) para el adaptador y el registro de la familia.
+Mantén en la familia los nombres y diseños de tensores y los enlaces de cada etapa. Extiende el mecanismo compartido
+mediante un trait si necesitas una variante. Las implementaciones compartidas incluyen operadores y kernels
+(`src/ops`, `src/core`, `src/cuda/core`), intercambio entre nodos (`src/xport`, `include/strix/pair`) y borradores
+especulativos (`src/spec`, `include/strix/spec`).
+
+Cuando un adaptador utilice constantes generadas, ejecuta `strix-model-gen` después de cambiar su TOML y
+`strix-model-constants-tests` para comprobar que la cabecera coincide con el origen. Los enlaces comunes de grafos
+y ejecutores están en `src/graph` y `src/exec`. El censo `tools/env_switch_census.py` comprueba las lecturas
+directas de variables de entorno y los valores predeterminados contradictorios.

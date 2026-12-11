@@ -1,0 +1,122 @@
+{
+  "version": 5,
+  "configurePresets": [
+    {
+      "name": "dev-ninja",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+        "BUILD_TESTING": true,
+        "STRIX_USE_CCACHE": true
+      }
+    },
+    {
+      "name": "dev-serve-host",
+      "displayName": "Serving scheduler and runtime host tests",
+      "inherits": "dev-ninja"
+    },
+    {
+      "name": "dev-inkling-cuda",
+      "displayName": "Inkling CUDA CLI and serving",
+      "inherits": "dev-ninja",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "120",
+        "STRIX_CUDA_CORE": true,
+        "STRIX_EXEC_CUDA": true,
+        "STRIX_INKLING2_SERVE_BACKEND": "cuda"
+      }
+    },
+    {
+      "name": "dev-inkling-hip",
+      "displayName": "Inkling HIP CLI and serving",
+      "inherits": "dev-ninja",
+      "cacheVariables": {
+        "STRIX_ENABLE_HIP_RUNTIME": true,
+        "STRIX_INKLING2_SERVE_BACKEND": "hip"
+      }
+    },
+    {
+      "name": "hip-matrix",
+      "displayName": "HIP measurement matrix",
+      "inherits": "dev-ninja",
+      "cacheVariables": {
+        "CMAKE_HIP_ARCHITECTURES": "gfx1151",
+        "STRIX_ENABLE_HIP_RUNTIME": true,
+        "STRIX_INKLING2_SERVE_BACKEND": "hip",
+        "STRIX_FAMILY_QWEN35_HIP": true,
+        "STRIX_FAMILY_GEMMA4": true,
+        "STRIX_GEMMA4_DEVICE_BACKEND": true,
+        "STRIX_FAMILY_GLM5": true,
+        "STRIX_FAMILY_HY4": true,
+        "STRIX_FAMILY_MINIMAX": true,
+        "STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE": true,
+        "STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME": true
+      }
+    },
+    {
+      "name": "dev-glm-hip",
+      "displayName": "GLM HIP paired rank and serving",
+      "inherits": "dev-ninja",
+      "cacheVariables": {
+        "STRIX_ENABLE_HIP_RUNTIME": true,
+        "STRIX_FAMILY_GLM5": true
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "dev-serve-host",
+      "configurePreset": "dev-serve-host",
+      "jobs": 4,
+      "targets": [
+        "strix-row-budget-tests",
+        "strix-cohort-decode-tests",
+        "strix-cohort-passes-tests",
+        "strix-cohort-forward-prompts-tests",
+        "strix-cohort-lane-speculation-tests",
+        "strix-fixed-kv-cohort-tests"
+      ]
+    },
+    {
+      "name": "dev-inkling-cuda",
+      "configurePreset": "dev-inkling-cuda",
+      "jobs": 4,
+      "targets": ["strix-inkling2-mini-cuda", "strix-serve"]
+    },
+    {
+      "name": "dev-inkling-hip",
+      "configurePreset": "dev-inkling-hip",
+      "jobs": 4,
+      "targets": ["strix-inkling2-mini-hip", "strix-serve"]
+    },
+    {
+      "name": "hip-matrix",
+      "configurePreset": "hip-matrix",
+      "targets": [
+        "strix-hip-matrix"
+      ]
+    },
+    {
+      "name": "dev-glm-hip",
+      "configurePreset": "dev-glm-hip",
+      "jobs": 4,
+      "targets": ["strix-glm5-rank", "strix-glm5-serve"]
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "dev-serve-host",
+      "configurePreset": "dev-serve-host",
+      "filter": {
+        "include": {
+          "name": "^strix-(row-budget|cohort-(decode|passes|forward-prompts|lane-speculation)|fixed-kv-cohort)-tests$"
+        }
+      },
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 4, "noTestsAction": "error" }
+    }
+  ]
+}

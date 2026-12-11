@@ -36,6 +36,41 @@ void bounds() {
     require(!strix::xport::spin_small_mailbox<FakeClock>([] { return false; }, pause, std::chrono::microseconds{0}));
     require(pauses == 0U);
 }
+// The governed switch: unset keeps the binding's default, "0" is the off switch, "auto" follows the eager frames.
+void policy() {
+    using P = strix::xport::SmallProgressPolicy;
+    using M = P::Mode;
+    constexpr std::size_t eager = 1U << 20U, small = strix::xport::SmallProgress::max_frame_bytes;
+    for (const char* unset : {static_cast<const char*>(nullptr), ""}) {
+        const P incumbent = P::resolve(unset);
+        require(incumbent.mode == M::off && !incumbent.explicit_switch && !incumbent.on(eager) && !incumbent.spins(64, eager));
+        const P qualified = P::resolve(unset, M::automatic);
+        require(qualified.mode == M::automatic && !qualified.explicit_switch && qualified.on(eager) && !qualified.on(0));
+        require(P::resolve(unset, M::on).on(0));
+    }
+    // The off switch wins over every binding default.
+    for (const M binding : {M::off, M::on, M::automatic}) {
+        const P off = P::resolve("0", binding);
+        require(off.mode == M::off && off.explicit_switch && !off.on(eager) && !off.on(0) && !off.spins(64, eager));
+        const P on = P::resolve("1", binding);
+        require(on.mode == M::on && on.explicit_switch && on.on(0) && on.on(eager));
+        const P automatic = P::resolve("auto", binding);
+        require(automatic.mode == M::automatic && automatic.explicit_switch && automatic.on(eager) && !automatic.on(0));
+    }
+    // Only frames of at most 256 KiB (trailer included) are followed by the spin.
+    const P on = P::resolve("1");
+    require(small == 256U * 1024U && on.spins(1, 0) && on.spins(small, 0) && !on.spins(small + 1U, 0) && !on.spins(0, 0));
+    const P automatic = P::resolve("auto");
+    require(automatic.spins(small, eager) && !automatic.spins(small, 0) && !automatic.spins(small + 1U, eager));
+    for (const char* bad : {"10", "2", "on", "AUTO", " 1"}) {
+        bool rejected = false;
+        try { (void)P::resolve(bad); } catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected);
+    }
+    require(std::string_view(P::resolve("0").describe()) == "0" && std::string_view(P::resolve("1").describe()) == "1" &&
+            std::string_view(P::resolve("auto").describe()) == "auto(eager frames)");
+    static_assert(!P{}.on(1U << 20U) && P{M::automatic, false}.spins(4096, 4096));
+}
 void ordered_mailbox() {
     // One reusable slot: release/acquire must expose every payload and forbid reuse
     // until consumption, including repeated transitions between spin and timeout.
@@ -61,8 +96,9 @@ void ordered_mailbox() {
 } // namespace
 int main() {
     try {
-        bounds(); ordered_mailbox();
-        std::puts("PASS: small route/frame bounds, fixed spin deadline, cancellation, 100000 ordered mailbox payloads");
+        bounds(); policy(); ordered_mailbox();
+        std::puts("PASS: small route/frame bounds, governed policy and off switch, fixed spin deadline, cancellation, "
+                  "100000 ordered mailbox payloads");
         return 0;
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
 }

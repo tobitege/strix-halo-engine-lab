@@ -1,6 +1,8 @@
 // deepseek41 DSpark drafter on CUDA: the kernels of hip_ds41_dspark.hip (wave32 = one CUDA warp, same reduction
 // trees) and the resident drafter, on the CUDA layer core for the operations it shares with the target.
+#include "strix/device/graph_inspection.hpp"
 #include "strix/cuda/ds41_dspark.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/cuda/ds41_moe.hpp"
@@ -109,27 +111,7 @@ __global__ __launch_bounds__(256) void hc_post_kernel(const float* x, const floa
                               c[3U * hc + k] * s[3U * hidden + i]);
 }
 
-__global__ __launch_bounds__(256) void rope_kernel(float* x, unsigned row_width, unsigned head_width, const float* table, bool inverse) {
-    const unsigned r = blockIdx.x, pairs = row_width / head_width * (rope_dim / 2U);
-    const float* t = table + static_cast<std::size_t>(r) * rope_dim;
-    for (unsigned item = threadIdx.x; item < pairs; item += 256U) {
-        const unsigned h = item / (rope_dim / 2U), i = item % (rope_dim / 2U);
-        float* tail = x + static_cast<std::size_t>(r) * row_width + static_cast<std::size_t>(h) * head_width + (head_width - rope_dim);
-        rope_pair(tail[2U * i], tail[2U * i + 1U], t[i], t[rope_dim / 2U + i], inverse);
-    }
-}
 
-__global__ __launch_bounds__(32) void fp8_entries_kernel(const float* x, std::uint8_t* entries, unsigned capacity, unsigned long long first) {
-    const unsigned lane = threadIdx.x, g = blockIdx.x, r = blockIdx.y;
-    const float v = x[static_cast<std::size_t>(r) * head_dim + 32U * g + lane];
-    float amax = fabsf(v);
-    for (int d = 16; d != 0; d /= 2) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, d, 32));
-    const std::uint8_t code = fp8_scale_code(amax);
-    const unsigned long long slot = capacity != 0U ? (first + r) % capacity : r;
-    std::uint8_t* entry = entries + slot * entry_bytes;
-    entry[32U * g + lane] = fp8_element(v, scale_value(code));
-    if (lane == 0U) entry[head_dim + g] = code;
-}
 
 constexpr unsigned max_keys = window + 8U;
 // The parameters of a draft step that change from step to step, read by the kernels from device memory (written by the
@@ -150,64 +132,15 @@ __global__ __launch_bounds__(256) void decode_keys_kernel(const std::uint8_t* ri
     const std::uint8_t* k = j < ring_keys ? ring + ((oldest + j) % window) * entry_bytes : block + static_cast<std::size_t>(j - ring_keys) * entry_bytes;
     for (unsigned d = threadIdx.x; d < head_dim; d += 256U) keys[static_cast<std::size_t>(j) * head_dim + d] = entry_value_device(k, d);
 }
-// Block (head, row): 8 warps score the keys (warp w takes keys w, w + 8, ...), then every thread forms two output
-// dimensions in key order.
-__global__ __launch_bounds__(256) void block_attention_kernel(const float* q, const float* key_values, const DraftParams* prm, const float* sinks,
-                                                              float* out) {
-    __shared__ float scores[max_keys];
-    __shared__ float weights[max_keys];
-    __shared__ float total;
-    const unsigned keys = prm->keys;
-    const unsigned h = blockIdx.x, r = blockIdx.y, lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
-    const float* qh = q + (static_cast<std::size_t>(r) * heads + h) * head_dim;
-    for (unsigned j = wave; j < keys; j += 8U) {
-        const float* k = key_values + static_cast<std::size_t>(j) * head_dim;
-        float acc = 0.0F;
-        for (unsigned d = lane; d < head_dim; d += 32U) acc = acc + qh[d] * k[d];
-        acc = butterfly(acc);
-        if (lane == 0U) scores[j] = acc * attention_scale;
-    }
-    __syncthreads();
-    float m = scores[0];
-    for (unsigned j = 1; j < keys; ++j) m = scores[j] > m ? scores[j] : m;
-    for (unsigned j = threadIdx.x; j < keys; j += 256U) weights[j] = declared_exp(scores[j] - m);
-    __syncthreads();
-    if (threadIdx.x == 0U) {
-        float sum = 0.0F;
-        for (unsigned j = 0; j < keys; ++j) sum = sum + weights[j];
-        total = sum + declared_exp(sinks[h] - m);
-    }
-    __syncthreads();
-    for (unsigned d = threadIdx.x; d < head_dim; d += 256U) {
-        float acc = 0.0F;
-        for (unsigned j = 0; j < keys; ++j) acc = acc + weights[j] * key_values[static_cast<std::size_t>(j) * head_dim + d];
-        out[(static_cast<std::size_t>(r) * heads + h) * head_dim + d] = acc / total;
-    }
-}
 
-__global__ __launch_bounds__(256) void embed_block_kernel(const std::uint16_t* table, const std::uint32_t* tokens, float* streams) {
-    const unsigned i = blockIdx.x * 256U + threadIdx.x, r = blockIdx.y;
-    if (i >= hidden) return;
-    const float v = f16_device(table[static_cast<std::size_t>(tokens[r]) * hidden + i]);
-    for (unsigned k = 0; k < hc; ++k) streams[static_cast<std::size_t>(r) * stream_width + k * hidden + i] = v;
-}
 
-__global__ __launch_bounds__(32) void confidence_kernel(const float* weight, const float* x, const float* markov, float* out) {
-    const unsigned lane = threadIdx.x, r = blockIdx.x;
-    const float* xr = x + static_cast<std::size_t>(r) * hidden;
-    const float* er = markov + static_cast<std::size_t>(r) * markov_rank;
-    float acc = 0.0F;
-    for (unsigned j = lane; j < confidence_width; j += 32U) acc = acc + weight[j] * (j < hidden ? xr[j] : er[j - hidden]);
-    acc = butterfly(acc);
-    if (lane == 0U) out[r] = acc;
-}
 
 // ---- MXFP4 routed experts (product_mxfp4: per 32-weight group float(dot of doubled E2M1 codes with the A8 codes)
 // times (scale * delta), lane class l = groups l, l + 32, ... from 0 in ascending order, then the butterfly) ----
 constexpr unsigned mx_block = 17;
 constexpr unsigned max_entries = 8;  // entries of one expert per pass (window rows <= 8)
 // Four doubled E2M1 codes from the low nibbles of the four bytes of w (byte k -> int8 k): the magnitudes
-// {0, 1, 2, 3, 4, 6, 8, 12} by one byte permute, then the bytes with the sign bit negated (e2m1_doubled).
+// {0, 1, 2, 3, 4, 6, 8, 12} by one byte permute, then the bytes with the sign bit negated (fp4_e2m1_times_two).
 __device__ __forceinline__ int e2m1x4_lo(std::uint32_t w) {
     const std::uint32_t sel = (w & 7U) | ((w >> 4U) & 0x70U) | ((w >> 8U) & 0x700U) | ((w >> 12U) & 0x7000U);
     const std::uint32_t mag = __byte_perm(0x03020100U, 0x0C080604U, sel);
@@ -404,13 +337,12 @@ __global__ __launch_bounds__(markov_blocks) void markov_pick_kernel(HeadView v, 
     if (t == 0U) v.tokens[step + 1U] = ids[0];
 }
 // Gathers Q8_0 head rows of extra vocabulary ids into a packed table (rows first .. first + count).
-__global__ __launch_bounds__(256) void gather_rows_kernel(const std::uint8_t* table, unsigned long long row_bytes, const std::uint32_t* ids,
-                                                          unsigned first, std::uint8_t* out) {
-    const unsigned r = first + blockIdx.y;
-    const std::uint8_t* src = table + static_cast<unsigned long long>(ids[r]) * row_bytes;
-    std::uint8_t* dst = out + static_cast<unsigned long long>(r) * row_bytes;
-    for (unsigned long long i = blockIdx.x * 256ULL + threadIdx.x; i < row_bytes; i += 256ULL * gridDim.x) dst[i] = src[i];
-}
+// The shared block-drafter kernels (rotary, FP8 entries, block attention, embedding, confidence, this gather) with the
+// CUDA hooks: the key count is read from DraftParams in device memory (one captured graph per step shape).
+__device__ __forceinline__ float block_draft_xor(float v, int d) { return __shfl_xor_sync(0xffffffffU, v, d, 32); }
+using BlockDraftKeys = const DraftParams*;
+__device__ __forceinline__ unsigned block_draft_keys(BlockDraftKeys prm) { return prm->keys; }
+#include "../../../spec/dspark/device/block_drafter_kernels.inc"
 
 // The same Q8_0 rows from the tiled layout (Q8TiledBuffer::repack's inverse): block (group g, row r), lane k = code k.
 // Row 16 t + m, group g: scale scales[(t G + g) 16 + m]; code k in lane 4 (m % 8) + k / 8, word (m >= 8) + 2 ((k % 8) / 4),
@@ -441,7 +373,7 @@ struct DeviceQ8 {
     DeviceBuffer<std::uint8_t> bytes;
     std::uint32_t width = 0, outputs = 0;
     DeviceQ8() = default;
-    explicit DeviceQ8(const Q8Matrix& m) : bytes(upload_span(m.bytes)), width(m.width), outputs(m.outputs) {}
+    explicit DeviceQ8(const Q8WeightGrid& m) : bytes(upload_span(m.bytes)), width(m.width), outputs(m.outputs) {}
     [[nodiscard]] Q8Weights view() const noexcept { return {bytes.get(), outputs, width}; }
 };
 struct DeviceStage {
@@ -469,7 +401,7 @@ struct CudaDrafter::Impl {
     Q8Tiled output_tiled{};                     // the head in the tiled layout (the target's, or the own copy tiled)
     Q8TiledBuffer output_tiled_own;
     DeviceBuffer<float> main_norm, final_norm, confidence;
-    DeviceBuffer<std::uint16_t> markov_embed, markov_head, token_embd_own;
+    DeviceBuffer<std::uint16_t> transition_token_embedding, markov_head, token_embd_own;
     const std::uint16_t* token_embd = nullptr;
     DeviceStage stage[stages];
     std::uint64_t next = 0, start = 0;  // ring positions [max(start, next - 128), next) hold appended rows
@@ -552,7 +484,7 @@ struct CudaDrafter::Impl {
         main_norm = upload_span(w.main_norm);
         final_norm = upload_span(w.final_norm);
         confidence = upload_span(w.confidence);
-        markov_embed = upload_span(w.markov_embed.bits);
+        transition_token_embedding = upload_span(w.transition_token_embedding.bits);
         markov_head = upload_span(w.markov_head.bits);
         if (opt.token_embd) {
             token_embd = opt.token_embd;
@@ -630,7 +562,7 @@ struct CudaDrafter::Impl {
         STRIX_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&conf_host), block_size * sizeof(float)));
         STRIX_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&params_host), sizeof(DraftParams)));
         *params_host = DraftParams{};
-        if (const char* g = std::getenv("STRIX_DS41_CUDA_DSPARK_GRAPH"); g && g[0] == '0') use_graph = false;
+        if (const char* g = ::strix::levers::raw("STRIX_DS41_CUDA_DSPARK_GRAPH"); g && g[0] == '0') use_graph = false;
         STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&staged, cudaEventDisableTiming));
         STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&producer_done, cudaEventDisableTiming));
         STRIX_CUDA_CHECK(cudaEventCreate(&ev_start));
@@ -835,7 +767,7 @@ struct CudaDrafter::Impl {
             v.first = 0; v.count = extra_capacity; v.x = xa; v.out = logits_extra.get();
             enqueue_q8_0_a8(v, st);
         }
-        HeadView h{logits.get(), cc, 0U, logits_extra.get(), extra_capacity, params_dev.get(), 0U, extra_ids.get(), markov_embed.get(),
+        HeadView h{logits.get(), cc, 0U, logits_extra.get(), extra_capacity, params_dev.get(), 0U, extra_ids.get(), transition_token_embedding.get(),
                    markov_head.get(), tokens.get(), markov.get(), best_values.get(), best_ids.get()};
         for (std::uint32_t i = 0; i < rows; ++i) {
             markov_pass_kernel<<<markov_blocks, 256, 0, st>>>(h, i);
@@ -1004,10 +936,18 @@ Draft CudaDrafter::draft(std::uint32_t token, bool keep_logits, CudaDraftTimes* 
             m.graph = nullptr;
             cudaGraph_t g = nullptr;
             STRIX_CUDA_CHECK(cudaStreamBeginCapture(m.st, cudaStreamCaptureModeThreadLocal));
-            enqueue_draft_step(m, false, out);
+            try {
+                enqueue_draft_step(m, false, out);
+            } catch (...) {
+                (void)cudaStreamEndCapture(m.st, &g);
+                if (g) (void)cudaGraphDestroy(g);
+                throw;
+            }
             STRIX_CUDA_CHECK(cudaStreamEndCapture(m.st, &g));
-            STRIX_CUDA_CHECK(cudaGraphInstantiate(&m.graph, g, 0));
-            STRIX_CUDA_CHECK(cudaGraphDestroy(g));
+            const auto installed = ::strix::device::native::instantiate_segment_graph(&m.graph, g, 0);
+            const auto released = cudaGraphDestroy(g);
+            STRIX_CUDA_CHECK(installed);
+            STRIX_CUDA_CHECK(released);
             m.graph_core = m.core;
             m.graph_capacity = m.extra_capacity;
             m.graph_extras = extras;

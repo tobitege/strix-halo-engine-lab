@@ -27,6 +27,7 @@
 
 namespace strix::ds41::prepared {
 namespace {
+constexpr std::uint64_t manifest_limit = 4U << 20U;
 void require(bool ok, const std::string& why) { if (!ok) throw std::runtime_error("ds41 prepared: " + why); }
 std::string env(const char* key) { const char* v = std::getenv(key); return v ? v : ""; }
 void valid_name(const std::string& name) {
@@ -34,13 +35,41 @@ void valid_name(const std::string& name) {
             && name != "." && name != "..", "invalid tensor name");
 }
 std::string read_text(const std::filesystem::path& file) {
-    require(std::filesystem::file_size(file) <= (4U << 20U), "manifest too large");
+    require(std::filesystem::file_size(file) <= manifest_limit, "manifest too large");
     strix::ModelInput f(file);
     require(bool(f), "cannot open manifest");
     return {std::istreambuf_iterator<char>(f), {}};
 }
 constexpr std::uint64_t alignment = 4096;
 std::uint64_t padded(std::uint64_t n) { return (n + alignment - 1) & ~(alignment - 1); }
+constexpr std::uint64_t disk_reserve = 64U << 20U;
+
+std::string directory_prefix(unsigned rank, bool tp, bool packed) {
+    return "rank" + std::to_string(rank) + (tp ? "-tp-" : "-ep-") + (packed ? "packed-" : "dup-");
+}
+
+struct PackSpace {
+    std::uint64_t payload = 0;
+    std::uint64_t available = 0;
+
+    std::uint64_t required() const { return payload + manifest_limit + disk_reserve; }
+    void check(const std::filesystem::path& where) const {
+        require(available >= required(), "insufficient disk space for " + where.string() + ": need " +
+            std::to_string(required()) + " bytes free (including manifest and filesystem headroom), available " +
+            std::to_string(available) + " bytes; free space or choose a destination on a larger filesystem");
+    }
+};
+
+PackSpace pack_space(std::filesystem::path parent, const Inventory& inventory) {
+    PackSpace space;
+    for (const auto& entry : inventory) space.payload += padded(entry.second);
+    parent = std::filesystem::absolute(parent.empty() ? std::filesystem::path(".") : parent);
+    while (!std::filesystem::exists(parent)) parent = parent.parent_path();
+    require(std::filesystem::is_directory(parent), "destination ancestor is not a directory: " + parent.string());
+    space.available = std::filesystem::space(parent).available;
+    require(space.available != std::uintmax_t(-1), "could not read available disk space: " + parent.string());
+    return space;
+}
 struct Input {
 #if !defined(_WIN32)
     int fd = -1;
@@ -197,7 +226,7 @@ std::filesystem::path default_root() {
     return default_root(env("STRIX_DS41_PREPARED_ROOT"), env("XDG_CACHE_HOME"), env("HOME"));
 }
 std::string directory_name(const std::string& ns, unsigned rank, bool tp, bool packed) {
-    return "rank" + std::to_string(rank) + (tp ? "-tp-" : "-ep-") + (packed ? "packed-" : "dup-") +
+    return directory_prefix(rank, tp, packed) +
            digest(Bytes(reinterpret_cast<const std::uint8_t*>(ns.data()), ns.size())).substr(0, 16);
 }
 std::filesystem::path select_directory(const std::filesystem::path& root, const char* setting, const std::string& expected) {
@@ -229,7 +258,8 @@ Writer::Writer(const std::filesystem::path& destination, std::string ns) : desti
     temporary_ = destination_; temporary_ += ".incomplete";
     // An atomic directory creation prevents concurrent writers from sharing temporary files.
     if (!destination_.parent_path().empty()) std::filesystem::create_directories(destination_.parent_path());
-    require(std::filesystem::create_directory(temporary_), "preparation already in progress");
+    require(std::filesystem::create_directory(temporary_), "staging directory exists: " + temporary_.string() +
+        "; wait for the active preparation or move aside the abandoned directory");
 }
 Writer::~Writer() { if (!committed_) { std::error_code e; std::filesystem::remove_all(temporary_, e); } }
 void Writer::tensor(const std::string& name, std::uint64_t bytes, const std::function<void(const Sink&)>& produce) {
@@ -273,7 +303,7 @@ void Writer::tensor(const std::string& name, std::uint64_t bytes, const std::fun
     for (const auto& h : hashes) line << ' ' << h;
     entries_ += line.str() + '\n';
 }
-void Writer::commit() {
+void Writer::commit(const std::function<void(const std::filesystem::path&)>& verify) {
     const auto body = "STRIX-PREPARED-1\n" + ns_ + "END-NAMESPACE\n" + entries_;
     std::ofstream out(temporary_ / "manifest", std::ios::binary);
     out << digest(Bytes(reinterpret_cast<const std::uint8_t*>(body.data()), body.size())) << '\n' << body;
@@ -283,6 +313,10 @@ void Writer::commit() {
     require(fd >= 0, "manifest reopen failed");
     const int synced = ::fsync(fd); ::close(fd); require(synced == 0, "manifest sync failed");
 #endif
+    if (verify) verify(temporary_);
+    // The fixed staging name serializes writers. Refuse to replace an externally
+    // created destination, including an empty directory.
+    require(!std::filesystem::exists(destination_), "destination appeared during preparation: " + destination_.string());
     std::filesystem::rename(temporary_, destination_); committed_ = true;
 }
 Reader::Reader(const std::filesystem::path& directory, const std::string& expected) : directory_(directory) {
@@ -384,23 +418,101 @@ void Reader::load(const std::string& name, std::uint64_t bytes, const Sink& cons
     }
     require(source_stamp(path) == stamp, "artifact changed during load");
 }
+void Reader::verify(const Inventory& expected) const {
+    require(entries_.size() == expected.size(), "tensor inventory mismatch in " + directory_.string() +
+        ": expected " + std::to_string(expected.size()) + ", found " + std::to_string(entries_.size()));
+    for (const auto& [name, bytes] : expected) {
+        const auto it = entries_.find(name);
+        require(it != entries_.end() && it->second.bytes == bytes, "missing tensor or geometry mismatch: " + name);
+    }
+    for (const auto& file : std::filesystem::directory_iterator(directory_)) {
+        const auto& path = file.path();
+        if (path.extension() == ".bin")
+            require(expected.contains(path.stem().string()), "unexpected tensor shard: " + path.string());
+    }
+    auto owned = std::make_unique<std::array<AlignedChunk, staging_slots>>();
+    Staging staging;
+    for (std::size_t i = 0; i < staging_slots; ++i) staging[i] = {(*owned)[i].p, chunk_bytes};
+    for (const auto& [name, bytes] : expected) {
+        load(name, bytes, [&](Bytes part, std::uint64_t) {
+            // load() also reads the alignment padding into the same staging slot.
+            const auto* tail = part.data() + part.size();
+            require(std::all_of(tail, tail + (padded(part.size()) - part.size()), [](auto value) { return value == 0; }),
+                "nonzero tensor padding: " + name);
+        }, nullptr, staging);
+    }
+}
+
 void prepare(const std::filesystem::path& model, const std::filesystem::path& overlay_path,
-             const std::filesystem::path& destination, unsigned rank, unsigned world, bool tp, bool packed, unsigned layers) {
+             const std::filesystem::path& destination, unsigned rank, unsigned world, bool tp, bool packed, unsigned layers,
+             bool dry_run) {
+    const auto model_stamp = source_stamp(model);
+    const auto overlay_stamp = overlay_path.empty() ? std::string{} : source_stamp(overlay_path);
     const auto target = deepseek41::validate_target(deepseek41::read_file(model));
     const auto& c = target.config;
-    require(world == 2 && rank < world && layers > 0 && layers <= c.num_hidden_layers && (!tp || c.moe_intermediate_size == expert_tp::inter), "unsupported preparation geometry");
-    const auto ns = name_space(model, overlay_path, target, rank, world, tp, packed);
+    require(world == 2 && rank < world && layers > 0 && layers <= c.num_hidden_layers &&
+        (tp ? c.moe_intermediate_size == expert_tp::inter : c.n_routed_experts % world == 0), "unsupported preparation geometry");
     std::unique_ptr<WeightOverlay> overlay;
     if (!overlay_path.empty()) overlay = std::make_unique<WeightOverlay>(overlay_path, target.manifest);
-    auto dest_path = destination;
-    if (dest_path.empty() || dest_path == "-") {
+    const bool automatic = destination.empty() || destination == "-";
+    const auto parent = automatic ? default_root() : destination.parent_path();
+    require(!automatic || !parent.empty(), "no default prepared root (set STRIX_DS41_PREPARED_ROOT, XDG_CACHE_HOME or HOME)");
+    if (layers != c.num_hidden_layers) {
         const auto root = default_root();
-        require(!root.empty(), "no default prepared root (set STRIX_DS41_PREPARED_ROOT, XDG_CACHE_HOME or HOME)");
-        dest_path = root / directory_name(ns, rank, tp, packed);
+        require(!automatic && (root.empty() || std::filesystem::weakly_canonical(root) !=
+                std::filesystem::weakly_canonical(parent.empty() ? std::filesystem::current_path() : parent)),
+            "partial layer packs require an explicit destination outside the discovery root");
     }
-    Writer writer(dest_path, ns);
+    const auto experts = tp ? c.n_routed_experts : c.n_routed_experts / world;
+    const auto output_per_expert = [&](const auto& t) -> std::uint64_t {
+        const auto per = t.byte_size / c.n_routed_experts;
+        if (!tp) return per;
+        if (!t.name.ends_with("ffn_down_exps.weight")) return per / 2;
+        return std::uint64_t{c.hidden_size} * (packed ? expert_tp::down_row_bytes_packed : expert_tp::down_row_bytes);
+    };
+    Inventory inventory;
     for (const auto& t : target.manifest.tensors) {
         if (!t.name.ends_with("_exps.weight") || !t.layer || *t.layer >= layers) continue;
+        const auto out_per = output_per_expert(t);
+        require(t.byte_size / c.n_routed_experts <= chunk_bytes && out_per <= chunk_bytes, "expert exceeds staging bound");
+        inventory.emplace(t.name, out_per * experts);
+    }
+    require(!inventory.empty(), "no routed experts selected");
+    const auto planned_path = automatic ? parent / (directory_prefix(rank, tp, packed) + "<namespace-hash>") : destination;
+    if (dry_run) {
+        const auto space = pack_space(parent, inventory);
+        std::printf("dry-run pack %s tensors %zu payload_bytes %llu required_free_bytes %llu available_bytes %llu\n",
+                    planned_path.string().c_str(), inventory.size(), static_cast<unsigned long long>(space.payload),
+                    static_cast<unsigned long long>(space.required()), static_cast<unsigned long long>(space.available));
+        space.check(planned_path);
+        return;
+    }
+    // Reject an obviously new pack before hashing the model. Existing packs can
+    // still be verified in place even when provisioning a new pack would not fit.
+    if (!(automatic ? std::filesystem::is_directory(parent) : std::filesystem::exists(destination)))
+        pack_space(parent, inventory).check(planned_path);
+    const auto ns = name_space(model, overlay_path, target, rank, world, tp, packed);
+    require(model_stamp == source_stamp(model) && (overlay_path.empty() || overlay_stamp == source_stamp(overlay_path)),
+        "model or overlay changed during validation");
+    const auto dest_path = automatic ? parent / directory_name(ns, rank, tp, packed) : destination;
+    const auto verify = [&](const std::filesystem::path& path) {
+        Reader(path, ns).verify(inventory);
+        require(ns == name_space(model, overlay_path, target, rank, world, tp, packed), "namespace changed during preparation");
+    };
+    if (std::filesystem::exists(dest_path)) {
+        try { verify(dest_path); }
+        catch (const std::exception& e) {
+            throw std::runtime_error("ds41 prepared: existing pack failed verification at " + dest_path.string() +
+                ": " + e.what() + "; move it aside and rerun preparation");
+        }
+        std::fprintf(stderr, "prepared artifact %s verified and reused (%zu tensors)\n", dest_path.string().c_str(), inventory.size());
+        return;
+    }
+    pack_space(parent, inventory).check(dest_path);
+    Writer writer(dest_path, ns);
+    for (const auto& t : target.manifest.tensors) {
+        const auto entry = inventory.find(t.name);
+        if (entry == inventory.end()) continue;
         const auto* over = overlay ? overlay->find(t.name) : nullptr;
         const auto path = over ? overlay_path : model;
         const auto stamp = source_stamp(path);
@@ -409,12 +521,10 @@ void prepare(const std::filesystem::path& model, const std::filesystem::path& ov
         const auto per = t.byte_size / c.n_routed_experts;
         const bool down = t.name.ends_with("ffn_down_exps.weight");
         const auto row = per / c.moe_intermediate_size;
-        const auto out_per = tp ? (down ? c.hidden_size * (packed ? expert_tp::down_row_bytes_packed : expert_tp::down_row_bytes) : per / 2) : per;
-        const auto experts = tp ? c.n_routed_experts : c.n_routed_experts / world;
-        writer.tensor(t.name, out_per * experts, [&](const Sink& sink) {
+        const auto out_per = entry->second / experts;
+        writer.tensor(t.name, entry->second, [&](const Sink& sink) {
             // One producer reads/converts the next expert while the consumer hashes/writes the previous.
             // At this geometry each source/output expert is <16 MiB; never retain a layer/model.
-            require(per <= chunk_bytes && out_per <= chunk_bytes, "expert exceeds staging bound");
             std::array<std::vector<std::uint8_t>, 2> output;
             for (auto& b : output) b.resize(static_cast<std::size_t>(out_per));
             std::vector<std::uint8_t> source(static_cast<std::size_t>(per));
@@ -437,7 +547,7 @@ void prepare(const std::filesystem::path& model, const std::filesystem::path& ov
                 sink(output[e % 2], std::uint64_t{e} * out_per);
             }
         });
-        std::fprintf(stderr, "prepared %s bytes %llu\n", t.name.c_str(), static_cast<unsigned long long>(out_per * experts));
+        std::fprintf(stderr, "prepared %s bytes %llu\n", t.name.c_str(), static_cast<unsigned long long>(entry->second));
         require(stamp == source_stamp(path), "source changed during preparation");
 #if !defined(_WIN32)
         const int advise = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -447,8 +557,7 @@ void prepare(const std::filesystem::path& model, const std::filesystem::path& ov
         }
 #endif
     }
-    require(ns == name_space(model, overlay_path, target, rank, world, tp, packed), "namespace changed during preparation");
-    writer.commit();
-    std::fprintf(stderr, "prepared artifact %s\n", dest_path.string().c_str());
+    writer.commit(verify);
+    std::fprintf(stderr, "prepared artifact %s verified and committed (%zu tensors)\n", dest_path.string().c_str(), inventory.size());
 }
 } // namespace strix::ds41::prepared

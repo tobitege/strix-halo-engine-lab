@@ -1,10 +1,11 @@
 #pragma once
 
 #include "strix/compiled_execution.hpp"
-#include "strix/compiled_speculative_verify.hpp"
+#include "strix/spec/verify/compiled_speculative_verify.hpp"
 #include "strix/execution_runtime.hpp"
 #include "strix/execution_telemetry.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -88,11 +89,16 @@ struct CompiledLaunchPlan {
     std::uint64_t execution_identity = 0;
     std::uint64_t plan_identity = 0;
     std::vector<CompiledStepLauncher> steps;
+    std::size_t catalogued_steps = 0;
 };
+
+using SerialLauncherBinder = const ExecutionLauncher* (*)(
+    const ExecutionKernelBinding&, std::uint32_t, const ExecutionLauncher*);
 
 [[nodiscard]] CompiledLaunchPlan compile_launch_plan(
     const CompiledSerialExecution& compiled,
-    const ExecutionLauncherRegistry& launchers);
+    const ExecutionLauncherRegistry& launchers,
+    SerialLauncherBinder bind = nullptr);
 
 [[nodiscard]] CompiledLaunchPlan compile_launch_plan(
     const CompiledSpeculativeVerifyExecution& compiled,
@@ -111,6 +117,12 @@ public:
 
     void dispatch_runtime_step(
         const ExecutionDispatchContext& context) override;
+
+    // The registered backend pair launcher of the two steps' launchers (strix/step_fold.hpp). Declines while
+    // telemetry observes dispatch, so every observed step keeps its own record.
+    bool dispatch_kernel_pair(
+        const ExecutionDispatchContext& first,
+        const ExecutionDispatchContext& second) override;
 
     // The validated kernel launcher dispatch_kernel(context) would call, for a caller that launches several rows
     // of one step at once (rows_launch_for); null when this dispatcher reports telemetry per dispatch.

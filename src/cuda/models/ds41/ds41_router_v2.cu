@@ -12,7 +12,8 @@
 // loop-carried registers stopped nvcc's 4-step unroll, so every step waited for its own L2 round trip.)
 
 #include "../../core/ptx.cuh"
-#include "../../core/reduce.cuh"
+#include "../../core/route_pick_ordered.cuh"
+#include "../../core/route_select_ordered.cuh"
 #include "ds41_cuda_common.cuh"
 
 #include "strix/cuda/ds41_router_v2.hpp"
@@ -25,11 +26,12 @@ namespace {
 using detail::full_mask;
 using detail::require;
 
-constexpr std::uint32_t kWarpsPerBlock = 2, kMaxExpertsPerLane = 16, kMaxHidden = 8192;
+constexpr std::uint32_t kWarpsPerBlock = 2, kMaxHidden = 8192;
+constexpr auto kMaxExpertsPerLane = ::strix::cuda::core::ordered_route_experts_per_lane;
 
 using ::strix::cuda::core::ptx_mem::cp_async16;
 
-using ::strix::cuda::core::better;
+using ::strix::cuda::core::ordered_route_pick;
 
 // router_select_kernel's body for row r (one warp), scores read through L2 (written by other blocks). PRE: this
 // lane's bias values are already in bpre (the values the load below would give)
@@ -88,27 +90,7 @@ __device__ __forceinline__ void select_row(std::uint32_t r, const float* __restr
         }
     } else
     for (std::uint32_t k = 0; k < top_k; ++k) {
-        std::uint32_t first = 0xffffffffU, best_i = 0xffffffffU;
-        float first_v = 0.0F, best_v = -INFINITY;
-        bool have = false;
-#pragma unroll
-        for (std::uint32_t t = 0; t < kMaxExpertsPerLane; ++t) {
-            const std::uint32_t e = lane + 32U * t;
-            if (e >= experts || (taken >> t) & 1U) continue;
-            if (first == 0xffffffffU) { first = e; first_v = key[t]; }
-            if (key[t] != key[t]) continue;
-            if (!have || better(key[t], e, best_v, best_i)) { best_v = key[t]; best_i = e; have = true; }
-        }
-        for (unsigned d = 16U; d; d >>= 1U) {
-            const std::uint32_t of = __shfl_xor_sync(full_mask, first, d);
-            const float ofv = __shfl_xor_sync(full_mask, first_v, d);
-            if (of < first) { first = of; first_v = ofv; }
-            const std::uint32_t oi = __shfl_xor_sync(full_mask, best_i, d);
-            const float ov = __shfl_xor_sync(full_mask, best_v, d);
-            const bool oh = __shfl_xor_sync(full_mask, have ? 1 : 0, d) != 0;
-            if (oh && (!have || better(ov, oi, best_v, best_i))) { best_v = ov; best_i = oi; have = true; }
-        }
-        const std::uint32_t pick = first_v != first_v || !have ? first : best_i;
+        const std::uint32_t pick = ordered_route_pick(key, experts, taken, lane);
         float own = 0.0F;
 #pragma unroll
         for (std::uint32_t t = 0; t < kMaxExpertsPerLane; ++t)

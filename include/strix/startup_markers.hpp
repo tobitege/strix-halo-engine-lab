@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include "strix/levers.hpp"
 
 namespace strix::startup {
 // Initialized before main; all translation units share this monotonic origin.
@@ -13,7 +14,7 @@ inline const auto process_start = std::chrono::steady_clock::now();
 inline std::mutex output_mutex;
 inline std::atomic<bool> tile_seen{false}, token_seen{false};
 inline bool enabled() noexcept {
-    const char* value = std::getenv("STRIX_STARTUP_MARKERS");
+    const char* value = ::strix::levers::raw("STRIX_STARTUP_MARKERS");
     return value && std::strcmp(value, "1") == 0;
 }
 inline void emit(const char* phase, const char* event, unsigned long long chunk = 0) noexcept {

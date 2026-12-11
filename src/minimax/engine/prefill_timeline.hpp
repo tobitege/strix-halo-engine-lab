@@ -1,6 +1,7 @@
 #pragma once
 
 #include <hip/hip_runtime.h>
+#include "minimax/pfx/pf_wire.hpp"
 #include "strix/hip_check.hpp"
 #include <algorithm>
 #include <array>
@@ -33,6 +34,9 @@ struct PrefillTimeline {
     std::vector<hipEvent_t> events;
     std::vector<Span> spans;
     std::vector<HostSpan> host;
+    std::vector<pfx::SlabTiming> slab_messages;  // STRIX_MM_PFX_SLABS only
+    std::vector<hipEvent_t> slab_events;
+    std::size_t slab_used = 0;
     std::size_t used = 0, host_used = 0, chunk = 0;
     unsigned layer = 0;
     bool full = false, received = false;
@@ -46,26 +50,33 @@ struct PrefillTimeline {
     PrefillTimeline(const PrefillTimeline&) = delete;
     PrefillTimeline& operator=(const PrefillTimeline&) = delete;
 
-    PrefillTimeline(std::size_t capacity, std::size_t max_rows, unsigned layers, unsigned scratch_windows) {
+    PrefillTimeline(std::size_t capacity, std::size_t max_rows, unsigned layers, unsigned scratch_windows, unsigned slabs = 0) {
         const std::size_t chunks = (capacity + max_rows - 1) / max_rows;
         // Enough even with one-window scratch batching (two categories/window),
         // plus linears, posts, MoE calls and exchanges.
         const std::size_t per_layer = 64 + 4 * (((max_rows + 15) / 16 + scratch_windows - 1) / scratch_windows);
         spans.resize(chunks * layers * per_layer + 32);
         host.resize(chunks * layers * 8 + 32);
+        if (slabs > 1) {
+            slab_messages.resize(chunks * layers * 2 + 32);
+            slab_events.resize(slab_messages.size() * strix::xport::kMaxRowSlabs, nullptr);
+        }
         events.resize(spans.size() * 2, nullptr);
         try {
             for (auto& e : events) check(hipEventCreate(&e));
+            for (auto& e : slab_events) check(hipEventCreate(&e));
         } catch (...) {
             for (const auto e : events) if (e != nullptr) (void)hipEventDestroy(e);
+            for (const auto e : slab_events) if (e != nullptr) (void)hipEventDestroy(e);
             throw;
         }
     }
     ~PrefillTimeline() {
         for (const auto e : events) (void)hipEventDestroy(e);
+        for (const auto e : slab_events) (void)hipEventDestroy(e);
     }
     void begin() {
-        used = host_used = 0;
+        used = host_used = slab_used = 0;
         pipeline_reuse_wait = host_reuse_wait = 0;
         full = received = false;
         start = Clock::now();
@@ -99,6 +110,28 @@ struct PrefillTimeline {
     void exchange_received(std::size_t bytes) {
         received = true;
         received_bytes = bytes;
+    }
+    pfx::SlabTiming* slab_message(std::uint64_t sequence, std::size_t bytes, std::size_t slab_bytes) {
+        if (slab_bytes == 0 || slab_messages.empty()) return nullptr;
+        if (slab_used == slab_messages.size()) { full = true; return nullptr; }
+        auto& message = slab_messages[slab_used++];
+        message = {};
+        message.sequence = sequence;
+        message.bytes = bytes;
+        message.count = strix::xport::row_slab_count(bytes, slab_bytes);
+        return &message;
+    }
+    static void post_reached(void* user) {
+        *static_cast<Clock::time_point*>(user) = Clock::now();
+    }
+    // The consumer of slab `slab` is about to be enqueued: a GPU event and a host-clock upper bound on its stream arrival.
+    void slab_post(pfx::SlabTiming* message, unsigned slab, hipStream_t stream = nullptr) {
+        if (message == nullptr) return;
+        const auto index = static_cast<std::size_t>(message - slab_messages.data()) * strix::xport::kMaxRowSlabs + slab;
+        check(hipEventRecord(slab_events[index], stream));
+        // This callback only reads the clock, never calls HIP. It marks stream arrival at the post boundary, not a
+        // kernel's first instruction; callback scheduling overhead makes a positive early-post lead conservative.
+        check(hipLaunchHostFunc(stream, post_reached, &message->post[slab]));
     }
     static void msa_mark(void* user, const char* label, bool before) {
         static_cast<PrefillTimeline*>(user)->mark(label, before);
@@ -164,6 +197,34 @@ struct PrefillTimeline {
                         "max %.3f ms; bytes / median wait = %.2f GB/s per direction\n",
                         rank, g.size(), mb, sum, med * 1e3, g[g.size() * 9 / 10] * 1e3, g.back() * 1e3,
                         mb / 1e3 / std::max(med, 1e-9));
+        }
+        // report() follows the module drain() and a device synchronization: receive-side records and stream callbacks are done.
+        std::vector<double> early_leads;
+        const auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        for (std::size_t i = 0; i < slab_used; ++i) {
+            const auto& message = slab_messages[i];
+            const auto last_flag = message.flag[message.count - 1];
+            early_leads.push_back(ms(message.post[0], last_flag));
+            std::printf("pftimeline rank %u: slab-message sequence %llu bytes %zu slabs %u last-byte-ms %.6f last-flag-ms %.6f "
+                        "early-post-lead-ms %.6f\n",
+                        rank, static_cast<unsigned long long>(message.sequence), message.bytes, message.count,
+                        ms(start, message.last_byte), ms(start, last_flag), ms(message.post[0], last_flag));
+            for (unsigned k = 0; k < message.count; ++k) {
+                float event_ms = 0;
+                check(hipEventElapsedTime(&event_ms, slab_events[i * strix::xport::kMaxRowSlabs], slab_events[i * strix::xport::kMaxRowSlabs + k]));
+                std::printf("pftimeline rank %u: slab-message sequence %llu slab %u flag-ms %.6f post-start-offset-ms %.6f "
+                            "post-start-from-last-byte-ms %.6f post-event-from-slab0-ms %.6f\n",
+                            rank, static_cast<unsigned long long>(message.sequence), k, ms(start, message.flag[k]),
+                            ms(last_flag, message.post[k]), ms(message.last_byte, message.post[k]), static_cast<double>(event_ms));
+            }
+        }
+        if (!early_leads.empty()) {
+            std::sort(early_leads.begin(), early_leads.end());
+            const std::size_t mid = early_leads.size() / 2;
+            const double median = early_leads.size() % 2 != 0 ? early_leads[mid] : (early_leads[mid - 1] + early_leads[mid]) * 0.5;
+            std::printf("pftimeline rank %u: slab-messages %zu early-post-lead-ms median %.6f "
+                        "(last slab flag minus slab-0 post marker; conservative host-callback bound on the GPU event)\n",
+                        rank, early_leads.size(), median);
         }
         std::printf("pftimeline rank %u: pipeline reuse-wait %.6f s | ordinary host reuse-wait %.6f s (grouped units only; worker time may overlap compute)\n",
                     rank, pipeline_reuse_wait, host_reuse_wait);

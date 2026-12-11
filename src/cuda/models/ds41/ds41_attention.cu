@@ -1,3 +1,6 @@
+#include "../../core/attn_index_bf16.cuh"
+#include "ops/norm/row_reduction.hpp"
+#include "strix/attn/index_fp4_operands.hpp"
 // sm_120 kernels of the deepseek41 CSA2 attention. Each kernel's arithmetic is its host reference
 // (src/ds41_attention.cpp, f16_rows of src/ds41_layer.cpp): the same chains in the same order, the same xor
 // butterflies and the same scalar helpers, so results match bit for bit. Built with --fmad=false (no contraction
@@ -30,12 +33,7 @@ __device__ __forceinline__ float warp_max(float v, unsigned from) {
 }
 // RMS norm of the warp's 512 vector (lane: dims 16l..16l+15), in place: (x * r) * w.
 __device__ __forceinline__ void norm512(float (&x)[16], const float* w, unsigned lane) {
-    float acc = 0.0F;
-#pragma unroll
-    for (unsigned i = 0; i < 16; ++i) acc = fmaf(x[i], x[i], acc);
-    const float r = 1.0F / sqrtf(warp_sum(acc) / 512.0F + kNormEps);
-#pragma unroll
-    for (unsigned i = 0; i < 16; ++i) x[i] = (x[i] * r) * w[16 * lane + i];
+    ops::norm::rmsnorm_contiguous_lane<512>(x, w, lane, kNormEps, [](float sum) { return warp_sum(sum); });
 }
 // lanes 28..31 own dims 448..511 = RoPE pairs 8(lane - 28) .. +7
 __device__ __forceinline__ void rope512(float (&x)[16], const RopeRow& rope, unsigned lane, bool inverse) {
@@ -336,6 +334,29 @@ struct QPrep {
 };
 static_assert(sizeof(QPrep) == kIdxPrepBytes);
 
+struct Bf16Index {
+    using Args = IndexView;
+    static constexpr unsigned width = kIdxDim, heads = kIdxHeads;
+    __device__ static unsigned count(const Args& v, unsigned r) {
+        const auto count = (v.pos[r] + 1U) / v.ratio;
+        return count < v.max_count ? static_cast<unsigned>(count) : v.max_count;
+    }
+    __device__ static std::uint16_t key(const Args& v, unsigned t, unsigned d) {
+        return ::strix::attn::index_key_bf16(v.idx_cache + std::size_t{t} * kIdxEntryBytes, d);
+    }
+    __device__ static std::uint16_t query(const Args& v, unsigned r, unsigned h, unsigned d) {
+        const QPrep& p = static_cast<const QPrep*>(v.qprep)[r];
+        return ::strix::attn::index_query_bf16(p.codes[h][d / 4U], p.sq[h][d / 32U], d);
+    }
+    __device__ static float weight(const Args& v, unsigned r, unsigned h) {
+        return static_cast<const QPrep*>(v.qprep)[r].w[h];
+    }
+    __device__ static void store(const Args& v, unsigned r, unsigned t, float value) {
+        v.scores[std::size_t{r} * v.max_count + t] = value;
+    }
+};
+
+
 __global__ __launch_bounds__(1024) void index_prep_kernel(IndexView v) {
     const unsigned r = blockIdx.x, h = threadIdx.x >> 5U, lane = threadIdx.x & 31U;
     QPrep* out = reinterpret_cast<QPrep*>(v.qprep) + r;
@@ -373,7 +394,7 @@ __global__ __launch_bounds__(1024) void index_prep_kernel(IndexView v) {
 // computes d_h of the group's 32 positions (exact integer block dots by __dp4a, then the declared float terms) into a
 // shared [head][position] buffer; then lane t runs the declared head chain of position t.
 constexpr unsigned kScoreWarps = 4;
-// Four E2M1 codes (the low 16 bits, code k at bits 4k) as four int8 of the doubled values (e2m1_doubled): the
+// Four E2M1 codes (the low 16 bits, code k at bits 4k) as four int8 of the doubled values (fp4_e2m1_times_two): the
 // magnitudes {0, 1, 2, 3, 4, 6, 8, 12} by one byte permute, then the signed bytes negated.
 __device__ __forceinline__ std::uint32_t e2m1x4_doubled(std::uint32_t c) {
     const std::uint32_t mag = __byte_perm(0x03020100U, 0x0C080604U, c & 0x7777U);
@@ -1031,6 +1052,18 @@ void enqueue_index_scores(const IndexView& v, cudaStream_t stream) {
     } else {
         index_scores_kernel<4, 1><<<dim3((v.max_count + 127U) / 128U, v.rows), kScoreWarps * 32, 0, stream>>>(v);
     }
+    STRIX_CUDA_CHECK(cudaGetLastError());
+}
+
+void enqueue_index_scores_bf16(const IndexView& v, cudaStream_t stream) {
+    if (v.rows == 0U || v.ratio == 0U || v.rows > 65535U || !v.qprep || !v.scores ||
+        !v.q || !v.w || !v.rope || !v.pos || !v.idx_cache)
+        throw std::invalid_argument("ds41 cuda BF16 index score geometry");
+    if (v.max_count == 0U) return;
+    index_prep_kernel<<<v.rows, 1024, 0, stream>>>(v);
+    STRIX_CUDA_CHECK(cudaGetLastError());
+    const auto blocks = 1U + (v.max_count - 1U) / 64U;
+    ::strix::cuda_core::index_bf16::score<Bf16Index><<<dim3(blocks, v.rows), 128, 0, stream>>>(v);
     STRIX_CUDA_CHECK(cudaGetLastError());
 }
 

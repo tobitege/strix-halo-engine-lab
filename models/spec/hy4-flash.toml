@@ -1,0 +1,333 @@
+# Executable decode spec of Hy4-flash (strix-model/v2): the R1 greedy decode step of the HIP production forward
+# (src/hy4/hip/hy4_hip_forward.hip: step / engram / site / attention / index_keys / index_group / index_select / ffn,
+# and the head of step) as a stage graph, one stage per production call in the same order. Each stage's `entry` is
+# the HIP catalogue row it binds (data/catalog/hip_decode.toml, src/exec/lowering.cpp); every row names the shared
+# launcher the forward calls today. models/hy4-flash.toml [exec] names this file.
+#
+# Every dimension, class list and tensor format below is the pack's (GGUF hy_v4_flash, Hy4-flash-Q4_K_M, 2 parts):
+# block_count 43 = 42 decoder layers + the next-token drafter block 42 (nextn_predict_layers 1: the drafter's, the check
+# drops blk.42.*);
+# q_lora_rank 1024; hyper_connection.count 4 (hc_*_fn [streams*hidden, 2*streams], output_hc_fn [.., streams]);
+# feed_forward_length 13824 (dense layer 0, leading_dense_block_count 1); expert_feed_forward_length 1536 x
+# expert_shared_count 1; attention.indexer.types = layers 0, 1, 5, 9, .., 41 (32 heads), the others sliding (64 heads);
+# ple.layers 1, 11, 21, 31 (Engram, 16 heads of 96 = 2 n-grams x 8 heads); token_embd Q8_0, output BF16, routed
+# gate / up Q4_K and down Q6_K on 19 layers (Q4_K on the other 22), every norm / hc / router / sink / indexer-proj / Engram gate tensor F32, the rest Q8_0.
+# strix-exec-spec-pack-check (tests/exec/spec_pack_check.cpp) admits this file against the pack's headers.
+# Position regimes of the indexed layers (graph select_after / group): positions below 2048 attend the causal prefix
+# (pos = prefix_dense), later ones select 511 groups + the own group (prefix_select); a position that closes a group of
+# 4 pools it (group_close).
+[model]
+schema = "strix-model/v2"
+id = "hy4-flash"
+reference = "hy4_hip_forward"
+
+[source]
+container = "gguf"
+architecture = "hy_v4_flash"
+tokenizer = "gguf"
+chat = "hy4"
+
+[source.ignore]
+"blk.42.*" = "drafter block of the pack (MTP head), declared by its own spec"
+
+[source.names]
+attn_gate = "blk.{L}.attn_gate.weight"
+attn_k_b = "blk.{L}.attn_k_b.weight"
+attn_kv_a_mqa = "blk.{L}.attn_kv_a_mqa.weight"
+attn_kv_a_norm = "blk.{L}.attn_kv_a_norm.weight"
+attn_norm = "blk.{L}.attn_norm.weight"
+attn_output = "blk.{L}.attn_output.weight"
+attn_q_a = "blk.{L}.attn_q_a.weight"
+attn_q_a_norm = "blk.{L}.attn_q_a_norm.weight"
+attn_q_b = "blk.{L}.attn_q_b.weight"
+attn_sinks = "blk.{L}.attn_sinks.weight"
+attn_v_b = "blk.{L}.attn_v_b.weight"
+engram_gate = "blk.{L}.engram_gate.weight"
+engram_hc_scale = "blk.{L}.engram_hc_scale.weight"
+engram_kv = "blk.{L}.engram_kv.weight"
+engram_kv_b = "blk.{L}.engram_kv_b.weight"
+engram_lookup_norm = "blk.{L}.engram_lookup_norm.weight"
+engram_pre_gamma = "blk.{L}.engram_pre_gamma.weight"
+exp_probs_b_bias = "blk.{L}.exp_probs_b.bias"
+ffn_down = "blk.{L}.ffn_down.weight"
+ffn_down_exps = "blk.{L}.ffn_down_exps.weight"
+ffn_down_shexp = "blk.{L}.ffn_down_shexp.weight"
+ffn_gate = "blk.{L}.ffn_gate.weight"
+ffn_gate_exps = "blk.{L}.ffn_gate_exps.weight"
+ffn_gate_inp = "blk.{L}.ffn_gate_inp.weight"
+ffn_gate_shexp = "blk.{L}.ffn_gate_shexp.weight"
+ffn_norm = "blk.{L}.ffn_norm.weight"
+ffn_routed_down = "blk.{L}.ffn_routed_down.weight"
+ffn_routed_up = "blk.{L}.ffn_routed_up.weight"
+ffn_up = "blk.{L}.ffn_up.weight"
+ffn_up_exps = "blk.{L}.ffn_up_exps.weight"
+ffn_up_shexp = "blk.{L}.ffn_up_shexp.weight"
+hc_attn_base = "blk.{L}.hc_attn_base.weight"
+hc_attn_fn = "blk.{L}.hc_attn_fn.weight"
+hc_attn_scale = "blk.{L}.hc_attn_scale.weight"
+hc_ffn_base = "blk.{L}.hc_ffn_base.weight"
+hc_ffn_fn = "blk.{L}.hc_ffn_fn.weight"
+hc_ffn_scale = "blk.{L}.hc_ffn_scale.weight"
+indexer_attn_k = "blk.{L}.indexer.attn_k.weight"
+indexer_attn_q_b = "blk.{L}.indexer.attn_q_b.weight"
+indexer_compressor_ape = "blk.{L}.indexer_compressor_ape.weight"
+indexer_compressor_gate = "blk.{L}.indexer_compressor_gate.weight"
+indexer_compressor_norm = "blk.{L}.indexer_compressor_norm.weight"
+indexer_compressor_value = "blk.{L}.indexer_compressor_value.weight"
+indexer_k_norm = "blk.{L}.indexer.k_norm.weight"
+indexer_proj = "blk.{L}.indexer.proj.weight"
+output = "output.weight"
+output_hc_base = "output_hc_base.weight"
+output_hc_fn = "output_hc_fn.weight"
+output_hc_scale = "output_hc_scale.weight"
+output_norm = "output_norm.weight"
+per_layer_token_embd = "per_layer_token_embd.weight"
+post_attention_norm = "blk.{L}.post_attention_norm.weight"
+post_ffw_norm = "blk.{L}.post_ffw_norm.weight"
+token_embd = "token_embd.weight"
+
+[dims]
+layers = 42
+hidden = 3072
+streams = 4
+hc_mix = 8           # hc_*_fn rows: pre (streams) + post (streams); the residual mix is the identity (hc::Comb::identity)
+vocab = 120832
+q_lora = 1024
+kv_lora = 512
+qk_rope = 64
+qk_nope = 192
+v_head = 256
+dsa_heads = 32
+swa_heads = 64
+window = 512
+index_heads = 16
+index_dim = 128
+index_ratio = 4
+experts = 512
+top_k = 16
+latent = 1536
+expert_ff = 1536
+shared_ff = 1536     # expert_feed_forward_length x expert_shared_count (1)
+dense_ff = 13824
+engram_dim = 96
+engram_heads = 16
+engram_kv = 15360    # 5 x hidden: the value + 4 stream keys
+engram_rows = 660006416
+context = 1048576
+rms_epsilon = 1e-5
+
+[classes]
+dense = [0]
+moe = { except = [0] }
+dsa = [0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41]
+swa = "!dsa"
+engram = [1, 11, 21, 31]
+
+[graph]
+id = "text"
+select_after = 2048
+group = 4
+
+stage = [
+    { id = "embed", op = "gather", in = ["tok"], out = "embed", table = "before", entry = "embedding.copies", weight = "token_embd", operand = { rows = "vocab", cols = "hidden" } },
+    { id = "embed_round", op = "elementwise", in = ["embed"], out = "x", table = "before", entry = "round_bf16" },
+
+    { id = "engram_rows", op = "upload", in = ["tok"], out = "engram_raw", entry = "engram.hash_rows", site = "engram", weight = "per_layer_token_embd", operand = { rows = "engram_rows", cols = "engram_dim" }, when = "engram" },
+    { id = "engram_prep", op = "elementwise", in = ["engram_raw"], out = "engram_e", entry = "engram.row_prep", site = "engram", weight = "engram_lookup_norm", operand = { rows = "engram_heads", cols = "engram_dim" }, when = "engram" },
+    { id = "engram_kv", op = "linear", in = ["engram_e"], out = "engram_kvo", site = "engram", weight = ["engram_kv", "engram_kv_b"], operand = { rows = "engram_kv", cols = "engram_heads*engram_dim" }, operands = { engram_kv_b = { rows = 5, cols = "hidden" } }, when = "engram" },
+    { id = "engram_inject", op = "inject", in = ["x", "engram_kvo"], out = "x", entry = "engram.normalized_bf16", site = "engram", weight = ["engram_gate", "engram_hc_scale", "engram_pre_gamma"], operand = { rows = "streams", cols = "hidden" }, operands = { engram_pre_gamma = { dims = ["hidden"] } }, when = "engram" },
+
+    { id = "hc_attn_mix", op = "mix", in = ["x"], out = "attn_mix", entry = "hyper_connection", site = "attn", weight = ["hc_attn_fn", "hc_attn_base", "hc_attn_scale"], operand = { rows = "hc_mix", cols = "streams*hidden" }, operands = { hc_attn_base = { dims = ["hc_mix"] }, hc_attn_scale = { dims = [2] } }, reduce = true },
+    { id = "hc_attn_collapse", op = "combine", in = ["x", "attn_mix"], out = "attn_u", entry = "hc.collapse", site = "attn" },
+    { id = "attn_norm", op = "norm", in = ["attn_u"], out = "xn", entry = "norm.rms", site = "attn", weight = "attn_norm", operand = { rows = 1, cols = "hidden" }, operands = { attn_norm = { dims = ["hidden"] } }, reduce = true },
+    { id = "gate_dsa", op = "linear", in = ["xn"], out = "gate", site = "attn", weight = "attn_gate", operand = { rows = "dsa_heads*v_head", cols = "hidden" }, when = "dsa" },
+    { id = "gate_swa", op = "linear", in = ["xn"], out = "gate", site = "attn", weight = "attn_gate", operand = { rows = "swa_heads*v_head", cols = "hidden" }, when = "swa" },
+    { id = "q_a", op = "linear", in = ["xn"], out = "qa", site = "attn", weight = "attn_q_a", operand = { rows = "q_lora", cols = "hidden" } },
+    { id = "q_a_norm", op = "norm", in = ["qa"], out = "qa", entry = "norm.rms", site = "attn", weight = "attn_q_a_norm", operand = { rows = 1, cols = "q_lora" }, operands = { attn_q_a_norm = { dims = ["q_lora"] } }, reduce = true },
+    { id = "q_b_dsa", op = "linear", in = ["qa"], out = "q", site = "attn", weight = "attn_q_b", operand = { rows = "dsa_heads*(qk_nope+qk_rope)", cols = "q_lora" }, when = "dsa" },
+    { id = "q_b_swa", op = "linear", in = ["qa"], out = "q", site = "attn", weight = "attn_q_b", operand = { rows = "swa_heads*(qk_nope+qk_rope)", cols = "q_lora" }, when = "swa" },
+    { id = "q_rope", op = "elementwise", in = ["q"], out = "q", entry = "rope", site = "attn" },
+    { id = "kv_a", op = "linear", in = ["xn"], out = "ckv", site = "attn", weight = "attn_kv_a_mqa", operand = { rows = "kv_lora+qk_rope", cols = "hidden" } },
+    { id = "kv_a_norm", op = "norm", in = ["ckv"], out = "ckv", entry = "norm.rms", site = "attn", weight = "attn_kv_a_norm", operand = { rows = 1, cols = "kv_lora" }, operands = { attn_kv_a_norm = { dims = ["kv_lora"] } }, reduce = true },
+    { id = "kv_rope", op = "elementwise", in = ["ckv"], out = "ckv", entry = "rope", site = "attn" },
+    { id = "latent_store", op = "store", in = ["ckv"], entry = "cache_rows", site = "attn", state = "latent" },
+
+    { id = "index_k", op = "linear", in = ["xn"], out = "ik", site = "attn", weight = "indexer_attn_k", operand = { rows = "index_dim", cols = "hidden" }, when = "dsa" },
+    { id = "index_k_norm", op = "norm", in = ["ik"], out = "ik", entry = "norm.rms", site = "attn", weight = "indexer_k_norm", operand = { rows = 1, cols = "index_dim" }, operands = { indexer_k_norm = { dims = ["index_dim"] } }, reduce = true, when = "dsa" },
+    { id = "index_key_store", op = "store", in = ["ik"], entry = "cache_rows", site = "attn", state = "index_keys", when = "dsa" },
+    { id = "index_pool", op = "combine", in = ["ik"], out = "pooled", entry = "group_pool", site = "attn", weight = ["indexer_compressor_value", "indexer_compressor_gate", "indexer_compressor_ape", "indexer_compressor_norm"], operand = { rows = "index_dim", cols = "index_dim" }, operands = { indexer_compressor_ape = { rows = "index_ratio" }, indexer_compressor_norm = { dims = ["index_dim"] } }, pos = "group_close", when = "dsa" },
+    { id = "index_pool_rope", op = "elementwise", in = ["pooled"], out = "pooled", entry = "rope", site = "attn", pos = "group_close", when = "dsa" },
+    { id = "index_group_store", op = "store", in = ["pooled"], entry = "cache_rows", site = "attn", state = "group_keys", pos = "group_close", when = "dsa" },
+
+    { id = "q_absorb_dsa", op = "linear", in = ["q"], out = "qfull", entry = "rows.heads", site = "attn", weight = "attn_k_b", operand = { rows = "kv_lora", cols = "qk_nope", items = "dsa_heads", read = "dsa_heads" }, when = "dsa" },
+    { id = "q_absorb_swa", op = "linear", in = ["q"], out = "qfull", entry = "rows.heads", site = "attn", weight = "attn_k_b", operand = { rows = "kv_lora", cols = "qk_nope", items = "swa_heads", read = "swa_heads" }, when = "swa" },
+    { id = "q_rope_tail", op = "copy", in = ["q", "qfull"], out = "qfull", site = "attn" },
+    { id = "q_image", op = "store", in = ["qfull"], entry = "cache_rows", site = "attn", state = "query_image" },
+
+    { id = "index_q", op = "linear", in = ["qa"], out = "iq", site = "attn", weight = "indexer_attn_q_b", operand = { rows = "index_heads*index_dim", cols = "q_lora" }, pos = "prefix_select", when = "dsa" },
+    { id = "index_q_rope", op = "elementwise", in = ["iq"], out = "iq", entry = "rope", site = "attn", pos = "prefix_select", when = "dsa" },
+    { id = "index_weights", op = "linear", in = ["xn"], out = "hw", entry = "rows.dense", site = "attn", weight = "indexer_proj", operand = { rows = "index_heads", cols = "hidden" }, pos = "prefix_select", when = "dsa" },
+    { id = "index_hist_clear", op = "clear", in = ["hw"], out = "hist", site = "attn", pos = "prefix_select", when = "dsa" },
+    { id = "index_score", op = "select", in = ["iq", "hw", "hist"], out = "scores", entry = "group_score", site = "attn", rows = "cross_row", state = "group_keys", pos = "prefix_select", when = "dsa" },
+    { id = "index_select", op = "select", in = ["scores", "hist"], out = "groups", entry = "group_top_k", site = "attn", rows = "cross_row", pos = "prefix_select", when = "dsa" },
+
+    { id = "attend_dense", op = "attend", in = ["qfull"], out = "olat", entry = "mla.sparse", site = "attn", weight = "attn_sinks", operand = { rows = 1, cols = "dsa_heads" }, operands = { attn_sinks = { dims = ["dsa_heads"] } }, rows = "cross_row", state = "latent", pos = "prefix_dense", when = "dsa" },
+    { id = "attend_dsa", op = "attend", in = ["qfull", "groups"], out = "olat", entry = "mla.sparse", site = "attn", weight = "attn_sinks", operand = { rows = 1, cols = "dsa_heads" }, operands = { attn_sinks = { dims = ["dsa_heads"] } }, rows = "cross_row", state = "latent", pos = "prefix_select", when = "dsa" },
+    { id = "attend_swa", op = "attend", in = ["qfull"], out = "olat", entry = "mla.window", site = "attn", weight = "attn_sinks", operand = { rows = 1, cols = "swa_heads" }, operands = { attn_sinks = { dims = ["swa_heads"] } }, rows = "cross_row", state = "latent", when = "swa" },
+    { id = "v_up_dsa", op = "linear", in = ["olat"], out = "o", entry = "rows.heads", site = "attn", weight = "attn_v_b", operand = { rows = "v_head", cols = "kv_lora", items = "dsa_heads", read = "dsa_heads" }, when = "dsa" },
+    { id = "v_up_swa", op = "linear", in = ["olat"], out = "o", entry = "rows.heads", site = "attn", weight = "attn_v_b", operand = { rows = "v_head", cols = "kv_lora", items = "swa_heads", read = "swa_heads" }, when = "swa" },
+    { id = "o_round", op = "elementwise", in = ["o"], out = "o", entry = "round_bf16", site = "attn" },
+    { id = "o_gate", op = "elementwise", in = ["o", "gate"], out = "o", entry = "sigmoid_gate", site = "attn" },
+    { id = "o_proj_dsa", op = "linear", in = ["o"], out = "attn_f", site = "attn", weight = "attn_output", operand = { rows = "hidden", cols = "dsa_heads*v_head" }, when = "dsa" },
+    { id = "o_proj_swa", op = "linear", in = ["o"], out = "attn_f", site = "attn", weight = "attn_output", operand = { rows = "hidden", cols = "swa_heads*v_head" }, when = "swa" },
+    { id = "post_attn_norm", op = "norm", in = ["attn_f"], out = "attn_f", entry = "norm.rms", site = "attn", weight = "post_attention_norm", operand = { rows = 1, cols = "hidden" }, operands = { post_attention_norm = { dims = ["hidden"] } }, reduce = true },
+    { id = "hc_attn_expand", op = "combine", in = ["attn_f", "x", "attn_mix"], out = "x", entry = "hc.expand", site = "attn" },
+
+    { id = "hc_ffn_mix", op = "mix", in = ["x"], out = "ffn_mix", entry = "hyper_connection", site = "ffn", weight = ["hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale"], operand = { rows = "hc_mix", cols = "streams*hidden" }, operands = { hc_ffn_base = { dims = ["hc_mix"] }, hc_ffn_scale = { dims = [2] } }, reduce = true },
+    { id = "hc_ffn_collapse", op = "combine", in = ["x", "ffn_mix"], out = "ffn_u", entry = "hc.collapse", site = "ffn" },
+    { id = "ffn_norm", op = "norm", in = ["ffn_u"], out = "xf", entry = "norm.rms", site = "ffn", weight = "ffn_norm", operand = { rows = 1, cols = "hidden" }, operands = { ffn_norm = { dims = ["hidden"] } }, reduce = true },
+    { id = "dense_gate", op = "linear", in = ["xf"], out = "dg", site = "ffn", weight = "ffn_gate", operand = { rows = "dense_ff", cols = "hidden" }, when = "dense" },
+    { id = "dense_up", op = "linear", in = ["xf"], out = "du", site = "ffn", weight = "ffn_up", operand = { rows = "dense_ff", cols = "hidden" }, when = "dense" },
+    { id = "dense_act", op = "elementwise", in = ["dg", "du"], out = "da", entry = "act.swiglu.bf16", site = "ffn", when = "dense" },
+    { id = "dense_down", op = "linear", in = ["da"], out = "ffn_f", site = "ffn", weight = "ffn_down", operand = { rows = "hidden", cols = "dense_ff" }, when = "dense" },
+    { id = "router", op = "linear", in = ["xf"], out = "router_logits", entry = "rows.dense", site = "ffn", weight = "ffn_gate_inp", operand = { rows = "experts", cols = "hidden" }, when = "moe" },
+    { id = "route", op = "route", in = ["router_logits"], out = "routes", entry = "top_k", site = "ffn", weight = "exp_probs_b_bias", operand = { rows = 1, cols = "experts" }, operands = { exp_probs_b_bias = { dims = ["experts"] } }, reduce = true, when = "moe" },
+    { id = "routed_down", op = "linear", in = ["xf"], out = "xl", site = "ffn", weight = "ffn_routed_down", operand = { rows = "latent", cols = "hidden" }, when = "moe" },
+    { id = "shared_gate", op = "linear", in = ["xf"], out = "sg", site = "ffn", weight = "ffn_gate_shexp", operand = { rows = "shared_ff", cols = "hidden" }, when = "moe" },
+    { id = "shared_up", op = "linear", in = ["xf"], out = "su", site = "ffn", weight = "ffn_up_shexp", operand = { rows = "shared_ff", cols = "hidden" }, when = "moe" },
+    { id = "shared_act", op = "elementwise", in = ["sg", "su"], out = "sa", entry = "act.swiglu.bf16", site = "ffn", when = "moe" },
+    { id = "expert_gate_up", op = "linear", in = ["xl", "routes"], out = "expert_gu", entry = "q4k_a8.gate_up", site = "ffn", weight = ["ffn_gate_exps", "ffn_up_exps"], operand = { rows = "expert_ff", cols = "latent", items = "experts", read = "top_k" }, split = "by_experts", when = "moe" },
+    { id = "expert_down", op = "linear", in = ["expert_gu", "routes"], out = "expert_rows", entry = "q4k_a8.down", site = "ffn", weight = "ffn_down_exps", operand = { rows = "latent", cols = "expert_ff", items = "experts", read = "top_k" }, split = "by_experts", kernels = 2, when = "moe" },
+    { id = "expert_merge", op = "combine", in = ["expert_rows", "routes"], out = "routed_l", entry = "moe.bf16_steps", site = "ffn", when = "moe" },
+    { id = "routed_up", op = "linear", in = ["routed_l"], out = "routed", site = "ffn", weight = "ffn_routed_up", operand = { rows = "hidden", cols = "latent" }, when = "moe" },
+    { id = "shared_down", op = "linear", in = ["sa"], out = "shared", site = "ffn", weight = "ffn_down_shexp", operand = { rows = "hidden", cols = "shared_ff" }, when = "moe" },
+    { id = "ffn_merge", op = "combine", in = ["routed", "shared"], out = "ffn_f", entry = "moe.bf16_steps", site = "ffn", when = "moe" },
+    { id = "post_ffn_norm", op = "norm", in = ["ffn_f"], out = "ffn_f", entry = "norm.rms", site = "ffn", weight = "post_ffw_norm", operand = { rows = 1, cols = "hidden" }, operands = { post_ffw_norm = { dims = ["hidden"] } }, reduce = true },
+    { id = "hc_ffn_expand", op = "combine", in = ["ffn_f", "x", "ffn_mix"], out = "x", entry = "hc.expand", site = "ffn" },
+
+    { id = "hc_head_mix", op = "mix", in = ["x"], out = "head_mix", entry = "hyper_connection", table = "after", weight = ["output_hc_fn", "output_hc_base", "output_hc_scale"], operand = { rows = "streams", cols = "streams*hidden" }, operands = { output_hc_base = { dims = ["streams"] }, output_hc_scale = { dims = [1] } }, reduce = true },
+    { id = "hc_head_collapse", op = "combine", in = ["x", "head_mix"], out = "head_u", entry = "hc.collapse", table = "after" },
+    { id = "final_norm", op = "norm", in = ["head_u"], out = "final", entry = "norm.rms", table = "after", weight = "output_norm", operand = { rows = 1, cols = "hidden" }, operands = { output_norm = { dims = ["hidden"] } }, reduce = true },
+    { id = "head", op = "head", in = ["final"], out = "logits", entry = "head.rows", table = "after", weight = "output", operand = { rows = "vocab", cols = "hidden" } },
+    { id = "pick", op = "argmax", in = ["logits"], out = "token", table = "after" },
+]
+
+[[value]]
+id = "tok"
+scope = "step"
+width = 1
+
+[[value]]
+id = "x"
+scope = "visit"
+streams = 4
+width = "hidden"
+
+[[state]]
+id = "latent"
+kind = "kv_latent"
+per = "visit"
+dtype = "bf16"
+dims = ["kv_lora", "qk_rope"]
+rollback = "rewind"
+
+[[state]]
+id = "index_keys"
+kind = "kv_index"
+per = "visit"
+dtype = "bf16"
+dims = ["index_dim"]
+when = "dsa"
+rollback = "rewind"
+
+[[state]]
+id = "group_keys"
+kind = "kv_index"
+per = "visit"
+dtype = "bf16"
+dims = ["index_dim"]
+when = "dsa"
+rollback = "rewind"
+
+[[state]]
+id = "query_image"
+kind = "scratch"
+per = "visit"
+dtype = "bf16"
+dims = ["kv_lora", "qk_rope"]
+rollback = "none"
+
+# Formats by weight symbol ([source.names]); the last matching rule wins (src/graph/model_decl.cpp bind_weights).
+[[format]]
+format = "q8_0"
+
+[[format]]
+tensor = "output"
+format = "bf16"
+
+[[format]]
+tensor = "*norm"
+format = "f32"
+
+[[format]]
+tensor = "*_fn"
+format = "f32"
+
+[[format]]
+tensor = "*_base"
+format = "f32"
+
+[[format]]
+tensor = "*_scale"
+format = "f32"
+
+[[format]]
+tensor = "*_bias"
+format = "f32"
+
+[[format]]
+tensor = "*_sinks"
+format = "f32"
+
+[[format]]
+tensor = "*_ape"
+format = "f32"
+
+[[format]]
+tensor = "indexer_proj"
+format = "f32"
+
+[[format]]
+tensor = "ffn_gate_inp"
+format = "f32"
+
+[[format]]
+tensor = "engram_gate"
+format = "f32"
+
+[[format]]
+tensor = "engram_kv_b"
+format = "f32"
+
+[[format]]
+tensor = "engram_pre_gamma"
+format = "f32"
+
+[[format]]
+tensor = "per_layer_token_embd"
+format = "f8_e4m3"
+
+[[format]]
+tensor = "*_exps"
+format = "q4_k"
+
+# Q4_K_M keeps the routed down projection Q6_K on these layers (Q4_K elsewhere).
+[[format]]
+tensor = "*down_exps"
+format = "q6_k"
+layers = [1, 2, 3, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 37, 38, 39, 40, 41]
+
+[head]
+norm = "rms"
+tied = false
+rows = "vocab"

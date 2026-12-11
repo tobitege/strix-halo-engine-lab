@@ -17,13 +17,15 @@ template <typename Function> bool rejects(Function&& function) {
 }
 // Uses the real serial DAG/IO/buffer/arena builders, with a synthetic execution
 // identity. No catalog, GPU launcher, model arithmetic or qualification implied.
-strix::CompiledSerialExecution source_plan(bool router = false, bool a8 = false) {
+strix::CompiledSerialExecution source_plan(bool router = false, bool a8 = false, bool fp32_router_input = false) {
     const auto model = strix::ModelContract::qwen38_flash_next();
     strix::CompiledSerialExecution source;
     source.execution = strix::build_serial_decode_execution_plan(model);
-    source.io = strix::build_serial_execution_io_plan(source.execution, router);
+    source.io = strix::build_serial_execution_io_plan(source.execution, router, fp32_router_input);
     strix::ExecutionBufferRequest buffers;
     buffers.parallel_moe_router = router; buffers.q4k_a8g32_gate_up = a8;
+    buffers.fp32_router_input = fp32_router_input;
+    if (fp32_router_input) buffers.stream_element_bytes = 4;
     buffers.grouped_exact_q51_down = a8;
     source.arena = strix::build_serial_execution_arena_plan(model, buffers, source.execution, source.io);
     source.execution_identity = 0x5330344153594e31ULL;
@@ -217,8 +219,21 @@ void source_snapshot_and_rebind() {
     require(changed_plan.layout_identity() != plan.layout_identity(), "source snapshot fingerprint omitted numerical plan identity");
 }
 } // namespace
+// FP32 router input (HipResidualPrecision): the router reads hidden slot 3, written third by the mixer; the experts and
+// the shared expert keep hidden slot 0. The fork/join schedule admits it and keeps the shared branch separated.
+void fp32_router_input() {
+    for (const bool router : {false, true}) {
+        const auto source = source_plan(router, false, true);
+        const auto plan = strix::prepare_moe_fork_join_arena(source, std::numeric_limits<std::uint64_t>::max());
+        require(!plan.layers().empty(), "FP32 router input keeps every fork/join layer");
+        for (const auto& layer : plan.layers())
+            require(layer.input.buffer.buffer_class == strix::ExecutionBufferClass::hidden && layer.input.buffer.slot == 0U,
+                    "fork/join expert input stays hidden slot 0 beside the FP32 router input");
+    }
+}
 int main() try {
     layout_contract(); poison_interleavings(); rejected_sources_and_bindings(); source_snapshot_and_rebind();
+    fp32_router_input();
     std::cout << "MoE fork/join arena host contracts passed; no native execution\n";
     return 0;
 } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

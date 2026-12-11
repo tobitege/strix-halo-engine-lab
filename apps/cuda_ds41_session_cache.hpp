@@ -2,6 +2,8 @@
 // Host-only envelope around the existing attention serializer. No CUDA dependency.
 #include "strix/model_content_hash.hpp"
 #include "strix/session/checkpoint_io.hpp"
+#include "strix/session/paired_disk_quota.hpp"
+#include "strix/session/prefix_cache.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -20,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -103,8 +106,8 @@ struct Config {
     bool enabled=true,disk=true;std::uint64_t ram=UINT64_MAX,disk_bytes=0,max_parked=8;
     bool explicit_opt_in=false;
     bool disk_explicit=false;fs::path dir;std::string reason;
-    Config(){if(auto v=std::getenv("STRIX_SESSION_CACHE"))enabled=std::string(v)!="0";
-        if(auto v=std::getenv("STRIX_SESSION_DISK"))disk=std::string(v)!="0";}
+    Config(){if(auto v=::strix::levers::raw("STRIX_SESSION_CACHE"))enabled=std::string(v)!="0";
+        if(auto v=::strix::levers::raw("STRIX_SESSION_DISK"))disk=std::string(v)!="0";}
     void off(const std::string& why){enabled=false;reason=why;}
     void resolve_ram(){if(ram==UINT64_MAX)ram=std::min(8*GiB,host_memory(false)/10);}
     void resolve_directory(){if(dir.empty())dir=default_directory();}
@@ -514,61 +517,75 @@ inline ExplicitPath route_explicit_path(const fs::path& requested,const fs::path
     return out;
 }
 class Lru {
-    struct Entry{Snapshot snapshot;std::uint64_t tick,generation;};
-    std::map<std::string,Entry> entries_;std::uint64_t budget_,used_=0,tick_=0,evicted_=0,max_entries_;
-    std::uint64_t generation_=0,active_generation_=0;
+    struct Entry { Snapshot snapshot; std::uint64_t generation; };
+    strix::session::NamedStateCache cache_;
+    std::uint64_t budget_, max_entries_, generation_=0, active_generation_=0;
     std::string active_;
     Names* names_=nullptr;
+
+    const Entry* find(const std::string& id) const {
+        const auto lease=cache_.lease(id);
+        return lease ? static_cast<const Entry*>(lease->owned_payload()) : nullptr;
+    }
 public:
     // A pending admission owns its CPU copy. Discarding it cannot change LRU
     // order, live identity or disk state. Generation zero always needs import.
     struct Pending {Snapshot snapshot;std::uint64_t generation=0;};
-    explicit Lru(std::uint64_t budget,std::uint64_t max_entries=8,Names* names=nullptr):budget_(budget),max_entries_(max_entries),names_(names){resource_constructed();}
-    bool contains(const std::string& id)const{return entries_.count(id)!=0;}
+    explicit Lru(std::uint64_t budget,std::uint64_t max_entries=8,Names* names=nullptr)
+        :cache_(budget,max_entries),budget_(budget),max_entries_(max_entries),names_(names){resource_constructed();}
+    bool contains(const std::string& id)const{return find(id)!=nullptr;}
     Pending stage(const std::string& id)const {
-        auto it=entries_.find(id);require(it!=entries_.end(),"unknown/evicted session (explicit restore required)");
-        return {it->second.snapshot,it->second.generation};
+        const auto* entry=find(id);require(entry,"unknown/evicted session (explicit restore required)");
+        return {entry->snapshot,entry->generation};
     }
     bool keep_live(const std::string& id,const Pending& pending)const {
-        auto it=entries_.find(id);
-        return pending.generation!=0&&it!=entries_.end()&&it->second.generation==pending.generation&&
+        const auto* entry=find(id);
+        return pending.generation!=0&&entry&&entry->generation==pending.generation&&
             active_==id&&active_generation_==pending.generation;
     }
     void admit(const std::string& id,const Pending& pending) {
         if(pending.generation==0)put(id,pending.snapshot);
         else {
-            auto it=entries_.find(id);
-            require(it!=entries_.end()&&it->second.generation==pending.generation,"stale session admission");
-            it->second.tick=++tick_;
+            const auto* entry=find(id);
+            require(entry&&entry->generation==pending.generation,"stale session admission");
+            cache_.touch(id);
         }
     }
     void clear_active(){active_.clear();active_generation_=0;}
     const std::string& active()const{return active_;}
     void activate(const std::string& id) {
-        auto it=entries_.find(id);require(it!=entries_.end(),"cannot activate missing session");
-        active_=id;active_generation_=it->second.generation;
+        const auto* entry=find(id);require(entry,"cannot activate missing session");
+        active_=id;active_generation_=entry->generation;
     }
     const Snapshot& get(const std::string& id) {
-        auto it=entries_.find(id);require(it!=entries_.end(),"unknown/evicted session (explicit restore required)");
-        it->second.tick=++tick_;return it->second.snapshot;
+        const auto* entry=find(id);require(entry,"unknown/evicted session (explicit restore required)");
+        cache_.touch(id);return entry->snapshot;
     }
     void put(const std::string& id,Snapshot s) {
-        valid_id(id);const auto n=s.size();require(n<=budget_&&max_entries_>0,"session exceeds host byte budget");erase(id);
-        while(used_>budget_-n||entries_.size()>=max_entries_) {
-            auto v=std::min_element(entries_.begin(),entries_.end(),[](const auto& a,const auto& b){return a.second.tick<b.second.tick;});
+        valid_id(id);
+        const auto n=s.size();
+        require(n<=budget_&&max_entries_>0,"session exceeds host byte budget");
+        auto entry=std::make_shared<const Entry>(Entry{std::move(s),generation_+1});
+        std::vector<std::string> victims;
+        const auto retained=cache_.put_owned(id,std::move(entry),n,&victims);
+        if(active_==id)clear_active();
+        for(const auto& victim:victims) {
+            if(active_==victim)clear_active();
             // Capacity eviction is RAM-only, even when a durable older snapshot exists.
-            if(names_)names_->evicted(v->first);
-            erase(v->first);++evicted_;
+            if(names_)names_->evicted(victim);
         }
-        entries_.emplace(id,Entry{std::move(s),++tick_,++generation_});used_+=n;
+        require(retained,"session exceeds host byte budget");
+        ++generation_;
     }
     bool erase(const std::string& id) {
-        auto it=entries_.find(id);if(it==entries_.end())return false;
+        if(!contains(id))return false;
         if(active_==id)clear_active();
-        used_-=it->second.snapshot.size();entries_.erase(it);return true;
+        cache_.erase(id);return true;
     }
-    std::vector<std::string> list()const{std::vector<std::string> ids;for(auto& [id,e]:entries_)ids.push_back(id);return ids;}
-    std::uint64_t used()const{return used_;} std::uint64_t budget()const{return budget_;} std::uint64_t evicted()const{return evicted_;}
+    std::vector<std::string> list()const{return cache_.names();}
+    std::uint64_t used()const{return cache_.bytes();}
+    std::uint64_t budget()const{return budget_;}
+    std::uint64_t evicted()const{return cache_.evictions();}
 };
 // Publication is serialized with reads and quota eviction. The pointer is the
 // commit record; orphan generations never become visible on their own.
@@ -613,6 +630,14 @@ class Disk {
             const auto id=e.path().stem().string();try{valid_id(id);out.push_back(dir_/id);}catch(...){}
         }
         return out;
+    }
+    std::optional<std::string> disk_victim(std::string_view protected_id) const {
+        strix::session::OldestDiskEntry<fs::file_time_type, std::string> oldest;
+        for (const auto& entry : entries()) {
+            auto id = entry.filename().string();
+            if (id != protected_id) oldest.offer(fs::last_write_time(pointer_path(entry)), std::move(id));
+        }
+        return std::move(oldest).victim();
     }
     static std::uint64_t size(const fs::path& p) {
         if(fs::is_regular_file(p))return fs::file_size(p);
@@ -667,8 +692,9 @@ public:
             try{write_file(probe/"write",{});}catch(...){fs::remove_all(probe);throw;}fs::remove_all(probe);
             budget_=c.disk_explicit?c.disk_bytes:std::min(64*GiB,free/4);require(budget_>=bound,"disk budget below one checkpoint");
             dir_=c.dir;c.disk_bytes=budget_;cleanup_unlocked();
-            auto all=entries();std::sort(all.begin(),all.end(),[](auto& a,auto& b){return fs::last_write_time(pointer_path(a))<fs::last_write_time(pointer_path(b));});
-            for(auto& name:all)if(used_unlocked()>budget_)erase_unlocked(name);
+            // Untracked files still count, even if there is no committed victim.
+            (void)strix::session::paired_disk_reserve([&] { return used_unlocked() <= budget_; },
+                [&] { return disk_victim({}); }, [&](const std::string& victim) { erase_unlocked(dir_/victim); });
         }catch(const Error& e){
             if(e.code=="session_tier_busy"){busy_=true;throw;}
             budget_=0;unavailable_.emplace("session_tier_unavailable",e.status==507?507:503,e.what());
@@ -693,11 +719,12 @@ public:
                 throw Error("session_conflict",409,"stale session writer or conflicting lineage");
         }
         require(n<=budget_,"session disk budget exceeded");
-        auto all=entries();std::sort(all.begin(),all.end(),[](auto& a,auto& b){return fs::last_write_time(pointer_path(a))<fs::last_write_time(pointer_path(b));});
         auto remaining=used_unlocked();
-        for(auto& e:all)if(e!=name){const auto p=read_pointer(e);remaining-=size(dir_/p.directory)+size(pointer_path(e));}
+        for(const auto& e:entries())if(e!=name){const auto p=read_pointer(e);remaining-=size(dir_/p.directory)+size(pointer_path(e));}
         require(remaining<=budget_-n,"session disk budget exceeded by replacement peak or interrupted writes");
-        for(auto& e:all)if(e!=name&&used_unlocked()>budget_-n)erase_unlocked(e);
+        require(strix::session::paired_disk_reserve([&] { return used_unlocked() <= budget_-n; },
+            [&] { return disk_victim(id); }, [&](const std::string& victim) { erase_unlocked(dir_/victim); }),
+            "session disk budget exceeded by replacement peak or interrupted writes");
         // Directory serials name publications, independent of lineage turn counters.
         std::uint64_t serial=0;
         for(const auto& e:fs::directory_iterator(dir_)) {

@@ -131,13 +131,15 @@ struct PrefillMoeDeviceView {
 };
 bool prefill_moe_device_plan(std::uint32_t rows);
 // Group-wide device-planned call: the MoE of one layer over all chunks of a prefill group at once (chunk c = rows
-// [c x seg_rows, ...) of the call, every chunk but the last full). An expert's weights are decoded once for the
-// group's rows instead of once per chunk; the plan keeps each row's per-chunk K splits (rows merge per expert and split
-// class), so every chunk's output is bitwise that of its own enqueue_prefill_moe_device call. Every chunk needs at
-// least prefill_moe_group_min_rows() rows; the workspace is prefill_moe_group_workspace_bound(rows). EXL3 only.
+// [row0[c], row0[c + 1]) of the call, row0[0] = 0, row0[segments] = rows; the chunks of one prompt, or the whole
+// prompts of several slots). An expert's weights are decoded once for the group's rows instead of once per chunk; the
+// plan keeps each row's per-chunk K splits (rows merge per expert and split class), so every chunk's output is bitwise
+// that of its own enqueue_prefill_moe_device call. Every chunk needs at least prefill_moe_group_min_rows() rows; the
+// workspace is prefill_moe_group_workspace_bound(rows). EXL3 only.
 inline constexpr unsigned kPrefillMoeSegments = 8;
 struct PrefillMoeGroupView {
-    std::uint32_t rows = 0, segments = 0, seg_rows = 0;
+    std::uint32_t rows = 0, segments = 0;
+    std::uint32_t row0[kPrefillMoeSegments + 1] = {};      // chunk c = rows [row0[c], row0[c + 1]) of the call
     const float* y[kPrefillMoeSegments] = {};               // per chunk: rows x 6144 normed hidden (device)
     const std::uint32_t* routes[kPrefillMoeSegments] = {};  // per chunk: the router layout of PrefillMoeDeviceView
     float* out[kPrefillMoeSegments] = {};                   // per chunk: rows x 6144 (device)
@@ -168,6 +170,8 @@ void cleanup_prefill_table_ring() noexcept;
 void set_prefill_gufuse(int on);
 // v4 token-major gather (one input read per token); -1 = environment (default on), 0 = off, 1 = on. Same bits.
 void set_prefill_gather_tok(int on);
+// Token-major gather with the pairs' metadata loaded up front (STRIX_MMX_PREFILL_GATHER_PREFETCH): -1 env, 0 off, 1 on.
+void set_prefill_gather_prefetch(int on);
 // Tests only: materialize fused gate/up partials. Optional device buffer [4][pairs][1536]
 // captures finished gate, up, SwiGLU and FP16-rounded down input in both v4 arms.
 // The caller keeps the buffer alive until the stream completes; nullptr disables capture.
@@ -188,11 +192,10 @@ void set_prefill_dense_band(int value);
 // v4 + mtfit tail classes beside the MT8 launch on a side stream: -1 = STRIX_MMX_PREFILL_TAIL_STREAM (default on),
 // 0 = off, 1 = on. cleanup_ releases the side stream and its events (Engine teardown).
 void set_prefill_tail_stream(int on);
-// MoE numeric order contract: -1 = STRIX_MMX_PF_ORDER (default adaptive), 0 = adaptive (S from the expert's rows in
-// the chunk, today's identity), 1 = invariant (gate/up/down S = 1: bits independent of chunking, identity
+// MoE numeric order contract: -1 = STRIX_MMX_PF_ORDER (default invariant), 0 = adaptive (explicit lever, not batch-invariant:
+// S from the expert's rows in the chunk), 1 = invariant (gate/up/down S = 1: bits independent of chunking, identity
 // mmx-pf-moe-s1-v1). Host and device plans and the group-wide plan all follow it. The same switch binds the dense v4
-// linears (enqueue_prefill_dense) to core::fixed_linear_contract (S = kDenseFixedSplits); MoE + dense together are the
-// named identity mmx-pf-linear-s1-v1.
+// linears (enqueue_prefill_dense) to core::fixed_linear_contract (S = kDenseFixedSplits).
 // Test fixture only: one host thread, all device work synchronized before each
 // change, restore -1 before leaving the fixture. Never change a running engine.
 void set_prefill_moe_order(int invariant);

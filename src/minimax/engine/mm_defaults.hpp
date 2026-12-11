@@ -16,15 +16,21 @@
 #include <cstddef>
 #include <functional>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 #include "strix/engine_profile.hpp"
+#include "core/layer_set.hpp"
+#include "strix/session/kv_precision.hpp"
 #include "xport/split_frame.hpp"
 #include "xport/exchange_format.hpp"
+#include "xport/pair_exchange_adapter.hpp"
 
 
 namespace strix::minimax::defaults {
+// KV precision (--kv, strix/session/kv_precision.hpp): the BF16 K/V cache is the only KV path of this engine.
+inline constexpr ::strix::session::kv_precision::Caps kKvCaps{"minimax-pair", ::strix::session::kv_precision::Precision::bf16, 0U, {}, {}, {}};
 
 using Item = profile::DefaultItem;
 
@@ -56,6 +62,11 @@ struct Resolved {
 
 using Lookup = profile::Lookup;
 
+// The decode exchange can be absent, loaded for later use, or active at startup.
+enum class DecodeExchange { off, loaded, active };
+DecodeExchange decode_exchange(const Lookup& env);
+std::string_view decode_exchange_name(DecodeExchange mode);
+
 bool baseline(const Lookup& env);                 // STRIX_MM_BASELINE set and not 0
 std::vector<Resolved> resolve(const Lookup& env);  // pure: same order as items()
 
@@ -64,6 +75,8 @@ std::vector<Resolved> resolve(const Lookup& env);  // pure: same order as items(
 // config and the rank agreement all call it. Invalid member values throw std::invalid_argument naming the variable.
 struct PrefillPolicy {
     std::map<std::string, std::string> canonical;  // expanded bundle switch and members (strix/fast_profile.hpp)
+    bool fast_i4 = false;
+    strix::core::LayerSet iu4_layers;
     unsigned msa_flash = 0;                        // 0 exact in-block kernel, 1 one-term BF16, 2 two-term operands
     unsigned msa_flash_requested = 0;              // selected before static execution guards
     std::string msa_flash_layers;                  // layer set text the engine parses (builtin kMsaFlashLayers)
@@ -74,13 +87,30 @@ struct PrefillPolicy {
     std::string idx_wmma_asked;                    // "default" or the explicit value
     bool router_wmma = false;                      // STRIX_MM_PF_ROUTER_WMMA=1: FAST router product (mm-pf-router-wmma-v1)
     std::string router_wmma_layers;                // its layer set (builtin kRouterWmmaLayers), canonical ranges
+    // STRIX_MM_DECODE_SP4 (mm_sp4_attn.hpp): "0", "1", "attn" or "head"; the decode SP4 image of attention / head.
+    std::string decode_sp4 = "0";
+    std::string decode_sp4_asked = "default";      // "default" or the explicit / profile value
     std::string policies;                          // named FAST policies that run, '+'-joined; empty: none
     std::string note;                              // why a bundle member does not run; empty: none
+    std::vector<profile::Decline> declines;
+    bool bundle_column = false;                    // the product profile's column applies the bundle members
+    bool bundle_from_profile = false;              // ... and the switch is unset: the word selected the bundle
     // STRIX_TP2_EXCHANGE_FMT (shared trait, xport/exchange_format.hpp): an explicit f16 = named FAST policy
     // tp2-xchg-f16-v0 (throws under STRIX_MM_BASELINE=1); default f32 in every profile (the FAST bundle does not select it).
     strix::xport::ExchangeFormat exchange_fmt = strix::xport::ExchangeFormat::f32;
     std::string exchange_fmt_reason;
 };
+// STRIX_MINIMAX_XPORT_FMT (xport/pair_exchange_adapter.hpp, the per-engine switch of the shared pair adapter): the wire
+// format of the TP2 prefill joins (the attention and the MoE partial of every layer), f32 | bf16 | i8b64 | i4b64,
+// default f32. It selects the format the packed prefill route already runs, so a value has the policy, the cache
+// identity and the rank fingerprint of the same value of STRIX_TP2_EXCHANGE_FMT (same kernels, same bits). bf16 needs
+// --profile fast or turbo, the block formats turbo; a baseline refuses both.
+inline constexpr strix::xport::PairWireBinding kPrefillWire{
+    .engine = "minimax", .env = "STRIX_MINIMAX_XPORT_FMT", .formats = strix::xport::kPairJoinFormats};
+// The one request for the prefill wire format: the engine switch when it is set, else STRIX_TP2_EXCHANGE_FMT (nullptr:
+// neither is set). Throws std::invalid_argument for a value the binding does not run, a tier or a baseline that does
+// not admit it, and when the two switches name different formats.
+const char* prefill_wire_request(const Lookup& env);
 // Static execution guards, also used by the engine receipt after runtime control changes.
 const char* msa_flash_decline_reason(bool rework, bool fused, unsigned layers);
 PrefillPolicy prefill_policy(const Lookup& env);
@@ -90,20 +120,37 @@ PrefillPolicy prefill_policy(const Lookup& env);
 // The returned choice is diagnostic only and must never select the execution route.
 strix::pair::PipelineChoice pair_pipeline_choice(std::uint64_t rows);
 const profile::Engine& profile_engine();                 // tag "minimax-pair", table profile_table
-profile::Resolution profile_resolution(const Lookup& env);
+profile::Resolution profile_resolution(const Lookup& env, std::optional<unsigned> rank = {});
+::strix::session::kv_precision::Resolution rank_kv_resolution(const ::strix::session::kv_precision::Request& request, const Lookup& env);
 // Product profile (default|fast|quality|turbo) and TURBO weight toggle of strix-minimax-rank and strix-minimax-serve:
 // print_or_apply() takes '--profile NAME' (a product name) and --turbo-weights / --turbo-weight-bits /
 // --turbo-weights-pack from argv and exports them (STRIX_MM_PRODUCT_PROFILE, STRIX_TURBO_WEIGHTS*) before anything
 // resolves, so both apps feed profile_resolution() the same values. The per-phase timing session is
 // '--timing-profile NAME:PROMPT.u32:STEPS'; the old '--profile NAME:PROMPT.u32:STEPS' stays accepted with one notice.
 inline constexpr const char* kProductProfileEnv = "STRIX_MM_PRODUCT_PROFILE";
+// The product profile's column (shared resolver, profile_table, no environment) applies every member of the FAST bundle
+// mm-fast-pf-v2 with its bundle value: 'fast' (qualified cells, gate PASS 8K + 32K) and 'turbo', which nests FAST (its
+// pending proposals leave the FAST cells); default / quality never.
+bool profile_column_selects_bundle(const Lookup& env);
+// ... and the bundle switch (STRIX_MM_FAST_PREFILL) is unset: prefill_policy() then expands the bundle from the word
+// (fast_profile::profile_switch), the same members, admission and prefill identity as the switch; nothing is exported.
+// A set switch, "0" included, wins. With STRIX_MM_BASELINE=1 prefill_policy() refuses the word (exact baseline).
+bool fast_profile_selects_bundle(const Lookup& env);
 // The apps' own option loops call this: true when `a` is one of the options above (its value skipped). `timing`
 // (rank only; nullptr in serve) receives a timing session spec ('--timing-profile', or the old '--profile' spelling).
 bool product_option(const std::string& a, const std::function<std::string()>& next, std::string* timing);
 // Cache / receipt identity of the active prefill policies; empty with every governed row at its builtin and the EXL3
 // MoE format. This field's omission alone does not establish complete cache compatibility.
 std::string prefill_identity(const Lookup& env);
-// Effective STRIX_MMX_PF_ORDER (table default or explicit): "adaptive" or "invariant" (identity mmx-pf-linear-s1-v1).
+inline constexpr char kInvariantOrderId[] = "mmx-pf-linear-s1-v1";
+// STRIX_MM_PF_DENSE_TAIL_FIXED=1 (opt-in row of profile_table, read the same way by rank and serve; unset or 0 =
+// library tails, other values throw): with the invariant order the dense MLP tails also take the fixed order. Throws
+// when the effective order is adaptive (explicit or baseline) or with STRIX_MM_PREFILL_IDENTITY=fp32.
+inline constexpr char kInvariantDenseTailOrderId[] = "mmx-pf-linear-s1-v2";
+bool dense_tail_fixed(const Lookup& env);
+// Identity of the invariant order: kInvariantOrderId, or kInvariantDenseTailOrderId with the dense tail lever.
+std::string invariant_order_id(const Lookup& env);
+// Effective STRIX_MMX_PF_ORDER: invariant by default, adaptive for the historical baseline or explicit selection.
 std::string linear_order(const Lookup& env);
 // Policy id of the index projection member for a canonical layer set ("minimax-index-proj-wmma-v1-l40-59").
 std::string idx_wmma_policy(const std::string& layers);
@@ -143,6 +190,9 @@ struct Cli {
     std::uint64_t capacity = 8256;
     std::uint32_t max_rows = 4096;
     std::shared_ptr<const strix::weight::FamilyPlans> weight_plans{};
+    std::optional<unsigned> rank{};
+    std::string model_dir, dspark_dir;
+    bool dspark_exl3 = false;
 };
 struct SessionConfig {
     bool enabled = true, disk = true;
@@ -159,6 +209,9 @@ SessionConfig session_policy(const Cli&, const Lookup&, bool explicit_cli = fals
 SessionConfig session_config(const Cli&, const Lookup&, std::uint64_t available = UINT64_MAX,
                              bool explicit_cli = false, const std::string& explicit_directory = "");
 Cli parse_cli(const std::string& app, const std::vector<std::string>& args);  // args without argv[0]
+
+// Explicit organization options carried by the USB4 startup negotiation.
+std::uint16_t transport_capabilities(const std::string& transport, const Lookup& env);
 
 // Canonical text, one key=value per line: CLI shape, route/build switches, every item and resolved serve policy.
 // Serve configuration validates scheduler and DSpark policy, independently of process environment export.
